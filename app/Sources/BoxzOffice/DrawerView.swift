@@ -43,10 +43,8 @@ struct DrawerView: View {
 
     private var footer: String? {
         guard case .inbox = desk.drawer, desk.inboxTab == .letters, let box = desk.inbox.value else { return nil }
-        let shown = box.letters.filter { !$0.isRequestNotice }       // 申请类的信只在"待批权限"里
-        let more = !box.complete
-        return tr("要回复 \(bounded(box.waiting, atLeast: more)) · 其他 \(bounded(shown.count - box.waiting, atLeast: more))",
-                  "To reply \(bounded(box.waiting, atLeast: more)) · Other \(bounded(shown.count - box.waiting, atLeast: more))")
+        return tr("要回复 \(bounded(box.waiting, atLeast: !box.waitingIsExact))",
+                  "To reply \(bounded(box.waiting, atLeast: !box.waitingIsExact))")
     }
 
     @ViewBuilder private var content: some View {
@@ -140,11 +138,21 @@ private struct LetterLine: View {
                 }
             }
             .padding(.top, 4)
-            if expanded { LetterBody(reads: desk.reads, letterID: letter.id, target: target, archived: archived).padding(.top, 8) }
+            if expanded {
+                LetterBody(reads: desk.reads, letterID: letter.id, target: target, archived: archived)
+                    .id(letter.contentVersion).padding(.top, 8)
+            }
             let key = "reply:" + letter.id
             let archiveKey = "archive:" + letter.id
+            let takeoverKey = "takeover:" + letter.id
             if canReply {
                 HStack(spacing: 8) {
+                    if letter.deliveryTakeover == true && desk.actions[takeoverKey] == nil {
+                        BoxButton(title: tr("接手", "Take over")) {
+                            desk.beginAction(takeoverKey, .takeover(letterID: letter.id), subject: letter.subject)
+                        }
+                        HeldMark(desk: desk, key: takeoverKey)
+                    }
                     if letter.needsReply && !letter.system && desk.actions[key] == nil {
                         BoxButton(title: tr("回信", "Reply")) {
                             desk.beginAction(key, .reply(to: letter.from, replyTo: letter.id), subject: "Re: " + letter.subject)
@@ -162,6 +170,7 @@ private struct LetterLine: View {
             if canReply {
                 ActionBox(desk: desk, key: key)
                 ActionBox(desk: desk, key: archiveKey)
+                ActionBox(desk: desk, key: takeoverKey)
             }
         }
         .padding(.vertical, 14)
@@ -304,23 +313,25 @@ private struct MailboxContents: View {
     let inbox: Panel<Inbox>
     var target: String? = nil
     @State private var archived = false
-    @State private var archive: Panel<Inbox> = .loading
-    @State private var archiveCursors: [String] = []
-    @State private var archiveRequest = 0
-    @State private var visible = 15
+    @State private var page: Panel<Inbox> = .loading
+    @State private var cursors: [String] = []
+    @State private var pageRequest = 0
+    private var readsPage: Bool { archived || !cursors.isEmpty }
 
     var body: some View {
         let key = "archive-completed:" + (inbox.value?.box ?? target ?? "")
-        let panel = archived ? archive : inbox
-        let count = panel.value.map { box in target == nil && !archived
-            ? bounded(box.letters.count(where: { !$0.isRequestNotice }), atLeast: !box.complete)
+        let panel = readsPage ? page : inbox
+        let count = panel.value.flatMap { box -> String? in target == nil && !archived
+            ? (box.complete ? "\(box.letters.count(where: { !$0.isRequestNotice }))" : nil)
             : "\(box.count)" }
         VStack(alignment: .leading, spacing: 0) {
-            Sec(title: tr("信箱", "Mailbox"), count: count ?? tr("未知", "Unknown"))
+            Sec(title: tr("信箱", "Mailbox"), count: count)
             HStack(spacing: 8) {
-                BoxButton(title: tr("收件箱", "Inbox"), primary: !archived) { archived = false }
+                BoxButton(title: tr("收件箱", "Inbox"), primary: !archived) {
+                    if archived { archived = false; cursors = [] }
+                }
                 BoxButton(title: tr("归档", "Archive"), primary: archived) {
-                    if !archived { archive = .loading; archiveCursors = []; archived = true }
+                    if !archived { archived = true; cursors = []; loadPage() }
                 }
                 Spacer(minLength: 0)
                 if !archived, !desk.isFixture, let box = inbox.value, !box.letters.isEmpty, desk.actions[key] == nil {
@@ -337,42 +348,41 @@ private struct MailboxContents: View {
                 let rows = target == nil && !archived ? box.letters.filter { !$0.isRequestNotice } : box.letters
                 if rows.isEmpty { Text(tr("0 封", "0 letters")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 10) }
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(archived ? rows[...] : rows.prefix(visible)) {
+                    ForEach(rows) {
                         LetterLine(desk: desk, letter: $0, holders: desk.holders, target: target,
                                    canReply: target == nil && !archived, archived: archived)
                     }
-                }.id(archived)
-                if archived {
-                    HStack(spacing: 8) {
-                        if !archiveCursors.isEmpty {
-                            BoxButton(title: tr("上一页", "Previous page")) { archiveCursors.removeLast(); loadArchive() }
-                        }
-                        if let next = box.nextCursor {
-                            BoxButton(title: tr("下一页", "Next page")) { archiveCursors.append(next); loadArchive() }
-                        }
-                    }.padding(.top, 10)
-                } else if rows.count > visible {
-                    BoxButton(title: tr("显示更多", "Show more")) { visible += 15 }.padding(.top, 10)
+                }.id(pageRequest)
+            }
+            HStack(spacing: 8) {
+                if !cursors.isEmpty {
+                    BoxButton(title: tr("上一页", "Previous page")) { cursors.removeLast(); loadPage() }
                 }
-            }
-            if archived, archive.value == nil, case .done = archive {
-                BoxButton(title: tr("重新读取", "Read again"), action: loadArchive).padding(.top, 10)
-            }
+                if let next = panel.value?.nextCursor {
+                    BoxButton(title: tr("下一页", "Next page")) { cursors.append(next); loadPage() }
+                }
+                if readsPage, page.value == nil, case .done = page {
+                    BoxButton(title: tr("重新读取", "Read again"), action: loadPage)
+                }
+            }.padding(.top, 10)
         }
-        .task(id: archived ? archiveRequest : nil) {
-            guard archived else { return }
-            let reads = desk.reads, cursor = archiveCursors.last
-            let result = await Task.detached { reads.inbox(target: target, archived: true, cursor: cursor) }.value
-            if !Task.isCancelled { archive = .done(result) }
+        .task(id: readsPage ? pageRequest : nil) {
+            guard readsPage else { return }
+            let reads = desk.reads, cursor = cursors.last, archiveMode = archived
+            let result = await Task.detached { reads.inbox(target: target, archived: archiveMode, cursor: cursor) }.value
+            if !Task.isCancelled { page = .done(result) }
+        }
+        .onChange(of: desk.refreshedAt) { _, _ in
+            if readsPage && !archived { pageRequest += 1 }
         }
         .onChange(of: desk.actions[key]?.phase) { _, phase in
-            if archived, case .done = phase { archiveCursors = []; loadArchive() }
+            if case .done = phase { cursors = []; loadPage() }
         }
     }
 
-    private func loadArchive() {
-        archive = .loading
-        archiveRequest += 1
+    private func loadPage() {
+        page = .loading
+        pageRequest += 1
     }
 }
 
@@ -516,7 +526,7 @@ private struct WorkDetailView: View {
 
     /// 这件活的用量：work.get 的用量卡（承办 / 审核各一行，下面按模型拆）。没给卡 = 未知；covered=false = 无记录。
     @ViewBuilder private var usageSection: some View {
-        let (card, simulated) = desk.usageCard(detail)
+        let (card, simulated) = desk.usageCard(detail.row.ref, detail.usage)
         Sec(title: tr("用量", "Usage"))
         if simulated { Chip(text: tr("模拟数据", "Sample data"), style: .dashed).padding(.bottom, 6) }
         if card == nil { Text(tr("未知", "Unknown")).font(Theme.Font.f14).foregroundStyle(Theme.ink2) }

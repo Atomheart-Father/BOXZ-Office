@@ -86,7 +86,7 @@ export function createPiRoundClient({ socketPath, tokenFile } = {}) {
     // 就是"同键异参" —— Core 对同键异参回 `conflict`，观测会被静默丢掉（第一条看起来还成功）。
     // 键由帧本身决定 ⇒ 同一次观测的重试仍复用同一个键；新的增量（新 version）天然是新的一笔。
     if (op === "host.event") {
-      // `ts` 也要进键（或重试时原样复用 ts）。同一件事换时间重发会
+      // runtime（`L96d76c04ee74`）：`ts` 也要进键（或重试时原样复用 ts）。同一件事换时间重发会
       // 变成"同键异参" ⇒ `conflict` ⇒ 观测被丢；把 ts 纳进来，重发就是新的一笔，不会被误判成冲突。
       const disc = [fields && fields.kind, fields && fields.attempt_id, fields && fields.native_id, fields && fields.turn_id,
         fields && fields.version, fields && fields.ts]
@@ -207,7 +207,7 @@ export function createPiRoundClient({ socketPath, tokenFile } = {}) {
 
     /**
      * 回执：**只有真的受理/起轮之后**才发（`wake.ack` → `clear_batch` / `record_attempt` 就是结清
-     * 到期项的那一步）。拒帧绝不发 —— 发了就等于把那封信从队列里抹掉而轮没人跑。
+     * 到期项的那一步）。拒帧绝不发 —— 发了就等于把那封信从队列里抹掉而轮没人跑（fe_work 规则①）。
      */
     wakeAck: (unit, dueKey, attemptKey, dueVersion) =>
       call("wakeAck", {unit, due_key: dueKey, attempt_key: attemptKey, due_version: dueVersion}),
@@ -268,7 +268,7 @@ export function releaseVersion(moduleUrl) {
 /**
  * 额度窗口归一：五小时窗 / 周窗 → `five_hour` / `weekly`。
  *
- * ★ W439：**只有这两个窗名**（`watchdog.quota_decision` 里 `429` 只认它们；
+ * ★ W439（runtime `L0c8474ced397`）：**只有这两个窗名**（`watchdog.quota_decision` 里 `429` 只认它们；
  * `402` 不看窗）。别名表就是"同一件事的第二种叫法" —— 没人会发的名字留着，只会让一个认不出的窗
  * 看起来被认出来了。认不出 ⇒ 返回 `""`：调用方据此**不发**这条额度事实（未知保留），既不猜成某个窗，
  * 也不替 Core 说"没阻塞"。本层也**不自行切模型**。
@@ -287,7 +287,7 @@ function quotaWindow(raw) {
  */
 export const HOST_EVENT_KINDS = new Set([
   "tool_start", "tool_progress", "tool_end", "turn_start", "turn_end", "session_idle", "session_end", "quota", "loaded",
-  "model_progress", "round.started", "round.accepted", "resource",
+  "model_progress", "round.started", "round.accepted",
 ]);
 
 /**

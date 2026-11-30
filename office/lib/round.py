@@ -79,7 +79,7 @@ class RoundOperations:
         try:
             with self._txn() as conn:
                 ctx = self._pending_ctx_ctx() or {}
-                if owner_token is not None or (expected_refs is not None and ctx.get('surface') in ('pi', 'opencode')):
+                if owner_token is not None or (expected_refs is not None and ctx.get('surface') in ('pi', 'opencode', 'dsh', 'agy')):
                     unit_id, binding_id, generation, instance = self._round_unit_identity(conn, actor, unit)
                     self._round_owner_verify_conn(conn, unit_id, owner_token, binding_id, generation, instance)
                 is_position = conn.execute(
@@ -90,7 +90,7 @@ class RoundOperations:
                 # 选信只有一份实现，在 `delivery/selection.py`：它读 `letter_states` / `round_ref`
                 # 这些记录事实，不再碰磁盘。窗口与批次上限是**政策**，由 `_selection_timing()` 给，
                 # 这里只转交，不在 Core 里给默认值（默认值就是第二份政策）。
-                window, batch = self._selection_timing()
+                window, batch = self._selection_timing(conn)
                 plan = selection_mod.select(conn, target_box, window=window, batch=batch,
                                             only=None if only is None else sorted(only),
                                             exclude=sorted(excluded) or None)
@@ -158,6 +158,9 @@ class RoundOperations:
                         "INSERT INTO round_ref(token,box,ref,role,content_sha256,attempt,ref_state)"
                         " VALUES(?,?,?,?,?,?, 'active')",
                         (token, target_box, ref, role, digest, int(prior["n"] or 0) + 1))
+                if channel == "codex" and expected_refs is not None and plan.get("rest"):
+                    # Ready overflow can join the pending Codex item as another authorized batch.
+                    due_mod.push_back(conn, 'batch', target_box, now)
                 # ★ 这里**不**清 `batch` 到期项。建轮不是"信送到了"：真机上建轮之后的硬门
                 # （record_payload 的 ref/hash/原生运行事实）拒绝时，轮是 `begun`、信还在箱里、
                 # 原生一次都没跑 —— 此时清账就等于"提醒没了、信没送"。结账只发生在
@@ -176,15 +179,53 @@ class RoundOperations:
                                  en="round selection did not complete; retry the same request",
                                  reason_code="round_selection_unavailable") from exc
 
-    def _selection_timing(self):
+    def _selection_timing(self, conn, config=None):
         from policy_snapshot import resolve_timing
         try:
-            values = resolve_timing(self._config().get("timing"))
+            values = resolve_timing((self._config() if config is None else config).get("timing"))
         except ValueError as e:
             raise self.CoreError("invalid_request", f"config.json 的 timing 段无效：{e}",
                                  en=f"config.json's timing section is invalid: {e}",
                                  reason_code="invalid_timing") from e
-        return values["normal_window"], values["max_formal_batch"]
+        saved = conn.execute("SELECT v FROM meta WHERE k='delivery_batch_window_seconds'").fetchone()
+        return (int(saved[0]) if saved else values["normal_window"]), values["max_formal_batch"]
+
+    def delivery_batch_window_set(self, actor, *, seconds, expected_seconds, act_key, now_ts=None):
+        from delivery import due, selection
+
+        if type(seconds) is not int or not 0 <= seconds <= 86_400:
+            raise self.CoreError("invalid_request", "合批时间须为 0 到 86400 之间的整数秒",
+                                 en="Batch window must be a whole number of seconds from 0 to 86400")
+        op = "delivery.batch_window.set"
+        params = {"seconds": seconds, "expected_seconds": expected_seconds}
+        with self._txn() as conn:
+            if actor != self._request_user():
+                raise self.CoreError("forbidden", "只有 Boss 可以修改合批时间",
+                                     en="Only Boss can change the batch window")
+            replay, digest = self.storage.action_replay(conn, actor, op, act_key, params)
+            if replay is not None:
+                return replay
+            current, limit = self._selection_timing(conn)
+            if type(expected_seconds) is not int or expected_seconds != current:
+                raise self.CoreError("conflict", "合批时间已变化，请重新读取",
+                                     en="The batch window changed. Reload it before saving.", reason_code="version_conflict")
+            if seconds != current:
+                conn.execute("INSERT INTO meta(k,v) VALUES('delivery_batch_window_seconds',?)"
+                             " ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(seconds),))
+            if seconds < current:
+                at = time.time() if now_ts is None else float(now_ts)
+                for row in list(due.armed_rows(conn, kinds=("batch",))):
+                    if row["due_at"] <= at:
+                        continue
+                    unit = row["subject_ref"]
+                    plan = selection.select(conn, unit, now=at, window=current, batch=limit)
+                    # Move only deadlines that are still waiting for the previous window.
+                    if plan["reason"] == "window" and plan["hold_until"] == row["due_at"]:
+                        updated = selection.select(conn, unit, now=at, window=seconds, batch=limit)
+                        due.push_back(conn, "batch", unit, updated["hold_until"] or at, now_ts=at)
+            result = {"ok": True, "batch_window_seconds": seconds}
+            self.storage.record_action(conn, actor, op, act_key, digest, result, now_ts)
+            return result
 
     def _round_unit_identity(self, conn, actor, unit):
         unit = actor if unit is None else unit
@@ -233,7 +274,7 @@ class RoundOperations:
             if expected_owner_gen is not None and (type(expected_owner_gen) is not int or expected_owner_gen != current):
                 raise self.CoreError("conflict", "通道 ownership 已变更", en="Channel ownership changed", reason_code="owner_changed")
             surface = (self._pending_ctx_ctx() or {}).get("surface")
-            if previous and surface in ("pi", "opencode"):
+            if previous and surface in ("pi", "opencode", "dsh", "agy"):
                 previous_binding = (unit, previous['binding_id'], previous['binding_gen'], 'inst:' + previous['instance'])
                 rows = conn.execute(
                     "UPDATE round SET state='rejected',result='rejected',result_src='owner_takeover',result_ts=?,fx_done=1 "
@@ -245,7 +286,7 @@ class RoundOperations:
                         self._release_round_refs(conn, row['token'])
                     from delivery import due
                     due.push_back(conn, 'batch', unit, time.time())
-                if surface == "opencode":
+                if surface in ("opencode", "dsh", "agy"):
                     # The pre-enqueue hook gives an inbox ID, not evidence of enqueue or start.
                     # Preserve the original grant and refs so a later native event can settle it.
                     conn.execute(
@@ -349,7 +390,7 @@ class RoundOperations:
             surface = (self._pending_ctx_ctx() or {}).get("surface")
             if native and (
                     not (surface == "codex" and round_row["channel"] == "codex" or
-                         surface in ("claude", "pi", "opencode") and round_row["channel"] == "batch_round" and conn.execute(
+                         surface in ("claude", "pi", "opencode", "dsh", "agy") and round_row["channel"] == "batch_round" and conn.execute(
                              "SELECT 1 FROM round_ref WHERE token=? AND harness_ref=?", (token, harness_ref)).fetchone())
                     or not harness_ref or not isinstance(native_text, str) or not conn.execute(
                         "SELECT 1 FROM round_payload WHERE token=? AND payload_text=?", (token, native_text)).fetchone()
@@ -376,7 +417,7 @@ class RoundOperations:
                 conn.execute("UPDATE round_ref SET harness_ref=COALESCE(harness_ref,?) WHERE token=?",
                              (_round_harness_ref_value(harness_ref), round_token))
             if existing is not None and round_row["run_state"] in ("running", "unknown"):
-                if native and surface in ("pi", "opencode"):
+                if native and surface in ("pi", "opencode", "dsh", "agy"):
                     conn.execute("UPDATE channel_run SET owner_gen=? WHERE token=?", (owner["owner_gen"], round_token))
                 return {"recorded": True, "refused": False, "idempotent": True, "token": round_token,
                         "owner_gen": owner["owner_gen"], "instance": instance, "run_state": round_row["run_state"]}
@@ -846,12 +887,12 @@ class RoundOperations:
         with self._txn(read_only=True) as conn:
             if native_ref is not None:
                 if (token is not None or not isinstance(native_ref, str) or not native_ref
-                        or (self._pending_ctx_ctx() or {}).get("surface") != "opencode"):
+                        or (self._pending_ctx_ctx() or {}).get("surface") not in ("opencode", "dsh", "agy")):
                     raise self.CoreError("invalid_request", "invalid native admission reference")
                 _unit, binding_id, generation, instance = self._round_unit_identity(conn, actor, unit)
                 matches = conn.execute(
                     "SELECT r.token FROM round r WHERE r.binding_id=? AND r.binding_gen=? AND r.proto=?"
-                    " AND r.channel='batch_round' AND r.state='unknown' AND r.run_state IS NULL"
+                    " AND r.channel='batch_round' AND r.state IN ('begun','unknown') AND r.run_state IS NULL"
                     " AND r.send_id<>'-' AND EXISTS (SELECT 1 FROM round_ref rr"
                     " WHERE rr.token=r.token AND rr.harness_ref=?) LIMIT 2",
                     (binding_id, generation, "inst:" + instance, native_ref)).fetchall()
@@ -876,162 +917,3 @@ class RoundOperations:
                 args.append(ref)
             payloads = [dict(row) for row in conn.execute(sql + " ORDER BY ref,attempt_key", args)]
             return {"token": token, **dict(round_row), "count": len(payloads), "payloads": payloads}
-
-    def round_ref_facts_controlled(self, actor, refs, *, unit=None,
-                                   include_settled=False, include_round_state=False):
-        """Constrained read of one delivery unit's letter facts, content always excluded.
-
-        This is what the delivery wait asks per unit: "did a round take this letter, is it frozen,
-        did a round reject it". It is **not** a selection step — `round.begin` still decides that.
-        The read is about the delivery lifecycle only; whoever is woken reads the bodies.
-
-        ★ W436 v19: this used to be a wire op (`letter.round_facts`) whose one caller was `officed`'s
-          own `round.await`. That is a dispatch entry, a read-op membership and a shape validator
-          carrying facts across a process boundary that does not exist — `officed` holds the Core
-          instance. The op is retired; the read and its one authorization stay here, called
-          in-process, so the same facts are answered by the same judgement instead of through an
-          entry point that only existed to be forwarded.
-
-        Authorization is unchanged from that wire version, and it is why this lives here rather than
-        being inlined at the caller: asking about **another position's** unit answers
-        `unit_not_carried` unless that position is registered and this actor currently accepts for it
-        (`_may_accept_for`). Reading a unit's own facts never reaches that branch.
-        """
-        self._check_actor(actor)
-        target = actor if unit is None else unit
-        with self._txn(read_only=True) as conn:
-            if target != actor:
-                registered = conn.execute(
-                    "SELECT 1 FROM position_holders WHERE position=?",
-                    (target,)).fetchone() is not None
-                if not registered or not self._may_accept_for(conn, target, actor):
-                    raise self.CoreError("unauthorized_attempt",
-                                         "请求的岗位单元未注册或未承载",
-                                         en="The requested position unit is unregistered or not carried",
-                                         reason_code="unit_not_carried", unit=target)
-            options = {"include_settled": include_settled, "include_content": False}
-            if include_round_state:
-                options["include_round_state"] = True
-            report = self.round_ref_facts(target, refs, conn=conn,
-                                          storage_box=target, **options)
-        report["box"] = target
-        report["ok"] = True
-        return report
-
-    def round_ref_facts(self, box, refs, *, conn, include_settled=False, storage_box=None,
-                        include_content=True, include_round_state=False):
-        """Read Core facts on the caller's active transaction, without opening or closing it.
-
-        `box` is the unit and also its letter-facts key; `storage_box` is the pre-existing host
-        seam for reading a specific box and must be that same key (a position's key is its bare
-        name, W409: `positions/<name>` is only the export directory).
-
-        The only callers are in-process hosts that already hold this Core transaction
-        (`delivery/round.py` and the round-entry paths above); there is no wire op for it. They keep
-        message content for the file-sync path, and may ask for the minimal active-round state when
-        reconciling a host.
-        """
-        self._check_actor(box)
-        requested = list(dict.fromkeys(str(ref) for ref in (refs or ()) if ref))
-        if storage_box is not None and storage_box != box:
-            # 岗位单元的存储键就是**岗位名本身**（W409：`positions/<岗位>` 只是导出目录）。
-            # 用第二套键读事实会让一封真实提醒静默变成 `missing` —— 失败要响，不猜键。
-            if conn.execute("SELECT 1 FROM position_holders WHERE position=?",
-                            (box,)).fetchone() is not None:
-                raise self.CoreError("invalid_request",
-                                     "岗位单元的存储键就是岗位名，不接受第二套键：%r" % (storage_box,),
-                                     en="A position unit's storage key is the position name; a second key is not accepted: %r" % (storage_box,),
-                                     box=box, storage_box=storage_box, reason_code="position_key_mismatch")
-        selected_box = storage_box or box
-        try:
-            if not conn.in_transaction:
-                raise self.CoreError("invalid_request", "round_ref_facts requires the caller's active transaction",
-                                     en="round_ref_facts requires the caller's active transaction")
-            rows = []
-            active_refs = set()
-            active_round_states = {}
-            for i in range(0, len(requested), 400):
-                chunk = requested[i:i + 400]
-                if not chunk:
-                    continue
-                rows.extend(conn.execute(
-                    "SELECT l.*, s.state, s.logical_address, s.category, s.content_override_json,"
-                    " s.content_version, s.state_reason, s.accepted_at, s.accepted_channel, s.retracted_at"
-                    " FROM letters l JOIN letter_states s ON s.letter_id=l.letter_id"
-                    " WHERE s.box=? AND l.letter_id IN (%s)" % ",".join("?" * len(chunk)),
-                    [selected_box] + chunk).fetchall())
-                active_refs.update(str(r["ref"]) for r in conn.execute(
-                    "SELECT ref FROM round_ref WHERE box=? AND ref_state='active'"
-                    " AND ref IN (%s)" % ",".join("?" * len(chunk)),
-                    [box] + chunk).fetchall())
-                if include_round_state:
-                    for r in conn.execute(
-                            "SELECT rr.ref, r.state FROM round_ref rr JOIN round r ON r.token=rr.token"
-                            " WHERE rr.box=? AND rr.ref_state='active'"
-                            " AND rr.ref IN (%s)" % ",".join("?" * len(chunk)),
-                            [box] + chunk).fetchall():
-                        active_round_states.setdefault(str(r["ref"]), set()).add(str(r["state"]))
-        except self.CoreError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - report unavailable; never disguise it as an empty inbox
-            report = {"status": "unavailable", "box": box, "requested": requested,
-                      "letters": {}, "missing": [], "unavailable": list(requested),
-                      "unavailable_reason": type(exc).__name__}
-            if include_settled:
-                report.update(settled_status="unavailable", settled={})
-            return report
-
-        found_rows = {str(row["letter_id"]): row for row in rows}
-        missing = [ref for ref in requested if ref not in found_rows]
-        unavailable = []
-        letters = {}
-        lifecycle = None
-        lifecycle_error = None
-        try:
-            done, why, classes, states, needs_reply = self._terminal_report(conn, rows, box=selected_box)
-            terminal = set(done)
-            lifecycle = {
-                ref: {"letter_class": classes[ref], "needs_reply": needs_reply[ref],
-                      "terminal": ref in terminal, "terminal_reason": why.get(ref),
-                      "active_round": ref in active_refs}
-                for ref in states
-            }
-        except Exception as exc:  # noqa: BLE001 - lifecycle uncertainty is not an empty result
-            lifecycle_error = type(exc).__name__
-
-        for ref in requested:
-            row = found_rows.get(ref)
-            if row is None:
-                continue
-            life = lifecycle.get(ref) if lifecycle is not None else None
-            if life is None:
-                unavailable.append(ref)
-            fact = {"state": row["state"], "retracted_at": row["retracted_at"],
-                    "accepted_at": row["accepted_at"],
-                    "content_version": row["content_version"], **(life or {})}
-            if include_round_state:
-                states = active_round_states.get(ref, set())
-                fact["active_round_state"] = (
-                    None if ref not in active_refs else
-                    ("begun" if states == {"begun"} else "unknown"))
-            if include_content:
-                try:
-                    fact.update(self._letter_content(row, row))
-                except Exception:  # noqa: BLE001 - content projection failure is per-ref uncertainty
-                    unavailable.append(ref)
-            letters[ref] = fact
-
-        status = "partial" if missing or unavailable else "complete"
-        report = {"status": status, "box": box, "requested": requested,
-                  "letters": letters, "missing": missing, "unavailable": unavailable}
-        if lifecycle_error:
-            report["unavailable_reason"] = lifecycle_error
-        if include_settled:
-            if lifecycle is None:
-                report.update(settled_status="unavailable", settled={},
-                              settled_unavailable_reason=lifecycle_error or "lifecycle_unavailable")
-            else:
-                report.update(settled_status="complete",
-                              settled={ref: life["terminal_reason"] or ""
-                                       for ref, life in lifecycle.items() if life["terminal"]})
-        return report

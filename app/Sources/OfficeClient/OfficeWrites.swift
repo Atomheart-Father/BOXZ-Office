@@ -21,6 +21,98 @@ public struct WriteDone: Sendable, Equatable {
     public let version: Int?
     /// 后端 result 里认得的几个标量事实（编号、状态…），原样字符串，界面只挑着显示。
     public let facts: [String: String]
+    /// `resource.mcp_scan` 的结构化明细；只有四个计数都在时才有值。
+    public let scanReport: MCPScanReport?
+
+    public init(op: String, state: String?, version: Int?, facts: [String: String],
+                scanReport: MCPScanReport? = nil) {
+        self.op = op
+        self.state = state
+        self.version = version
+        self.facts = facts
+        self.scanReport = scanReport
+    }
+
+    /// 本机 MCP 扫描的四个计数。缺一个就不猜：扫描可能成功，但界面不把缺失当 0。
+    public var mcpScanSummary: MCPScanSummary? { scanReport?.summary ?? MCPScanSummary(facts: facts) }
+}
+
+/// 扫描定位到的一个原生来源；只保留宿主名和配置路径，不带条目内容。
+public struct MCPScanSource: Sendable, Equatable, Hashable, Identifiable {
+    public let host: String
+    public let source: String
+    public var id: String { [host, source].joined(separator: "\u{1f}") }
+}
+
+/// 一条冲突定位信息。冲突可能有多个宿主来源，按后端 `sources` 原样列出。
+public struct MCPScanItem: Sendable, Equatable, Hashable, Identifiable {
+    public let name: String
+    public let sources: [MCPScanSource]
+    public var id: String {
+        [name, sources.map(\.id).joined(separator: "\u{1e}")].joined(separator: "\u{1f}")
+    }
+}
+
+/// 扫描结果里 App 只消费的字段：四个计数和 UI 实际展示的冲突来源。
+public struct MCPScanReport: Sendable, Equatable {
+    public let summary: MCPScanSummary
+    public let conflicts: [MCPScanItem]
+
+    public init?(result: [String: Any]) {
+        guard let registered = result["registered"] as? Int, registered >= 0,
+              let matched = result["matched"] as? Int, matched >= 0,
+              let conflictCount = result["conflicts"] as? Int, conflictCount >= 0,
+              let skippedCount = result["skipped"] as? Int, skippedCount >= 0 else { return nil }
+        summary = MCPScanSummary(registered: registered, matched: matched,
+                                 conflicts: conflictCount, skipped: skippedCount)
+        self.conflicts = Self.conflictItems(result["conflict_items"])
+    }
+
+    /// W18 的冲突明细是 `sources: [{host, source}]`；旧夹具给顶层 host/source 时也认。
+    private static func conflictItems(_ raw: Any?) -> [MCPScanItem] {
+        guard let rows = raw as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            let name = row["name"] as? String ?? ""
+            var sources = (row["sources"] as? [[String: Any]] ?? []).compactMap { source -> MCPScanSource? in
+                let host = source["host"] as? String ?? ""
+                let path = source["source"] as? String ?? ""
+                return host.isEmpty && path.isEmpty ? nil : MCPScanSource(host: host, source: path)
+            }
+            if sources.isEmpty {
+                let host = row["host"] as? String ?? ""
+                let path = row["source"] as? String ?? ""
+                if !host.isEmpty || !path.isEmpty {
+                    sources = [MCPScanSource(host: host, source: path)]
+                }
+            }
+            guard !name.isEmpty || !sources.isEmpty else { return nil }
+            return MCPScanItem(name: name, sources: sources)
+        }
+    }
+}
+
+public struct MCPScanSummary: Sendable, Equatable {
+    public let registered: Int
+    public let matched: Int
+    public let conflicts: Int
+    public let skipped: Int
+
+    public init(registered: Int, matched: Int, conflicts: Int, skipped: Int) {
+        self.registered = registered
+        self.matched = matched
+        self.conflicts = conflicts
+        self.skipped = skipped
+    }
+
+    public init?(facts: [String: String]) {
+        func count(_ key: String) -> Int? {
+            guard let raw = facts[key], let n = Int(raw), n >= 0 else { return nil }
+            return n
+        }
+        guard let registered = count("registered"), let matched = count("matched"),
+              let conflicts = count("conflicts"), let skipped = count("skipped") else { return nil }
+        self.init(registered: registered, matched: matched, conflicts: conflicts, skipped: skipped)
+    }
 }
 
 public struct OfficeWrites: Sendable {
@@ -43,8 +135,33 @@ public struct OfficeWrites: Sendable {
         send("request.admin_set", ["enabled": enabled, "act_key": actKey])
     }
 
+    public func setBatchWindow(seconds: Int, expected: Int, actKey: String) -> WriteOutcome {
+        send("delivery.batch_window.set", ["seconds": seconds, "expected_seconds": expected, "act_key": actKey])
+    }
+
+    public func setNativeResource(_ id: String, host: String, enabled: Bool, expected: Bool,
+                                  project: String?, workspace: String?, actKey: String) -> WriteOutcome {
+        var args: [String: Any] = ["resource_id": id, "host": host, "enabled": enabled,
+                                   "expected_enabled": expected, "act_key": actKey]
+        args["project_ref"] = project
+        args["workspace_ref"] = workspace
+        return send("resource.visibility", args)
+    }
+
+    public func scanLocalMCP(project: String?, workspace: String?, actKey: String) -> WriteOutcome {
+        var args: [String: Any] = ["act_key": actKey]
+        args["project_ref"] = project
+        args["workspace_ref"] = workspace
+        return send("resource.mcp_scan", args)
+    }
+
     public func archive(letterID: String, actKey: String) -> WriteOutcome {
         send("letter.archive", ["letter_id": letterID, "act_key": actKey])
+    }
+
+    /// Boss 接手当前有效的投递监督兜底告警。channel 由 Core 的受控入口固定，App 不能自选。
+    public func takeoverDelivery(letterID: String, actKey: String) -> WriteOutcome {
+        send("delivery.takeover", ["letter_id": letterID, "act_key": actKey])
     }
 
     public func archiveCompleted(target: String?, actKey: String) -> WriteOutcome {
@@ -99,11 +216,11 @@ public struct OfficeWrites: Sendable {
             }
             let code = f["code"] as? String ?? ""
             if ["unknown", "outcome_unknown", "internal"].contains(code) {
-                return .unknown(detail: code + ": " + (f["message"] as? String ?? tr("后端报告结果未知", "The office reports the result as unknown")), retryRef: f["retry_ref"] as? String)
+                return .unknown(detail: code + ": " + (officeMessage(f) ?? tr("后端报告结果未知", "The office reports the result as unknown")), retryRef: f["retry_ref"] as? String)
             }
             guard !code.isEmpty else { return .unknown(detail: tr("答复既不是成功也不是拒绝", "Reply is neither success nor refusal"), retryRef: nil) }
             let detail = f["detail"] as? [String: Any]
-            return .refused(code: code, message: f["message"] as? String ?? "",
+            return .refused(code: code, message: officeMessage(f) ?? "",
                             reasonCode: f["reason_code"] as? String ?? detail?["reason_code"] as? String,
                             currentVersion: f["current_version"] as? Int ?? detail?["current_version"] as? Int)
         }
@@ -116,6 +233,8 @@ public struct OfficeWrites: Sendable {
             else if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { facts[k] = n.stringValue }
             else if let b = v as? Bool { facts[k] = b ? "true" : "false" }
         }
-        return WriteDone(op: op, state: r["state"] as? String ?? r["decision"] as? String, version: r["version"] as? Int, facts: facts)
+        return WriteDone(op: op, state: r["state"] as? String ?? r["decision"] as? String,
+                         version: r["version"] as? Int, facts: facts,
+                         scanReport: op == "resource.mcp_scan" ? MCPScanReport(result: r) : nil)
     }
 }

@@ -16,27 +16,31 @@ import OFFICE_TOOL_TEXT from "./office_tool_text.json" with { type: "json" };
 // be the copy that drifts: the two languages of one field must move together or not at all.
 const TEXT = OFFICE_TOOL_TEXT._tools;
 const SHARED = OFFICE_TOOL_TEXT._shared;
-const textOf = (key) => {
+const textOf = (key, metadata = false) => {
 	const [tool, field] = key.split("/");
 	const e = tool === "_shared" ? SHARED[field]
-		: (TEXT[tool]?.[field] ?? TEXT[tool]?.parameters?.[field]);
+		: (metadata ? TEXT[tool]?.[field] : TEXT[tool]?.parameters?.[field]);
 	if (!e) throw new Error(`office_tool_text.json 缺少 ${key}`);
 	return e;
 };
 //: A tool's label and description are a `[zh, en]` pair, so they share one reader with the fields.
-const textPair = (key) => { const e = textOf(key); return [e.zh, e.en]; };
+const textPair = (key) => { const e = textOf(key, true); return [e.zh, e.en]; };
 //: The same entry as an object's own `description_zh` / `description_en` pair (schema nodes).
 const textFields = (key) => { const e = textOf(key); return { description_zh: e.zh, description_en: e.en }; };
-const S = (key, extra = {}) => ({ type: "string", description_zh: textOf(key).zh, description_en: textOf(key).en, ...extra });
-const I = (key, extra = {}) => ({ type: "integer", description_zh: textOf(key).zh, description_en: textOf(key).en, ...extra });
-const B = (key) => ({ type: "boolean", description_zh: textOf(key).zh, description_en: textOf(key).en });
+const S = (key, extra = {}) => ({ type: "string", ...textFields(key), ...extra });
+const I = (key, extra = {}) => ({ type: "integer", ...textFields(key), ...extra });
+const B = (key) => ({ type: "boolean", ...textFields(key) });
 
 const WORK = S("_shared/WORK");
 // Review is one plain field; the adapter turns it into the wire's {mode, reviewer}. "none" is the explicit
 // no-review choice (never inferred from a missing reviewer).
 const REVIEWER = S("_shared/REVIEWER");
-const REFERENCE = { description_zh: textOf("_shared/REFERENCE").zh,
-	description_en: textOf("_shared/REFERENCE").en };
+// ★ W24: creating a Work or a request is one operation, not "whatever has the same fields". The caller
+//   can name it before the first send; the adapter derives the same act_key from that name in any later
+//   process or host. `retry_ref` remains the answer-side continuation receipt for an unknown outcome.
+const OPERATION_REF = S("_shared/OPERATION_REF");
+const RETRY_REF = S("_shared/RETRY_REF");
+const REFERENCE = textFields("_shared/REFERENCE");
 const RESOURCE_REFERENCE = {
 	type: "object",
 	properties: { resource: { type: "string" }, version: { type: "string" },
@@ -50,37 +54,13 @@ const FILE_CHANGE = {
 };
 const RELATION = {
 	type: "object",
-	description_zh: textOf("_shared/RELATION").zh,
-	description_en: textOf("_shared/RELATION").en,
+	...textFields("_shared/RELATION"),
 	properties: { work: S("_shared/RELATION_WORK"),
 		relation: S("_shared/RELATION_KIND", { enum: ["belongs_to", "modifies", "waits_for", "based_on", "references"] }),
 		note: S("_shared/RELATION_NOTE") },
 	required: ["work"],
 	additionalProperties: false,
 };
-
-const RESOURCE_TARGET = {
-	target_kind: S("_shared/RESOURCE_TARGET_KIND", { enum: ["position", "work"] }),
-	target_ref: S("_shared/RESOURCE_TARGET_REF"),
-};
-const RESOURCE_LINK = { ...RESOURCE_TARGET, resource_ref: S("_shared/RESOURCE_REF") };
-const RESOURCE_TOOLS = [
-	["register", {
-		kind: S("_shared/RESOURCE_KIND", { enum: ["skill", "mcp", "material"] }),
-		locator: S("_shared/RESOURCE_LOCATOR"), digest: S("_shared/RESOURCE_DIGEST"),
-	}, ["kind", "locator"]],
-	["assign", RESOURCE_LINK, Object.keys(RESOURCE_LINK)],
-	["unassign", RESOURCE_LINK, Object.keys(RESOURCE_LINK)],
-	["status", RESOURCE_TARGET, Object.keys(RESOURCE_TARGET)],
-].map(([action, properties, required]) => {
-	const name = `office_resource_${action}`;
-	return {
-		name, op: `resource.${action}`, write: action !== "status",
-		business_fields: action === "register" ? ["digest"] : [],
-		label: textPair(`${name}/label`), description: textPair(`${name}/description`),
-		parameters: { type: "object", properties, required, additionalProperties: false },
-	};
-});
 
 const REQUEST_REF = S("_shared/REQUEST_REF");
 const QUOTES = { type: "array", items: { type: "object" }, ...textFields("_shared/REQUEST_QUOTES") };
@@ -92,10 +72,12 @@ const REQUEST_TOOLS = [
 		position: S("_shared/APPOINTMENT_POSITION"), quotes: QUOTES,
 		params: { type: "object", ...textFields("office_request_create/params") },
 		create: { type: "object", ...textFields("office_request_create/create") },
+		operation_ref: OPERATION_REF,
+		retry_ref: RETRY_REF,
 	}, ["kind", "reason"]],
 	["request.decide", {
 		request_ref: REQUEST_REF, quotes: QUOTES, reason: S("office_request_decide/reason"),
-		decision: S("office_request_decide/decision", { enum: ["approve", "refuse", "to_user"] }),
+		decision: S("office_request_decide/decision", { enum: ["approve", "refuse", "escalate", "to_user"] }),
 		expected_version: I("office_request_decide/expected_version"),
 	}, ["request_ref", "decision", "expected_version"]],
 	["request.withdraw", { request_ref: REQUEST_REF }, ["request_ref"]],
@@ -131,7 +113,6 @@ export const OFFICE_TOOLS = [
 			cursor: I("office_request_list/cursor", { minimum: 1 }),
 		} },
 	},
-	...RESOURCE_TOOLS,
 	...REQUEST_TOOLS,
 	{
 		name: "office_binding_revoke", op: "binding.revoke", write: true,
@@ -159,7 +140,10 @@ export const OFFICE_TOOLS = [
 			name, op, write: false, label: textPair(`${name}/label`),
 			description: textPair(`${name}/description`),
 			parameters: { type: "object", additionalProperties: false,
-				properties: { project_ref: S(`${name}/project_ref`), ...(op === "usage.read" ? { group_by: S(`${name}/group_by`, { enum: ["binding"] }) } : {}) } },
+				properties: { project_ref: S(`${name}/project_ref`), ...(op === "usage.read" ? {
+					group_by: S(`${name}/group_by`, { enum: ["binding"] }),
+					limit: I(`${name}/limit`, { minimum: 1, maximum: 200 }), cursor: S(`${name}/cursor`),
+				} : {}) } },
 		})),
 	{
 		name: "office_whoami", op: "office.context", write: false,
@@ -188,6 +172,8 @@ export const OFFICE_TOOLS = [
 				references: { type: "array", items: { anyOf: [{ type: "string" }, RESOURCE_REFERENCE] }, ...REFERENCE },
 				relations: { type: "array", items: RELATION, ...textFields("office_work_create/relations") },
 				scope: S("office_work_create/scope"),
+				operation_ref: OPERATION_REF,
+				retry_ref: RETRY_REF,
 			},
 			required: ["project_ref", "objective", "assignee", "reviewer"],
 			additionalProperties: false,
@@ -326,6 +312,7 @@ export const OFFICE_TOOLS = [
 				text: S("office_position_knowledge_update/text"),
 				section: S("office_position_knowledge_update/section"),
 				why: S("office_position_knowledge_update/why"),
+				use_for: S("office_position_knowledge_update/use_for", { enum: ["general", "plan", "execute", "review"] }),
 				when: { type: "array", items: { type: "string" }, maxItems: 8,
 					...textFields("office_position_knowledge_update/when") },
 				expected_version: I("office_position_knowledge_update/expected_version", { minimum: 0 }),
@@ -493,6 +480,7 @@ export const OFFICE_TOOLS = [
 		parameters: {
 			type: "object",
 			properties: {
+				target: S("office_letter_list/target"),
 				include_archived: B("office_letter_list/include_archived"),
 				cursor: S("office_letter_list/cursor"),
 				limit: I("office_letter_list/limit"),

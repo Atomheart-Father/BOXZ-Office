@@ -1,0 +1,556 @@
+"""Native Skill inventory and host configuration utilities."""
+import hashlib
+import contextvars
+from contextlib import contextmanager
+import json
+import os
+import re
+import tomllib
+from collections import defaultdict
+from copy import deepcopy
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from functools import cache
+from pathlib import Path
+
+from lib import host_discovery
+from storage import _atomic_config_write
+
+# Scoped to the current resource action; ordinary native controls pay no cost.
+_resource_write_observer = contextvars.ContextVar("resource_write_observer", default=None)
+
+
+class ConfigConflict(ValueError):
+    """The requested change conflicts with the existing configuration."""
+
+
+class ConfigWriteError(ConfigConflict):
+    """A control failed; the receipt says whether rollback was verified."""
+
+    def __init__(self, message, *, rollback_verified):
+        super().__init__(message)
+        self.rollback_verified = bool(rollback_verified)
+        self.outcome_unknown = not self.rollback_verified
+
+
+class ConfigSnapshot(dict):
+    def __init__(self, paths):
+        super().__init__((path, (path.resolve(), _config_bytes(path))) for path in dict.fromkeys(paths))
+        self.written = {}
+        self.ambiguous = set()
+
+    def observe(self, path, before, after):
+        path = Path(path)
+        if path not in self:
+            self.ambiguous.add(path)
+            return
+        expected = self.written.get(path, self[path][1])
+        if before != expected:
+            self.ambiguous.add(path)
+        self.written[path] = after
+
+    @contextmanager
+    def writing(self, name):
+        token = _resource_write_observer.set(self.observe)
+        try:
+            yield
+        except Exception as exc:
+            failures = _restore_action(self)
+            detail = f"{name}: {exc}"
+            if failures:
+                detail += f"; rollback failed: {failures}"
+            raise ConfigWriteError(detail, rollback_verified=not failures) from exc
+        finally:
+            _resource_write_observer.reset(token)
+
+
+def _config_bytes(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_action(snapshot):
+    failures = [f"{path}: changed outside the action snapshot" for path in snapshot.ambiguous if path not in snapshot]
+    for path, (original, content) in snapshot.items():
+        try:
+            if path.resolve() != original:
+                raise OSError("configuration path changed during the update")
+            current = _config_bytes(path)
+            if current == content:
+                continue
+            if path in snapshot.ambiguous or path not in snapshot.written or current != snapshot.written[path]:
+                raise OSError("concurrent or unverified native change; preserving current configuration")
+            if path.resolve() != original or _config_bytes(path) != current:
+                raise OSError("configuration changed during rollback; preserving current configuration")
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_config_write(path, content)
+            if path.resolve() != original or _config_bytes(path) != content:
+                raise OSError("original configuration could not be verified")
+        except OSError as exc:
+            failures.append(f"{path}: {exc}")
+    return failures
+
+
+def _recorded_write(path, content):
+    observer = _resource_write_observer.get()
+    if observer is None:
+        return _atomic_config_write(path, content)
+    path = Path(path)
+    try:
+        before = path.read_bytes()
+    except FileNotFoundError:
+        before = None
+    _atomic_config_write(path, content)
+    observer(path, before, content)
+
+
+def _recorded_unlink(path):
+    observer = _resource_write_observer.get()
+    path = Path(path)
+    if observer is None:
+        return path.unlink(missing_ok=True)
+    try:
+        before = path.read_bytes()
+    except FileNotFoundError:
+        before = None
+    path.unlink(missing_ok=True)
+    observer(path, before, None)
+
+
+# Adapter capability subset for native Skills (MCP adapters live in host_discovery.HOSTS).
+HOSTS = ("codex", "claude", "pi", "opencode")
+NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
+JSONC = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/|,(?=\s*[}\]])')
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _read(path):
+    try:
+        raw = path.read_text()
+        if path.suffix == ".toml":
+            return raw, tomllib.loads(raw)
+        try:
+            data = json.loads(raw)
+            return (raw, data) if isinstance(data, dict) else (None, {})
+        except ValueError:
+            clean = JSONC.sub(lambda m: m[0] if m[0].startswith('"') else '', raw)
+            return None, _object(json.loads(JSONC.sub(lambda m: m[0] if m[0].startswith('"') else '', clean)))
+    except FileNotFoundError:
+        return "", {}
+    except (OSError, ValueError):
+        return None, {}
+
+
+def _oc_config(root):
+    jsonc = root / "opencode.jsonc"
+    return jsonc if jsonc.exists() else root / "opencode.json"
+
+
+def _toml_change(raw, data, name, key, value, identity=None):
+    parts = re.split(r"(?m)(^[ \t]*\[\[?[^\n]+?\]\]?[ \t]*(?:#[^\n]*)?\n)", raw + ("" if raw.endswith("\n") else "\n"))
+    seen = False
+    for i in range(1, len(parts), 2):
+        header = parts[i].strip().split("#", 1)[0].strip()
+        if header != name:
+            continue
+        if identity is not None:
+            sample = tomllib.loads(parts[i] + parts[i + 1])
+            rule = _object(sample.get("skills")).get("config", [{}])[0]
+            if rule.get("path") != identity:
+                continue
+        rule = re.compile(r"(?m)^([ \t]*" + key + r"[ \t]*=[ \t]*)(true|false)([ \t]*(?:#[^\n]*)?)$")
+        parts[i + 1], count = rule.subn(lambda m: m[1] + str(value).lower() + m[3], parts[i + 1])
+        if not count:
+            parts[i + 1] = f"{key} = {str(value).lower()}\n" + parts[i + 1]
+        seen = True
+        break
+    changed = "".join(parts)
+    if not seen:
+        assignment = f"path = {json.dumps(identity, ensure_ascii=False)}\n" if identity is not None else ""
+        changed += f"\n{name}\n{assignment}{key} = {str(value).lower()}\n"
+    if tomllib.loads(changed) != data:
+        raise ValueError("unsupported TOML layout")
+    return changed
+
+
+def _in_scope(path, root, resolve=Path.resolve):
+    if not path.is_relative_to(root):
+        return False
+    real_root = resolve(root)
+    return resolve(path) == real_root / path.relative_to(root)
+
+
+@dataclass
+class Control:
+    path: Path
+    root: Path
+    family: str
+    name: str
+    identity: str | None = None
+
+    def change(self, raw, data, enabled, *, render=True):
+        if self.family == "codex-skill":
+            entries = data.setdefault("skills", {}).setdefault("config", [])
+            rule = next((r for r in entries if r.get("path") == self.identity), None)
+            if rule is None:
+                rule = {"path": self.identity}
+                entries.append(rule)
+            rule["enabled"] = enabled
+            return _toml_change(raw, data, "[[skills.config]]", "enabled", enabled, self.identity)
+        if self.family == "codex":
+            data.setdefault("mcp_servers", {}).setdefault(self.name, {})["enabled"] = enabled
+            return _toml_change(raw, data, f"[mcp_servers.{self.name}]", "enabled", enabled)
+        if self.family == "claude-skill":
+            overrides = data.setdefault("skillOverrides", {})
+            if enabled:
+                overrides.pop(self.name, None)
+            else:
+                overrides[self.name] = "off"
+        elif self.family in ("oc-skill", "oc-mcp"):
+            rules = data.setdefault("policies", [])
+            entry = {"action": ("skill.use" if self.family == "oc-skill" else "mcp.use"),
+                     "resource": self.name, "effect": "deny"}
+            if enabled:
+                data["policies"] = [rule for rule in rules if rule != entry]
+            else:
+                if entry in rules:
+                    rules.remove(entry)
+                rules.append(entry)
+        elif self.family == "pi-skill":
+            filters = data.setdefault("skills", [])
+            entry = f"-{self.identity}"
+            if enabled:
+                data["skills"] = [pattern for pattern in filters if pattern != entry]
+            elif entry not in filters:
+                filters.append(entry)
+        else:
+            data.setdefault("mcpServers", {}).setdefault(self.name, {})["enabled"] = enabled
+        if render:
+            return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+    def prepared(self, enabled):
+        if not _in_scope(self.path, self.root):
+            raise ValueError("configuration path outside selected scope")
+        raw, data = _read(self.path)
+        if raw is None:
+            raise ValueError("unsupported configuration format")
+        return raw, self.change(raw, data, enabled)
+
+    def writable(self, enabled, snapshot):
+        raw, data = snapshot
+        if raw is None:
+            return False
+        family = self.family
+        if family == "codex-skill":
+            rules = _object(data.get("skills")).get("config")
+            # An append to an existing array of tables does not change any prior
+            # table. Editing a rule or an unusual layout still uses the full check.
+            if (self.identity and self.identity.isprintable() and ("skills" not in data or
+                    isinstance(rules, list) and all(isinstance(rule, dict) and rule.get("path") != self.identity for rule in rules)
+                    and re.search(r"(?m)^[ \t]*\[\[skills\.config\]\][ \t]*(?:#.*)?$", raw))):
+                return True
+        try:
+            if family in ("codex", "codex-skill"):
+                self.change(raw, deepcopy(data), enabled, render=False)
+            else:
+                key = {"claude-skill": "skillOverrides",
+                       "oc-skill": "policies", "oc-mcp": "policies", "pi-skill": "skills"}.get(family, "mcpServers")
+                self.change(raw, {key: deepcopy(data[key])} if key in data else {}, enabled, render=False)
+            return True
+        except (OSError, TypeError, AttributeError, ValueError):
+            return False
+
+    def write(self, enabled):
+        original, updated = self.prepared(enabled)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if _read(self.path)[0] != original:
+            raise ValueError("configuration changed")
+        _recorded_write(self.path, updated.encode())
+
+
+def user_home():
+    """User HOME under the same isolation rule as every host setting read."""
+    isolated = os.environ.get("OFFICE_TEST_ROOT")
+    user = Path.home()
+    if isolated and not user.resolve().is_relative_to(Path(isolated).resolve()):
+        user = Path(isolated) / "user"
+    return user
+
+
+def managed_global_dirs():
+    """The two user-level native roots Office maintains shared-Skill links in."""
+    configs = home_configs()
+    return configs["codex"][2][0], configs["claude"][2][0]
+
+
+def home_configs():
+    """Host config roots and native discovery dirs, shared by inventory and managed links."""
+    # Test daemon profiles never consult the machine's actual host settings.
+    isolated = os.environ.get("OFFICE_TEST_ROOT")
+    user = user_home()
+    def location(key, default):
+        path = Path(os.environ[key]).expanduser() if os.environ.get(key) else default
+        if isolated and not path.resolve().is_relative_to(Path(isolated).resolve()):
+            return default
+        return path
+    codex = location("CODEX_HOME", user / ".codex")
+    claude = location("CLAUDE_CONFIG_DIR", user / ".claude")
+    pi = location("PI_CODING_AGENT_DIR", user / ".pi/agent")
+    oc = location("XDG_CONFIG_HOME", user / ".config") / "opencode"
+    return {
+        "codex": (codex, codex / "config.toml", [user / ".agents/skills"]),
+        "claude": (claude, (claude if os.environ.get("CLAUDE_CONFIG_DIR") else user) / ".claude.json", [claude / "skills"]),
+        "pi": (pi, pi / "mcp.json", [user / ".agents/skills", pi / "skills"]),
+        "opencode": (oc, _oc_config(oc), [claude / "skills", user / ".agents/skills", oc / "skills"]),
+    }
+
+
+def _file_identity(path):
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
+def global_config_index():
+    """Resolved names and inodes: aliases, projections and hard links are the same file."""
+    configs = home_configs()
+    paths = [config for _, config, _ in configs.values()]
+    paths.extend(configs[host][0] / "settings.json" for host in ("claude", "pi"))
+    paths.extend(configs["opencode"][0] / name for name in ("opencode.json", "opencode.jsonc"))
+    keys, identities = set(), set()
+    for path in dict.fromkeys(paths):
+        target = Path(path).expanduser()
+        try:
+            resolved = target.resolve()
+        except OSError:
+            resolved = target
+        keys.add(str(resolved).casefold())
+        identity = _file_identity(target)
+        if identity is not None:
+            identities.add(identity)
+    return frozenset(keys), frozenset(identities)
+
+
+def is_global_config(path, index=None):
+    keys, identities = global_config_index() if index is None else index
+    target = Path(path).expanduser()
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    return str(resolved).casefold() in keys or _file_identity(target) in identities
+
+
+def _oc_project_config(root):
+    direct = _oc_config(root)
+    nested = _oc_config(root / ".opencode")
+    return nested if nested.exists() and not direct.exists() else direct
+
+
+def _project_configs(root):
+    return {
+        "codex": (root / ".codex/config.toml", [root / ".agents/skills"]),
+        "claude": (root / ".mcp.json", [root / ".claude/skills"]),
+        "pi": (root / ".pi/mcp.json", [root / ".agents/skills", root / ".pi/skills"]),
+        "opencode": (_oc_project_config(root), [root / ".claude/skills", root / ".agents/skills", root / ".opencode/skills"]),
+    }
+
+
+def _paths(folder):
+    if folder.is_dir():
+        # Keep visible top-level links that share skills with another host.
+        found = {path for path in folder.glob("*/SKILL.md") if not path.parent.name.startswith(".")}
+        for directory, children, files in os.walk(folder):
+            children[:] = [name for name in children if not name.startswith(".")]
+            if "SKILL.md" in files:
+                found.add(Path(directory) / "SKILL.md")
+        return found
+    return {folder} if folder.name == "SKILL.md" and folder.is_file() else set()
+
+
+def _configured_paths(data, root):
+    for entry in _array(data.get("skills")):
+        if isinstance(entry, str) and entry and not entry.startswith(("-", "!", "http:", "https:")):
+            path = Path(entry.removeprefix("+")).expanduser()
+            yield path if path.is_absolute() else root / path
+
+
+def _listed_skill(path):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            header = stream.read(8192)
+        if not header.startswith("---\n"):
+            return False
+        front = header.split("\n---", 1)[0]
+        return bool(re.search(r"(?m)^description\s*:\s*\S", front))
+    except (OSError, UnicodeError):
+        return False
+
+
+def _oc_policy(data, action, name):
+    return next((r for r in reversed(_array(data.get("policies")))
+                 if _object(r).get("action") == action and isinstance(r.get("resource"), str)
+                 and fnmatchcase(name, r["resource"])), None)
+
+
+def _oc_skill_control(global_data, local_data, workspace, config, root, name, default):
+    action = "skill.use"
+    upper = _oc_policy(global_data, action, name)
+    own = _oc_policy(local_data if workspace else global_data, action, name)
+    policy = upper or own
+    enabled = default and (policy is None or policy.get("effect") != "deny")
+    exact_deny = {"action": action, "resource": name, "effect": "deny"}
+    controller = None
+    reversible = enabled
+    if own == exact_deny:
+        scoped = local_data if workspace else global_data
+        previous = _oc_policy({"policies": [r for r in _array(scoped.get("policies")) if r != exact_deny]}, action, name)
+        reversible = previous is None or previous.get("effect") != "deny"
+    if NAME.fullmatch(name) and (not workspace or not upper) and default and reversible:
+        controller = Control(config, workspace or root, "oc-skill", name)
+    return enabled, controller
+
+
+def inventory_facts(workspace, writable, read=None, *, installed=None):
+    """One scan for both the shared list and the per-host facts the managed layer reuses.
+
+    The all-host filter only shapes the native list; facts keep every single-host skill
+    state, so a partially linked managed Skill still reports a host's native rule.
+    """
+    # One read per input for this request. Toggle writes still re-read live configuration.
+    read = read or cache(_read)
+    resolve = cache(Path.resolve)
+    paths = cache(_paths)
+    listed_skill = cache(_listed_skill)
+    installed = host_discovery.installed() if installed is None else installed
+    global_configs = home_configs()
+    project_configs = _project_configs(workspace) if workspace else {}
+    global_index = global_config_index() if workspace else (frozenset(), frozenset())
+    target_ok = cache(lambda path, root: (not workspace or not is_global_config(path, global_index))
+                      and _in_scope(path, root, resolve))
+    groups = defaultdict(dict)
+    for host, (config_root, config, skill_dirs) in global_configs.items():
+        if not installed.get(host):
+            continue
+        local, local_dirs = project_configs.get(host, (config, []))
+        _, global_data = read(config)
+        _, local_data = read(local) if workspace else ("", {})
+        oc_layers = False
+        if workspace and host == "opencode":
+            nested = _oc_config(workspace / ".opencode")
+            if local != nested and nested.exists():
+                _, nested_data = read(nested)
+                local_data = {**local_data, **nested_data,
+                              "policies": [*_array(nested_data.get("policies")), *_array(local_data.get("policies"))],
+                              "skills": [*_array(local_data.get("skills")), *_array(nested_data.get("skills"))]}
+                oc_layers = True
+        settings = config_root / "settings.json"
+        local_settings = workspace / ".claude/settings.local.json" if workspace else settings
+        _, user_settings = read(settings) if host == "claude" else ("", {})
+        _, project_settings = read(workspace / ".claude/settings.json") if workspace and host == "claude" else ("", {})
+        _, actual_settings = read(local_settings) if host == "claude" else ("", {})
+        _, pi_settings = read(config_root / "settings.json") if host == "pi" else ("", {})
+        _, pi_project = read(workspace / ".pi/settings.json") if workspace and host == "pi" else ("", {})
+        if host == "pi":
+            skill_dirs += list(_configured_paths(pi_settings, config_root))
+            if workspace:
+                local_dirs += list(_configured_paths(pi_project, workspace / ".pi"))
+        if host == "opencode":
+            skill_dirs += list(_configured_paths(global_data, workspace or config_root))
+            if workspace:
+                local_dirs += list(_configured_paths(local_data, workspace))
+
+        user_skills = set().union(*(paths(folder) for folder in skill_dirs))
+        for path in sorted(user_skills.union(*(paths(folder) for folder in local_dirs))):
+            try:
+                real = resolve(path)
+            except (OSError, RuntimeError):
+                continue
+            if not listed_skill(real):
+                continue
+            name = path.parent.name
+            enabled, control = True, None
+            if host == "codex":
+                rules = _object(global_data.get("skills")).get("config", [])
+                enabled = not any(_object(rule).get("path") == str(path) and _object(rule).get("enabled") is False for rule in _array(rules))
+                if not workspace and NAME.fullmatch(name):
+                    control = Control(config, config_root, "codex-skill", name, str(path))
+            elif host == "claude":
+                overrides = {**_object(user_settings.get("skillOverrides")),
+                             **_object(project_settings.get("skillOverrides")),
+                             **_object(actual_settings.get("skillOverrides"))}
+                state = overrides.get(name, "on")
+                enabled = state != "off"
+                own_state = _object(actual_settings.get("skillOverrides")).get(name)
+                inherited = {**_object(user_settings.get("skillOverrides")),
+                             **_object(project_settings.get("skillOverrides"))}.get(name, "on")
+                if (state in ("on", "off") and (enabled or own_state == "off") and NAME.fullmatch(name)
+                        and (not workspace or inherited == "on")):
+                    control = Control(local_settings, workspace or config_root, "claude-skill", name)
+            elif host == "opencode":
+                configured = [*_array(global_data.get("permissions")), *_array(local_data.get("permissions"))]
+                matching = [r for r in configured if _object(r).get("action") == "skill"
+                            and isinstance(r.get("resource"), str) and fnmatchcase(name, r["resource"])]
+                allowed = not matching or matching[-1].get("effect") != "deny"
+                enabled, control = _oc_skill_control(global_data, local_data, workspace, local, config_root, name, allowed)
+            else:
+                project_skill = path not in user_skills
+                profile = pi_project if project_skill else pi_settings
+                filters = _array(profile.get("skills"))
+                if project_skill:
+                    base = workspace / (".agents" if path.is_relative_to(workspace / ".agents") else ".pi")
+                else:
+                    agents = skill_dirs[0].parent
+                    base = agents if path.is_relative_to(agents) else config_root
+                denies = [rule for rule in filters if isinstance(rule, str) and rule.startswith("-")
+                          and resolve(base / rule[1:]) in (real, resolve(path.parent))]
+                patterned = any(isinstance(rule, str) and rule.startswith("!") for rule in filters)
+                enabled = False if denies else None if patterned else True
+                # Pi applies project filters to project-discovered skills only.
+                if (not workspace or project_skill) and not patterned and (enabled or set(denies) == {f"-{path}"}):
+                    cfg = workspace / ".pi/settings.json" if workspace else config_root / "settings.json"
+                    control = Control(cfg, workspace or config_root, "pi-skill", name, str(path))
+            groups[str(real)][host] = (name, path, enabled, None if oc_layers else control)
+
+    # An exact name control cannot safely choose between competing files with that name.
+    counts = defaultdict(int)
+    for hosts in groups.values():
+        for host, (name, _, _, _) in hosts.items():
+            counts[host, name] += 1
+    output, controls, facts = [], {}, {}
+    expected = [host for host in HOSTS if installed.get(host)]
+    for identity, hosts in groups.items():
+        item_id = hashlib.sha256(f"skill\0{identity}".encode()).hexdigest()
+        enabled_by_host = {host: (None if counts[host, hosts[host][0]] > 1 else hosts[host][2])
+                           for host in hosts}
+        facts[item_id] = enabled_by_host
+        if not expected or set(hosts) != set(expected):
+            continue
+        rows = []
+        for host in expected:
+            name, source, enabled, control = hosts[host]
+            if counts[host, name] > 1:
+                enabled, control = None, None
+            available = bool(writable and control and enabled is not None
+                             and target_ok(control.path, control.root)
+                             and control.writable(not enabled, read(control.path)))
+            if available:
+                controls[item_id, host] = (enabled, control)
+            rows.append({"host": host, "enabled": enabled, "can_toggle": available,
+                         "source": str(source)})
+        output.append({"id": item_id, "kind": "skill", "name": next(iter(hosts.values()))[0], "hosts": rows})
+    return sorted(output, key=lambda row: (row["name"].lower(), row["id"])), controls, facts
+
+
+def _array(value):
+    return value if isinstance(value, list) else []

@@ -11,24 +11,41 @@ Three things live here and nowhere else:
 * the **due facts**: one table (`due`), epoch seconds, a version for compare-and-set, and one
   live row per fact. The earliest row is what the daemon waits for; there is no periodic scan.
 
-Modules under `lib/` own the rules of their own domain (bindings, grants, positions). They are
-loaded by path and mix into `Core`, which is why `Core` publishes its transaction, clock and
-authority primitives as attributes rather than re-exporting them.
+Modules under `lib/` own their business rules and use Core's explicit transaction, clock
+and authority contracts.
 """
 import contextlib
-import datetime
+import contextvars
 import hashlib
-import importlib.util
 import inspect
 import json
 import math
 import re
 import sqlite3
-import sys
 import threading
 import time
 from functools import partial
 from pathlib import Path
+
+import storage
+import position_knowledge
+import work_business
+import work_flow
+import work_release
+import work_result
+import work_runnable
+from delivery import due as delivery_due
+from lib import watchdog
+from lib.binding import BindingOperations
+from lib.grant import GRANT_EXPIRY_JOIN, GrantOperations, _expiry_expired, _parse_expires_at
+from lib.handover import HandoverOperations
+from lib.mail import MailOperations, informational_need
+from lib.position import PositionOperations
+from lib.resource import ResourceOperations
+from lib.round import RoundOperations
+from lib.work_usage import UsageOperations
+from storage import canonical_json
+from work_result import digest_change_set, scope_covers
 
 
 CODES = (
@@ -42,6 +59,7 @@ CODES = (
     "not_found",           # 引用不存在
     "capability_missing",  # 读取合同 §2.5：当前来源无法提供该一致性读取
     "busy",                # 数据库锁竞争未完成事务，可沿幂等协议重发
+    "outcome_unknown",     # 原生文件可能已写入，完成回执尚未确认
     # 存储打开阶段的三种拒绝：现役库不是当前 schema / 读不了 / 初始化后校验失败。
     # 它们是"这个家现在不能用"的诚实答案，不该被折成别的类别，也不该让进程崩掉。
     "schema_version_mismatch",
@@ -92,7 +110,7 @@ SUB_EFFECTIVE = "effective"
 #: 读 op：act_key 被 pop（读不写动作账本）。
 _HANDLE_READ_OPS = frozenset({"office.context", "office.lookup", "letter.read", "work.runnable", "work.read",
                               "work.list", "work.get", "grant.show", "grant.list", "knowledge.read",
-                              "resource.status", "usage.read", "release.status", "request.list",
+                              "resource.inventory", "usage.read", "release.status", "request.list",
                               "round.owner.show", "round.payload", "position.profile"})
 
 def read_only_request(request, ctx):
@@ -124,22 +142,24 @@ _HANDLE_OPS = {
     "position.retire": "position_retire",
     "position.profile": "position_profile",
     "position.duties.set": "position_duties_set",
+    "delivery.batch_window.set": "delivery_batch_window_set",
     "grant.create": "grant_create",
     "grant.revoke": "grant_revoke",
     "grant.show": "grant_show",
     "grant.list": "grant_list",
     "knowledge.read": "knowledge_read",
     "knowledge.update": "knowledge_update",
-    "resource.register": "resource_register",
-    "resource.assign": "resource_assign",
-    "resource.unassign": "resource_unassign",
-    "resource.status": "resource_status",
+    "resource.inventory": "resource_inventory",
+    "resource.mcp_scan": "resource_mcp_scan",
+    "resource.visibility": "resource_visibility",
     "letter.send": "letter_send",
     "letter.read": "letter_read",
     "letter.archive": "letter_archive",
     "letter.archive_completed": "letter_archive_completed",
     "letter.revise": "letter_revise",
     "letter.retract": "letter_retract",
+    # Boss 接手投递监督兜底告警：只写既有 letter.accept 回执，不另立状态。
+    "delivery.takeover": "delivery_takeover",
     "work.runnable": "work_runnable",
     "work.list": "work_list",
     "work.get": "work_get",
@@ -181,61 +201,12 @@ def org_config_box_key(key):
     return name
 
 
-_LIB_DIR = Path(__file__).resolve().parent / "lib"
-_LIB_MODULES = {}
-
-#: `lib/position.py` 是岗位地址面的**所属入口**（`position_facts` 与绑定动作都在里面）。
-_POSITION_BASE = None
-#: `lib/round.py`：轮的建立/结算/载荷（选信在 `delivery/selection.py`）。
-_ROUND_BASE = None
-
-#: `lib/mail.py` 是信件读面（list/read/accept/revise/retract/archive）的所属入口。
-_MAIL_BASE = None
-
-#: `lib/handover.py`：任职交还的事实。
-_HANDOVER_BASE = None
-
-#: Work 三入口（office_ui 的 `lib/work_runnable.py` / `lib/work_flow.py` / `lib/work_result.py`）。
-#: 它们都是**吃调用方 conn** 的函数，不是 mixin：Core 只给事务边界与成果库根。
-_WORK_MODULES = {}
-_LIB_LOCK = threading.Lock()
-_LIB_GLOBALS = {}
-
-
-def _storage_module():
-    """The storage module object (one process, one authoritative schema)."""
-    if "office_storage_for_core" in _LIB_GLOBALS:
-        return _LIB_GLOBALS["office_storage_for_core"]
-    spec = importlib.util.spec_from_file_location(
-        "office_storage_for_core", str(Path(__file__).resolve().parent / "storage.py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    _LIB_GLOBALS["office_storage_for_core"] = mod
-    return mod
-
-
-def canonical_json(obj):
-    return _storage_module().canonical_json(obj)
-
-
-def digest_change_set(change_set):
-    """sub_digest：只对准确成果集合本身算摘要（可达性/可读性不并入，见合同 A0）。"""
-    items = sorted((str(c["ref"]), str(c["exact_version"]), str(c["op"])) for c in change_set)
-    encoded = canonical_json(items)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
 def check_ref(ref, what):
-    """引用形态：非空、无空白、无 .. 段、不开头也不结尾于 /。存在性由各入口另行核。"""
-    if not isinstance(ref, str) or not ref or len(ref) > 200:
-        raise CoreError("invalid_request", f"{what} 必须是非空字符串", en=f"{what} must be a non-empty string")
-    if any(ch.isspace() for ch in ref):
-        raise CoreError("invalid_request", f"{what} 含空白字符", en=f"{what} contains whitespace")
-    if ".." in ref.split("/"):
-        raise CoreError("invalid_request", f"{what} 含 .. 段", en=f"{what} contains a .. segment")
-    if ref.startswith("/") or ref.endswith("/"):
-        raise CoreError("invalid_request", f"{what} 不以 / 开头或结尾", en=f"{what} must not start or end with /")
-    return ref
+    # Workspaces and grants are logical names, including older names with empty segments.
+    try:
+        return work_result.check_ref_shape(ref, what=what, path=False)
+    except work_result.ResultRefused as exc:
+        raise CoreError(exc.code, exc.message, en=exc.en) from exc
 
 
 def check_box_name(name, field="mailbox"):
@@ -263,170 +234,11 @@ def check_op(op):
     return op
 
 
-def scope_covers(grant_scope, ref):
-    """授权覆盖判定：精确相同，或授权项是被引用的父前缀（按 / 分段）。"""
-    if ref in grant_scope:
-        return True
-    parts = ref.split("/")
-    for i in range(1, len(parts)):
-        if "/".join(parts[:i]) in grant_scope:
-            return True
-    return False
+_TXN_CORE = contextvars.ContextVar("office_txn_core", default=None)
 
 
-#: 到期时间只有一种写法 —— 与 `Core._now()` 同一个本机格式 `YYYY-MM-DD HH:MM:SS`。
-_EXPIRY_FMT = "%Y-%m-%d %H:%M:%S"
-_EXPIRY_SPACE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
-
-
-def _parse_expires_at(value):
-    """把到期时间解析成本机 `YYYY-MM-DD HH:MM:SS`；空值 → None；解析不了 → ValueError。
-
-    库里的到期时间只能有一种写法：`T`（0x54）大于空格（0x20），两种写法混存会让"到点后当天
-    仍判有效"。带时区的写法在这里换算成本机，不把偏移留在库里。
-    """
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError("expires_at must be a string")
-    s = value.strip()
-    if not s:
-        return None
-    if _EXPIRY_SPACE_RE.match(s):
-        time.strptime(s, _EXPIRY_FMT)
-        return s
-    if s[-1:] in ("Z", "z"):
-        dt = datetime.datetime.strptime(s[:-1], "%Y-%m-%dT%H:%M:%S")
-        epoch = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
-        return time.strftime(_EXPIRY_FMT, time.localtime(epoch))
-    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S%z"):
-        try:
-            dt = datetime.datetime.strptime(s, fmt)
-        except ValueError:
-            continue
-        return time.strftime(_EXPIRY_FMT, time.localtime(dt.timestamp()))
-    dt = datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%S")
-    return time.strftime(_EXPIRY_FMT, time.localtime(dt.timestamp()))
-
-
-def _expiry_expired(expires_at, now):
-    """Check a grant expiry in the one canonical storage format; malformed rows fail closed."""
-    if expires_at is None:
-        return False
-    try:
-        canon = _parse_expires_at(expires_at)
-    except ValueError:
-        return True
-    if canon != expires_at:
-        return True
-    return bool(canon) and canon <= now
-
-
-def _core_lib_module(filename):
-    """Load one sibling responsibility module by path, once per process.
-
-    The modules are not packages and must not collide in `sys.modules`; they also expect Core's
-    primitives (`CoreError`, `canonical_json`, `check_ref`, `scope_covers`) to be
-    reachable as module globals, exactly as if they had been written in this file. That contract is
-    published here rather than duplicated in each module.
-    """
-    with _LIB_LOCK:
-        key = filename
-        if key in _LIB_MODULES:
-            return _LIB_MODULES[key]
-        path = _LIB_DIR / filename
-        name = "office_core_" + filename.replace(".py", "").replace("-", "_")
-        spec = importlib.util.spec_from_file_location(name, str(path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        # 这些模块是**按路径**从 Core 名下取出来的，写的时候当作自己在 office_core.py 里 —— 于是它们的
-        # stdlib 名字也落在这里发布，不必让每一份片段各自补导入（漏一处就在某个分支上炸）。
-        mod.re = re
-        mod.json = json
-        mod.hashlib = hashlib
-        mod.time = time
-        mod.CoreError = CoreError
-        mod.CODES = CODES
-        mod.canonical_json = canonical_json
-        mod.check_ref = check_ref
-        mod.check_op = check_op
-        mod.scope_covers = scope_covers
-        mod._parse_expires_at = _parse_expires_at
-        mod._expiry_expired = _expiry_expired
-        mod._storage_module = _storage_module
-        mod._IDENTITY_KEYS = _IDENTITY_KEYS
-        _LIB_MODULES[key] = mod
-        return mod
-
-
-_BINDING_MODULE = _core_lib_module("binding.py")
-_BindingOperationsBase = _BINDING_MODULE.BindingOperations
-_GRANT_MODULE = _core_lib_module("grant.py")
-_GrantOperationsBase = _GRANT_MODULE.GrantOperations
-
-
-def _position_base():
-    """按路径装载 `lib/position.py`，拿到岗位地址面的 mixin（同一份实现，不抄第二遍）。"""
-    global _POSITION_BASE
-    if _POSITION_BASE is None:
-        mod = _core_lib_module("position.py")
-        _POSITION_BASE = mod.PositionOperations
-    return _POSITION_BASE
-
-
-def _work_module(filename, module_name):
-    """按路径装载 `lib/<file>`（这三个模块共用同一份实现，不复制进来）。"""
-    mod = _WORK_MODULES.get(module_name)
-    if mod is not None:
-        return mod
-    spec = importlib.util.spec_from_file_location(module_name, str(_LIB_DIR / filename))
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault(module_name, mod)
-    spec.loader.exec_module(mod)
-    _WORK_MODULES[module_name] = mod
-    return mod
-
-
-def _mail_module():
-    """`lib/mail.py` 模块本身（要它的 `informational_need`，不是 mixin）。"""
-    return _core_lib_module("mail.py")
-
-
-def _mail_base():
-    """按路径装载 `lib/mail.py`，拿到信件读面的 mixin。"""
-    global _MAIL_BASE
-    if _MAIL_BASE is None:
-        _MAIL_BASE = _core_lib_module("mail.py").MailOperations
-    return _MAIL_BASE
-
-
-def _handover_base():
-    """按路径装载 `lib/handover.py`（`organization.config.set` 的任职转移事实在它里面）。"""
-    global _HANDOVER_BASE
-    if _HANDOVER_BASE is None:
-        _HANDOVER_BASE = _core_lib_module("handover.py").HandoverOperations
-    return _HANDOVER_BASE
-
-
-def _round_base():
-    """按路径装载 `lib/round.py`。"""
-    global _ROUND_BASE
-    if _ROUND_BASE is None:
-        _ROUND_BASE = _core_lib_module("round.py").RoundOperations
-    return _ROUND_BASE
-
-
-_PositionOperationsBase = _position_base()
-_RoundOperationsBase = _round_base()
-_MailOperationsBase = _mail_base()
-_HandoverOperationsBase = _handover_base()
-_ResourceOperationsBase = _core_lib_module("resource.py").ResourceOperations
-_UsageOperationsBase = _core_lib_module("work_usage.py").UsageOperations
-
-
-class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase,
-           _MailOperationsBase, _HandoverOperationsBase, _RoundOperationsBase,
-           _ResourceOperationsBase, _UsageOperationsBase):
+class Core(BindingOperations, GrantOperations, PositionOperations, MailOperations,
+           HandoverOperations, RoundOperations, ResourceOperations, UsageOperations):
     """Office Core。home 显式传入（测试与真实运行都不依赖导入期常量）。"""
 
     #: 显式 mixin 契约：这些是 Core 拥有的规则/事实引用，不是复制的策略。
@@ -447,7 +259,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         self.home = Path(home)
         self.artifact_root = Path(artifact_root) if artifact_root else (self.home / "artifacts")
         self.db_path = self.home / "office_core.db"
-        self.storage = _storage_module().Storage(self.db_path)
+        self.storage = storage.Storage(self.db_path, txn_context=self._core_txn_context)
         _rr = registered_refs or {}
         self.registered_refs = {k: set(_rr.get(k) or _rr.get(k + "_refs") or ())
                                for k in ("workspace", "group", "skill")}
@@ -460,8 +272,18 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         self._gov_static = set(governance_actors or ())
         #: 受控入口在本线程挂上的 pending trusted_ctx；`_txn` 每个事务开头按当前事实重读它。
         self._pending_ctx = threading.local()
-        #: 同一连接上的治理答案（一次事务内恒定）。
-        self._gov_cache = {}
+
+    @classmethod
+    def _active_txn_core(cls):
+        return _TXN_CORE.get()
+
+    @contextlib.contextmanager
+    def _core_txn_context(self):
+        token = _TXN_CORE.set(self)
+        try:
+            yield
+        finally:
+            _TXN_CORE.reset(token)
 
     @contextlib.contextmanager
     def _txn(self, read_only=False):
@@ -471,15 +293,12 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         translation. Core keeps the access invariant here: every business read/write verifies the
         pending trusted context after BEGIN and before the caller can inspect or mutate facts.
         """
-        self._gov_cache = {}
         try:
             with self.storage.transaction(read_only=read_only) as conn:
                 self._verify_pending_actor(conn)
                 yield conn
-        except _storage_module().StorageError as exc:
+        except storage.StorageError as exc:
             raise CoreError(exc.code, exc.message, en=exc.message_en, **exc.detail) from exc
-        finally:
-            self._gov_cache = {}
 
     def _verify_pending_actor(self, conn):
         """在事务开头重读 pending trusted_ctx（若有），返回已核 actor。无 pending → None。
@@ -536,40 +355,6 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                             en="actor must be a registered, non-empty name", actor=actor)
         return actor
 
-    def _ref_registered(self, kind, ref):
-        """这个 workspace/skill/group 引用**有没有受信来源**？有就返回来源名，否则 None。
-
-        两类来源，各自一句话、各管各的类别：
-
-        · 构造方从受信配置喂进来的 `registered_refs`（稳定快照，三类通用）；
-        · **workspace** 另有宿主事实：同一 `--home` 的 `workspace-map.json` 的键就是正式登记名
-          （与 `r/endpoint._workspace_map` 读**同一份文件**、同一个"读不出即空、不猜"规则）。
-          立项引用因此与交付根用同一份信任，不存在"能交付却不能立项引用"或反之。
-
-        库内 `project_refs` 永远不是登记来源 —— 新项目不能把自己塞进去再反过来当依据；
-        请求正文也不参与。group / skill 没有宿主映射，仍只走构造供给。
-        """
-        if ref in self.registered_refs.get(kind, ()):
-            return "startup"
-        if kind == "workspace" and ref in self._workspace_map_keys():
-            return "workspace-map"
-        return None
-
-    def _workspace_map_keys(self):
-        """`<home>/workspace-map.json` 的键（正式登记的 workspace 名）。读不出即空集，不猜。
-
-        与 `r/endpoint._workspace_map` 同一份文件、同一个失败语义；读取规则在这里落一份，
-        是因为 Core 在事务里判登记、不能依赖端点的加载时机。
-        """
-        try:
-            with open(Path(self.home) / "workspace-map.json", "r", encoding="utf-8") as fh:
-                got = json.load(fh)
-        except (OSError, ValueError):
-            return set()
-        if not isinstance(got, dict):
-            return set()
-        return {k for k in got if isinstance(k, str) and k.strip()}
-
     def _is_registered_principal(self, ref, conn, *, position_only=False):
         """Registration comes from the current bindings, positions and configured governance names."""
         if self._is_position_address(conn, ref):
@@ -585,10 +370,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         return self._gov_static
 
     def _governance_actors(self, conn):
-        """配置的治理岗位及其当前有效任职，只在本次事务缓存。"""
-        cached = self._gov_cache.get(conn)
-        if cached is not None:
-            return cached
+        """在调用方事务内读取配置的治理岗位及其当前有效任职。"""
         out = set()
         for ref in self._governance_positions():
             if self._is_position_address(conn, ref):
@@ -596,10 +378,10 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 if holders:
                     out.update(holders)
                     out.add(ref)
-        self._gov_cache[conn] = out
         return out
 
-    def _live_holders(self, conn, position):
+    @staticmethod
+    def _live_holders(conn, position):
         """这个岗位此刻的现任（以 `position_holders` 为准；没有活绑定就不产生治理）。"""
         rows = conn.execute(
             "SELECT b.actor FROM position_holders p"
@@ -627,7 +409,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
     @contextlib.contextmanager
     def _authority_lock(self):
         """Hold the shared explicit-home config/routes commit lock for authority changes."""
-        with _storage_module().config_commit_lock(self.home) as acquired:
+        with storage.config_commit_lock(self.home) as acquired:
             if not acquired:
                 raise CoreError("busy", "配置提交锁暂不可用，可重试",
                                 en="The shared config commit lock is unavailable; retry")
@@ -818,18 +600,26 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
     def _managed_project_refs(self, conn, actor, project_ref=None, now_ts=None):
         if not actor:
             return set()
-        subjects = _work_module("work_result.py", "office_work_result")._positions_held(conn, actor) | {actor}
+        subjects = work_result._positions_held(conn, actor) | {actor}
         return {row["project_ref"] for row in self._project_grants(conn, project_ref, now_ts)
                 if row["subject_ref"] in subjects}
 
-    def _project_grants(self, conn, project_ref=None, now_ts=None):
+    @classmethod
+    def _project_grants_rows(cls, conn, project_ref=None, now_ts=None, *, exclude=None):
+        if exclude is None:
+            active = _TXN_CORE.get()
+            exclude = active._governance_positions() if active is not None else ()
         rows = conn.execute(
-            "SELECT DISTINCT g.project_ref, g.subject_ref, g.expires_at FROM grants g"
-            " JOIN position_holders p ON (p.position, p.project_ref)=(g.subject_ref, g.project_ref)"
+            "SELECT DISTINCT g.project_ref,g.subject_ref,g.expires_at,d.due_at FROM grants g"
+            f" JOIN position_holders p ON (p.position,p.project_ref)=(g.subject_ref,g.project_ref) {GRANT_EXPIRY_JOIN}"
             " WHERE g.revoked_at IS NULL AND (? IS NULL OR g.project_ref=?) AND json(g.actions_json)=json_array(?)",
             (project_ref, project_ref, PROJECT_MANAGE))
-        now, administrators = self._now(now_ts), self._governance_positions()
-        return [row for row in rows if row["subject_ref"] not in administrators and not self._expiry_expired(row["expires_at"], now)]
+        now, excluded = (time.time() if now_ts is None else now_ts), set(exclude or ())
+        return [row for row in rows if row["subject_ref"] not in excluded
+                and not cls._expiry_expired(row["expires_at"], now, row["due_at"])]
+
+    def _project_grants(self, conn, project_ref=None, now_ts=None):
+        return self._project_grants_rows(conn, project_ref, now_ts, exclude=self._governance_positions())
 
     def _position_management_project(self, conn, position, *, project_ref=None, now_ts=None):
         """返回普通岗位所属项目。组织岗位和持有在效项目管理权的岗位走组织审批。"""
@@ -963,10 +753,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                               "kind": kind, "target": target, "version": dup["version"], "duplicate": True}
                     self.storage.record_action(conn, actor, "request.create", act_key, digest, result, now_ts)
                     return result
-                if kind == "project":
-                    self._check_project_owner(conn, target)
-                    self._project_fields(**{k: v for k, v in rparams.items() if k not in ("quotes", "description")})
-                elif kind == "holder":
+                if kind == "holder":
                     if not create:
                         self._require_appointment_position(conn, pos)
                     elif project:
@@ -982,17 +769,22 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                         self._project_fields(**{k: v for k, v in project.items() if k not in ("description", "owner_ref", "now_ts")})
                 ref = dup["request_ref"] if completing else self._next_ref(conn, "handover_requests", "HR", "request_ref")
                 version = dup["version"] + 1 if completing else 1
-                items, power = ([], {}) if personal_join else self._request_power(conn, actor, kind, pos or target, rparams, now_ts)
+                authority = self._approval_authority(conn)
+                user, admin_enabled, _ = authority
+                items, power = ([], {}) if personal_join else self._request_power(
+                    conn, actor, kind, pos or target, rparams, now_ts, authority)
                 execution = None
                 if all(p in ("grant", "user") for p in power.values()):     # 管理员批管理员自己的申请不算：转用户
                     execution = self._request_execute(conn, actor, kind, pos, target, rparams, now, now_ts,
                                                       "request-execute:%s" % ref)
+                elif kind == "project":
+                    self._check_project_owner(conn, target)
+                    self._project_fields(**{k: v for k, v in rparams.items() if k not in ("quotes", "description")})
                 state = "done" if execution is not None else "pending"
                 routes_to_project = any(item[1] is not None for item in items)
                 decider = (None if execution is not None or routes_to_project
-                           or (self._approval_admins(conn)[0] and not any(i[2] for i in items))
-                           else self._request_user())
-                outcome = self.canonical_json({"applicant_person": applicant_person, **({"execution": execution, "by_user": actor == self._request_user()} if execution else {})})
+                           or (admin_enabled and not any(i[2] for i in items)) else user)
+                outcome = self.canonical_json({"applicant_person": applicant_person, **({"execution": execution, "by_user": actor == user} if execution else {})})
                 if completing:
                     conn.execute(
                         "UPDATE handover_requests SET state=?,updated_at=?,result_json=?,decider_ref=NULL,"
@@ -1007,7 +799,8 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                          actor, state, now, now, outcome, decider,
                          actor if execution else None, now if execution else None))
                 if execution is None:
-                    self._request_notify(conn, ref, actor, kind, target, reason, items, now_ts)
+                    routes = self._request_routes(conn, actor, kind, target, items, now_ts, authority=authority)
+                    self._request_notify(conn, ref, actor, kind, target, reason, self._request_notice_groups(routes), now_ts)
                 result = {"ok": True, "request_ref": ref, "state": state,
                           "kind": kind, "target": target, "version": version}
                 if execution is not None:
@@ -1020,10 +813,10 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         """按现有权限、版本和事务决定申请；不能决定自己提交的申请。"""
         with self._authority_lock():
             self._check_actor(actor)
-            if decision not in ("approve", "refuse", "to_user"):
+            if decision not in ("approve", "refuse", "escalate", "to_user"):
                 raise CoreError("invalid_request",
-                                "decision 只能是 approve / refuse / to_user",
-                                en="decision must be approve / refuse / to_user", field="decision")
+                                "decision 只能是 approve / refuse / escalate / to_user",
+                                en="decision must be approve / refuse / escalate / to_user", field="decision")
             params = {"request_ref": request_ref, "decision": decision, "reason": reason or "",
                       "expected_version": expected_version,
                       "quotes": list(quotes) if isinstance(quotes, (list, tuple)) else None}
@@ -1034,7 +827,6 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                     return replay
                 self._request_operator(conn, actor)
                 row = self._request_row(conn, request_ref)
-                self._request_pending(row, request_ref)
                 person = json.loads(row["result_json"] or "{}").get("applicant_person")
                 if self._request_is_own(conn, actor, row["applicant"], person):
                     raise CoreError("unauthorized_attempt",
@@ -1043,21 +835,38 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 rparams = json.loads(row["params_json"] or "{}")
                 result = json.loads(row["result_json"] or "{}")
                 now = self._now(now_ts)
-                user = self._request_user()
+                authority = self._approval_authority(conn)
+                user = authority[0]
                 self._request_hard_refusal(conn, actor, row["kind"], row["to_ref"], request_ref=request_ref)
+                items, power = self._request_power(conn, actor, row["kind"], row["position"], rparams, now_ts, authority)
+                if row["state"] != "pending":
+                    if not any(power.values()):
+                        self._request_pending(row, request_ref)
+                    out = {"ok": True, "request_ref": request_ref, "state": row["state"], "version": row["version"],
+                           "already_decided": True, "decided_by": row["decided_by"]}
+                    self.storage.record_action(conn, actor, "request.decide", act_key, digest, out, now_ts)
+                    return out
                 if row["decider_ref"] and actor != row["decider_ref"]:
                     raise CoreError("unauthorized_attempt", f"申请 {request_ref} 已转给用户，只有用户能决定",
                                     en=f"request {request_ref} was handed to the user; only the user can decide it",
                                     reason_code="with_user")
-                items = self._request_items(conn, row["kind"], row["position"], rparams, now_ts)
-                approved = result.get("approved") or {}
-                power = {i[0]: self._item_power(conn, actor, i, now_ts) for i in items}
+                approved = self._valid_approvals(conn, result.get("approved") or {}, items, now_ts, authority)
                 mine = [i for i in items if i[0] not in approved and power[i[0]]]
                 if not mine:
                     raise CoreError("unauthorized_attempt",
                                     f"{actor!r} 批不了申请 {request_ref}：这是组织层面的事（第 3 档），找管理员；拿不准转用户",
                                     en=f"{actor!r} cannot decide {request_ref}: an organization-level matter (tier 3), ask the admin, who may pass it to the user",
                                     reason_code="not_approver", tier=3, ask="管理员 / 用户", request_ref=request_ref)
+                escalated = result.get("escalated") or {}
+                routes = self._request_routes(conn, row["applicant"], row["kind"], row["to_ref"], mine,
+                                              now_ts, escalated, authority=authority, person=person) if not row["decider_ref"] else {}
+                principals = self._principals(actor, conn)
+                routed_mine = [item for item in mine if item[0] in routes and principals.intersection(routes[item[0]][1])]
+                mine = routed_mine or [item for item in mine if self._REQUEST_TIERS[power[item[0]]] >= escalated.get(item[0], 0)]
+                if not mine:
+                    raise CoreError("conflict", "你的审批项已经转给上一级",
+                                    en="Your items have been escalated to a higher approver",
+                                    reason_code="with_higher_approver", request_ref=request_ref)
                 by_user = actor == user
                 version = row["version"]
                 if expected_version is not None and (type(expected_version) is not int or expected_version != version):
@@ -1065,6 +874,26 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                                     en=f"request {request_ref} has changed (current version {version})",
                                     reason_code="version_conflict", current_version=version)
                 version += 1
+                if decision == "escalate":
+                    escalated = dict(escalated)
+                    moved = [item for item in routed_mine if routes[item[0]][0] < 2]
+                    for item in moved:
+                        escalated[item[0]] = routes[item[0]][0] + 1
+                    next_routes = self._request_routes(conn, row["applicant"], row["kind"], row["to_ref"],
+                                                       moved, now_ts, escalated, authority=authority, person=person)
+                    if row["decider_ref"] or not next_routes or any(not route[1] for route in next_routes.values()):
+                        raise CoreError("conflict", "当前没有可转办的上一级审批人",
+                                        en="No higher approver is available for the items assigned to you",
+                                        reason_code="no_next_approver", request_ref=request_ref)
+                    conn.execute("UPDATE handover_requests SET updated_at=?, version=?, result_json=? WHERE request_ref=?",
+                                 (now, version, self.canonical_json({**result, "escalated": escalated}), request_ref))
+                    note = row["reason"] + ("\n转办说明：" + reason if reason else "")
+                    self._request_notify(conn, request_ref, row["applicant"], row["kind"], row["to_ref"],
+                                         note, self._request_notice_groups(next_routes), now_ts, version=version)
+                    out = {"ok": True, "request_ref": request_ref, "state": "pending", "version": version,
+                           "escalated_to": sorted({who for _, names in next_routes.values() for who in names})}
+                    self.storage.record_action(conn, actor, "request.decide", act_key, digest, out, now_ts)
+                    return out
                 if decision == "to_user" and not user:
                     raise CoreError("invalid_request", self._TEXT_NO_OPERATOR,
                                     en="no user is configured (panel.operator in config.json) for the hand-off",
@@ -1085,8 +914,6 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 if decision == "approve":
                     approval = {"by": actor, "at": now, "basis": basis_out}
                     approved = {**approved, **{i[0]: approval for i in mine}}
-                    approved = {i[0]: approved[i[0]] for i in items if i[0] in approved      # 执行前按当前授权再核每位批准人：授权已收回的那一项回到待批
-                                and (approved[i[0]]["by"] == user or self._item_power(conn, approved[i[0]]["by"], i, now_ts))}
                     waiting = [i[0] for i in items if i[0] not in approved]
                     if waiting:                          # 还有别的审批人没批：记下这一项，申请留在原地
                         conn.execute("UPDATE handover_requests SET result_json=?, updated_at=?, version=? WHERE request_ref=?",
@@ -1146,9 +973,9 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             raise CoreError("invalid_request", "workspace_refs 至少一个真实工作空间引用",
                             en="workspace_refs needs at least one real workspace reference",
                             field="workspace_refs")
-        # 引用校验一遍、落库一遍（同一批）：`registered_refs` 是唯一登记依据，
-        # 库内 project_refs 不参与 —— 新项目不能拿自己塞进去的行当来源。
+        # 受信登记来自启动供给；workspace 还可取本次 workspace-map 的键。库内 project_refs 不参与。
         ref_rows, seen = [], set()
+        workspace_keys = None
         for kind, refs in (("workspace", workspace_refs), ("group", group_refs),
                           ("skill", skill_refs)):
             for ref in refs:
@@ -1157,7 +984,12 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                                     en="Register this directory in workspace-map.json and use the mapped workspace name",
                                     kind=kind, ref=ref, reason_code="unverifiable_ref")
                 self.check_ref(ref, "%s_ref" % kind)
-                if self._ref_registered(kind, ref) is None:
+                registered = ref in self.registered_refs.get(kind, ())
+                if not registered and kind == "workspace":
+                    if workspace_keys is None:
+                        workspace_keys = storage.read_workspace_map(self.home).keys()
+                    registered = ref in workspace_keys
+                if not registered:
                     raise CoreError("invalid_request",
                                     "%s 引用未受信登记：%r" % (kind, ref),
                                     en="%s reference is not trusted-registered: %r"
@@ -1202,9 +1034,8 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                     now_ts=None):
         """建 Work（建与派工同一事务）。判权、幂等、事件都在 `work_business.create` 里。"""
         self._check_actor(actor)
-        mod = _work_module("work_business.py", "office_work_business")
         with self._txn() as conn:
-            result, created = mod.create(
+            result, created = work_business.create(
                 self.storage, conn, actor, project_ref=project_ref, objective=objective,
                 assignee=assignee, review=review, acceptance=acceptance, references=references,
                 relations=relations, scope=scope, act_key=act_key, now_ts=now_ts,
@@ -1227,11 +1058,10 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
 
     def _work_update_in_txn(self, conn, actor, *, work_ref, action, reason=None, now_ts=None,
                             retiring_position=None, **fields):
-        mod = _work_module("work_business.py", "office_work_business")
         manage = partial(self._can_manage_project, conn, actor, now_ts=now_ts)
         if retiring_position:  # The retirement entry point already authorized this cancellation.
             manage = lambda _project: True
-        result, before = mod.update(self.storage, conn, actor, work_ref=work_ref, action=action,
+        result, before = work_business.update(self.storage, conn, actor, work_ref=work_ref, action=action,
                                     reason=reason, now_ts=now_ts, can_manage=manage,
                                     is_registered=self._is_registered_principal, **fields)
         if before is None:
@@ -1239,7 +1069,13 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         if action == "assign":
             if before["state"] == "Active" and before["assignee_ref"] != result["assignee"]:
                 self._notify_work(conn, result, "unassigned", reason, now_ts, recipient=before["assignee_ref"])
-            self._notify_work(conn, result, "assigned", None, now_ts)
+            if (before["state"] == "Active" and before["waiting_json"]
+                    and before["assignee_ref"] != result["assignee"]):
+                from delivery import coord
+                self._archive_work_notices(conn, work_ref, "work.delegated", box=before["assignee_ref"])
+                coord.notify_delegated(self, conn, actor, coord.block_facts(conn, work_ref), now_ts=now_ts)
+            else:
+                self._notify_work(conn, result, "assigned", None, now_ts)
         elif action == "cancel":
             recipient = before["reviewer_ref"] if before["state"] == "Submitted" else before["assignee_ref"]
             if retiring_position and recipient == retiring_position:
@@ -1249,18 +1085,18 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                     recipient = None
             if recipient:
                 self._notify_work(conn, result, "cancelled", reason, now_ts, recipient=recipient)
+        elif action == "references":
+            if work_runnable._open_dependencies(conn, [work_ref]).get(work_ref):
+                self._archive_work_notices(conn, work_ref, "work.assigned",
+                                           include_read=False, unaccepted_only=True)
         elif action == "reviewer" and result["state"] == "Submitted":
             old_reviewer = before["reviewer_ref"]
             if old_reviewer and old_reviewer != result["reviewer"]:
                 self._notify_work(conn, result, "review_unassigned", reason, now_ts, recipient=old_reviewer)
-            conn.execute("UPDATE letter_states SET state='archived',state_reason='obsolete'"
-                         " WHERE state IN ('delivered','read') AND letter_id IN"
-                         " (SELECT letter_id FROM letters WHERE from_actor=? AND json_valid(meta_json)"
-                         " AND json_extract(meta_json,'$.system')='work.review_requested'"
-                         " AND json_extract(meta_json,'$.work_ref')=?)", (self.SYSTEM_MAIL_SENDER, work_ref))
-            sub = conn.execute("SELECT sub_ref FROM subs WHERE work_ref=? AND state='effective'", (work_ref,)).fetchone()
+            self._archive_work_notices(conn, work_ref, "work.review_requested")
+            sub = work_result.current_submission(conn, work_ref)
             if sub and result["reviewer"]:
-                self._notify_work(conn, {**result, "sub_ref": sub[0]}, "review_requested", None, now_ts)
+                self._notify_work(conn, {**result, "sub_ref": sub["sub_ref"]}, "review_requested", None, now_ts)
         elif action == "wait":
             from delivery import coord
             coord.notify_blocked(self, conn, work_ref, was_waiting=result["was_waiting"], now_ts=now_ts)
@@ -1271,23 +1107,31 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                       now_ts=None):
         """撤回本人仍在待审的提交（判据在 `work_business.withdraw`：是不是本人的）。"""
         self._check_actor(actor)
-        mod = _work_module("work_business.py", "office_work_business")
         with self._txn() as conn:
-            result, changed = mod.withdraw(
+            person = self._request_person(conn, actor)
+            result, before = work_business.withdraw(
                 self.storage, conn, actor, work_ref=work_ref, sub_ref=sub_ref,
                 expected_version=expected_version, act_key=act_key, now_ts=now_ts,
-                person=self._request_person(conn, actor))
+                person=person)
+            if before is not None and before["state"] == "Submitted":
+                assignee = before["assignee_ref"]
+                same_owner = assignee == actor or bool(
+                    person and work_result.responsible_people(conn, (assignee,))[assignee] == person)
+                if assignee and not same_owner:
+                    self._archive_work_notices(
+                        conn, work_ref, *work_runnable.ASSIGNEE_NOTICE_KINDS,
+                        box=assignee, unaccepted_only=True)
+                    self._notify_work(conn, result, "assigned", None, now_ts)
             return result
 
     def release_record(self, actor, *, version, source_commit=None, work_refs, act_key,
                        now_ts=None):
         """同一事务逐件核 Work 可见性，并要求涵盖全部项目的管理授权。"""
         self._check_actor(actor)
-        mod = _work_module("work_release.py", "office_work_release")
         with self._txn() as conn:
-            projects = mod.release_projects(conn, work_refs)
+            projects = work_release.release_projects(conn, work_refs)
             manages = self._managed_project_refs(conn, actor, now_ts=now_ts)
-            return mod.record(self.storage, conn, actor, version=version,
+            return work_release.record(self.storage, conn, actor, version=version,
                               source_commit=source_commit, work_refs=work_refs,
                               act_key=act_key, now_ts=now_ts,
                               may_release=lambda _conn, _actor: bool(projects) and projects <= manages)
@@ -1358,7 +1202,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                       now_ts=None):
         """经理回应对统筹信的决定（D3 第二段）：item 是那封 `work.blocked` 信的 letter_id。
 
-        行为本体在 `delivery/coord.respond`；这里只做 op 接线与拒绝翻译：
+        行为本体在 `delivery/coord.respond`（fe_work 写区）；这里只做 op 接线与拒绝翻译：
         `item` 凭信上的 `meta.fact_key` 认段（不解析主题、不猜目标），`wait` 必须带未来
         deadline（秒），记 `due(kind=wait_deadline)`；`handle`/`delegate` 清掉挂着的
         wait_deadline。拒绝词到受控码的对照在 `_COORD_REFUSALS`，一处可查。
@@ -1386,15 +1230,21 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         from delivery.round import MESSAGES
 
         work_ref = result["work_ref"]
-        row = conn.execute("SELECT project_ref, assignee_ref, reviewer_ref, objective FROM work WHERE work_ref=?",
-                           (work_ref,)).fetchone()
+        row = conn.execute("SELECT assignee_ref, reviewer_ref, objective, state, waiting_json"
+                           " FROM work WHERE work_ref=?", (work_ref,)).fetchone()
+        if event in work_runnable.ASSIGNEE_NOTICE_EVENTS and handover is None:
+            if not work_runnable.assignee_ready(row["state"], row["waiting_json"], False):
+                return
+            if work_runnable._open_dependencies(conn, [work_ref]):
+                return
         who = recipient or (row["reviewer_ref"] if event == "review_requested" else row["assignee_ref"])
-        copy = MESSAGES["work_" + event]
-        body = copy["body"] % (work_ref, detail or row["objective"])
-        if event not in ("unassigned", "cancelled", "review_unassigned", "stage_accepted"):
-            materials = [r[0] for r in conn.execute(
-                "SELECT ref FROM inputs WHERE work_ref=? AND removed_at IS NULL ORDER BY seq", (work_ref,))]
-            body += self.dispatch_knowledge(conn, who, row["project_ref"], materials)
+        locale = self._locale_of(self._config(), who)
+        messages = MESSAGES["en"] if locale == "en" else MESSAGES
+        copy = messages["work_" + event]
+        args = (work_ref, detail or row["objective"])
+        if event == "returned":
+            args = (work_ref, result["version"], detail)
+        body = copy["body"] % args
         fact = "work-review:%s:%d" % (result["sub_ref"], result["version"]) if event == "review_requested" else "work-%s:%s:%d" % (event, work_ref, result["version"])
         if handover is not None:
             fact += ":handover:%s" % handover
@@ -1404,34 +1254,64 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             need=copy["need"], kind="work." + event, fact_key=fact, work_ref=work_ref, sub_ref=result.get("sub_ref") if event == "review_requested" else None, conn=conn, now_ts=now_ts)
 
     def work_list(self, actor, *, project_ref=None, role=None, state=None, limit=None,
-                  cursor=None, top_level=False, reviewable=False, now_ts=None):
+                  cursor=None, top_level=False, reviewable=False, summary=False, now_ts=None):
         """我相关的 Work（UI 的公共业务入口）：过滤、分页、逐项判权都在 `work_business.list_work`。
 
         `role=all` 仍是"这个项目里我能打开的每一件"（私密项目逐件判权），与 `work.get` 同一句话 ——
         列表与单件读共用 `_may_read`，不各写一份。
         """
         self._check_actor(actor)
-        mod = _work_module("work_business.py", "office_work_business")
         with self._txn(read_only=True) as conn:
-            return mod.list_work(conn, actor, project_ref=project_ref, role=role, state=state,
+            result = work_business.list_work(conn, actor, project_ref=project_ref, role=role, state=state,
                                  limit=20 if limit is None else limit, cursor=cursor, top_level=top_level,
-                                 reviewable=reviewable, person=self._request_person(conn, actor) if reviewable is True else actor,
+                                 reviewable=reviewable, summary=summary is True,
+                                 person=self._request_person(conn, actor) if reviewable is True else actor,
                                  now_ts=now_ts, can_manage=partial(self._can_manage_project, conn, actor, now_ts=now_ts))
+            if project_ref and role == "managed" and cursor is None and not summary and not reviewable:
+                principals = self._principals(actor, conn)
+                managers = {g["subject_ref"] for g in self._project_grants(conn, project_ref, now_ts)
+                            if g["subject_ref"] in principals}
+                if len(managers) == 1:
+                    position = next(iter(managers))
+                    hint = position_knowledge.context(conn, position, "plan", project_ref)
+                    if hint:
+                        result["position_knowledge"] = hint
+            return result
 
-    def work_get(self, actor, *, work_ref, now_ts=None, history=False, todo=False, loc=None):
-        """单件 Work 的读面。`history` / `todo` 是**同一份 get** 的两个可选段，不是两个 op。
+    def work_get(self, actor, *, work_ref, now_ts=None, history=False, summary=False, todo=False, loc=None):
+        """单件 Work 的读面。`history`、`summary`、`todo` 都是可选段。
 
         判权不在这里：`work_business.get` 内部的 `_require_read` 与 `work.list` 是同一句话，
-        所以"能列出来就能打开"。`history` 随历史线性增长、`todo` 只对本人有意义，因此都**默认不给**
-        （日常处理靠现状 + 准确提交 + 最近一次退回）。`loc` 只决定履历里那几句措辞的语言。
+        所以"能列出来就能打开"。`history` 随历史线性增长，`summary` 给图和抽屉所需的审核数和用量。
+        `todo` 只对本人有意义，`loc` 只决定履历里那几句措辞的语言。
         """
         self._check_actor(actor)
-        mod = _work_module("work_business.py", "office_work_business")
         with self._txn(read_only=True) as conn:
-            return mod.get(conn, actor, work_ref=work_ref, now_ts=now_ts, person=self._request_person(conn, actor),
-                           history=bool(history), todo=bool(todo),
+            result = work_business.get(conn, actor, work_ref=work_ref, now_ts=now_ts, person=self._request_person(conn, actor),
+                           history=bool(history), summary=summary is True, todo=bool(todo),
                            can_manage=partial(self._can_manage_project, conn, actor, now_ts=now_ts),
-                           loc=(loc or self._locale_of(self._config(), actor)))
+                           loc=(loc or self._locale_of(self._config(), actor)) if history else None)
+            if not (summary or history or result["waiting"]):
+                self._work_knowledge(conn, result)
+            return result
+
+    def _work_knowledge(self, conn, result):
+        actions = result["available_actions"]
+        if "review" in actions:
+            position, use_for = result["reviewer"], "review"
+        elif result["state"] == "Active" and "publish" in actions:
+            position, use_for = result["assignee"], "execute"
+        else:
+            return
+        # available_actions checks who may act. Personal assignments only imply an unambiguous position.
+        position = work_flow.knowledge_position(conn, position)
+        if not position:
+            return
+        materials = [ref["resource"] for ref in result["references"]]
+        materials.extend(file["ref"] for file in (result["current_submission"] or {}).get("files", ()))
+        hint = position_knowledge.context(conn, position, use_for, result["project_ref"], materials)
+        if hint and not work_runnable._open_dependencies(conn, [result["work_ref"]]):
+            result["position_knowledge"] = hint
 
     def work_runnable(self, actor, *, unit=None, now_ts=None):
         """这个人此刻还能动手的 Work（与 `work.todo`/看门狗**同一谓词**）。
@@ -1440,16 +1320,23 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         `count:0` + `skipped.unit_not_mine`，不写任何行。
         """
         self._check_actor(actor)
-        mod = _work_module("work_runnable.py", "office_work_runnable")
         with self._txn(read_only=True) as conn:
-            return mod.runnable_work(conn, actor, unit, now_ts=now_ts, person=self._request_person(conn, actor))
+            return work_runnable.runnable_work(conn, actor, unit, now_ts=now_ts, person=self._request_person(conn, actor))
 
-    def work_scope_of(self, work_ref):
-        """这件 Work 的交付范围（`work.scope_ref`）：端点的 `files` 分组要用它定前缀。"""
+    def work_scope_roots(self, work_ref):
+        """Return authorized scope mappings and this project’s explicit workspace prefixes."""
         with self._txn(read_only=True) as conn:
-            row = conn.execute("SELECT scope_ref FROM work WHERE work_ref=?",
-                               (work_ref,)).fetchone()
-        return row["scope_ref"] if row is not None else None
+            row = conn.execute("SELECT * FROM work WHERE work_ref=?", (work_ref,)).fetchone()
+            if row is None:
+                return {}, ()
+            scopes = work_flow._scopes(row)
+            roots = [r["ref"] for r in conn.execute(
+                "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace' ORDER BY ref",
+                (row["project_ref"],)).fetchall()]
+            if not roots and row["project_ref"]:
+                roots = [row["project_ref"]]
+        return {scope: max((root for root in roots if self.scope_covers((root,), scope)),
+                           key=len, default=None) for scope in scopes}, roots
 
     def _notify_unblocked(self, conn, unblocked, *, upstream_ref, now_ts=None):
         """解锁时：**同一事务**里给刚解锁的下游写**唯一一封**系统信（§1.4）。两种来路一封信 ——
@@ -1464,6 +1351,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             return []
         now = float(now_ts) if now_ts is not None else time.time()
         sent = []
+        upstream_epoch = None
         for item in sorted(items, key=lambda it: it["work_ref"]):
             unit, work_ref = item.get("assignee"), item["work_ref"]
             if not (isinstance(unit, str) and unit.strip()):
@@ -1480,9 +1368,10 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 fact = "work-unblocked:%s:%s:w:%d:%d" % (work_ref, up_ref,
                                                          item["relation_id"], item["version"])
             else:                                            # 上游完成：旧键形不变（旧账还对得上）
-                up = conn.execute("SELECT epoch FROM work WHERE work_ref=?", (up_ref,)).fetchone()
-                fact = "work-unblocked:%s:%s:%d" % (work_ref, up_ref,
-                                                   int(up["epoch"] or 0) if up else 0)
+                if upstream_epoch is None:
+                    upstream = conn.execute("SELECT epoch FROM work WHERE work_ref=?", (up_ref,)).fetchone()
+                    upstream_epoch = int(upstream["epoch"] or 0) if upstream else 0
+                fact = "work-unblocked:%s:%s:%d" % (work_ref, up_ref, upstream_epoch)
             lead = ("依赖 %s 已撤除" if why else "上游 %s 已交付完成") % up_ref
             sent.append(self.system_letter(
                 letter_id="unlock-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16],
@@ -1501,7 +1390,6 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         self._check_actor(actor)
         if type(final) is not bool:
             raise CoreError("invalid_request", "final 必须是布尔值", en="final must be a boolean", field="final")
-        mod = _work_module("work_flow.py", "office_work_flow")
         with contextlib.ExitStack() as resources:
             if prepare is not None:
                 if not act_key:
@@ -1523,79 +1411,82 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                         extra = [item for item in refs if (item['ref'], item['op']) not in known]
                         if extra:
                             # The snapshot may have skipped filesystem metadata on the first call.
-                            row = mod._work_row(conn, work_ref)
-                            if (not mod._is_holder(conn, actor, row)
-                                    or mod._outside_scope(mod._scopes(row), extra, self.scope_covers)):
+                            row = work_flow._work_row(conn, work_ref)
+                            if (not work_flow._is_holder(conn, actor, row)
+                                    or work_flow._outside_scope(work_flow._scopes(row), extra)):
                                 raise CoreError('conflict', '同一 act_key 已用于其他交付',
                                                 en='The act_key was already used for a different publication')
-                        return
-                    mod.plan(conn, actor, work_ref=work_ref, change_set=refs, expected_version=expected_version,
-                             replaces=replaces, scope_covers=self.scope_covers, now_ts=now_ts,
+                        return True
+                    work_flow.plan(conn, actor, work_ref=work_ref, change_set=refs, expected_version=expected_version,
+                             replaces=replaces, now_ts=now_ts,
                              person=self._request_operator(conn, actor))
+                    return False
 
                 with self._txn(read_only=True) as conn:
-                    check_access(conn, [])
+                    replaying = check_access(conn, [])
 
                 def check_paths(refs):
                     with self._txn(read_only=True) as conn:
                         check_access(conn, refs)
 
-                change_set, _, commit, close = prepare(check_paths)
+                if not replaying:
+                    resources.enter_context(storage.directory_lock(self.home, exclusive=False))
+                change_set, _, commit, close = prepare(check_paths, verify_only=replaying)
                 resources.callback(close)
             else:
                 commit = None
-            return self._commit_publication(mod, actor, work_ref=work_ref, change_set=change_set, act_key=act_key,
+            return self._commit_publication(actor, work_ref=work_ref, change_set=change_set, act_key=act_key,
                                             note=note, replaces=replaces, expected_version=expected_version,
                                             final=final, now_ts=now_ts, commit=commit)
 
-    def _commit_publication(self, mod, actor, *, work_ref, change_set, act_key, note, replaces,
+    def _commit_publication(self, actor, *, work_ref, change_set, act_key, note, replaces,
                             expected_version, final, now_ts, commit):
         with self._txn() as conn:
-            before = conn.execute("SELECT version FROM work WHERE work_ref=?", (work_ref,)).fetchone()
-            result = mod.publish(self.storage, conn, actor, work_ref=work_ref,
+            result, changed = work_flow.publish(self.storage, conn, actor, work_ref=work_ref,
                                change_set=change_set, store_root=str(self._artifact_root()),
                                act_key=act_key, note=note, replaces=replaces,
                                expected_version=expected_version, final=final, commit_snapshot=commit,
-                               now_ts=now_ts, scope_covers=self.scope_covers,
-                               operator=lambda: self._request_operator(conn, actor))
-            if before and result.get("version") == before["version"] + 1:
-                self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=work_ref, now_ts=now_ts)
-                if result.get("state") == "Submitted":
-                    self._notify_work(conn, result, "review_requested", None, now_ts)
+                               now_ts=now_ts,
+                               operator=lambda: self._request_operator(conn, actor),
+                               locale=lambda: self._locale_of(self._config(), actor))
+            if changed:
+                self._notify_submission_result(conn, result, now_ts)
             return result
 
     def work_review(self, actor, *, work_ref, sub_ref, decision, act_key, reason=None,
                     evidence=None, now_ts=None):
         """判定一份提交：`accept` 完成，`return` 退回（必须写理由）。"""
         self._check_actor(actor)
-        mod = _work_module("work_flow.py", "office_work_flow")
         with self._txn() as conn:
-            before = conn.execute("SELECT version FROM work WHERE work_ref=?", (work_ref,)).fetchone()
-            result = mod.review(self.storage, conn, actor, work_ref=work_ref, sub_ref=sub_ref,
+            result, changed = work_flow.review(self.storage, conn, actor, work_ref=work_ref, sub_ref=sub_ref,
                                 decision=decision, reason=reason, evidence=evidence,
-                                act_key=act_key, now_ts=now_ts, operator=lambda: self._request_operator(conn, actor))
-            if before and result.get("version") == before["version"] + 1:
-                if result["decision"] == "return":
-                    self._notify_work(conn, result, "returned", reason, now_ts)
-                elif result["state"] == self.WORK_ACTIVE:
-                    self._notify_work(conn, result, "stage_accepted", result["sub_ref"], now_ts)
-            self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=work_ref,
-                                   now_ts=now_ts)
+                                act_key=act_key, now_ts=now_ts, operator=lambda: self._request_operator(conn, actor),
+                                locale=lambda: self._locale_of(self._config(), actor))
+            if changed:
+                self._notify_submission_result(conn, result, now_ts, reason=reason)
             return result
+
+    def _notify_submission_result(self, conn, result, now_ts, *, reason=None):
+        self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=result["work_ref"], now_ts=now_ts)
+        if result["state"] == work_flow.WORK_SUBMITTED:
+            self._notify_work(conn, result, "review_requested", None, now_ts)
+        elif result.get("decision") == "return":
+            self._notify_work(conn, result, "returned", reason, now_ts)
+        elif result.get("decision") == "accept" and result["state"] == self.WORK_ACTIVE:
+            self._notify_work(conn, result, "stage_accepted", result["sub_ref"], now_ts)
 
     def work_read(self, actor, *, work_ref=None, sub_ref=None, path=None, render=None):
         """按（Work，路径，版本）读回那一份成果，由受控端点决定展示形状。"""
         self._check_actor(actor)
-        mod = _work_module("work_result.py", "office_work_result")
         if not callable(render):
             raise CoreError("invalid_request", "成果读取需要受控展示入口", en="A controlled artifact view is required")
         with self._txn(read_only=True) as conn:
-            facts = mod.read_by_path(conn, actor, work_ref=work_ref, sub_ref=sub_ref, path=path,
+            facts = work_result.read_by_path(conn, actor, work_ref=work_ref, sub_ref=sub_ref, path=path,
                                      management=partial(self._can_manage_project, conn, actor))
         digest = facts.pop("_digest")
-        view, why = mod.read_version(self._artifact_root(), digest, render)
+        view, why = work_result.read_version(self._artifact_root(), digest, render)
         if why["reason"] is not None:
-            raise mod.ResultRefused("mismatch", "库里这一份字节与声明的版本不一致",
+            raise work_result.ResultRefused("mismatch", "库里这一份字节与声明的版本不一致",
                                     en="the stored bytes for this version do not match",
                                     work_ref=facts["work_ref"], sub_ref=facts["sub_ref"], **why)
         return {**facts, **view, "size": why["bytes"], "content_verified": True}
@@ -1606,12 +1497,11 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         ★ 只认内容就是地址的项：`op=delete` 的 `exact_version` 是墓碑（被删的那一版，也可能是
         `"tombstone"` 标记），不是"必须还在" ⇒ 跳过。
         """
-        mod = _work_module("work_artifact.py", "office_work_artifact")
         refs = set()
         for row in conn.execute("SELECT change_set_json FROM subs"):
-            for item in mod.change_set_of(row["change_set_json"]):
+            for item in work_result.change_set_of(row["change_set_json"]):
                 version = str(item.get("exact_version") or "")
-                if version.startswith("sha256:") and (item.get("op") or mod.WRITE) != mod.DELETE:
+                if version.startswith("sha256:") and (item.get("op") or work_result.WRITE) != work_result.DELETE:
                     refs.add(version[7:])
         return refs
 
@@ -1630,7 +1520,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
 
         ★ 核对与删除同在一个写事务里（与 publish 互斥）；缺对象只报告。
         """
-        with self._txn() as conn:
+        with storage.directory_lock(self.home, exclusive=True), self._txn() as conn:
             refs, present = self._store_audit(conn, self._artifact_root())
             doomed = sorted(present - refs)
             for name in doomed:
@@ -1639,10 +1529,10 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                     "missing": sorted(refs - present)}
 
     def store_snapshot(self, dest):
-        """备份：引用与副本同在一个写事务（否则并发发布的 `subs` 进备份、对象却太晚）。"""
-        with self._txn() as conn:                  # 与 publish 同一写边界：副本也在事务内
-            refs, _present = self._store_audit(conn, self._artifact_root())
-            return self.storage.snapshot(dest, refs=refs)
+        try:
+            return self.storage.snapshot(dest, transaction=self._txn, referenced=self._artifact_refs)
+        except storage.StorageError as exc:
+            raise CoreError(exc.code, exc.message, en=exc.message_en, **exc.detail) from exc
 
     def store_restore(self, snap):
         """还原：引用按快照自己的 `subs` 算，先验齐全再落盘（拒绝不写目标）。"""
@@ -1654,7 +1544,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         return self.storage.restore(snap, refs=refs)
 
     # ================================================================ 上下文（只读）
-    def office_context(self, actor, *, now_ts=None):
+    def office_context(self, actor, *, summary=False, now_ts=None):
         """`office.context` —— whoami 就是它，没有第二种形状。
 
         只读一次事务，字段全部来自受控身份 + 同源配置 + Core 事实：`actor`、`locale`、
@@ -1663,6 +1553,15 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         self._check_actor(actor)
         with self._txn(read_only=True) as conn:
             cfg = self._config()
+            ctx = {"actor": actor}
+            if actor == self._request_user():
+                ctx["admin_approval"] = self._admin_approval(conn)
+                try:
+                    ctx["batch_window_seconds"] = self._selection_timing(conn, cfg)[0]
+                except CoreError:
+                    ctx["batch_window_seconds"] = None
+            if summary:
+                return ctx
             positions = self.position_summaries(conn, self._positions_of(conn, actor))
             managers = self._managers_of(conn, actor, positions)
             locale = self._locale_of(cfg, actor)
@@ -1671,11 +1570,10 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             # W3：本窗口此刻加载的发布版本（暗 = 没上报过，不是旧版本）。读口只有 `loaded_version`：
             # 拿不到就 `known=false`（明确未知），不退化成"和发布记录不一致"。
             loaded = self.loaded_version(conn, (self._pending_ctx_ctx() or {}).get("binding_id"))
-            runnable = _work_module("work_runnable.py", "office_work_runnable").runnable_work(conn, actor, person=self._request_person(conn, actor))
+            runnable = work_runnable.runnable_work(conn, actor, person=self._request_person(conn, actor))
             todo = {"count": runnable["count"], "items": [
                 {"work_ref": item["work_ref"], "action": item["action"]}
                 for item in runnable["items"][:5]]}
-            admin_approval = self._admin_approval(conn) if actor == self._request_user() else None
             from delivery.worker import quota_state
             trusted = self._pending_ctx_ctx() or {}
             quota = (quota_state(conn, trusted["binding_id"], trusted["generation"])
@@ -1683,8 +1581,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             from delivery.selection import delivery_projection
             units = [actor, *self._carried_position_units(conn, trusted.get("binding_id"))] if trusted.get("binding_id") else [actor]
             delivery = [{"unit": unit, **delivery_projection(conn, unit)} for unit in dict.fromkeys(units)]
-        ctx = {
-            "actor": actor,
+        ctx.update({
             "locale": locale,
             "company": company,
             "mailbox": {"root": str(self.home), "box": actor,
@@ -1694,15 +1591,12 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             "managers": managers,
             "capabilities": {"governance": bool(caps.get("governance")),
                              "management": bool(caps.get("management")),
-                             "actions": dict(caps.get("actions") or {}),
-                             "note": "会话启动时能不能；动作发生时 Core 照常复核"},
+                             "actions": dict(caps.get("actions") or {})},
             "todo": todo,
             "loaded": loaded,
             "quota": quota,
             "delivery": delivery,
-        }
-        if admin_approval is not None:
-            ctx["admin_approval"] = admin_approval
+        })
         return ctx
 
     def _config(self):
@@ -1998,11 +1892,10 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         选哪些单位是 `delivery.due.batch_units_for` 的事：抄送、纯告知、以及没有新增信箱的
         重放都不登记。Core 只说“这封信的哪些收件箱算数”，不另写一份判据。
         """
-        due_mod = _delivery_due_module()
+        due_mod = delivery_due
         # "这句 need 要不要人做事"归 `lib/mail.py::informational_need`，这里只问它：纯告知不登记
         # 合批——§1.3 对这种信只有落箱，没有起一轮。
-        mail_mod = _mail_module()
-        informational = mail_mod.informational_need(need or "")
+        informational = informational_need(need or "")
         return due_mod.arm_batch_for_recipients(
             conn, recipients, touched=touched, informational=informational, now_ts=now_ts)
 
@@ -2047,7 +1940,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
     def host_event(self, actor, *, kind, ts, act_key, native_id=None, turn_id=None, outcome=None,
                    reason=None, attempt_id=None, status=None, limit_window=None,
                    version=None, resource_ref=None, loaded=None, usable=None, attempt_only=False,
-                   terminal_ts=None, process_pid=None, tool_name=None, now_ts=None):
+                   terminal_ts=None, process_pid=None, tool_name=None, monitor_binding=None, now_ts=None):
         """适配层上报的一条原生观测。**只有受信适配器**能到这里：身份仍只来自 trusted_ctx。
 
         旧代次直接丢弃（不报错、不记账）——一条来自已换任窗口的观测不是“错”，是“不作数”。
@@ -2082,7 +1975,10 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         with self._txn() as conn:
             self._verify_trusted_ctx(conn, self._parse_trusted_ctx(self._pending_ctx_ctx()))
             binding = self._current_binding()
-            surface = (self._pending_ctx_ctx() or {}).get("surface")
+            ctx = self._pending_ctx_ctx() or {}
+            if monitor_binding is not None and monitor_binding != [*binding, ctx.get("instance")]:
+                return {"ok": True, "stale": True, "reason": "monitor_binding_changed"}
+            surface = ctx.get("surface")
             if type(attempt_only) is not bool or (attempt_only and
                     (surface != "codex" or kind != "turn_end" or not isinstance(attempt_id, str) or not attempt_id)):
                 raise CoreError("invalid_request", "attempt_only requires a Codex attempt end")
@@ -2095,8 +1991,11 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                       "outcome": outcome,
                       "reason": reason, "attempt_id": attempt_id, "status": status,
                       "limit_window": limit_window,
-                      "version": version, "binding": binding, "resource_ref": resource_ref,
-                      "loaded": loaded, "usable": usable}
+                      "version": version, "binding": binding,
+                      # W26: the resource observer is retired, but old actions rows
+                      # were recorded with these keys. Keep the keys and their null
+                      # shape so an existing act_key still replays its original digest.
+                      "resource_ref": resource_ref, "loaded": loaded, "usable": usable}
             if process_pid is not None:
                 params['process_pid'] = process_pid
             if tool_name is not None:
@@ -2106,12 +2005,22 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             if terminal_ts is not None:
                 params["terminal_ts"] = terminal_ts
             replay, digest = self.storage.action_replay(conn, actor, "host.event", act_key, params)
+            result = {"ok": True, "kind": kind, "binding_id": binding[0], "generation": binding[1]}
+            progress = kind in storage.HOST_PROGRESS_KINDS
+            if progress and self.storage.progress_is_expired(conn, ts):
+                if kind == "tool_progress":
+                    self._tool_call(binding, turn_id=turn_id, native_id=native_id)
+                return {**result, "stale": True, "reason": "progress_expired"}
             if replay is not None:
+                if progress:
+                    replay.pop("_progress_at", None)
                 return {**replay, "idempotent": True}
             if attempt_only and (self._attempt_entry(conn, binding, attempt_id) or {}).get("kind") != "round.started":
                 raise CoreError("conflict", "the original attempt was not recorded", reason_code="attempt_not_recorded")
-            result = {"ok": True, "kind": kind, "binding_id": binding[0],
-                      "generation": binding[1]}
+            if progress:
+                # Keep recent retries even if native timestamps lag. Preserve a receipt
+                # for a future-dated event until its native timestamp has expired too.
+                progress_at = max(ts, time.time() if now_ts is None else now_ts)
             current = self._monitor_state(conn, binding) if untimed_failure else None
             if current and current.get("active") and current.get("turn") == turn_id:
                 # Receipt time can close a known turn, but cannot establish a new one.
@@ -2130,9 +2039,6 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 # W3：这不是"回显"——它就是该绑定**当前代次**的加载事实（`bindings.loaded_version`
                 # 的落点）。键含代次，代次由上面已核的可信 ctx 给，所以旧代次写不进当前。
                 result.update(self._loaded_in_txn(conn, binding, version=version, now_ts=now_ts))
-            elif kind == "resource":
-                result.update(self._resource_observe(conn, binding, resource_ref=resource_ref,
-                                                     loaded=loaded, usable=usable, now_ts=now_ts))
             elif kind == "tool_start":
                 call = self._tool_call(binding, turn_id=turn_id, native_id=native_id)
                 if self._monitor_turn_closed(conn, binding, turn_id):
@@ -2178,7 +2084,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             elif kind == "session_end":
                 result['monitor_recorded'] = self._monitor_session_end(conn, binding, ts)
                 if type(ts) in (int, float) and math.isfinite(ts):
-                    result['tools_retired'] = _delivery_due_module().retire_tools(conn, binding, float(ts))
+                    result['tools_retired'] = delivery_due.retire_tools(conn, binding, float(ts))
             elif kind == "turn_start":
                 result.update(self._monitor_turn(conn, actor, binding, kind, ts, turn_id or attempt_id, outcome, reason, now_ts, process_pid))
             elif kind == "turn_end":
@@ -2186,7 +2092,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 if not attempt_only and outcome in ("completed", "failed", "cancelled", "interrupted"):
                     result.update(self._monitor_turn(conn, actor, binding, kind, ts, turn_id or attempt_id, outcome, reason, now_ts, status=status))
                     if isinstance(turn_id, str) and turn_id and type(ts) in (int, float) and math.isfinite(ts):
-                        result['tools_retired'] = _delivery_due_module().retire_tools(conn, binding, float(ts), turn=turn_id)
+                        result['tools_retired'] = delivery_due.retire_tools(conn, binding, float(ts), turn=turn_id)
                 if not attempt_only and result.get('monitor_recorded') is not False:
                     monitor = self._monitor_state(conn, binding)
                     same_turn = not monitor or not turn_id or (monitor.get('turn') == turn_id and
@@ -2198,14 +2104,15 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                     entry = self._attempt_patch(conn, binding, attempt_id, turn_closed_at=ended_at)
                     original_turn = entry.get('turn_id') if entry else None
                     if attempt_only and isinstance(original_turn, str) and original_turn and math.isfinite(ended_at):
-                        result['tools_retired'] = _delivery_due_module().retire_tools(
+                        result['tools_retired'] = delivery_due.retire_tools(
                             conn, binding, ended_at, turn=original_turn)
                 elif surface == "codex" and turn_id:
                     matches = [key for key, entry in self._attempt_book(conn, binding).items()
                                if entry.get("turn_id") == turn_id and entry.get("turn_closed_at") is None]
                     if len(matches) == 1:
                         self._attempt_patch(conn, binding, matches[0], turn_closed_at=float(ts))
-            self.storage.record_action(conn, actor, "host.event", act_key, digest, result, now_ts)
+            stored = {**result, "_progress_at": progress_at} if progress else result
+            self.storage.record_action(conn, actor, "host.event", act_key, digest, stored, now_ts)
             return result
 
     def _request_pending(self, row, request_ref):
@@ -2280,7 +2187,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             self._attempt_save(conn, binding, seen)
             result = {"native_attempt_recorded": True, "attempt_id": key}
         if terminal_ts is not None:
-            result['tools_retired'] = _delivery_due_module().retire_tools(conn, binding, terminal_ts, turn=turn_id)
+            result['tools_retired'] = delivery_due.retire_tools(conn, binding, terminal_ts, turn=turn_id)
         return result
 
     def _attempt_patch(self, conn, binding, attempt_id, **fields):
@@ -2302,16 +2209,12 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         entry = self._attempt_book(conn, binding).get(str(attempt_id))
         return dict(entry) if isinstance(entry, dict) else None
 
-    def native_attempt_started(self, conn, binding_id, generation, attempt_key):
-        entry = self._attempt_entry(conn, (binding_id, generation), attempt_key)
-        return bool(entry and entry.get("kind") == "round.started")
-
     #: Shell must have no progress for 30 minutes before a live process observation.
     TOOL_HANG_SECONDS = 1800.0
 
     #: Valid native host events.
     HOST_EVENT_KINDS = ("tool_start", "tool_progress", "tool_end", "turn_start", "turn_end", "session_idle", "session_end", "quota", "loaded",
-                        "model_progress", "round.started", "round.accepted", "resource")
+                        "model_progress", "round.started", "round.accepted")
 
     @staticmethod
     def _monitor_state(conn, binding):
@@ -2453,7 +2356,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 actionable = not quota_blocked(conn, *binding)
                 if outcome == 'interrupted':
                     if actionable and reason != 'superseded':
-                        runnable = _work_module('work_runnable.py', 'office_work_runnable').runnable_work(
+                        runnable = work_runnable.runnable_work(
                             conn, actor, person=self._request_person(conn, actor))
                         requeue = self._record_interruption(conn, actor, binding, state, turn, at, runnable['items'], now_ts)
                     else:
@@ -2533,14 +2436,14 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         birth = (self._pending_ctx_ctx() or {}).get('observed_process_birth')
         state.update(idle_turn=turn, at=float(ts), process_pid=process_pid, process_birth=birth)
         self._save_monitor(conn, binding, state, time.time() if now_ts is None else float(now_ts))
-        due = _delivery_due_module().arm(conn, 'idle_work', binding[0], float(ts) + 900,
+        due = delivery_due.arm(conn, 'idle_work', binding[0], float(ts) + 900,
                                          binding_id=binding[0], binding_gen=binding[1],
                                          payload={'turn': turn, 'idle_at': float(ts)}, now_ts=now_ts)
         return {"monitor_recorded": True, "due_at": due['due_at']}
 
     def _clear_idle_monitor(self, conn, binding, state, ts):
         if state.get('idle_turn') and ts >= float(state.get('at', 0)):
-            _delivery_due_module().clear(conn, 'idle_work', binding[0], now_ts=ts)
+            delivery_due.clear(conn, 'idle_work', binding[0], now_ts=ts)
 
     def _monitor_session_end(self, conn, binding, ts):
         state = self._monitor_state(conn, binding)
@@ -2552,7 +2455,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         return True
 
     def _monitor_idle_due(self, conn, row, actor, at):
-        due = _delivery_due_module()
+        due = delivery_due
         binding = (row['binding_id'], row['binding_gen'])
         state = self._monitor_state(conn, binding)
         payload = row['payload']
@@ -2564,7 +2467,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         if quota_blocked(conn, *binding):
             due.fire(conn, 'idle_work', row['subject_ref'], expected_version=row['version'], now_ts=at)
             return {'decision': 'quota_blocked'}
-        runnable = _work_module('work_runnable.py', 'office_work_runnable').runnable_work(
+        runnable = work_runnable.runnable_work(
             conn, actor, person=self._request_person(conn, actor), now_ts=at)
         managers = self._monitor_work_managers(conn, runnable['items'], at)
         due.fire(conn, 'idle_work', row['subject_ref'], expected_version=row['version'], now_ts=at)
@@ -2572,37 +2475,49 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
             state['idle_facts'] = {}
             old = state.get('idle_reported') if isinstance(state.get('idle_reported'), dict) else {}
             reported, reactivated, sent = {}, {}, False
+            turn = state['idle_turn']
+            from delivery import selection
             from delivery.round import MESSAGES
             for manager, owned_projects in managers.items():
-                items = [item for item in runnable['items'] if item['project_ref'] in owned_projects]
                 prior = old.get(manager) if isinstance(old.get(manager), dict) else {}
-                entries, changed = {}, []
-                for item in items:
-                    ref, fingerprint = item['work_ref'], self._idle_fingerprint(item)
-                    old_entry = prior.get(ref) if isinstance(prior.get(ref), dict) else {}
-                    if old_entry.get('fingerprint') == fingerprint and old_entry.get('fact'):
-                        entries[ref] = old_entry
-                        state['idle_facts'][old_entry['fact']] = manager
-                        reactivated.setdefault(manager, set()).add(old_entry['fact'])
-                    else:
-                        changed.append((ref, fingerprint))
-                if changed:
-                    source = canonical_json([*binding, manager, sorted(changed)])
+                previous = {entry['fact'] for entry in prior.values()
+                            if isinstance(entry, dict) and entry.get('fact')}
+                reusable = []
+                if previous:
+                    rows = conn.execute(
+                        "SELECT s.letter_id"
+                        " FROM letter_states s JOIN letters l USING (letter_id)"
+                        " WHERE s.box=? AND s.letter_id IN (SELECT value FROM json_each(?))"
+                        " AND s.state<>'archived'"
+                        " ORDER BY s.accepted_at IS NOT NULL, l.created_at, s.letter_id",
+                        (manager, json.dumps(sorted(previous))))
+                    reusable = [letter['letter_id'] for letter in rows]
+                    if len(reusable) > 1:
+                        # Older versions could leave several refs for one manager. Keep an
+                        # uncertain native handoff ahead of any duplicate that can still send.
+                        unresolved = selection.unresolved_refs(conn, manager, only=reusable)
+                        if unresolved:
+                            reusable = [ref for ref in reusable if ref in unresolved]
+                if reusable:
+                    fact = reusable[0]
+                    reactivated[manager] = fact
+                else:
+                    source = canonical_json([*binding, manager, turn])
                     fact = 'idle-work-' + hashlib.sha256(source.encode()).hexdigest()[:24]
-                    state['idle_facts'][fact] = manager
-                    for ref, fingerprint in changed:
-                        entries[ref] = {'fingerprint': fingerprint, 'fact': fact}
-                    self.system_letter(conn=conn, letter_id=fact, boxes=[manager],
-                                       subject=MESSAGES['idle_work_subject'] % actor,
-                                       body=MESSAGES['idle_work_body'] % actor,
-                                       need='统筹', kind='idle.work', fact_key=fact, now_ts=at)
-                    sent = True
-                reported[manager] = entries
+                    notice = self.system_letter(conn=conn, letter_id=fact, boxes=[manager],
+                                                subject=MESSAGES['idle_work_subject'] % actor,
+                                                body=MESSAGES['idle_work_body'] % actor,
+                                                need='统筹', kind='idle.work', fact_key=fact, now_ts=at)
+                    sent = sent or not notice.get('deduplicated')
+                state['idle_facts'][fact] = manager
+                # One generic alert covers the current runnable Work for this manager.
+                reported[manager] = {
+                    item['work_ref']: {'fingerprint': self._idle_fingerprint(item), 'fact': fact}
+                    for item in runnable['items'] if item['project_ref'] in owned_projects}
             state['idle_reported'] = reported
             self._save_monitor(conn, binding, state, at)
-            from delivery.selection import candidates
-            for manager, refs in reactivated.items():
-                if candidates(conn, manager, only=refs):
+            for manager, ref in reactivated.items():
+                if selection.candidates(conn, manager, only={ref}):
                     self._arm_batch_due(conn, [{'box': manager}], touched=[manager], now_ts=at, need='统筹')
             return {'decision': 'notify' if sent else 'unchanged'}
         return {'decision': 'no_work'}
@@ -2618,7 +2533,6 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                             "工具事件必须带 turn_id 与 native_id（双关联）",
                             en="tool events must carry turn_id and native_id (double association)",
                             field="turn_id" if not turn_id else "native_id")
-        watchdog = _core_lib_module("watchdog.py")
         return watchdog.ToolCall(binding_id=binding[0], generation=int(binding[1]),
                                  turn_id=turn_id, native_id=native_id)
 
@@ -2639,11 +2553,11 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         为什么现在要真的登记：不登记就没有任何到期项会在工具卡住时醒来，"工具卡死"这条队列
         永远没有输入。截止时刻 = 原生开始时刻 + `TOOL_HANG_SECONDS`（不是"收到事件的时刻"）。
         """
-        due_mod = _delivery_due_module()
+        due_mod = delivery_due
         revision = self._revision_of(version) or 0
         birth = (self._pending_ctx_ctx() or {}).get('observed_process_birth')
         observation = {'tool_started': float(ts)}
-        if type(process_pid) is int and birth and isinstance(tool_name, str) and tool_name.lower() in ('bash', 'shell', 'execute', 'terminal'):
+        if type(process_pid) is int and birth and watchdog.shell_tool(tool_name):
             observation.update(process_pid=process_pid, process_birth=birth)
         row = due_mod.arm_tool(conn, call, ts + self.TOOL_HANG_SECONDS, progress_revision=revision,
                                owner_ref=call.binding_id, observation=observation, now_ts=now_ts)
@@ -2656,7 +2570,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         重复输出不推进（宿主自报的版本没变就不动）；版本读不到也不动 —— 用旧值重推会让下一次
         比较得出"有进展"，把一次真卡住说成正常。
         """
-        due_mod = _delivery_due_module()
+        due_mod = delivery_due
         call = self._tool_call(binding, turn_id=turn_id, native_id=native_id)
         revision = self._revision_of(version)
         key = due_mod.tool_key(call)
@@ -2674,7 +2588,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
 
     def _tool_end(self, conn, binding, *, ts, turn_id, native_id):
         """`tool_end`：这次调用结束了，到期项退休（已 clear 的再 clear 是无操作）。"""
-        due_mod = _delivery_due_module()
+        due_mod = delivery_due
         call = self._tool_call(binding, turn_id=turn_id, native_id=native_id)
         row = due_mod.clear(conn, "tool_hang", due_mod.tool_key(call).split(':', 1)[1], now_ts=ts)
         return {"due_key": due_mod.tool_key(call), "cleared": row is not None}
@@ -2734,7 +2648,6 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
         每个阻塞段有自己的 `episode`：第二段必须能有第二封信，同一段不重报。信件的
         `letter_id` 带段号，所以两段不会被“同名信件”判成重投。
         """
-        watchdog = _core_lib_module("watchdog.py")
         from delivery.worker import quota_bindings, quota_blocked
         peers = quota_bindings(conn, *binding)
         recovered = [v.get("recovered_at") for peer in peers for r in conn.execute(
@@ -2783,7 +2696,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 self.system_letter(
                     conn=conn, letter_id=letter_id,
                     subject=MESSAGES["quota_subject"] % actor,
-                    body=MESSAGES["quota_body"] % (actor, status, limit_window or "unknown"),
+                    body=MESSAGES["quota_body"] % (actor, status if status is not None else "unknown", limit_window or "unknown"),
                     boxes=boxes, need="统筹", kind="quota.exhausted",
                     fact_key=letter_id, now_ts=now_ts, monitor_route=route)
             else:
@@ -2842,28 +2755,7 @@ class Core(_BindingOperationsBase, _GrantOperationsBase, _PositionOperationsBase
                 actor = conn.execute("SELECT actor FROM bindings WHERE binding_id=? AND generation=?", peer).fetchone()[0]
                 units.add(actor)
                 units.update(self._carried_position_units(conn, peer[0]))
-            due, at = _delivery_due_module(), time.time()
+            due, at = delivery_due, time.time()
             for unit in units:
                 due.push_back(conn, "batch", unit, at, now_ts=at)
         return changed
-
-
-def _delivery_due_module():
-    """`delivery/due.py`：due 表的**唯一**业务读写。Core 不另写一份形状。"""
-    return _load_sibling("delivery/due.py", "office_delivery_due_for_core")
-
-
-def _load_sibling(rel_path, module_name):
-    key = "sibling:" + rel_path
-    mod = _LIB_MODULES.get(key)
-    if mod is not None:
-        return mod
-    with _LIB_LOCK:
-        if key in _LIB_MODULES:
-            return _LIB_MODULES[key]
-        spec = importlib.util.spec_from_file_location(
-            module_name, str(Path(__file__).resolve().parent / rel_path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _LIB_MODULES[key] = mod
-        return mod

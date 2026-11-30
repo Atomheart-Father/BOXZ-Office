@@ -18,7 +18,7 @@ public struct HostThread: Sendable, Equatable, Identifiable {
         }
         let grouped = order.flatMap { ref -> [HostThread] in
             let rows = groups[ref, default: []]
-            let known = rows.compactMap { row in supportedHost(row.harness).map { ($0, row) } }
+            let known = rows.compactMap { row in normalizedHost(row.harness).map { ($0, row) } }
             var hosts = Set(known.map { $0.0 })
             let singleHost = hosts.count == 1
             return known.compactMap { host, _ in
@@ -36,8 +36,10 @@ public struct HostThread: Sendable, Equatable, Identifiable {
         }
     }
 
-    private static func supportedHost(_ value: String?) -> String? {
-        guard let name = value?.lowercased(), ["codex", "claude", "opencode", "pi"].contains(name) else { return nil }
+    /// 宿主 ID 以后端绑定为准，不在 App 维护固定名单；同一原生会话按真实宿主拆卡。
+    private static func normalizedHost(_ value: String?) -> String? {
+        guard let name = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !name.isEmpty else { return nil }
         return name
     }
 

@@ -123,6 +123,57 @@ def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
     return {"sent": sent, "fact_key": fact}
 
 
+def notify_delegated(core, conn, actor, facts, *, now_ts=None, handover=None):
+    """Use the same wait handoff for an explicit delegation or a change of assignee."""
+    waiting = facts["waiting"] or {}
+    wait_key = waiting.get("key")
+    who, work_ref = facts["assignee"], facts["work_ref"]
+    if not isinstance(wait_key, str) or not who or (handover is None and who == actor):
+        return None
+    assignment = conn.execute(
+        "SELECT version_after FROM work_events WHERE work_ref=? AND op='work.assign'"
+        " AND json_extract(payload_json,'$.from') IS NOT json_extract(payload_json,'$.to')"
+        " ORDER BY seq DESC LIMIT 1", (work_ref,)).fetchone()
+    fact = wait_key + ":delegated"
+    wait_version = wait_key.rsplit(":", 1)[-1]
+    if assignment and wait_version.isdecimal() and assignment[0] > int(wait_version):
+        fact += ":%d" % assignment[0]
+    if handover is not None:
+        fact += ":handover:%s" % handover
+    lead = ("你接任的岗位有一处已委派的阻塞待续办（%s）：" % work_ref
+            if handover is not None else "经理 %s 请你接手 %s 的阻塞：" % (actor, work_ref))
+    return core.system_letter(
+        letter_id="deleg-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16],
+        boxes=[who], subject="请接手一处阻塞：%s" % work_ref,
+        body=("%s\n等待理由：%s\n等待对象：%s\n"
+              "先读 office_work_get，解决阻塞后解除等待，再继续交付。"
+              % (lead, (waiting.get("reason") or "（未写）").strip(),
+                 (waiting.get("on") or "（未写）").strip())),
+        need="接手处理这件 Work 的阻塞", kind="work.delegated",
+        fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now_ts)
+
+
+def delegated_waits(conn, position, system_sender):
+    """Active waiting Works assigned to `position` whose current wait segment was delegated."""
+    rows = conn.execute(
+        "SELECT DISTINCT w.work_ref, w.assignee_ref, w.waiting_json"
+        " FROM work w JOIN letters l ON l.from_actor=? AND json_valid(l.meta_json)"
+        "  AND json_extract(l.meta_json,'$.system')='work.delegated'"
+        "  AND json_extract(l.meta_json,'$.work_ref')=w.work_ref"
+        " JOIN letter_states s ON s.letter_id=l.letter_id AND s.box=w.assignee_ref"
+        "  AND s.state_reason IS NOT 'obsolete'"
+        " WHERE w.state='Active' AND w.assignee_ref=?"
+        "  AND w.waiting_json IS NOT NULL AND w.waiting_json<>'' AND json_valid(w.waiting_json)"
+        "  AND json_extract(w.waiting_json,'$.key') IS NOT NULL"
+        "  AND (json_extract(l.meta_json,'$.fact_key')=json_extract(w.waiting_json,'$.key')||':delegated'"
+        "       OR instr(json_extract(l.meta_json,'$.fact_key'),"
+        "                json_extract(w.waiting_json,'$.key')||':delegated:')=1)"
+        " ORDER BY w.created_at, w.work_ref",
+        (system_sender, position)).fetchall()
+    return [{"work_ref": r["work_ref"], "assignee": r["assignee_ref"],
+             "waiting": json.loads(r["waiting_json"])} for r in rows]
+
+
 def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None, now_ts=None):
     """`coord.respond` 的行为本体（op 接线归 runtime）：从 `work.blocked` 通知回到同一个等待段。
 
@@ -168,16 +219,7 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
         out = {"decision": choice, "work_ref": work_ref, "cleared_deadline": bool(cleared)}
         if choice != "delegate":
             return out
-        sent = core.system_letter(
-            letter_id="deleg-" + hashlib.sha256((fact + ":delegated").encode("utf-8")).hexdigest()[:16],
-            boxes=[who], subject="经理把一处阻塞交给你：%s" % work_ref,
-            body=("经理 %s 不自行接手 %s，把它交回承办人：\n等待理由：%s\n等待对象：%s\n"
-                  "先用 office_work_get 读现状，再决定催办、改派或声明你在等什么。"
-                  % (actor, work_ref, (waiting.get("reason") or "（未写）").strip(),
-                     (waiting.get("on") or "（未写）").strip())),
-            need="接手处理这件 Work 的阻塞", kind="work.delegated",
-            fact_key=fact + ":delegated", work_ref=work_ref, conn=conn, now_ts=at)
-        return {**out, "sent": sent}
+        return {**out, "sent": notify_delegated(core, conn, actor, facts, now_ts=at)}
     if not isinstance(deadline, (int, float)) or float(deadline) <= at:
         return {"refused": "deadline_past"}
     armed = due_mod.arm(conn, "wait_deadline", work_ref, float(deadline),

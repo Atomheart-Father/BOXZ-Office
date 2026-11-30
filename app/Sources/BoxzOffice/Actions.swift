@@ -56,8 +56,12 @@ extension DeskModel {
                         return writes.decide(requestRef: ref, decision: d, reason: snapshot.text, expectedVersion: version, actKey: snapshot.actKey)
                     case .adminApproval(let enabled):
                         return writes.adminApproval(enabled: enabled, actKey: snapshot.actKey)
+                    case .batchWindow(let seconds, let expected):
+                        return writes.setBatchWindow(seconds: seconds, expected: expected, actKey: snapshot.actKey)
                     case .archive(let id):
                         return writes.archive(letterID: id, actKey: snapshot.actKey)
+                    case .takeover(let id):
+                        return writes.takeoverDelivery(letterID: id, actKey: snapshot.actKey)
                     case .archiveCompleted(let target):
                         return writes.archiveCompleted(target: target, actKey: snapshot.actKey)
                     case .positionDuties(let position, let expected):
@@ -142,8 +146,18 @@ extension Intent {
         switch self {
         case .adminApproval(let enabled):
             return enabled ? tr("管理员审批已开启", "Admin approval enabled") : tr("管理员审批已停用", "Admin approval disabled")
+        case .batchWindow(let seconds, _):
+            let saved = d.facts["batch_window_seconds"].flatMap(Int.init) ?? seconds
+            return tr("已保存 · \(saved) 秒", "Saved · \(saved) seconds")
         case .decide:
             let v = d.version.map { tr(" · 版本 \($0)", " · version \($0)") } ?? ""
+            if d.facts["already_decided"] == "true" {
+                switch d.state {
+                case "done": return tr("申请已批准，无需再次处理", "Already approved") + v
+                case "refused": return tr("申请已被拒绝", "Already refused") + v
+                default: return tr("申请已结清", "Request already closed") + v
+                }
+            }
             switch d.state {
             case "done": return tr("已同意并执行", "Approved and executed") + v
             case "refused": return tr("已拒绝", "Refused") + v
@@ -154,6 +168,8 @@ extension Intent {
             return tr("已发出", "Sent") + (d.facts["letter_id"].map { " · \($0)" } ?? "")
         case .archive:
             return tr("已归档", "Archived")
+        case .takeover:
+            return tr("已接手，后续由你负责", "Taken over; you are now responsible")
         case .archiveCompleted:
             guard let count = d.facts["archived_count"].flatMap(Int.init) else { return tr("归档已完成", "Archiving completed") }
             return tr("已归档 \(count) 封", "Archived \(count) \(pl(count, "letter"))")

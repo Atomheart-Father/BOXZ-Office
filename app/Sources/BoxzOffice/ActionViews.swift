@@ -22,6 +22,10 @@ struct ActionBox: View {
                                     .font(Theme.Font.small).foregroundStyle(Theme.ink2)
                             } else if case .archive = a.intent {
                                 EmptyView()
+                            } else if case .batchWindow = a.intent {
+                                EmptyView()
+                            } else if case .takeover = a.intent {
+                                EmptyView()
                             } else {
                                 BoxButton(title: tr("改后重发", "Edit and resend")) { desk.reeditAction(key) }
                             }

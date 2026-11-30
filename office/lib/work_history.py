@@ -18,6 +18,8 @@
 """
 import json
 
+from work_result import _chunks
+
 #: 事件 op → 履历里的一句话（不解析 payload 的措辞，只按 op 选词）。
 #: 词表以外的一律 `work.event`：宁可少描述一句，也不为未知 op 编一个说法。
 EVENT_ZH = {
@@ -183,79 +185,120 @@ def _relation_item(r, *, toward=False):
 
 
 def relation_changes(conn, work_ref, *, live_only=False, reverse=True, may_read=None):
-    """关系的两向（撤掉的靠 `removed_at` 辨认）；`live_only` 只取未撤，`reverse=False` 不查反向。
+    """关系的两向（撤掉的靠 `removed_at` 辨认）；单件入口复用批量实现。"""
+    return relation_changes_many(conn, [work_ref], live_only=live_only,
+                                 reverse=reverse, may_read=may_read)[work_ref]
 
-    `may_read(work_ref)`：**两个方向**的对端读权判据，由**调用方**在同一事务里给（本模块不写
-    第二套 SQL）。给了就丢掉读不到的对端 —— 否则一个只读得到公开 Work 的人，能从关系行里读到
-    私密项目那一端的 `work_ref`（他对那件 Work 本身是 `forbidden`）。
-    """
+
+def relation_changes_many(conn, work_refs, *, live_only=False, reverse=True, may_read=None):
+    """按当前页批量取关系；两个方向仍共用调用方给出的同一读权判据。"""
+    refs = list(dict.fromkeys(work_refs))
+    result = {ref: {"mine": [], "toward_me": []} for ref in refs}
+    if not refs:
+        return result
+    readable = {}
+
+    def allowed(ref):
+        if may_read is None:
+            return True
+        if ref not in readable:
+            readable[ref] = bool(may_read(ref))
+        return readable[ref]
+
     cond = " AND removed_at IS NULL" if live_only else ""
-    mine, toward_me = [], []
-    for r in conn.execute("SELECT * FROM work_relations WHERE work_ref=?" + cond + " ORDER BY id",
-                          (work_ref,)).fetchall():
-        # **两个方向同一份判据**：`mine` 这半边也带对端 `work_ref`，"我指向一个读不到的私密
-        # Work"同样把它的编号交出去。曾经只过滤 `toward_me`，于是 `relations` 那一列是敞开的。
-        if may_read is not None and not may_read(r["target_work_ref"]):
-            continue
-        mine.append(_relation_item(r))
-    if reverse:
-        for r in conn.execute("SELECT * FROM work_relations WHERE target_work_ref=?" + cond
-                              + " ORDER BY id", (work_ref,)).fetchall():
-            if may_read is not None and not may_read(r["work_ref"]):
-                continue
-            toward_me.append(_relation_item(r, toward=True))
-
-    return {"mine": mine, "toward_me": toward_me}
+    for chunk in _chunks(refs):
+        marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+                "SELECT * FROM work_relations WHERE work_ref IN (" + marks + ")" + cond + " ORDER BY id",
+                chunk).fetchall():
+            if allowed(row["target_work_ref"]):
+                result[row["work_ref"]]["mine"].append(_relation_item(row))
+        if reverse:
+            for row in conn.execute(
+                    "SELECT * FROM work_relations WHERE target_work_ref IN (" + marks + ")" + cond
+                    + " ORDER BY id", chunk).fetchall():
+                if allowed(row["work_ref"]):
+                    result[row["target_work_ref"]]["toward_me"].append(_relation_item(row, toward=True))
+    return result
 
 
-SPLIT_CACHE_INPUT = frozenset({"claude", "opencode", "pi"})
+SPLIT_CACHE_INPUT = frozenset({"claude", "dsh", "opencode", "pi", "agy"})
+USAGE_KEYS = ("in", "out", "cache")
 
 
-def usage_sum(rows):
-    """一组用量行的合计（履历卡与 `usage.read` 共用的唯一一份加法）。
+class UsageSum:
+    """SQLite 分组与 Work 履历共用同一计数规则，缺失格不当作 0。"""
 
-    入参是已记录的完整输入，缓存读是其中一项。旧记录未采集的缓存写不补猜。
-    token 三格都是**一格缺则合计缺**（`None`）：宿主没报的不能当 0 加起来；
-    `estimated_events` = 其中 `attribution="estimated"` 的条数（分母仍是 `events`）。
-    """
-    out = {"events": 0, "estimated_events": 0, "tokens": {"in": None, "out": None, "cache": None}}
-    for r in rows:
-        first = out["events"] == 0
-        out["events"] += 1
-        out["estimated_events"] += (r["attribution"] or "") == "estimated"
-        tokens = out["tokens"]
-        for key in tokens:
-            value = r["tokens_" + key]
-            if key == "in" and value is not None and r["harness"] in SPLIT_CACHE_INPUT:
-                value += r["tokens_cache"] or 0
-            tokens[key] = value if first else (
-                None if tokens[key] is None or value is None else tokens[key] + value)
-    return out
+    def __init__(self):
+        self.events = self.estimated_events = 0
+        self.tokens = dict.fromkeys(USAGE_KEYS, 0)
+        self.missing = dict.fromkeys(USAGE_KEYS, 0)
+
+    def step(self, harness, attribution, token_in, token_out, cache):
+        self.events += 1
+        self.estimated_events += attribution == "estimated"
+        if token_in is not None and harness in SPLIT_CACHE_INPUT:
+            token_in += cache or 0
+        for key, value in zip(USAGE_KEYS, (token_in, token_out, cache)):
+            if value is None:
+                self.missing[key] += 1
+            else:
+                self.tokens[key] += value
+
+    def result(self):
+        return {"events": self.events, "estimated_events": self.estimated_events,
+                "tokens": {k: self.tokens[k] if self.events and not self.missing[k] else None for k in USAGE_KEYS}}
+
+    def finalize(self):
+        return json.dumps({**self.result(), "missing": self.missing})
+
+
+def combine_usage(groups):
+    return {"events": sum(g["events"] for g in groups),
+            "estimated_events": sum(g["estimated_events"] for g in groups),
+            "tokens": {k: sum(g["tokens"][k] for g in groups)
+                       if groups and all(g["tokens"][k] is not None for g in groups) else None for k in USAGE_KEYS}}
 
 
 def usage(conn, work_ref):
-    """本件的用量卡：承办与审核各自归拢，不在 Work 或人之间平分（调用方已判过读权）。
+    """本件的用量卡；单件入口复用批量实现，避免第二套聚合规则。"""
+    return usage_many(conn, [work_ref])[work_ref]
 
-    `covered=False` = 本件一条记录都没有（未覆盖，不是用了 0）；`role_in_work` 归不到承办/审核的行
-    不挑一个角安上，逐条单列进 `unattributable`；别的 Work 与 `work_ref` 为空的未归属用量不进本卡
-    （后者在 `usage.read` 里单列）。`total` = 各行之和。
-    """
-    rows = conn.execute("SELECT * FROM usage WHERE work_ref=? ORDER BY at, entry_id", (work_ref,)).fetchall()
-    by = {k: [r for r in rows if r["role_in_work"] == k] for k in ("assignee", "reviewer")}
-    def role_usage(items):
-        if not items:
-            return None
-        models = {}
-        for row in items:
-            models.setdefault(row["model"] or None, []).append(row)
-        return {**usage_sum(items), "by_model": [
-            {"model": model, **usage_sum(group)} for model, group in models.items()]}
 
-    return {"work_ref": work_ref, "covered": bool(rows),
-            "assignee": role_usage(by["assignee"]), "reviewer": role_usage(by["reviewer"]),
-            "unattributable": [{**usage_sum([r]), "actor": r["actor"], "role_in_work": r["role_in_work"]}
-                               for r in rows if r["role_in_work"] not in by],
-            "total": usage_sum(rows) if rows else None}
+def usage_many(conn, work_refs):
+    """按当前页批量归拢承办/审核/未归因用量，保持缺失格与单件语义一致。"""
+    refs = list(dict.fromkeys(work_refs))
+    by = {ref: {"assignee": {}, "reviewer": {}} for ref in refs}
+    unattributable = {ref: [] for ref in refs}
+    for chunk in _chunks(refs):
+        marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+                "SELECT work_ref, role_in_work, model, actor, harness, attribution, tokens_in, tokens_out, tokens_cache"
+                " FROM usage WHERE work_ref IN (" + marks + ") ORDER BY work_ref, at, entry_id", chunk):
+            ref = row["work_ref"]
+            role, model = row["role_in_work"], row["model"] or None
+            models = by[ref].get(role)
+            if models is None:
+                totals = UsageSum()
+            else:
+                if model not in models:
+                    models[model] = UsageSum()
+                totals = models[model]
+            totals.step(row["harness"], row["attribution"], row["tokens_in"], row["tokens_out"], row["tokens_cache"])
+            if models is None:
+                unattributable[ref].append({**totals.result(), "actor": row["actor"], "role_in_work": role})
+
+    result = {}
+    for ref in refs:
+        roles = {}
+        for role, models in by[ref].items():
+            model_usage = [{"model": model, **totals.result()} for model, totals in models.items()]
+            roles[role] = {**combine_usage(model_usage), "by_model": model_usage} if model_usage else None
+        groups = [item for item in roles.values() if item is not None] + unattributable[ref]
+        result[ref] = {"work_ref": ref, "covered": bool(groups), **roles,
+                       "unattributable": unattributable[ref],
+                       "total": combine_usage(groups) if groups else None}
+    return result
 
 
 def history(conn, work_ref, *, loc="zh", may_read=None):

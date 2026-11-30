@@ -70,6 +70,8 @@ func hostName(_ harness: String?) -> String {
     case "codex": "Codex"
     case "claude": "Claude"
     case "pi": "Pi"
+    case "dsh": "DeepSeek Harness"
+    case "agy": "Antigravity CLI"
     case .some(let h) where !h.isEmpty: h
     default: tr("来源未知", "Unknown source")
     }

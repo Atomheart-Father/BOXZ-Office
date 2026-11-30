@@ -6,9 +6,9 @@ import OfficeClient
 ///   BOXZ_READ_LOG      每次读 op 追加一行到这个文件
 ///   BOXZ_FIXTURES      夹具目录（requests / hosts / threads / admin .json；缺哪个用内置的）
 ///   BOXZ_SNAPSHOT      <路径>[@宽x高]：首轮读完摆好视图后，把窗口自己存成 PNG（默认 1440x900）
-///   BOXZ_PAGE          org | host | work | usage | settings；可带参数 work:<项目> / org:unassigned / host:<绑定>
+///   BOXZ_PAGE          org | host | work | resources | usage | settings；可带参数 work:<项目> / resources:<项目> / org:unassigned / host:<绑定>
 ///   BOXZ_DRAWER        inbox | requests | project:<ref> | work:<ref> | seat:<地址>
-///   BOXZ_OPEN_ACTION   decide:<申请>:approve|refuse | reply:<信号> | archive:<信号> | compose:<地址> | review:<work>:accept|return | offline-host:<宿主名>
+///   BOXZ_OPEN_ACTION   decide:<申请>:approve|refuse | reply:<信号> | archive:<信号> | compose:<地址> | review:<work>:accept|return | offline-host:<宿主名> | scan-mcp（仅取证：走顶栏 Refresh 同一入口）
 /// 外观 / 语言不在这里：走 UserDefaults 的命令行参数域，`--args -appearance dark -uiLanguage en`。
 struct LaunchScript {
     let socket: OfficeSocket
@@ -41,9 +41,18 @@ struct LaunchScript {
             if let spec = env["BOXZ_PAGE"] { Self.openPage(spec, desk) }
             if let d = env["BOXZ_DRAWER"] { Self.openDrawer(d, desk) }
             await desk.settle()
-            if let a = env["BOXZ_OPEN_ACTION"] { Self.openAction(a, desk) }
+            if let a = env["BOXZ_OPEN_ACTION"] {
+                // 扫描要等 Resources 页真正订阅上；页面打开和顶栏刷新仍是两个独立动作。
+                if a == "scan-mcp" {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+                await Self.openAction(a, desk)
+            }
             guard let snap else { return }
-            try? await Task.sleep(nanoseconds: 400_000_000)        // 等 SwiftUI 把刚摆好的视图画出来
+            // 扫描要等一次 daemon 往返和清单刷新。
+            let action = env["BOXZ_OPEN_ACTION"] ?? ""
+            let actionDelay: UInt64 = action == "scan-mcp" ? 2_500_000_000 : 400_000_000
+            try? await Task.sleep(nanoseconds: actionDelay)
             Self.writePNG(to: snap.path)
         }
     }
@@ -67,6 +76,7 @@ struct LaunchScript {
                 if x.hasPrefix("model=") { desk.workModels = [String(x.dropFirst(6))] }
                 if x.hasPrefix("pick=") { desk.workPicked = x.dropFirst(5).split(separator: ",").map(String.init) }
             }
+        case .resources: desk.resourcesProject = p[1]
         case .org: desk.unassignedOpen = p[1] == "unassigned"
         case .host: desk.focusBinding = p[1]
         default: break
@@ -85,8 +95,12 @@ struct LaunchScript {
         }
     }
 
-    /// 把动作框摆出来（不发送）；填好的文字只为截图好看。
-    @MainActor private static func openAction(_ spec: String, _ desk: DeskModel) {
+    /// 打开动作框；填好的文字只为截图好看。
+    @MainActor private static func openAction(_ spec: String, _ desk: DeskModel) async {
+        if spec == "scan-mcp" {             // 无冒号，先于下面的分段动作处理。
+            await desk.refreshFromToolbar()
+            return
+        }
         let p = spec.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
         guard p.count >= 2 else { return }
         switch p[0] {

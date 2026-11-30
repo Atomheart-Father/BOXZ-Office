@@ -1,0 +1,362 @@
+// Experimental DSH native-session adapter. The Office Core remains the owner
+// of selection, authorization, durable delivery and settlement.
+import {randomUUID} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+import {join} from 'node:path';
+import {nativeDescriptor, openControlledEndpoint, createOfficeSocket} from './office_socket.mjs';
+import {toolSpecs} from './office_tool_spec.mjs';
+import {createOfficeTools, validateArgs} from './office_tools.mjs';
+import {renderToolResult} from './office_result.mjs';
+import {createPiRoundClient, releaseVersion} from './office_pi_round.mjs';
+import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
+
+export const name = 'office-dsh';
+export const inject = ['agents', 'sessions', 'sessionPersistence', 'tools'];
+const workReceipts = new Map([['office_work_publish', 'sub_ref'], ['office_work_review', 'review_ref']]);
+const tokenCount = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+const recordType = 'plugin:office/receipt';
+
+export function dshMissingReceiptCandidates(events) {
+  const saved = new Set(), missing = new Map();
+  let active;
+  for (const {type, data} of events) {
+    if (type === recordType) {
+      if (data?.harnessRef) saved.add(data.harnessRef);
+    } else if (type === 'turn/start') {
+      active = Number.isInteger(data?.turn) ? {turn:data.turn, ids:[]} : undefined;
+    } else if (active && type === 'turn/end' && data?.turn === active.turn) {
+      if (typeof data.reason?.kind === 'string' && data.reason.kind)
+        for (const id of active.ids) missing.set(id, {aborted:data.reason.kind !== 'completed'});
+      active = undefined;
+    } else if (active && type === 'user/message' && data?.source?.kind === 'office-mail'
+        && typeof data.id === 'string' && data.id) {
+      active.ids.push(data.id);
+    }
+  }
+  for (const id of saved) missing.delete(id);
+  return missing;
+}
+
+export function dshOfficeReceipts(events) {
+  const receipts = [], endings = new Map();
+  // Native turn/end is durable even if the SessionStore closes before Office's end write.
+  // Walk backward so a receipt only sees an end in its own occurrence of the turn.
+  for (let index = events.length - 1; index >= 0; index--) {
+    const {type, data} = events[index];
+    if (type === 'turn/end' && Number.isInteger(data?.turn) && typeof data.reason?.kind === 'string') {
+      endings.set(data.turn, {type:'agent_settled', aborted:data.reason.kind !== 'completed'});
+    } else if (type === 'turn/start') {
+      endings.delete(data?.turn);
+    } else if (type === recordType && data) {
+      const end = !data.done && !data.end && endings.get(data.nativeTurn);
+      receipts.push({type:'custom', customType:'office.receipt', data:end ? {...data, end} : data});
+    }
+  }
+  return receipts.reverse();
+}
+
+// A native step ends after its tool results settle. Keep only that step's usage and receipt references.
+export function createDshUsageObserver(report) {
+  let pending;
+  return ({type, data, time, surfaceOp}) => {
+    if (type !== 'assistant/message' && type !== 'tool/result' && type !== 'step/end') return;
+    const {turn, step, message, usage} = data;
+    if (type === 'assistant/message') {
+      pending = undefined;
+      if (surfaceOp !== 'append' || message?.source?.kind !== 'model' || !message.id || !Number.isFinite(time)) return;
+      const input = tokenCount(usage?.inputTokens);
+      const tokens = {in: input === undefined ? undefined : input + (tokenCount(usage?.cacheWriteTokens) ?? 0),
+        out: tokenCount(usage?.outputTokens), cache: tokenCount(usage?.cacheReadTokens)};
+      if (!Object.values(tokens).some(Boolean)) return;
+      const calls = new Map();
+      for (const block of message.content) {
+        if (block.type === 'tool-call' && workReceipts.has(block.name)) calls.set(block.id, workReceipts.get(block.name));
+      }
+      pending = {turn, step, calls, refs: new Set(),
+        entry:{entry_id:message.id, at:time / 1000, model:message.source.model, tokens}};
+      return;
+    }
+    if (!pending || pending.turn !== turn || pending.step !== step) return;
+    if (type === 'step/end') {
+      const {entry, refs} = pending;
+      pending = undefined;
+      if (refs.size === 1) entry.ref = refs.values().next().value;
+      report([entry], `usage:dsh:${entry.entry_id}`);
+    } else if (type === 'tool/result' && surfaceOp === 'append' && message?.isError === false) {
+      const callId = message.toolCallId;
+      const key = pending.calls.get(callId);
+      if (!key || message.source?.kind !== 'tool' || message.source.callId !== callId) return;
+      try {
+        const ref = JSON.parse(message.content[0]?.text)?.[key];
+        if (typeof ref === 'string' && ref) pending.refs.add(ref);
+      } catch { /* A native result without a parsed Office receipt stays unassigned. */ }
+    }
+  };
+}
+
+export function turnOutcome(reason) {
+  if (reason?.kind === 'completed') return 'completed';
+  if (reason?.kind === 'error') return 'failed';
+  if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') return 'cancelled';
+  return 'interrupted';
+}
+
+export function quotaExhausted(reason) {
+  return reason?.kind === 'error' &&
+    (reason.error?.code === 'QUOTA' || reason.error?.code === 'ACCOUNT_QUOTA' || reason.error?.status === 402);
+}
+
+export async function apply(ctx, config) {
+  if (!config?.home) throw new Error('Office home must be explicit');
+  const modulePath = join(process.resourcesPath, 'app.asar/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js');
+  const {appendPluginRecord} = await import(pathToFileURL(modulePath).href);
+  const active = new Map(), newcomers = new Map(), retiring = new Set();
+  let unloading = false;
+  const specs = toolSpecs('en');
+  const joinTool = specs.find(spec => spec.name === 'office_request_create');
+  const version = releaseVersion(import.meta.url)?.version ?? null;
+
+  function register(agent, spec, call) {
+    return agent.ctx.tools.register({
+      name:spec.name, description:spec.description, parameters:spec.parameters,
+      output:{schema:{type:'object',additionalProperties:true}, render:(_args,value) => renderToolResult(value,'en').content},
+      execute:async args => {
+        const result = await call(args);
+        const rendered = renderToolResult(result,'en');
+        if (rendered.isError) throw new Error(rendered.content.map(c => c.text || '').join('\n'));
+        return result;
+      },
+    });
+  }
+
+  function mount(agent) {
+    const ref = String(agent.id);
+    const prior = newcomers.get(ref);
+    if (unloading || prior?.agent === agent || !nativeDescriptor(config.home, 'dsh', ref)) return;
+    prior?.remove();
+    const remove = register(agent, joinTool, async args => {
+      if (ctx.agents.get(agent.id) !== agent) throw new Error('session unavailable');
+      attach(agent);
+      const office = active.get(ref)?.office;
+      if (office) return office.callTool(joinTool.name, args);
+      const invalid = validateArgs(joinTool, args);
+      if (invalid) return invalid;
+      if (args.kind !== 'join' || Object.keys(args).some(key => key !== 'kind' && key !== 'reason'))
+        throw new Error('Join Office first with kind: join and a reason.');
+      const socket = createOfficeSocket({socketPath:join(config.home, 'sock', 'officed.sock')});
+      try {
+        const result = await socket.handle({op:'request.create', kind:'join', reason:args.reason,
+          native_session:{surface:'dsh', ref}, act_key:'join:' + randomUUID()});
+        if (result?.ok && ctx.agents.get(agent.id) === agent) attach(agent);
+        return result;
+      } finally { await socket.close(); }
+    });
+    newcomers.set(ref, {agent, remove});
+    attach(agent);
+  }
+
+  function attach(agent) {
+    const ref = String(agent.id);
+    if (unloading || active.has(ref) || retiring.has(ref)) return;
+    const file = nativeDescriptor(config.home, 'dsh', ref);
+    const endpoint = openControlledEndpoint({descriptor:file, envDescriptor:''});
+    if (!endpoint.ok || endpoint.endpoint.hostSessionRef !== ref || endpoint.endpoint.bindingId !== `dsh-${ref}`) return;
+    const session = ctx.sessions.get(agent.id);
+    if (!session) return;
+    const client = createPiRoundClient({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
+    const socket = createOfficeSocket({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
+    const office = createOfficeTools({endpoint:endpoint.endpoint, core:socket});
+    for (const spec of specs) if (spec !== joinTool) register(agent, spec, args => office.callTool(spec.name,args));
+    let chain = Promise.resolve(), pendingId = '', completedTurn, turnActive = false;
+    const officeTurns = new Map();
+    let resumePending = agent.inbox.nextTurn.some(message => message.source?.kind === 'office-mail');
+    let pendingEnds;
+    const enqueue = fn => chain = chain.then(fn).catch(e => console.error('Office DSH:', e));
+    const current = () => active.get(ref)?.agent === agent && ctx.agents.get(agent.id) === agent;
+    const diagFailure = message => console.error('Office DSH:', message);
+    const host = {
+      sessionRef: () => ref,
+      instanceId: () => `dsh:${endpoint.endpoint.instance}@${ref}`,
+      acceptWhileBusy: true, conditionalOwner: true, restoreAdmission: true,
+      monitor: hostMonitorStore(endpoint, diagFailure),
+      ownerRegistered: () => {
+        if (!current()) return;
+        if (resumePending && agent.inbox.nextTurn.some(item => item.source?.kind === 'office-mail')) {
+          resumePending = false;
+          agent.steer({id:randomUUID(), role:'user', content:[{type:'text',text:'Resume the queued Office delivery.'}],
+            source:{kind:'office-resume'}});
+        }
+      },
+      beforeBegin: () => { if (!current()) throw new Error('session unavailable'); },
+      recoverLateReceipts: async () => {
+        if (!current()) return false;
+        pendingEnds ??= dshMissingReceiptCandidates(session.snapshotEvents());
+        for (const nativeRef of pendingEnds.keys()) {
+          if (!current()) return false;
+          const result = await client.endNative(nativeRef);
+          if (result?.unknown || result?.credential_changed ||
+              ['busy', 'internal', 'outcome_unknown'].includes(result?.code)) continue;
+          if (result?.ok === false) diagFailure(`endNative recovery refused: ${result.code || 'unknown'}`);
+          if (!(result?.recorded?.length)) {
+            // The native run was never registered with Core (begun/unknown). Reuse the
+            // existing late-start path; only onRetry-marked transients stay pending.
+            let retry = false;
+            if (await loop.lateNativeStart(nativeRef, {}, {ended:true, onRetry:() => { retry = true; }})) {
+              await loop.agentSettled({nativeId:nativeRef, aborted: pendingEnds.get(nativeRef).aborted}, {});
+            } else if (retry) continue;
+            else diagFailure(`late-start recovery has no pending Core run: ${nativeRef}`);
+          }
+          pendingEnds.delete(nativeRef);
+        }
+        const claimRetry = [...officeTurns.values()].some(claim => claim.retry) && await enqueue(async () => {
+          for (const claim of officeTurns.values()) if (claim.retry) await recoverClaim(claim);
+          return [...officeTurns.values()].some(claim => claim.retry);
+        });
+        return pendingEnds.size > 0 || claimRetry;
+      },
+      receiptEntries: () => dshOfficeReceipts(session.snapshotEvents()),
+      receiptFromCore: true,
+      saveReceipt: async receipt => {
+        if (!current() && receipt.done && receipt.end) return;
+        const nativeTurn = officeTurns.get(receipt.harnessRef)?.turn;
+        const data = Number.isInteger(nativeTurn) ? {...receipt, nativeTurn} : receipt;
+        appendPluginRecord(session, recordType, JSON.parse(JSON.stringify(data)));
+        await ctx.sessionPersistence.flush();
+      },
+      triggerTurn: async text => {
+        if (!current()) throw Object.assign(new Error('session unavailable'), {notSent:true});
+        const id = randomUUID();
+        if (!await loop.submittedExact(text, {}, id)) throw Object.assign(new Error('admission refused'), {notSent:true});
+        if (!current()) throw Object.assign(new Error('session unavailable'), {notSent:true});
+        pendingId = id;
+        const message = {id, role:'user', content:[{type:'text', text}], source:{kind:'office-mail'}};
+        if (turnActive || agent.status === 'running') agent.steer(message);
+        else agent.followup(message);
+        await ctx.sessionPersistence.flush();
+      },
+    };
+    async function recoverClaim(claim) {
+      claim.retry = false;
+      if (await loop.lateNativeStart(claim.id, {}, {ended:!!claim.end, onRetry:() => { claim.retry = true; }})) {
+        if (claim.end) await finish(claim, claim.end);
+      } else if (!claim.retry) officeTurns.delete(claim.id);
+    }
+    async function finish(claim, event) {
+      officeTurns.delete(claim.id);
+      loop.turnClosed(String(event.data.turn));
+      await loop.agentSettled({nativeId:claim.id, aborted:event.data.reason?.kind !== 'completed'}, {});
+    }
+    const loop = createWakeLoop({client, box:endpoint.endpoint.actor, host, diagFailure});
+    async function observe(event) {
+      const turnId = `${ref}:${event.data.turn}`;
+      const start = event.type === 'turn/start';
+      turnActive = start;
+      const reason = event.data.reason;
+      const outcome = turnOutcome(reason);
+      const rawStatus = reason?.kind === 'error' ? reason.error?.status : undefined;
+      const status = Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : undefined;
+      const at = event.time / 1000, events = [];
+      if (!start && quotaExhausted(reason)) events.push(['quota', at,
+        {reason:'quota_exhausted', ...(status ? {status} : {}), turn_id:turnId, act_key:`dsh:quota:${ref}:${event.seq}`}]);
+      events.push([start ? 'turn_start' : 'turn_end', at,
+        {turn_id:turnId, act_key:`dsh:${ref}:${event.seq}`,
+         ...(start ? {process_pid:process.pid} : {outcome,...(status ? {status} : {})})}]);
+      completedTurn = !start && outcome === 'completed' ? turnId : undefined;
+      await loop.reportMonitor(...events);
+    }
+    async function idle() {
+      if (!completedTurn || ctx.agents.get(agent.id) !== agent ||
+          agent.status !== 'idle' || agent.inbox.hasPending) return;
+      const turn = completedTurn;
+      completedTurn = undefined;
+      await loop.reportMonitor(['session_idle', Date.now() / 1000,
+        {native_id:turn, process_pid:process.pid, act_key:`dsh:idle:${turn}`}]);
+    }
+    const observeUsage = createDshUsageObserver((entries, key) => enqueue(() => loop.reportUsage(entries, key)));
+    active.set(ref, {agent, session, loop, client, socket, office, enqueue, observe, observeUsage, idle, recoverSteers,
+      claimed: async (message, turn) => {
+        if (message?.source?.kind !== 'office-mail' || officeTurns.has(message.id)) return;
+        const claim = {id:message.id, turn};
+        officeTurns.set(message.id, claim);
+        if (message.id === pendingId) { pendingId = ''; await loop.agentStart({}); }
+        else {
+          await recoverClaim(claim);
+          if (claim.retry) loop.retryReceipts();
+        }
+      },
+      ended: async event => {
+        for (const claim of officeTurns.values()) if (claim.turn === event.data.turn) {
+          if (claim.retry) claim.end = event;
+          else await finish(claim, event);
+        }
+      }});
+    enqueue(() => client.hostEvent('loaded', Date.now() / 1000, {version}));
+    void loop.start({});
+    setTimeout(recoverSteers, 0);
+    let recoveredSteers = false;
+    function recoverSteers() {
+      if (recoveredSteers) return;
+      recoveredSteers = true;
+      if (!agent.inbox.nextStep.some(message => message?.source?.kind === 'office-mail')) return;
+      // A killed process may leave a durable next-step steer. Wake the resumed driver with
+      // the existing resume steer; the pending mail is claimed at the next native step.
+      agent.steer({id:randomUUID(), role:'user', content:[{type:'text',text:'Resume the queued Office delivery.'}],
+        source:{kind:'office-resume'}});
+    }
+  }
+
+  ctx.on('agent/created', ({agent}) => mount(agent));
+  ctx.on('agent/inbox/claimed', ({agent,message,turn}) => {
+    const item = active.get(String(agent.id));
+    if (item?.agent === agent) item.enqueue(() => item.claimed(message,turn));
+  });
+  ctx.on('agent/status', ({agent,status}) => {
+    const item = active.get(String(agent.id));
+    if (item?.agent !== agent) return;
+    item.recoverSteers?.();
+    if (status === 'idle') item.enqueue(() => item.idle());
+  });
+  ctx.on('session/event', (session,event) => {
+    const item = active.get(String(session.header.id));
+    if (item?.session !== session) return;
+    item.observeUsage(event);
+    if (event.type === 'turn/start' || event.type === 'turn/end') item.enqueue(async () => {
+      if (event.type === 'turn/end') await item.ended(event);
+      await item.observe(event);
+    });
+  });
+  function detach(agent) {
+    const ref = String(agent.id), item = active.get(ref);
+    if (item?.agent !== agent) return;
+    active.delete(ref);
+    retiring.add(ref);
+    const at = Date.now() / 1000;
+    item.enqueue(async () => {
+      try {
+        await item.loop.reportMonitor(['session_end', at, {act_key:`dsh:session_end:${ref}:${at}`}]);
+      } finally {
+        item.loop.stop();
+        try { await item.socket.close(); }
+        finally {
+          retiring.delete(ref);
+          const next = unloading ? undefined : ctx.agents.get(agent.id);
+          if (next && next !== agent) attach(next);
+        }
+      }
+    });
+  }
+
+  ctx.on('agent/disposed', ({agent}) => {
+    const ref = String(agent.id);
+    const newcomer = newcomers.get(ref);
+    if (newcomer?.agent === agent) { newcomer.remove(); newcomers.delete(ref); }
+    detach(agent);
+  });
+  for (const agent of ctx.agents.list()) mount(agent);
+  ctx.effect(() => () => {
+    unloading = true;
+    for (const {remove} of newcomers.values()) remove();
+    newcomers.clear();
+    for (const item of active.values()) detach(item.agent);
+  });
+}

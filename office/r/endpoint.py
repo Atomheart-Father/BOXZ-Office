@@ -17,12 +17,13 @@ Folding the third into the second is how a caller ends up blindly re-sending a w
 happened, so the shapes are kept apart here even though two of them share `ok: false`.
 """
 import hashlib
-import importlib.machinery
 import importlib.util
 import json
 import sys
 from functools import partial
 from pathlib import Path
+
+from storage import read_workspace_map
 
 
 def _load_sibling_module(path, name):
@@ -38,16 +39,6 @@ def _load_sibling_module(path, name):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-def load_core(path):
-    """Load `office_core.py` as its own module object (path-keyed, no package assumptions)."""
-    path = Path(path)
-    loader = importlib.machinery.SourceFileLoader("office_core_mod", str(path))
-    spec = importlib.util.spec_from_file_location("office_core_mod", str(path), loader=loader)
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
 
 
 def _bare_one(prefix, one):
@@ -169,9 +160,11 @@ class Endpoints:
         files = out.pop("files")
         work_ref = out.get("work_ref")
 
-        def prepare(check_paths):
+        def prepare(check_paths, *, verify_only):
+            # Replays still verify the source digest without staging another copy.
+            artifact_root = None if verify_only else str(self.core._artifact_root())
             return self._publisher.prepare_change_sets(self._groups_for(work_ref, files),
-                artifact_root=str(self.core._artifact_root()), check_paths=check_paths)
+                artifact_root=artifact_root, check_paths=check_paths)
 
         out["prepare"] = prepare
         return out
@@ -223,20 +216,6 @@ class Endpoints:
             out["reported_instance"] = instance
         return out
 
-    def _workspace_map(self):
-        """宿主的 `workspace-map.json`：`scope → 本机目录`。**宿主事实**，不从线路取。
-
-        读不出/不是对象就是空映射：那会让每个范围都按 `workspace_unmapped` 拒，而不是悄悄
-        回落到信箱目录（回落到一个"能写但不对"的地方，比拒绝更坏）。
-        """
-        path = Path(self.core.home) / "workspace-map.json"
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                got = json.load(fh)
-        except (OSError, ValueError):
-            return {}
-        return got if isinstance(got, dict) else {}
-
     def _workspace_root(self, scope, mapping):
         """一个交付范围 → 本机上那个工作目录（`None` = 没映射）。
 
@@ -254,23 +233,16 @@ class Endpoints:
         return None
 
     def _groups_for(self, work_ref, files):
-        """一个交付范围一组：`(scope_root, prefix, files)`。范围由**每个文件自己**定。
-
-        `scope_root` 是**范围在 `workspace-map` 里映射的工作目录**（宿主事实），`prefix` 是 ref 的
-        前缀（Core 的 `work.scope_ref`）。两者不是同一个东西：文件相对工作目录寻址，ref 由前缀
-        拼回去。基线不再回落到信箱目录 —— 没映射就拒（调用方靠 reason_code 分清"没配"与"磁盘没有"）。
-
-        ★ 多范围（两个仓库）：一个 Work 可以同时交付到两个登记范围，而它们的根是**两个不同目录**。
-          所以按**每个文件最长匹配的那个映射范围**分组 —— 不能把第二个范围的文件拼到第一个范围的
-          根上（那会得到 `repoA/docs/src/feature.py`）。是否真的允许这个范围，仍由
-          `work_flow._outside_scope` 拿 Work 自己的 scopes 判：这里只算路径，不判权。
-        """
-        scope = self.core.work_scope_of(work_ref) if hasattr(self.core, "work_scope_of") else None
-        fallback = (scope or "").strip("/")
-        mapping = self._workspace_map()
-        keys = sorted((str(k).strip("/") for k in mapping), key=len, reverse=True)
+        """Locate files under each Work scope's nearest authorized project root."""
+        roots, project_roots = self.core.work_scope_roots(work_ref)
+        mapping = read_workspace_map(self.core.home)
         if not isinstance(files, list) or not files:
             raise self.mod.CoreError("invalid_request", "files 必须是非空列表", en="files must be a non-empty list")
+
+        def matching_prefix(path, prefixes):
+            return max((p for p in prefixes if self._publisher.carries_prefix(path, p, exact=True)),
+                       key=len, default=None)
+
         buckets = {}
         for item in files:
             path = item if isinstance(item, str) else (
@@ -281,31 +253,42 @@ class Endpoints:
                 raise self.mod.CoreError('invalid_request', '交付路径须使用工作区相对路径',
                                          en='Publication paths must be workspace-relative')
             rel = path.rstrip("/")
-            hit = next((k for k in keys if k and (rel == k or rel.startswith(k + "/"))), None)
-            buckets.setdefault(hit, []).append(item)     # ★ 原样留着：`{path, op}` 里的 op 是删除的唯一表达
+            scope = matching_prefix(rel, roots)
+            if scope is None and (root_key := matching_prefix(rel, project_roots)) is not None:
+                # Preserve an explicit project reference for Core’s preflight and replay check.
+                buckets.setdefault((root_key, root_key), []).append(_bare_one(root_key, item))
+                continue
+            scope = scope or next(iter(roots), None)
+            root_key = roots.get(scope)
+            if scope is None or root_key is None:
+                raise self.mod.CoreError(
+                    "out_of_scope", "Work 的交付范围 %r 没有已授权的项目根" % (scope,),
+                    en="Work scope %r has no registered project root" % (scope,),
+                    reason_code="workspace_not_registered", scope=scope)
+            buckets.setdefault((scope, root_key), []).append(_bare_one(scope, item))
         groups = []
-        for hit, listing in buckets.items():
-            prefix = hit or fallback
-            root = self._workspace_root(prefix, mapping) if prefix else None
-            if prefix and root is None:
+        for (scope, root_key), listing in buckets.items():
+            mapped = self._workspace_root(root_key, mapping)
+            if mapped is None:
                 raise self.mod.CoreError(
                     "capability_missing",
                     "这件 Work 的交付范围 %r 在宿主的 workspace 映射里没有登记；不会回落到信箱目录"
-                    % prefix,
+                    % root_key,
                     en="this Work's delivery scope %r is not mapped in the host's workspace map; "
                        "there is no fallback to the mailbox directory",
-                    reason_code="workspace_unmapped", scope=prefix)
-            if prefix and not Path(root).is_dir():
+                    reason_code="workspace_unmapped", scope=root_key)
+            suffix = scope[len(root_key):].lstrip("/") if scope != root_key else ""
+            root = str(Path(mapped))
+            if not Path(root).is_dir():
                 raise self.mod.CoreError(
                     "capability_missing",
                     "映射到的工作目录不在本机：%s" % root,
-                    en="the mapped working directory is not on this machine: %s" % root,
-                    reason_code="workspace_missing", scope=prefix, root=root)
-            # 工具给的是**相对交付根**的路径（`repo/app/a.md`）；`prepare_change_sets` 要的是
-            # 相对交付范围工作目录的那一段（`a.md`），ref 由它按前缀拼回去。只在这里脱一次。
-            if prefix:
-                listing = [_bare_one(prefix, one) for one in listing]
-            groups.append((root or str(self.core.home), prefix, listing))
+                    en="the mapped working directory is not on this machine: %s",
+                    reason_code="workspace_missing", scope=root_key, root=root)
+            if suffix:
+                listing = [{**item, "path": suffix + "/" + item["path"]} if isinstance(item, dict)
+                           else suffix + "/" + item for item in listing]
+            groups.append((root, root_key, listing))
         return groups
 
     def dispatch(self, req, trusted_ctx):
@@ -382,6 +365,10 @@ class Endpoints:
         text = getattr(exc, "text", None)
         message = text(locale) if callable(text) else (getattr(exc, "message", None) or str(exc))
         frame = {"ok": False, "code": getattr(exc, "code", "invalid_request"), "message": message}
+        if locale == "zh" and callable(text):
+            english = text("en")
+            if english != message:
+                frame["message_en"] = english
         detail = getattr(exc, "detail", None) or {}
         if detail.get("reason_code"):
             frame["reason_code"] = detail["reason_code"]

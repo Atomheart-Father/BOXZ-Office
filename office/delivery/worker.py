@@ -4,7 +4,7 @@
 due to someone who knows what each kind *means*. That judgement is delivery's; this module is the
 seam. It does not sleep, does not scan, does not schedule.
 
-    actions = worker.drain(store, on_batch=…, on_tool=…)
+    outcome = worker.drain(store, {"batch": …, "tool_hang": …})
 
 ## Two phases, and the order is the contract
 
@@ -95,6 +95,10 @@ class Handler:
     needs no outside fact), and `apply` must not be called with facts from a different reading.
     """
 
+    def eligible(self, row):
+        """Whether a persisted row has the evidence needed to schedule this handler."""
+        return True
+
     def gather(self, row, at, store):
         """Facts for this row, read outside any write transaction. May do native/Core reads."""
         return None
@@ -104,41 +108,27 @@ class Handler:
         raise NotImplementedError
 
 
-def drain(store, *, on_batch: Handler | None = None, on_tool: Handler | None = None,
-          on_wait: Handler | None = None, on_idle_work: Handler | None = None,
-          now_ts: float | None = None, limit: int = DEFAULT_LIMIT, rows=None) -> dict:
+def drain(store, handlers, *, now_ts: float | None = None, limit: int = DEFAULT_LIMIT, rows=None) -> dict:
     """Settle the rows that are due **right now**, one transaction each; return post-commit actions.
 
     `store` is a `storage.Storage` (anything with `transaction()`); this module never opens its own
     database, so the caller keeps one write discipline.
 
-    Returns `{"handled", "actions", "skipped", "failed", "more"}`:
+    Returns `{"handled", "actions", "failed"}`:
 
     * `handled` — one entry per row that settled, with its key, decision and version after the write;
     * `actions` — handler actions in row order, to be performed **after** the transactions commit;
-    * `skipped` — rows that came due but whose kind has no handler here (they stay armed and are not
-      read again by this call, so they cannot drive a loop);
     * `failed` — `(key, error)` for a row whose handler raised; that row's writes were rolled back;
-    * `more` — how many further rows were due beyond `limit`, so a caller can tell a backlog from an
-      empty table without counting.
     """
     at = due_mod.now() if now_ts is None else float(now_ts)
-    handlers = {"batch": on_batch, "tool_hang": on_tool, "wait_deadline": on_wait, "idle_work": on_idle_work}
-    registered = [kind for kind, h in handlers.items() if h is not None]
-    out = {"handled": [], "actions": [], "skipped": [], "failed": [], "more": 0}
-    if not registered:
-        # Nothing to do and nothing to read: an empty answer is honest, and it keeps an idle
-        # scheduler from waking on rows whose meaning nobody has registered yet.
+    out = {"handled": [], "actions": [], "failed": []}
+    if not handlers:
         return out
-    with store.transaction(read_only=True) as conn:
-        due_now = due_mod.due_rows(conn, at, kinds=registered) if rows is None else rows
-        total = len(due_now)
-        selected = due_now[:max(1, int(limit))]
-        # Versions are read here, before any gather: a handler's observation describes the row at
-        # this version, and `apply` CASes on exactly it.
-        readings = [dict(row) for row in selected]
-    out["more"] = max(0, total - len(selected))
-    for row in readings:
+    if rows is None:
+        with store.transaction(read_only=True) as conn:
+            rows = due_mod.due_rows(conn, at, kinds=handlers)
+    # Gather and apply use the same selected versions, including when the scheduler provides them.
+    for row in rows[:max(1, int(limit))]:
         handler = handlers[row["kind"]]
         try:
             facts = handler.gather(row, at, store)
@@ -287,22 +277,47 @@ class ToolHandler(Handler):
 
     def __init__(self, *, observe=None, notify, rearm_seconds: float = 60.0,
                  retry_seconds: float = 30.0):
-        #: No native handle means the current tool state is unknown, not an observed running call.
         self.observe = observe
         self.notify = notify
         self.rearm_seconds = rearm_seconds
         self.retry_seconds = retry_seconds
+
+    def eligible(self, row):
+        return self.observe is not None or bool(row['payload'].get('process_birth'))
 
     def gather(self, row, at, store):
         try:
             call = due_mod.tool_call_of(row)
         except due_mod.DueRefused:
             return (None, None, 'unknown')
-        # A host that does have a live handle (the Pi adapter) reads it here, deliberately outside
-        # any transaction: it can take seconds, and holding the write lock would stall every writer.
-        payload = row.get('payload') or {}
+        payload = row['payload']
         status = _process_status(payload.get('process_pid'), payload.get('process_birth'))
-        return (call, self.observe(call) if self.observe is not None and status != 'dead' else None, status)
+        observation = None
+        if status != 'dead':
+            observation = self.observe(call) if self.observe is not None else self._observe_process(store, row, call)
+        return call, observation, status
+
+    def _observe_process(self, store, row, call):
+        from delivery.process_observer import observe
+
+        payload = row['payload']
+        pid = payload.get('process_pid')
+        if type(pid) is not int or not payload.get('process_birth'):
+            return None
+        with store.transaction(read_only=True) as conn:
+            binding = conn.execute(
+                "SELECT b.host_session_ref FROM due d JOIN bindings b ON b.binding_id=d.binding_id"
+                " AND b.generation=d.binding_gen WHERE d.due_key=? AND d.version=? AND d.state='armed'"
+                " AND b.state='active' AND b.revoked_at IS NULL", (row['due_key'], row['version'])).fetchone()
+            if not binding or not binding[0]:
+                return None
+            count = conn.execute(
+                "SELECT COUNT(*) FROM due d JOIN bindings b ON b.binding_id=d.binding_id AND b.generation=d.binding_gen"
+                " WHERE d.kind='tool_hang' AND d.state='armed' AND b.state='active' AND b.revoked_at IS NULL"
+                " AND json_valid(d.payload_json) AND (json_extract(d.payload_json,'$.process_pid')=? OR b.host_session_ref=?)",
+                (pid, binding[0])).fetchone()[0]
+        if count == 1:
+            return observe(call, payload)
 
     def apply(self, conn, row, facts, at):
         call, observation, status = facts
@@ -375,13 +390,29 @@ class WaitDeadlineHandler(Handler):
                 "letter": sent.get("letter_id"), "fired": fired is not None}
 
 
+class GrantExpiryHandler(Handler):
+    def __init__(self, *, core):
+        self.core = core
+
+    def apply(self, conn, row, facts, at):
+        ref = row["subject_ref"]
+        if due_mod.fire(conn, "grant_expiry", ref, expected_version=row["version"], now_ts=at) is None:
+            return {"decision": "stale"}
+        grant = conn.execute("SELECT project_ref, revoked_at FROM grants WHERE grant_ref=?", (ref,)).fetchone()
+        if grant and not grant["revoked_at"]:
+            before = self.core._pending_approval_routes(conn, at, projects=(grant["project_ref"],), from_notices=True)
+            self.core._reroute_pending_approvals(conn, before, at)
+        return {"decision": "expired"}
+
+
 class BatchHandler(Handler):
     """A unit's batch deadline: find the current legal readers, then start its round inside."""
 
-    def __init__(self, *, consumers, begin_round, can_wait=None, retry_seconds: float = 30.0):
+    def __init__(self, *, consumers, begin_round, can_wait=None, warn=None, retry_seconds: float = 30.0):
         self.consumers = consumers
         self.begin_round = begin_round
         self.can_wait = can_wait
+        self.warn = warn
         self.retry_seconds = retry_seconds
 
     def gather(self, row, at, store):
@@ -402,6 +433,8 @@ class BatchHandler(Handler):
                 return {"decision": "manual", "version": cleared["version"]}
             # §3: a position's mail waits for a legal incumbent. Pushing the row back keeps it in
             # this queue without inventing a round or sending to nobody.
+            if self.warn is not None:
+                self.warn(conn, facts["unit"], at, "vacant")
             moved = due_mod.push_back(conn, "batch", facts["unit"],
                                       at + max(1.0, float(self.retry_seconds)), now_ts=at)
             return {"decision": "no_incumbent", "version": (moved or {}).get("version")}
@@ -409,6 +442,8 @@ class BatchHandler(Handler):
         started = self.begin_round(conn, row, facts["consumers"])
         plan = started if isinstance(started, dict) else {}
         reason = plan.get("reason")
+        if reason == "quota_blocked" and self.warn is not None:
+            self.warn(conn, facts["unit"], at, "quota")
         if reason in ("manual", "cc_wait", "receipts_wait") and not plan.get("bad_created_at"):
             cleared = due_mod.clear_batch(conn, facts["unit"], expected_version=row["version"], now_ts=at)
             return {"decision": reason, "version": (cleared or {}).get("version")}
@@ -430,11 +465,12 @@ class BatchHandler(Handler):
             return {"decision": "no_refs", "version": (moved or {}).get("version")}
         # 正文在这里写（同一个事务、同一份冻结的 refs）：投递层是它唯一的作者，宿主只负责送。
         from delivery import round as round_mod
-        text = round_mod.batch_text(conn, facts["unit"], refs)
+        locale = plan.get("locale", "zh")
+        text = round_mod.batch_text(conn, facts["unit"], refs, locale=locale)
         return {"decision": "round_pending", "version": (moved or {}).get("version"),
                 "text": text,
                 "action": {"kind": "batch_round", "unit": facts["unit"], "text": text,
-                           "refs": refs, "due_key": row["due_key"],
+                           "refs": refs, "due_key": row["due_key"], "locale": locale,
                            # **推后之后**的那一版：这才是"这一帧写出来时行是什么样"。用 `apply`
                            # 之前读到的版本会立刻差一版（`push_back` 自己就把版本 +1 了），
                            # 于是每一帧的回执都 CAS 失败——那比不 CAS 更糟。

@@ -45,6 +45,7 @@ def frame_for(action: dict, *, at: float | None = None) -> dict:
         frame.update({"refs": list(action.get("refs") or ()),
                       # 正文由投递层写（`delivery.round.batch_text`），帧只搬运它。
                       "text": body,
+                      "locale": action.get("locale", "zh"),
                       # 这一帧对应的是哪一版到期行。回执按它做 CAS：帧写出之后又被重新 arm
                       # （又来一封信）时，旧帧的回执不能把新那一版一起清掉。
                       "due_version": action.get("due_version")})

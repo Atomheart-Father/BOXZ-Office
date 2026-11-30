@@ -134,6 +134,7 @@ export function createOfficeSocket({ socketPath, tokenFile } = {}) {
 					// endpoint put on the wire (endpoint.py forwards CoreError.detail["reason_code"]);
 					// nothing here reads the human message, and nothing is invented when it is absent.
 					const out = { ok: false, error: parsed.code, message: parsed.message };
+					if (typeof parsed.message_en === "string") out.message_en = parsed.message_en;
 					if (parsed.code === 'unauthorized_attempt' && authenticatedToken && frame.session_token !== authenticatedToken)
 						out.credential_changed = true;
 					if (typeof parsed.reason_code === "string" && parsed.reason_code) {
@@ -322,8 +323,9 @@ export function splitFlags(argv) {
 
 export function nativeDescriptor(home, surface, ref) {
 	if (typeof ref !== "string") return "";
-	const native = surface === "opencode" ? /^ses_[A-Za-z0-9]+$/ :
-		["codex", "claude"].includes(surface) && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+	const native = surface === "opencode" ? /^ses_[A-Za-z0-9]+$/ : surface === "dsh" ?
+		/^(?:session-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/ :
+		["codex", "claude", "agy"].includes(surface) && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 	if (!native || !native.test(ref)) return "";
 	const root = home || process.env.POSTOFFICE_HOME || join(homedir(), "agent-postoffice");
 	const id = `${surface}-${ref}`;

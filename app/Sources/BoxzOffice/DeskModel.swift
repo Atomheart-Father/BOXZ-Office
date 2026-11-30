@@ -3,11 +3,11 @@ import Foundation
 import OfficeClient
 
 enum Page: String, CaseIterable, Identifiable {
-    case org, host, work, usage, settings
+    case org, host, work, resources, usage, settings
     var id: String { rawValue }
     /// 导航标签（随界面语言）。
     var title: String {
-        switch self { case .org: tr("组织", "Studio"); case .host: tr("宿主", "Hosts"); case .work: tr("工作", "Work"); case .usage: tr("用量", "Usage"); case .settings: tr("设置", "Settings") }
+        switch self { case .org: tr("组织", "Studio"); case .host: tr("宿主", "Hosts"); case .work: tr("工作", "Work"); case .resources: tr("资源", "Resources"); case .usage: tr("用量", "Usage"); case .settings: tr("设置", "Settings") }
     }
 }
 
@@ -28,12 +28,12 @@ struct OfflineDraft: Equatable {
 /// 当前可见的东西需要读哪些：页面 + 抽屉。一轮刷新读它们的并集；切页 / 开抽屉只读新出现的那一份。
 private struct Needs {
     var mail = Set<String>()        // 要读信箱的地址（letter.read target）
-    var works = Set<String>()       // 要读详情的 Work（work.get）
+    var work: String?               // 当前抽屉的 Work（work.get）
     var admin = false               // 现任管理员（office.lookup）
     var usage = false
-    var isEmpty: Bool { mail.isEmpty && works.isEmpty && !admin && !usage }
+    var isEmpty: Bool { mail.isEmpty && work == nil && !admin && !usage }
     mutating func formUnion(_ o: Needs) {
-        mail.formUnion(o.mail); works.formUnion(o.works); admin = admin || o.admin; usage = usage || o.usage
+        mail.formUnion(o.mail); work = o.work ?? work; admin = admin || o.admin; usage = usage || o.usage
     }
 }
 
@@ -43,9 +43,14 @@ final class DeskModel: ObservableObject {
         didSet {
             guard page != oldValue else { return }
             if page != .host { focusBinding = nil }
-            if page == .work { queueCompleted() } else { load(needs(page)) }
+            if page == .org { wake() }
+            if page == .work { queueCompleted(includeReviews: true) } else { load(needs(page)) }
         }
     }
+    /// Resources 页当前项目页签（nil = 全局）；启动参数取证也会先放这里。
+    @Published var resourcesProject: String?
+    /// 顶栏 Refresh 在 Resources 页被手动点击时加一；页面据此扫描一次当前范围。
+    @Published var resourceRefresh = 0
     /// Work 页当前项目页签（nil = 第一个项目）。
     @Published var workTab: String? {
         didSet { if page == .work && effectiveWorkTab(oldValue) != currentWorkTab { queueCompleted() } }
@@ -61,10 +66,6 @@ final class DeskModel: ObservableObject {
                 queueProjectWork()
                 return
             }
-            if case .work(let ref) = drawer, page == .work,
-               doneInTab.contains(where: { $0.ref == ref }), workDetails[ref]?.value != nil {
-                return
-            }
             load(needs(drawer))
         }
     }
@@ -75,6 +76,7 @@ final class DeskModel: ObservableObject {
     @Published var seatMail: [String: Panel<Inbox>] = [:]
     @Published var threads: Panel<ThreadUsagePage> = .loading
     @Published var adminApproval: Panel<AdminApproval> = .loading
+    @Published var batchWindowSeconds: Int?
     @Published var adminHolder: Panel<String?> = .loading
     /// 宿主页要高亮 / 滚到的绑定（从组织页的"未分配"点过来）。
     @Published var focusBinding: String?
@@ -216,19 +218,31 @@ final class DeskModel: ObservableObject {
         while !Task.isCancelled { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     }
 
+    /// 顶栏 Refresh 的唯一入口：Resources 只走本页的显式扫描/清单读取，不等其它面板；
+    /// 其它页仍走原来的只读刷新，且不会触发扫描。后台轮询、切页和切项目只调 `refresh()`。
+    func refreshFromToolbar() async {
+        if page == .resources {
+            resourceRefresh += 1
+            return
+        }
+        await refresh()
+    }
+
     func refresh() async {
         let generation = ticket("refresh")
         let requestGeneration = ticket("requests")
-        let reviewGeneration = ticket("reviews")
+        let readReviews = page == .work
+        let readOverview = page == .org || readReviews
+        let reviewGeneration = readReviews ? ticket("reviews") : nil
         let reads = self.reads
         let contract = self.contract
         let identity = isFixture ? nil : socket.identity()
         async let w = Task.detached { reads.context() }.value
         async let p = Task.detached { reads.projectDetails() }.value
-        async let k = Task.detached { reads.workList() }.value
+        async let k: Outcome<WorkList>? = readOverview ? Task.detached { reads.workList() }.value : nil
         let cursor = reviewCursor
-        async let q = Task.detached { reads.reviewPage(cursor: cursor) }.value
-        async let i = Task.detached { reads.inbox() }.value
+        async let q: Outcome<WorkList>? = readReviews ? Task.detached { reads.reviewPage(cursor: cursor) }.value : nil
+        async let i = Task.detached { reads.inbox(withWaitingCount: true) }.value
         let requestPage = requestCursor
         async let r = Task.detached { contract.requests(cursor: requestPage) }.value
         let context = await w
@@ -256,8 +270,10 @@ final class DeskModel: ObservableObject {
         }
         whoami = .done(who)
         projects = .done(projectResult)
-        work = .done(workResult)
-        if current("reviews", reviewGeneration), reviewCursor == cursor { reviews = .done(reviewResult) }
+        if let workResult { work = .done(workResult) }
+        if let reviewGeneration, let reviewResult, current("reviews", reviewGeneration), reviewCursor == cursor {
+            reviews = .done(reviewResult)
+        }
         inbox = .done(inboxResult)
         if current("requests", requestGeneration), requestCursor == requestPage { requests = .done(requestResult) }
         hosts = .done(hostResult)
@@ -265,6 +281,8 @@ final class DeskModel: ObservableObject {
         if case .project = drawer { await fetchProjectWork(cursor: projectCursor) }
         guard current("refresh", generation) else { return }
         adminApproval = .done(contract.adminApproval(context: context))
+        if !isFixture, case .ok(let office) = context { batchWindowSeconds = office.batchWindowSeconds }
+        else { batchWindowSeconds = nil }
         if !inboxTabChosen, let rs = requests.value {         // 待办抽屉默认落在有事要做的那一页
             inboxTabChosen = true
             if rs.items.contains(where: { $0.bossCanApprove == true }) { inboxTab = .requests }
@@ -291,11 +309,8 @@ final class DeskModel: ObservableObject {
         } else {
             seatMail.removeAll()
         }
-        if work.value != nil {
-            var refs = Set(doneInTab.map(\.ref))
-            if case .work(let r) = drawer { refs.insert(r) }
-            workDetails = workDetails.filter { refs.contains($0.key) }
-        }
+        let openWork = needs(drawer).work
+        workDetails = workDetails.filter { $0.key == openWork }
     }
 
     // MARK: 读什么
@@ -330,15 +345,16 @@ final class DeskModel: ObservableObject {
         let result = await Task.detached { reads.reviewPage(cursor: cursor) }.value
         if current("reviews", generation), reviewCursor == cursor { reviews = .done(result) }
     }
-    /// 这件的用量卡：夹具有就用夹具的（模拟数据），否则用 work.get 自己带的。
-    func usageCard(_ d: WorkDetail) -> (card: WorkUsageCard?, simulated: Bool) { contract.workUsage(ref: d.row.ref, real: d.usage) }
+    func usageCard(_ ref: String, _ usage: WorkUsageCard?) -> (card: WorkUsageCard?, simulated: Bool) {
+        contract.workUsage(ref: ref, real: usage)
+    }
 
     private func fetchCompleted(cursor: String?) async {
         guard let project = currentWorkTab else { completed = .loading; return }
         completedCursor = cursor
         let generation = ticket("completed")
         let reads = self.reads
-        let result = await Task.detached { reads.workList(projectRef: project, state: "Done", cursor: cursor, limit: 30) }.value
+        let result = await Task.detached { reads.workList(projectRef: project, state: "Done", cursor: cursor, limit: 30, summary: true) }.value
         if current("completed", generation) && currentWorkTab == project && completedCursor == cursor {
             completed = .done(result)
             if case .ok(let page) = result { workPicked = workPicked.filter { ref in page.items.contains { $0.ref == ref } } }
@@ -349,7 +365,6 @@ final class DeskModel: ObservableObject {
         workPicked = []
         completed = .loading
         await fetchCompleted(cursor: cursor)
-        var n = needs(page); n.formUnion(needs(drawer)); await read(n)
     }
 
     private func fetchProjectWork(cursor: String?) async {
@@ -366,7 +381,7 @@ final class DeskModel: ObservableObject {
         await fetchProjectWork(cursor: cursor)
     }
 
-    private func queueCompleted() {
+    private func queueCompleted(includeReviews: Bool = false) {
         workPicked = []
         completedCursor = nil
         completed = .loading
@@ -374,8 +389,10 @@ final class DeskModel: ObservableObject {
         let prev = loading
         loading = Task {
             await prev?.value
-            guard self.page == .work, self.currentWorkTab == project else { return }
-            await self.loadCompleted(cursor: nil)
+            guard self.page == .work else { return }
+            async let review: Void = includeReviews ? self.loadReviews(cursor: self.reviewCursor) : ()
+            if self.currentWorkTab == project { await self.loadCompleted(cursor: nil) }
+            await review
         }
     }
 
@@ -389,8 +406,7 @@ final class DeskModel: ObservableObject {
     private func needs(_ page: Page) -> Needs {
         var n = Needs()
         switch page {
-        case .org, .host: break
-        case .work: n.works = Set(doneInTab.map(\.ref))                                   // 只读当前页签里已完成的（图上只画它们）
+        case .org, .host, .resources, .work: break
         case .settings: n.admin = true
         case .usage: n.usage = true
         }
@@ -401,7 +417,7 @@ final class DeskModel: ObservableObject {
         var n = Needs()
         switch drawer {
         case .seat(let a): n.mail = [a]
-        case .work(let ref): n.works = [ref]
+        case .work(let ref): n.work = ref
         case .inbox, .project, nil: break
         }
         return n
@@ -420,15 +436,24 @@ final class DeskModel: ObservableObject {
         let reads = self.reads
         let contract = self.contract
         let mailTickets = Dictionary(uniqueKeysWithValues: n.mail.map { ($0, ticket("mail:" + $0)) })
-        let workTickets = Dictionary(uniqueKeysWithValues: n.works.map { ($0, ticket("work:" + $0)) })
+        let workTicket = n.work.map { ticket("work:" + $0) }
         let adminTicket = n.admin ? ticket("admin") : 0
         let usageTicket = n.usage ? ticket("usage") : 0
         for k in n.mail where seatMail[k] == nil { seatMail[k] = .loading }
-        for k in n.works where workDetails[k] == nil { workDetails[k] = .loading }
+        if let k = n.work, workDetails[k] == nil { workDetails[k] = .loading }
         await withTaskGroup(of: Void.self) { group in
             // 读到一个落一个；没读到之前显示"读取中"。
             for k in n.mail { group.addTask { let o = reads.inbox(target: k); await MainActor.run { if self.current("mail:" + k, mailTickets[k]!) { self.seatMail[k] = .done(o) } } } }
-            for k in n.works { group.addTask { let o = reads.workDetail(k); await MainActor.run { if self.current("work:" + k, workTickets[k]!) { self.workDetails[k] = .done(o) } } } }
+            if let k = n.work, let workTicket {
+                group.addTask {
+                    let result = reads.workDetail(k, history: false)
+                    await MainActor.run {
+                        if self.drawer == .work(k), self.current("work:" + k, workTicket) {
+                            self.workDetails[k] = .done(result)
+                        }
+                    }
+                }
+            }
             if n.admin { group.addTask { let o = reads.adminHolder(); await MainActor.run { if self.current("admin", adminTicket) { self.adminHolder = .done(o) } } } }
             if n.usage { group.addTask { let o = contract.threadUsage(); await MainActor.run { if self.current("usage", usageTicket) { self.threads = .done(o) } } } }
         }

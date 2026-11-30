@@ -35,7 +35,6 @@ enum Theme {
         static let bodyBold = f(15, 700)
         static let button = f(15, 650)
         static let stat = f(34, 700, 85).monospacedDigit()
-        static let ctaNum = f(40, 700, 85).monospacedDigit()
         static let brand = f(19, 700)
         static let f14 = f(14)
         static let f14Bold = f(14, 700)

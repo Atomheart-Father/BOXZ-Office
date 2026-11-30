@@ -7,7 +7,7 @@ struct UsagePage: View {
 
     var body: some View {
         PageScaffold {
-            PageTitle(title: "Usage", fixture: desk.isFixture) { stats }
+            PageTitle(title: Page.usage.title, fixture: desk.isFixture) { stats }
             PanelBody(panel: desk.threads) { page in
                 VStack(alignment: .leading, spacing: 0) {
                     if page.threads.isEmpty { Text(tr("0 个线程", "0 threads")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40) }

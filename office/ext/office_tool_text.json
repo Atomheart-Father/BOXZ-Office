@@ -27,30 +27,6 @@
 		"REQUEST_REF": { "zh": "申请编号。", "en": "Request reference." },
 		"REQUEST_QUOTES": { "zh": "旧版兼容字段，不参与审批；需要保留的话写在决定理由中。", "en": "Legacy field, not used for approval; include any relevant wording in the decision reason." },
 		"APPOINTMENT_POSITION": { "zh": "岗位名。", "en": "Position name." },
-		"RESOURCE_KIND": {
-			"zh": "资源类型。",
-			"en": "Resource kind."
-		},
-		"RESOURCE_LOCATOR": {
-			"zh": "Skill、MCP 或资料的实际定位。",
-			"en": "Locator of the skill, MCP server, or material."
-		},
-		"RESOURCE_DIGEST": {
-			"zh": "已知的 SHA-256 摘要，格式为 sha256:<64 位小写十六进制>。",
-			"en": "Known SHA-256 digest as sha256:<64 lowercase hex digits>."
-		},
-		"RESOURCE_TARGET_KIND": {
-			"zh": "目标类型，岗位或 Work。",
-			"en": "Target type: position or Work."
-		},
-		"RESOURCE_TARGET_REF": {
-			"zh": "岗位名或 Work 引用。",
-			"en": "Position name or Work reference."
-		},
-		"RESOURCE_REF": {
-			"zh": "资源登记返回的引用。",
-			"en": "Reference returned on resource registration."
-		},
 		"REFERENCE": {
 			"en": "Reference: a resource string, or {resource, version?, sub?, note?}. Leave version out when unknown.",
 			"zh": "参考资料：资源定位字符串，或 {resource, version?, sub?, note?}。版本不知道就不填。"
@@ -75,13 +51,21 @@
 			"en": "Reviewer: a mailbox, or a role with one holder; write none for no review",
 			"zh": "审核者：员工信箱名或只有一人在岗的岗位；不需要审核写 none"
 		},
+		"OPERATION_REF": {
+			"en": "Your stable id for this one create. Reuse it unchanged to retry after a lost answer or restart; a new create needs a new id.",
+			"zh": "你为这一次创建取定的稳定编号。回包丢失或重启后原样复用就是同一次；新的创建换新编号。"
+		},
+		"RETRY_REF": {
+			"en": "Only if an earlier call returned outcome_unknown: pass its retry_ref unchanged with the same fields to continue that same operation.",
+			"zh": "仅当上一次调用返回 outcome_unknown 时：带上它的 retry_ref，其它字段不改，继续同一次操作。"
+		},
 		"WORK_VERSION": {
-			"en": "Version from your Work read. Omit when this session has already read the Work.",
-			"zh": "从 Work 读到的版本。当前会话已读过该 Work 时可省略。"
+			"en": "Version from your full Work read. Omit when this session already read the Work; a work.list preview does not count.",
+			"zh": "从完整 Work 详情读到的版本。当前会话已读过该 Work 时可省略；work.list 预览不算。"
 		},
 		"WORK": {
-			"en": "Work reference such as prj-1/W17 (from office_work_list, a notice or office_work_get)",
-			"zh": "Work 引用，如 prj-1/W17（来自 office_work_list / 通知 / office_work_get）"
+			"en": "Work ID from a notice or office_work_list, e.g. prj-1/W17.",
+			"zh": "通知或 office_work_list 里的 Work 编号，如 prj-1/W17。"
 		}
 	},
 	"_tools": {
@@ -115,9 +99,9 @@
 		},
 		"office_request_decide": {
 			"label": { "zh": "处理申请", "en": "Decide request" },
-			"description": { "zh": "在自己的权限内决定原申请，记录审批人和理由；拿不准可转给用户。", "en": "Decide the request within your authority, recording the decision and reason; refer it to the user when unsure." },
+			"description": { "zh": "处理分配给你的申请项。拿不准可逐级转办；已结清的申请会返回现有结论。", "en": "Decide the items assigned to you or escalate them to the next tier. An already decided request returns its recorded outcome." },
 			"parameters": {
-				"decision": { "zh": "approve 批准，refuse 拒绝，to_user 转给用户。", "en": "approve, refuse, or refer to the user with to_user." },
+				"decision": { "zh": "approve 批准；refuse 拒绝；escalate 转上一级（经理→管理员→Boss，空缺会跳过）；to_user 直接转 Boss。", "en": "approve or refuse; escalate to the next available tier (manager, then admin, then Boss); to_user refers directly to Boss." },
 				"expected_version": { "zh": "申请的当前版本，见 office_request_list 或待批邮件。", "en": "Current request version from office_request_list or the decision notice." },
 				"reason": { "zh": "决定理由，可省略。", "en": "Optional decision reason." }
 			}
@@ -160,10 +144,12 @@
 		},
 		"office_usage_read": {
 			"label": {"zh": "查看用量", "en": "Read usage"},
-			"description": {"zh": "查看本人或可见项目的用量，分别显示已计入的用量和未覆盖项。", "en": "Read personal usage or usage for visible Work in a project. Counted usage and coverage gaps are shown separately."},
+			"description": {"zh": "查看本人或可见项目的用量。每页显示完整合计和部分明细，有 next_cursor 时可续页。", "en": "Read personal usage or usage for visible Work in a project. Each page includes overall totals. Use next_cursor to continue through groups and coverage gaps."},
 			"parameters": {
 				"project_ref": {"zh": "项目引用。省略时查看本人用量。", "en": "Project reference. Omit for personal usage."},
-				"group_by": {"zh": "填 binding 按绑定分组。", "en": "Use binding to group by binding."}
+				"group_by": {"zh": "填 binding 按绑定分组。", "en": "Use binding to group by binding."},
+				"limit": {"zh": "每页明细条数（1–200，默认 50）。", "en": "Maximum detail rows per page (1–200, default 50)."},
+				"cursor": {"zh": "沿用相同查询，原样填写上一页返回的 next_cursor。", "en": "Use the previous page’s next_cursor with the same filters."}
 			}
 		},
 		"office_release_status": {
@@ -177,46 +163,6 @@
 			},
 			"parameters": {
 				"project_ref": {"zh": "要查的项目。仅管理一个项目时可省略。", "en": "Project to inspect. May be omitted if you manage exactly one project."}
-			}
-		},
-		"office_resource_register": {
-			"label": {
-				"zh": "登记资源",
-				"en": "Register resource"
-			},
-			"description": {
-				"zh": "登记 Skill、MCP 或资料，返回资源引用。",
-				"en": "Register a skill, MCP server, or material and return its resource reference."
-			}
-		},
-		"office_resource_assign": {
-			"label": {
-				"zh": "分配资源",
-				"en": "Assign resource"
-			},
-			"description": {
-				"zh": "把已登记的资源分配给岗位或 Work。",
-				"en": "Assign a registered resource to a position or Work."
-			}
-		},
-		"office_resource_unassign": {
-			"label": {
-				"zh": "取消资源分配",
-				"en": "Unassign resource"
-			},
-			"description": {
-				"zh": "取消岗位或 Work 的该项资源分配。",
-				"en": "Remove a resource assignment from a position or Work."
-			}
-		},
-		"office_resource_status": {
-			"label": {
-				"zh": "查看资源状态",
-				"en": "Read resource status"
-			},
-			"description": {
-				"zh": "查看已分配、已加载及实际可用。null 表示当前没有该项观测。",
-				"en": "Read assignment, loading, and availability. Null means the current observation is unknown."
 			}
 		},
 		"office_grant_create": {
@@ -341,14 +287,18 @@
 		},
 		"office_letter_list": {
 			"description": {
-				"en": "List inbox metadata newest first, 50 per page by default. Archived letters are excluded unless requested. delivery_unresolved identifies retained unconfirmed sends; do not resend them automatically. Pass next_cursor to continue; read the body with office_letter_read.",
-				"zh": "从最新开始列收件箱，默认每页 50 封且排除已归档信。delivery_unresolved 标明保留的未决投递，不自动重发。传 next_cursor 续读，用 office_letter_read 读正文。"
+				"en": "List inbox headers, newest first. Defaults to your personal inbox. Specify target to check a position inbox. Read bodies with office_letter_read. Do not resend delivery_unresolved letters automatically.",
+				"zh": "按时间倒序列收件箱。默认查个人箱，查岗位箱请填写 target。正文用 office_letter_read。delivery_unresolved 是结果未决的投递，请勿自动重发。"
 			},
 			"label": {
 				"en": "Inbox",
 				"zh": "收件箱"
 			},
 			"parameters": {
+				"target": {
+					"en": "Position address or personal mailbox. Use the same target on the next page.",
+					"zh": "岗位地址或个人信箱地址。翻页时使用同一地址。"
+				},
 				"include_archived": {
 					"en": "Optional: include archived letters too (default: no)",
 					"zh": "可选：连已归档的也列出来（默认不列）"
@@ -378,8 +328,8 @@
 					"zh": "可选：这封已归档也照样读出来"
 				},
 				"letter_id": {
-					"en": "Letter id (the inbox file name without .md; copy it whole, a shortened id is refused)",
-					"zh": "信的编号（收件箱里的文件名去掉 .md，抄全；截短会被拒）"
+					"en": "Full letter ID from the inbox or wake message.",
+					"zh": "收件箱或唤醒消息中的完整信件编号。"
 				},
 				"target": { "zh": "信箱名。经 read_mail 批准的信填获批的信箱。", "en": "Mailbox name. For read_mail approval, use the approved mailbox." },
 				"cursor": {
@@ -394,8 +344,8 @@
 		},
 		"office_letter_send": {
 			"description": {
-				"en": "Send ordinary mail as yourself. Direct mail asking for action, including replies, enters wake batching. FYI and cc never wake on their own. Delivery or waiting does not mean read or accepted. After sending, wait for system notifications.",
-				"zh": "用当前身份发普通信。需要行动的直送信（含回信）进入唤醒合批。FYI 和 cc 不单独唤醒。落箱与 waiting 均不代表已读或接单。发出后等系统通知。"
+				"en": "Use request and name the action for decisions, fixes, handoffs or required acknowledgment. FYI/cc are passive and never wake alone. Keep doing your next step. If blocked, record Work wait or request help.",
+				"zh": "需要决策、修复、接手或确认收到时，用 request 并写明行动。FYI/抄送仅供查阅，不单独唤醒。下一步仍归你就继续做，确实受阻就登记 Work 等待或发请求求助。"
 			},
 			"label": {
 				"en": "Send a letter",
@@ -403,20 +353,20 @@
 			},
 			"parameters": {
 				"body": {
-					"en": "Body. For Work, give the conclusion, next action and references to the relevant Work or artifact version.",
-					"zh": "正文。涉及 Work 时写结论、下一步和 Work 或成果版本的引用。"
+					"en": "Give the conclusion and relevant Work or artifact reference. Put the recipient’s action in need.",
+					"zh": "写结论和 Work 或成果引用。收件人的行动写进 need。"
 				},
 				"intent": {
-					"en": "Choose fyi for information only (omit need), or request when the recipient must act (fill need). Put FYI details in the body.",
-					"zh": "选 fyi 表示仅告知（省略 need），选 request 表示需要行动（填写 need）。告知的说明写在正文。"
+					"en": "Choose fyi only when the recipient can safely see this later or miss it. Choose request when they must act or acknowledge.",
+					"zh": "迟看或漏看都无影响才选 fyi。必须行动或确认收到时选 request。"
 				},
 				"cc": {
 					"en": "Mailbox names or @positions to copy. Copies can be read or filed and need no reply.",
 					"zh": "抄送的信箱名或 @岗位。抄送人可读、可归档，无需回复。"
 				},
 				"keep_open": {
-					"en": "Optional: with reply_to, true leaves the original open after sending",
-					"zh": "可选：与 reply_to 配合；true 时发送后不收纳原信"
+					"en": "With reply_to, use true if the original action is still open.",
+					"zh": "与 reply_to 配合。原信行动未完成就填 true，保持原信开放。"
 				},
 				"need": {
 					"en": "For intent=request, state the actual next action. For intent=fyi, omit this field. Existing callers without intent must write exactly FYI for information only and place details in the body.",
@@ -457,8 +407,8 @@
 		},
 		"office_position_knowledge_read": {
 			"description": {
-				"en": "Read a position's practice notes: every entry (id, section, text, why, when) and the current version. Pass a version to read an older snapshot as text. Allowed for the current holder and anyone above on the reporting line.",
-				"zh": "读取一个岗位的经验笔记：全部条目（id、分区、正文、原因、适用范围）和当前版本；给 version 则以文本读取历史快照。仅该岗位现任持有人和汇报线上级可读。"
+				"en": "Read a position's practice notes, their scope and versions. Pass a version to read a snapshot as text. Available to current holders and reporting-line managers.",
+				"zh": "现任或汇报线上级可读岗位经验、适用范围与版本。给 version 可读该版快照正文。"
 			},
 			"label": {
 				"en": "Read position knowledge",
@@ -477,8 +427,8 @@
 		},
 		"office_position_knowledge_update": {
 			"description": {
-				"en": "Update position knowledge as its holder or reporting-line manager. Read the version first and refresh on conflict. Merge or remove entries if over the size limit.",
-				"zh": "现任或汇报线上的上级可改岗位知识。先读版本，冲突时重读。总量超限时先合并或删除。"
+				"en": "Maintain reusable position notes as its holder or reporting-line manager. Read the version before editing and refresh on conflict.",
+				"zh": "现任或汇报线上级可维护可复用的岗位经验。修改前读版本，冲突时重读。"
 			},
 			"label": {
 				"en": "Update position knowledge",
@@ -502,16 +452,20 @@
 					"zh": "条目正文（add、replace 时给）"
 				},
 				"section": {
-					"en": "Optional section heading; default is the general section",
-					"zh": "可选：分区标题；不填归入通用分区"
+				"en": "Optional topic heading, e.g. persistence",
+				"zh": "可选的主题标题，如存档"
 				},
 				"why": {
 					"en": "Optional: the incident or reason behind this entry",
 					"zh": "可选：这条经验背后的事故或原因"
 				},
+			"use_for": {
+				"en": "Optional on add or replace. general: position context; plan: assign or coordinate; execute: carry out Work; review: judge a submission.",
+				"zh": "新增或改写时可选。general 通用，plan 派工统筹，execute 承办交付，review 审阅验收。"
+			},
 				"when": {
-					"en": "Optional: at most 8 project refs (prj-3) or path prefixes (office/lib); the entry then arrives only with matching work. Leave out for a general entry",
-					"zh": "可选：至多 8 个项目引用（prj-3）或路径前缀（office/lib）；给了则只随匹配的派工送达。通用条目不填"
+				"en": "Optional project refs (prj-3) or path prefixes (office/lib). Plan matches project only. General leaves this empty.",
+				"zh": "可选的项目引用（prj-3）或路径前缀（office/lib）。统筹只匹配项目，通用留空。"
 				},
 				"expected_version": {
 					"en": "For replace/remove use that entry’s version; for restore use the current position version from the read result.",
@@ -557,7 +511,7 @@
 		},
 		"office_lookup": {
 			"label": { "zh": "查通讯录", "en": "Find Office contacts" },
-			"description": { "zh": "查可见项目、经理及可发信的地址。指定项目查岗位和 Work 参与人。", "en": "Find visible projects, managers, and mail addresses. Select a project for positions and Work participants." },
+			"description": { "zh": "查可见项目、经理及可发信的地址。指定项目查岗位和 Work 参与人；对该项目有管理权时，另给已登记的工作区引用。", "en": "Find visible projects, managers, and mail addresses. Select a project for positions and Work participants; if you manage it, also returns its registered workspace references." },
 			"parameters": {
 				"query": { "zh": "可选：信箱、岗位地址、项目名称或其开头（如 REV）、manager。", "en": "Optional mailbox, @position address, project name or its prefix (e.g. REV), or manager." },
 				"project_ref": { "zh": "可选：项目编号。", "en": "Optional project reference." }
@@ -599,17 +553,9 @@
 					"en": "Project reference, e.g. prj-1.",
 					"zh": "项目编号，如 prj-1。"
 				},
-				"references": {
-					"en": "Reference: a resource string, or {resource, version?, sub?, note?}. Leave version out when unknown.",
-					"zh": "参考资料：资源定位字符串，或 {resource, version?, sub?, note?}。版本不知道就不填。"
-				},
 				"relations": {
 					"en": "Optional: relations to existing Work",
 					"zh": "可选：与已有 Work 的关系"
-				},
-				"reviewer": {
-					"en": "Reviewer: a mailbox, or a role with one holder; write none for no review",
-					"zh": "审核者：员工信箱名或只有一人在岗的岗位；不需要审核写 none"
 				},
 				"scope": {
 					"en": "Optional: delivery scope (choose when the project has several workspaces). A workspace reference name such as repo/app — a name, not a directory",
@@ -634,17 +580,13 @@
 				"todo": {
 					"en": "Optional: true adds the current actionable Work for you and your positions, with up to 20 previews and counts for all.",
 					"zh": "可选：true 附加本人及现任岗位当前可动手的 Work，最多显示 20 项预览并给出完整计数。"
-				},
-				"work_ref": {
-					"en": "Work reference such as prj-1/W17 (from office_work_list, a notice or office_work_get)",
-					"zh": "Work 引用，如 prj-1/W17（来自 office_work_list / 通知 / office_work_get）"
 				}
 			}
 		},
 		"office_work_list": {
 			"description": {
-				"en": "List Work related to you by default. Use role=all for visible Work in a project.",
-				"zh": "列 Work，默认与自己相关。role=all 列项目中可见的 Work。"
+				"en": "List related Work with objective previews. Use role=all for visible Work, or role=managed with a project for managed Work and matching planning notes.",
+				"zh": "列与自己相关的 Work 和目标预览。role=all 列可见 Work，role=managed 加项目可看管理清单和匹配的统筹经验。"
 			},
 			"label": {
 				"en": "Work list",
@@ -700,12 +642,8 @@
 					"zh": "可选：本次交付说明（改了什么、怎么验证的）；长度不限，写清即可"
 				},
 				"replaces": {
-					"en": "Optional: your pending submission to replace, e.g. prj-1/W17/S1",
-					"zh": "可选：要替换的本人待审提交，如 prj-1/W17/S1"
-				},
-				"work_ref": {
-					"en": "Work reference such as prj-1/W17 (from office_work_list, a notice or office_work_get)",
-					"zh": "Work 引用，如 prj-1/W17（来自 office_work_list / 通知 / office_work_get）"
+					"en": "Optional: the submission to replace: an Active stage submission (the current incumbent may take it over) or your own pending submission.",
+					"zh": "可选：要替换的提交：Active 的阶段成果（现任可接拢）或本人待审提交。"
 				}
 			}
 		},
@@ -770,10 +708,6 @@
 				"sub_ref": {
 					"en": "The submission you judge, e.g. prj-1/W17/S2 (current_submission in office_work_get)",
 					"zh": "所审提交，如 prj-1/W17/S2（office_work_get 的 current_submission）"
-				},
-				"work_ref": {
-					"en": "Work reference such as prj-1/W17 (from office_work_list, a notice or office_work_get)",
-					"zh": "Work 引用，如 prj-1/W17（来自 office_work_list / 通知 / office_work_get）"
 				}
 			}
 		},
@@ -795,8 +729,8 @@
 		},
 		"office_work_update": {
 			"description": {
-				"en": "Change an open Work. For follow-up on a closed Work, create a related Work. For Done/Cancelled Work, references is the one exception: fixed references and relations can be maintained. This leaves the Work state untouched, creates no submission, and preserves its goal, responsibility and review; authorisation and version checks are unchanged. Every other action is refused.",
-				"zh": "变更 Work。已完成的 Work 若需续做，另建并关联。唯一例外是 references：已完成/已取消的 Work 也可维护固定引用和关系。它不改变 Work 状态、责任、目标或审核，不产生提交，判权与版本核对不变。其余 action 对已完成/已取消一律拒绝。"
+				"en": "Change an open Work. For follow-up on a closed Work, create a related Work. For Done/Cancelled Work, references is the one exception: fixed references and relations can be maintained. This leaves the Work state untouched, creates no submission, and preserves its goal, responsibility and review; authorisation and version checks are unchanged. Every other action is refused. A Submitted Work's agreement is frozen; return or withdraw it before changing it.",
+				"zh": "变更 Work。已完成的 Work 若需续做，另建并关联。唯一例外是 references：已完成/已取消的 Work 也可维护固定引用和关系。它不改变 Work 状态、责任、目标或审核，不产生提交，判权与版本核对不变。其余 action 对已完成/已取消一律拒绝。已待审 Work 的变更约定已冻结，须先退回或撤回再改。"
 			},
 			"label": {
 				"en": "Update work",
@@ -846,17 +780,13 @@
 				"scope": {
 					"en": "assign: optional delivery scope (a workspace reference name such as repo/app; a name, not a directory)",
 					"zh": "assign：可选交付范围（工作空间引用名，如 repo/app；是名字，不是目录）"
-				},
-				"work_ref": {
-					"en": "Work reference such as prj-1/W17 (from office_work_list, a notice or office_work_get)",
-					"zh": "Work 引用，如 prj-1/W17（来自 office_work_list / 通知 / office_work_get）"
 				}
 			}
 		},
 		"office_work_withdraw": {
 			"description": {
-				"en": "Withdraw your own submission that is still waiting for review (fails if it was already judged).",
-				"zh": "撤回你本人仍在待审的提交（审核已作出判断时撤回会失败）。"
+				"en": "Withdraw your own current Active stage submission or pending submission (fails once it has been judged).",
+				"zh": "撤回你本人当前 Active 的阶段提交或待审提交（审核已作出判断时撤回会失败）。"
 			},
 			"label": {
 				"en": "Withdraw",
@@ -866,10 +796,6 @@
 				"sub_ref": {
 					"en": "Your pending submission",
 					"zh": "你的待审提交"
-				},
-				"work_ref": {
-					"en": "Work reference such as prj-1/W17 (from office_work_list, a notice or office_work_get)",
-					"zh": "Work 引用，如 prj-1/W17（来自 office_work_list / 通知 / office_work_get）"
 				}
 			}
 		}

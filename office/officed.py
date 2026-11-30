@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -49,22 +50,13 @@ for _p in (str(_HERE), str(_HERE / "lib")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import importlib.util
-
-
-def _load(rel, name):
-    spec = importlib.util.spec_from_file_location(name, str(_HERE / rel))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-core_mod = _load("office_core.py", "office_core_daemon")
-endpoint_mod = _load("r/endpoint.py", "office_endpoint_daemon")
-due_mod = _load("delivery/due.py", "office_delivery_due_daemon")
-worker_mod = _load("delivery/worker.py", "office_delivery_worker_daemon")
-dispatch_mod = _load("delivery/dispatch.py", "office_delivery_dispatch_daemon")
-selection_mod = _load("delivery/selection.py", "office_delivery_selection_daemon")
+import office_core as core_mod
+from delivery import dispatch as dispatch_mod, due as due_mod, selection as selection_mod, worker as worker_mod
+from delivery.round import MESSAGES
+from lib import host_discovery
+from lib.watchdog import shell_tool
+from r import endpoint as endpoint_mod
+from storage import StorageError, directory_lock, prune_backups
 
 
 # --------------------------------------------------------------------------- supply file
@@ -165,40 +157,25 @@ _NATIVE_SEND_OPS = frozenset(("round.await", "round.begin", "round.record_payloa
 
 def _native_send_version_error(req, binding):
     version = req.pop("send_protocol", None)
-    guarded = (binding.host_session_ref and binding.ctx.get("surface") in ("codex", "claude", "pi", "opencode")
+    guarded = (binding.host_session_ref and binding.ctx.get("surface") in host_discovery.HOSTS
                and req.get("op") in _NATIVE_SEND_OPS)
     if guarded and (type(version) is not int or version != 1):
         return {"ok": False, "code": "host_upgrade_required",
                 "message": "Reload the Office host adapter before automatic delivery."}
 
 
-#: `build_handlers` 的 kind → `worker.drain` 的形参后缀。只登记一次，别在调用处再拼。
-_DRAIN_ARG = {"batch": "batch", "tool_hang": "tool", "wait_deadline": "wait"}
-
-
-def build_handlers(core, *, observe=None, notify=None, begin_round=None):
-    """按宿主能给的东西装配到期处理器；给不出的那种就**不注册**（那一类到期项留在表里）。
-
-    三个 handler 的业务判断全在 `delivery.worker` 里，这里只做接线：
-    * `batch`：消费者是 Core 的 `due_consumers`（真已登记的读者 / 岗位现任），
-      `begin_round` 只在**提交后**由宿主执行；
-    * `tool_hang`：`observe` 是原生调用（事务外），`notify(conn,row)` 在同一事务里写系统信；
-    """
-    out = {}
-    # 没有 `begin_round` 就不登记 batch：选信是投递策略（`delivery.selection.select`），
-    # 默认一个"大概能发"的列表只会让未过窗的信和副本混进轮里。
+def build_handlers(core, *, notify=None, begin_round=None, warn=None):
+    """Register each deadline's handler once for scheduling and settlement."""
+    out = {"wait_deadline": worker_mod.WaitDeadlineHandler(core=core),
+           "idle_work": worker_mod.IdleWorkHandler(core=core),
+           "grant_expiry": worker_mod.GrantExpiryHandler(core=core)}
     if begin_round is not None:
         out["batch"] = worker_mod.BatchHandler(
-            consumers=core.due_consumers, begin_round=begin_round,
+            consumers=core.due_consumers, begin_round=begin_round, warn=warn,
             can_wait=lambda conn, unit: core._is_registered_principal(unit, conn)
             and not core._archived_recipients(conn, (unit,)))
-    if observe is not None and notify is not None:
-        out["tool_hang"] = worker_mod.ToolHandler(observe=observe, notify=notify)
-    # ★ D3 第二段：「继续等到 X」到期重读。要的只有 Core 自己
-    #   （升级信是 `system_letter`、判据全在 `delivery.worker`），所以无条件注册 ——
-    #   没有它，`coord.respond(wait)` 的 deadline 到了没人读，经理永收不到升级。
-    out["wait_deadline"] = worker_mod.WaitDeadlineHandler(core=core)
-    out["idle_work"] = worker_mod.IdleWorkHandler(core=core)
+    if notify is not None:
+        out["tool_hang"] = worker_mod.ToolHandler(notify=notify)
     return out
 
 
@@ -222,6 +199,7 @@ class Officed:
         self._next_due_at = None
         self._frames_ready = threading.Condition()
         self._frame_seq = 0
+        self._codex_pending = {}  # Ordered, coalesced hints; durable frames remain authoritative.
         #: 投递层的到期处理器（`batch`/`tool_hang`）；不注册就什么都不结算，
         #: 到期行留在表里等宿主装上处理器 —— daemon 不替业务决定"这条该谁办"。
         self.handlers = dict(handlers or {})
@@ -234,6 +212,7 @@ class Officed:
         self._host_serial = {}
         self._server = None
         self._threads = []
+        self._codex_poller = None
         self._instance_lock = None
         self._socket_identity = None
         self._serving = False
@@ -402,7 +381,7 @@ class Officed:
         """Issue a new personal mailbox after native registration or explicit boss provisioning."""
         surface, session_ref = req.get("surface", "pi"), req.get("session_ref")
         if (set(req) - {"op", "session_ref", "surface", "req_id"}
-                or surface not in ("pi", "opencode", "codex", "claude") or not isinstance(session_ref, str)):
+                or surface not in host_discovery.HOSTS or not isinstance(session_ref, str)):
             return {"ok": False, "code": "invalid_request", "message": "需要受支持的宿主和原生会话引用"}
         with self.core._authority_lock():
             with self.core._txn(read_only=True) as conn:
@@ -410,7 +389,7 @@ class Officed:
                     actor = authorizer and self.core._verify_trusted_ctx(conn, authorizer.ctx)
                 except core_mod.CoreError:
                     return {"ok": False, "code": "unauthorized_attempt", "message": "授权者绑定已失效"}
-                if authorizer and (not self.core._request_user() or actor != self.core._request_user()):
+                if authorizer and actor != (self.core._request_user() or ""):
                     return {"ok": False, "code": "unauthorized_attempt", "message": "只有老板能签发新个人身份"}
             if surface == "pi":
                 try:
@@ -418,7 +397,13 @@ class Officed:
                         session_ref, expected_binding[3:] if expected_binding else None)
                 except (OSError, ValueError, TypeError, AttributeError):
                     return {"ok": False, "code": "invalid_request", "message": "所选文件不是可用的 Pi 原生会话"}
-            elif surface in ("codex", "claude"):
+            elif surface == "dsh":
+                try:
+                    prefix = "session-" if session_ref.startswith("session-") else ""
+                    session_ref = prefix + str(uuid.UUID(session_ref[len(prefix):]))
+                except ValueError:
+                    return {"ok": False, "code": "invalid_request", "message": "invalid DSH session"}
+            elif surface in ("codex", "claude", "agy"):
                 try:
                     session_ref = str(uuid.UUID(session_ref))
                 except ValueError:
@@ -433,8 +418,13 @@ class Officed:
             if expected_binding and surface != "pi" and expected_binding != surface + "-" + session_ref:
                 return {"ok": False, "code": "conflict", "message": "申请与原生会话不符"}
             with self.core._txn(read_only=True) as conn:
-                events = conn.execute("SELECT binding_id,actor,op,generation,instance,host_session_ref FROM binding_events WHERE host_session_ref<>''").fetchall()
-                history = [row for row in events if same_session(row['host_session_ref'])]
+                query = "SELECT binding_id,actor,op,generation,instance,host_session_ref FROM binding_events WHERE "
+                if surface == "pi":
+                    # Historical Pi rows can refer to the same file through a different absolute path.
+                    paths = conn.execute(query + "host_session_ref GLOB '/*'")
+                    history = [row for row in paths if same_session(row["host_session_ref"])]
+                else:
+                    history = conn.execute(query + "host_session_ref=?", (session_ref,)).fetchall()
                 if history and expected_binding:
                     items, supply = read_bindings(self.bindings_path, with_document=True)
                     matches = [it for it in items if same_session(it.get("host_session_ref") or "")]
@@ -550,7 +540,6 @@ class Officed:
         if srv is None:
             raise RuntimeError("daemon must be prepared before serving")
         self._serving = True
-        self.handlers = self.handlers or {}  # 构造时可给：{kind: delivery.worker.Handler}
         self._start_waker()
         try:
             # 阻塞 accept：没有连接就睡着，不按固定周期醒来扫一遍。
@@ -571,9 +560,12 @@ class Officed:
                 t.start()
         finally:
             try:
-                self._cleanup_listener()
+                self.stop()
             finally:
-                self._serving = False
+                try:
+                    self._cleanup_listener()
+                finally:
+                    self._serving = False
 
     def _serve_conn(self, conn):
         """一条连接上**并发**应答：慢的那个请求不能饿死别的请求。
@@ -585,6 +577,7 @@ class Officed:
         f = conn.makefile("rw", encoding="utf-8")
         write_lock = threading.Lock()
         tracked = []
+        disconnected = False
 
         def serial_error(exc):
             if isinstance(exc, sqlite3.OperationalError):
@@ -593,9 +586,17 @@ class Officed:
                 return {"ok": False, "code": "busy", "message": exc.message}
             return {"ok": False, "code": "unauthorized_attempt"}
 
-        def answer(line, req):
+        def reply(frame):
+            with write_lock:
+                try:
+                    f.write(json.dumps(frame, ensure_ascii=False, default=str) + "\n")
+                    f.flush()
+                except (OSError, ValueError):
+                    pass
+
+        def answer(req):
             try:
-                frame = self._one(line)
+                frame = self._one(req.copy() if isinstance(req, dict) else req, lambda: disconnected)
             except Exception as exc:                               # noqa: BLE001
                 frame = {"ok": False, "code": "internal", "message": "%s: %s"
                          % (type(exc).__name__, exc)}
@@ -611,12 +612,7 @@ class Officed:
                         except Exception:
                             pass
                         tracked.append((binding, req.get("unit") or binding.actor, result["token"], result["owner_gen"], result["instance"]))
-            with write_lock:
-                try:
-                    f.write(json.dumps(frame, ensure_ascii=False, default=str) + "\n")
-                    f.flush()
-                except (OSError, ValueError):
-                    pass
+            reply(frame)
 
         held = None
         holder = None
@@ -627,7 +623,8 @@ class Officed:
                 try:
                     request = json.loads(line)
                 except ValueError:
-                    request = None
+                    reply({"ok": False, "code": "invalid_request", "message": "请求不是合法 JSON"})
+                    continue
                 if isinstance(request, dict) and request.get("op") == "host.serial.acquire":
                     binding = self.resolve(request.get("session_token"))
                     result = {"ok": False, "code": "unauthorized_attempt"}
@@ -703,16 +700,26 @@ class Officed:
                             result = {"ok": True, "result": {"written": True}}
                     except Exception as exc:
                         result = serial_error(exc)
+                    if isinstance(request.get("req_id"), (str, int)):
+                        result["req_id"] = request["req_id"]
                     with write_lock:
                         f.write(json.dumps(result, ensure_ascii=False) + "\n")
                         f.flush()
                     continue
-                worker = threading.Thread(target=answer, args=(line, request), daemon=True)
+                worker = threading.Thread(target=answer, args=(request,), daemon=True)
                 worker.start()
-                if held is not None or (isinstance(request, dict) and request.get("op") == "round.run.begin"):
-                    workers[:] = [w for w in workers if w.is_alive()]
-                    workers.append(worker)
+                workers[:] = [w for w in workers if w.is_alive()]
+                workers.append(worker)
         finally:
+            if any(w.is_alive() for w in workers):
+                # EOF also occurs on SHUT_WR. Only cancel waits when the peer cannot receive.
+                try:
+                    conn.send(b"", socket.MSG_DONTWAIT)
+                except OSError as exc:
+                    if exc.errno in (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN):
+                        with self._frames_ready:
+                            disconnected = True
+                            self._frames_ready.notify_all()
             for worker in workers:
                 worker.join()
             if held is not None:
@@ -727,26 +734,21 @@ class Officed:
                                    (token, unit, binding.binding_id, binding.generation, instance, token, unit, owner_gen, instance))
                 except Exception:
                     pass
-            try:
+            with suppress(OSError):
                 f.close()
-            except OSError:
-                pass
+            with suppress(OSError):
+                conn.close()
 
-    def _one(self, line):
-        try:
-            req = json.loads(line)
-        except ValueError:
-            return {"ok": False, "code": "invalid_request",
-                    "message": "请求不是合法 JSON"}
+    def _one(self, req, disconnected=None):
         # 同一连接上可以同时有多个请求（`round.await` 会挂住），应答因此可能**乱序**。
         # 请求带了 `req_id` 就原样回声，宿主据此对上自己的请求；不带就保持旧的"一问一答"用法。
         req_id = req.get("req_id") if isinstance(req, dict) else None
-        frame = self._one_frame(req)
+        frame = self._one_frame(req, disconnected)
         if isinstance(req_id, (str, int)) and isinstance(frame, dict):
             frame["req_id"] = req_id
         return frame
 
-    def _one_frame(self, req):
+    def _one_frame(self, req, disconnected=None):
         if not isinstance(req, dict):
             return {"ok": False, "code": "invalid_request", "message": "请求必须是 JSON 对象"}
 
@@ -763,21 +765,24 @@ class Officed:
         if req.get("op") == "identity.join":
             return self._issue_personal_binding(req, b)
         if req.get("op") in self._WAKE_OPS:
-            frame = self._wake_op(req, b)
+            frame = self._wake_op(req, b, disconnected)
             receipt = frame.get("result") or {}
             if receipt.get("taken") and not receipt.get("idempotent"):
                 self._rearm()
             return frame
         ctx = dict(b.ctx)
         req.pop('req_id', None)  # echoed by _one(), never passed to Core's business signature
-        if req.get('op') == 'host.event' and req.get('kind') in ('turn_start', 'tool_start', 'session_idle'):
+        kind = req.get("kind")
+        if req.get("op") == "host.event" and (kind in ("turn_start", "session_idle")
+                or kind == "tool_start" and shell_tool(req.get("tool_name"))):
             pid = req.get('process_pid')
             if type(pid) is int and pid > 0:
                 from delivery.process_observer import birth
                 ctx['observed_process_birth'] = birth(pid)
         frame = self.ep.dispatch(req, ctx)
         op, result = req.get("op"), frame.get("result") or {}
-        unchanged_due = (op == "usage.record" or (op == "host.event" and result.get("idempotent"))
+        unchanged_due = (op == "usage.record" or (op == "host.event" and (
+                         result.get("idempotent") or result.get("reason") == "progress_expired"))
                          or (op == "round.authorize_send" and not result.get("rejected"))
                          or (op == "round.run.end" and req.get("native_ref") is not None and result.get("recorded") == []))
         if frame.get("ok") and not unchanged_due and not core_mod.read_only_request(req, b.ctx):
@@ -794,7 +799,7 @@ class Officed:
         """A1：未登记会话只能自助登记个人信箱，凭据落到原生会话描述符。"""
         ns = req["native_session"]
         if not (set(req) <= {"op", "kind", "reason", "native_session", "act_key", "req_id"} and set(ns) == ({"surface", "ref", "session_ref"} if ns.get("surface") == "pi" else {"surface", "ref"})
-                and req.get("op") == "request.create" and req.get("kind") == "join" and ns["surface"] in ("claude", "codex", "pi", "opencode")):
+                and req.get("op") == "request.create" and req.get("kind") == "join" and ns["surface"] in ("claude", "codex", "pi", "opencode", "dsh", "agy")):
             return {"ok": False, "code": "unauthorized_attempt", "message": "未登记的会话只能登记自己的个人信箱"}
         who = "%s-%s" % (ns["surface"], ns["ref"])
         try:
@@ -825,21 +830,15 @@ class Officed:
                 self._wake.notify()
 
     def _eligible_due(self, row):
-        if self._handed.get(row["due_key"]) == row["version"]:
-            return False
-        if row["kind"] == "tool_hang":
-            observe = getattr(self.handlers["tool_hang"], "observe", None)
-            if getattr(observe, "__self__", None) is self:
-                return bool(row["payload"].get("process_birth"))
-        return True
+        return (self._handed.get(row["due_key"]) != row["version"]
+                and self.handlers[row["kind"]].eligible(row))
 
     def _earliest_due_at(self):
         """Earliest deadline including retries. Later nominal deadlines cannot beat it."""
         try:
             earliest = None
             with self.core._txn(read_only=True) as conn:
-                kinds = (kind for kind, handler in self.handlers.items() if handler is not None)
-                for row in due_mod.armed_rows(conn, kinds=kinds):
+                for row in due_mod.armed_rows(conn, kinds=self.handlers):
                     if earliest is not None and row["due_at"] >= earliest:
                         break
                     if self._eligible_due(row):
@@ -857,63 +856,209 @@ class Officed:
         return retry_at if version == row['version'] else 0
 
     def _start_waker(self):
+        progress_backlog = self._age_progress_actions()
+        if "grant_expiry" in self.handlers:
+            self.core._restore_grant_deadlines()
         # 启动时先把最早的**绝对** due_at 算出来：否则 `_next_due_at` 是 None，循环会无限等待，
         # 而这段时间里没有人会 notify —— 重启后已经到期的行就再也醒不过来。
         self._rearm()
         t = threading.Thread(target=self._wake_loop, daemon=True)
         t.start()
         self._threads.append(t)
-        poller = threading.Thread(target=self._poll_codex, daemon=True)
-        poller.start()
+        poller = threading.Thread(target=self._poll_codex, args=(progress_backlog,), daemon=True)
+        self._codex_poller = poller
         self._threads.append(poller)
+        poller.start()
 
-    def _poll_codex(self):
-        """Follow native Codex turns on one bounded worker, including queued items after restart."""
-        while not self._stop.wait(10):
-            sessions = set()
-            for binding in self._bindings:
-                if binding.ctx.get("surface") != "codex" or not binding.host_session_ref or binding.host_session_ref in sessions:
-                    continue
-                if self._stop.is_set():
-                    return
-                try:
-                    units = self._carried_units(binding)
-                    if not units:
-                        continue
-                    with self.core._txn(read_only=True) as conn:
-                        outstanding = conn.execute(
-                            "SELECT token,box,begun_ts,deadline_ts,state,run_state, EXISTS(SELECT 1 FROM round_payload p WHERE p.token=round.token) AS captured, "
-                            "(SELECT CASE WHEN COUNT(*)=COUNT(rr.harness_ref) AND COUNT(DISTINCT rr.harness_ref)=1 "
-                            " THEN MIN(rr.harness_ref) END FROM round_ref rr WHERE rr.token=round.token) AS native_ref "
-                            "FROM round WHERE binding_id=? AND binding_gen=? AND channel='codex' AND "
-                            "(state='begun' OR run_state IN ('running','unknown') OR (state='unknown'"
-                            " AND EXISTS(SELECT 1 FROM round_payload p WHERE p.token=round.token)"
-                            " AND EXISTS(SELECT 1 FROM round_ref r JOIN letter_states l ON l.letter_id=r.ref AND l.box=r.box"
-                            " WHERE r.token=round.token AND l.accepted_at IS NULL AND l.state='delivered')))",
-                            (binding.binding_id, binding.generation)).fetchall()
-                        outstanding = [row for row in outstanding if row['box'] in units]
-                        quota = worker_mod.quota_blocked(conn, binding.binding_id, binding.generation)
-                        monitor_state = self.core._monitor_state(conn, (binding.binding_id, binding.generation))
-                    now = time.time()
-                    active_pid = monitor_state.get('active_pid')
-                    if monitor_state.get('active') and type(active_pid) is int and monitor_state.get('active_birth'):
-                        from delivery.process_observer import birth
-                        active = birth(active_pid) == monitor_state['active_birth']
+    CODEX_POLL_INTERVAL = 10
+    CODEX_STALE_POLL_INTERVAL = 120
+    CODEX_POLL_TIMEOUT = 20
+    CODEX_POLL_LIMIT = 4
+    LOG_CHECK_INTERVAL = 60
+    LOG_SEGMENT_BYTES = 1024 * 1024
+    LOG_BACKUPS = 3
+    PROGRESS_SWEEP_INTERVAL = 3600
+
+    def _age_progress_actions(self):
+        try:
+            return self.store.expire_progress_actions() == self.store.PROGRESS_PRUNE_LIMIT
+        except (OSError, sqlite3.Error, ValueError, StorageError) as exc:
+            self._log(f"宿主进展回执老化失败，将重试：{exc}")
+            return True
+
+    def _rotate_logs(self):
+        directory = self.home / "logs"
+        if directory.is_symlink():
+            return
+        for name in ("officed.log", "claude-hook.log"):
+            with suppress(OSError):  # Diagnostics must not stop the daemon or delivery.
+                self._rotate_log(directory / name)
+
+    def _rotate_log(self, path):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size < self.LOG_SEGMENT_BYTES:
+            return
+        # Keep the current inode: launchd and the daemon's children may still be appending to it.
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), "r+b") as log:
+            current = os.fstat(log.fileno())
+            if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                    or current.st_size < self.LOG_SEGMENT_BYTES or current.st_nlink != 1):
+                return
+            segment = path.with_name(f".{path.name}.rotate")
+            segment.unlink(missing_ok=True)
+            try:
+                fd = os.open(segment, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as snapshot:
+                    log.seek(max(0, current.st_size - self.LOG_SEGMENT_BYTES))
+                    snapshot.write(log.read(self.LOG_SEGMENT_BYTES))
+                for older in range(self.LOG_BACKUPS - 1, 0, -1):
+                    with suppress(FileNotFoundError):
+                        Path(f"{path}.{older}").replace(f"{path}.{older + 1}")
+                # Publish the snapshot before truncating; a failed write leaves the live log intact.
+                segment.replace(f"{path}.1")
+                log.truncate(0)
+            finally:
+                segment.unlink(missing_ok=True)
+
+    @staticmethod
+    def _stop_codex_poll(child):
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        child.wait()
+
+    def _poll_codex(self, progress_backlog=False):
+        """Observe up to four independent sessions with the existing per-session process."""
+        active = {}
+        jobs = iter(())
+        scanning = False
+        prefer_hint = True
+        hinted_in_scan = set()
+        next_log_check = time.monotonic()
+        next_scan = next_log_check + self.CODEX_POLL_INTERVAL
+        next_stale_scan = next_scan
+        next_progress_check = next_log_check + (0 if progress_backlog else self.PROGRESS_SWEEP_INTERVAL)
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now >= next_log_check:
+                    self._rotate_logs()
+                    next_log_check = now + self.LOG_CHECK_INTERVAL
+                    if now >= next_progress_check:
+                        backlog = self._age_progress_actions()
+                        next_progress_check = now + (self.LOG_CHECK_INTERVAL if backlog else self.PROGRESS_SWEEP_INTERVAL)
+                for ref, (child, deadline) in list(active.items()):
+                    if child.poll() is not None or now >= deadline:
+                        if child.returncode is None:
+                            self._stop_codex_poll(child)
+                            self._log(f"Codex 原生回执读取超时 {ref}")
+                        active.pop(ref)
+                if not scanning and now >= next_scan:
+                    include_stale = now >= next_stale_scan
+                    jobs = self._codex_poll_jobs(include_stale=include_stale)
+                    if include_stale:
+                        next_stale_scan = now + self.CODEX_STALE_POLL_INTERVAL
+                    scanning = True
+                    prefer_hint = True
+                    hinted_in_scan.clear()
+                    next_scan = now + self.CODEX_POLL_INTERVAL
+                while len(active) < self.CODEX_POLL_LIMIT and not self._stop.is_set():
+                    hint = None
+                    if prefer_hint or not scanning:
+                        with self._frames_ready:
+                            hint = next((ref for ref in self._codex_pending if ref not in active), None)
+                            if hint is not None:
+                                self._codex_pending.pop(hint)
+                    # Give the next free slot to a hint, while letting an interrupted scan advance.
+                    if hint is not None:
+                        prefer_hint = False
+                        job = next(self._codex_poll_jobs(hint), None)
+                        if job is None:
+                            continue
+                    elif scanning:
+                        prefer_hint = True
+                        job = next(jobs, None)
+                        if job is None:
+                            scanning = False
+                            continue
                     else:
-                        active = False
-                    observing = any(
-                        row["state"] == "begun" or row["run_state"] == "running"
-                        or (row["deadline_ts"] or row["begun_ts"]) > now for row in outstanding)
-                    if not (observing or active or self._codex_business_serial(binding, units)
-                            or (not quota and self._frames_of(units, binding))):
+                        break
+                    ref, command = job
+                    if ref in active or (hint is None and ref in hinted_in_scan):
                         continue
-                    sessions.add(binding.host_session_ref)
-                    turn = monitor_state.get('turn') if active else None
-                    turn_args = [turn] if isinstance(turn, str) and turn else []
-                    subprocess.run(self._codex_command(binding, "poll", json.dumps([dict(row) for row in outstanding if row["captured"]]), *turn_args), env=self._codex_env(),
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=20)
-                except Exception as exc:  # one unavailable binding must not stop other observations
-                    self._log("Codex 原生回执读取失败 %s：%s" % (binding.host_session_ref, exc))
+                    if hint is None:
+                        with self._frames_ready:
+                            self._codex_pending.pop(ref, None)
+                    try:
+                        child = subprocess.Popen(command, env=self._codex_env(), stdin=subprocess.DEVNULL,
+                                                 stdout=subprocess.DEVNULL, start_new_session=True)
+                        active[ref] = child, time.monotonic() + self.CODEX_POLL_TIMEOUT
+                        if hint is not None and scanning:
+                            hinted_in_scan.add(ref)
+                    except OSError as exc:
+                        self._log(f"Codex 原生回执读取失败 {ref}：{exc}")
+                delay = 0.2 if active else max(0, min(next_scan, next_log_check) - time.monotonic())
+                with self._frames_ready:
+                    self._frames_ready.wait_for(
+                        lambda: self._stop.is_set() or (len(active) < self.CODEX_POLL_LIMIT
+                            and any(ref not in active for ref in self._codex_pending)), delay)
+        finally:
+            for child, _ in active.values():
+                self._stop_codex_poll(child)
+
+    def _codex_poll_jobs(self, only_ref=None, *, include_stale=True):
+        sessions = set()
+        for binding in self._bindings:
+            if (binding.ctx.get("surface") != "codex" or not binding.host_session_ref
+                    or binding.host_session_ref in sessions or (only_ref and binding.host_session_ref != only_ref)):
+                continue
+            if self._stop.is_set():
+                return
+            try:
+                units = self._carried_units(binding)
+                if not units:
+                    continue
+                with self.core._txn(read_only=True) as conn:
+                    outstanding = conn.execute(
+                        "SELECT token,box,begun_ts,deadline_ts,state,run_state, EXISTS(SELECT 1 FROM round_payload p WHERE p.token=round.token) AS captured, "
+                        "(SELECT CASE WHEN COUNT(*)=COUNT(rr.harness_ref) AND COUNT(DISTINCT rr.harness_ref)=1 "
+                        " THEN MIN(rr.harness_ref) END FROM round_ref rr WHERE rr.token=round.token) AS native_ref "
+                        "FROM round WHERE binding_id=? AND binding_gen=? AND channel='codex' AND "
+                        "(state='begun' OR run_state IN ('running','unknown') OR (state='unknown'"
+                        " AND EXISTS(SELECT 1 FROM round_payload p WHERE p.token=round.token)"
+                        " AND EXISTS(SELECT 1 FROM round_ref r JOIN letter_states l ON l.letter_id=r.ref AND l.box=r.box"
+                        " WHERE r.token=round.token AND l.accepted_at IS NULL AND l.state='delivered')))",
+                        (binding.binding_id, binding.generation)).fetchall()
+                    outstanding = [row for row in outstanding if row['box'] in units]
+                    quota = worker_mod.quota_blocked(conn, binding.binding_id, binding.generation)
+                    monitor_state = self.core._monitor_state(conn, (binding.binding_id, binding.generation))
+                now = time.time()
+                active_pid = monitor_state.get('active_pid')
+                if monitor_state.get('active') and type(active_pid) is int and monitor_state.get('active_birth'):
+                    from delivery.process_observer import birth
+                    active = birth(active_pid) == monitor_state['active_birth']
+                else:
+                    active = False
+                fresh_round = any((row["deadline_ts"] or row["begun_ts"]) > now for row in outstanding)
+                frames = self._frames_of(units, binding) if not quota else []
+                fresh_frame = any(type(at := frame.get("at")) in (int, float)
+                                  and at > now - self.CODEX_STALE_POLL_INTERVAL for frame in frames)
+                if not (fresh_round or active or fresh_frame):
+                    # Historical receipts stay eligible for a slower scan or a targeted wake.
+                    if not (include_stale or only_ref):
+                        continue
+                    if not (frames or any(row["state"] == "begun" or row["run_state"] == "running"
+                                          for row in outstanding) or self._codex_business_serial(binding, units)):
+                        continue
+                sessions.add(binding.host_session_ref)
+                turn = monitor_state.get('turn') if active else None
+                turn_args = [turn] if isinstance(turn, str) and turn else []
+                yield binding.host_session_ref, self._codex_command(
+                    binding, "poll", json.dumps([dict(row) for row in outstanding if row["captured"]]), *turn_args)
+            except Exception as exc:  # one unavailable binding must not stop other observations
+                self._log("Codex 原生回执读取失败 %s：%s" % (binding.host_session_ref, exc))
 
     def _codex_business_serial(self, binding, units):
         try:
@@ -943,7 +1088,7 @@ class Officed:
                     continue
                 gap = due_at - time.time()
                 if gap > 0:
-                    self._wake.wait(gap)
+                    self._wake.wait(min(gap, threading.TIMEOUT_MAX / 2))
                     continue
             # 已到期：交班一次。消费者转态/提交后会 notify，这里再进入下一轮。
             try:
@@ -966,10 +1111,9 @@ class Officed:
                     return list(islice((row for row in due_mod.armed_rows(conn, at=now, kinds=kinds)
                                        if self._retry_at(row) <= now and self._eligible_due(row)), limit))
 
-                ordinary = (kind for kind, handler in self.handlers.items()
-                            if handler is not None and kind != "tool_hang")
+                ordinary = (kind for kind in self.handlers if kind != "tool_hang")
                 rows = take(ordinary, worker_mod.DEFAULT_LIMIT)
-                if not rows and self.handlers.get("tool_hang") is not None:
+                if not rows and "tool_hang" in self.handlers:
                     # Publish mail between process-tree observations.
                     rows = take(("tool_hang",), 1)
         except Exception as exc:                                   # noqa: BLE001
@@ -977,11 +1121,15 @@ class Officed:
             return None
         # 交给投递层去**转态**：`worker.drain` 每行一个写事务，返回动作在提交之后才执行。
         # daemon 自己不写 due 行 —— 否则唤醒路径就成了第二个转态者。
-        outcome = self._drain(rows)
+        outcome = self._drain(rows, now_ts=now)
         versions = {r['due_key']: int(r['version']) for r in rows}
         for item in outcome.get('handled', []):
-            self._handed[item['due_key']] = versions[item['due_key']]
-            self._failed.pop(item['due_key'], None)
+            key = item['due_key']
+            if item['version'] == versions[key]:
+                self._handed[key] = item['version']
+            else:
+                self._handed.pop(key, None)
+            self._failed.pop(key, None)
         for key, _error in outcome.get('failed', []):
             self._failed[key] = versions[key], time.time() + self.DUE_RETRY_SECONDS
         actions = outcome.get('actions', [])
@@ -995,19 +1143,10 @@ class Officed:
         `drain` 自己开写事务（一次最多 64 行），**不要**在外面再包一层事务；它返回的动作只在
         提交之后才执行，所以这里只把它们排进待办，不在事务里唤宿主。
         """
-        handlers = getattr(self, "handlers", None)
-        if not handlers or not rows:
+        if not rows:
             return {}
         try:
-            kw = {"rows": rows}
-            if now_ts is not None:
-                kw["now_ts"] = now_ts
-            # `build_handlers` 的键是 kind（`batch`/`tool_hang`），
-            # `drain` 的形参是 `on_<kind>` —— 在这里换一次名，不让两边各记一套。
-            for kind, handler in handlers.items():
-                if handler is not None:
-                    kw["on_" + _DRAIN_ARG.get(kind, kind)] = handler
-            out = worker_mod.drain(self.store, **kw)
+            out = worker_mod.drain(self.store, self.handlers, rows=rows, now_ts=now_ts)
         except Exception as exc:                                   # noqa: BLE001
             self._log("drain 失败：%s: %s" % (type(exc).__name__, exc))
             return {"failed": [(row['due_key'], str(exc)) for row in rows]}
@@ -1029,7 +1168,7 @@ class Officed:
                 row = due_mod.get(conn, action["due_key"])
                 if not row or row["state"] != "armed" or row["version"] != action["due_version"]:
                     return None
-                window, limit = self.core._selection_timing()
+                window, limit = self.core._selection_timing(conn)
                 plan = selection_mod.select(conn, unit, window=window, batch=limit)
                 if plan["deliver"] or plan["hold_until"] is not None:
                     return due_mod.push_back(conn, "batch", unit, plan["hold_until"] or time.time())
@@ -1041,27 +1180,127 @@ class Officed:
         """daemon 的诊断行：一律 stderr，不进业务库、不进信件。"""
         print("officed: %s" % message, file=sys.stderr, flush=True)
 
-    def _observe_tool(self, call):
-        from delivery.process_observer import observe
-        with self.core._txn(read_only=True) as conn:
-            row = due_mod.get(conn, due_mod.tool_key(call))
-            if not row or row['state'] != 'armed' or row['binding_gen'] != call.generation:
-                return None
-            binding = conn.execute("SELECT host_session_ref FROM bindings WHERE binding_id=? AND generation=?"
-                                   " AND state='active' AND revoked_at IS NULL", (call.binding_id, call.generation)).fetchone()
-            if not binding or not binding[0]:
-                return None
-            pid = row['payload'].get('process_pid')
-            if type(pid) is not int:
-                return None
-            count = conn.execute("SELECT COUNT(*) FROM due d JOIN bindings b ON b.binding_id=d.binding_id AND b.generation=d.binding_gen"
-                                 " WHERE d.kind='tool_hang' AND d.state='armed' AND b.state='active' AND b.revoked_at IS NULL"
-                                 " AND json_valid(d.payload_json) AND (json_extract(d.payload_json,'$.process_pid')=? OR b.host_session_ref=?)",
-                                 (pid, binding[0])).fetchone()[0]
-            if count != 1:
-                return None
-            payload = row['payload']
-        return observe(call, payload)
+    def _warn_unaccepted(self, conn, unit, ref, recipient, at, locale, reason=None, *, fallback=False):
+        if not recipient or recipient == unit:
+            return
+        copy = MESSAGES["en"] if locale == "en" else MESSAGES
+        suffix = {"vacant": "_vacant", "quota": "_quota"}.get(reason, "")
+        fact_key = f"delivery-unconfirmed:{unit}:{ref}"
+        letter_id = self.core._delivery_alert_letter_id(unit, ref, recipient)
+        self.core.system_letter(
+            conn=conn, letter_id=letter_id, boxes=[recipient],
+            subject=copy["delivery_unconfirmed_subject" + suffix] % unit,
+            body=copy["delivery_unconfirmed_body" + suffix] % ref,
+            need=copy["delivery_unconfirmed_need"],
+            kind="delivery.unconfirmed", fact_key=fact_key, now_ts=at,
+            delivery_alert={"unit": unit, "ref": ref, "fallback": bool(fallback)},
+        )
+
+    def _warn_blocked(self, conn, unit, at, reason=None, *, plan=None, window=None, cfg=None):
+        """Escalate overdue blocked delivery to the current authorized manager without alert storms."""
+        cfg = cfg or self.core._config()
+        if window is None:
+            window, _ = self.core._selection_timing(conn, cfg)
+        operator = self.core._request_user()
+        if plan is None:
+            _, batch = self.core._selection_timing(conn, cfg)
+            plan = selection_mod.select(conn, unit, window=window, batch=batch, now=at)
+        unresolved = selection_mod.unresolved_refs(conn, unit)
+        refs = list(dict.fromkeys([*(plan.get("deliver") or ()),
+                                   *selection_mod.formal_refs(conn, unit, unresolved, now=at)]))
+        if not refs:
+            return
+        overdue = []
+        threshold = window + self.core._DELIVERY_ALERT_TIMEOUT
+        for ref in refs:
+            row = conn.execute(
+                "SELECT created_at, from_actor, meta_json FROM letters WHERE letter_id=?", (ref,)).fetchone()
+            sent = selection_mod._epoch(row["created_at"]) if row else None
+            if sent is not None and at - sent >= threshold:
+                overdue.append((sent, ref, row))
+        if not overdue:
+            return
+        overdue.sort(key=lambda item: (item[0], item[1]))
+        incidents = []
+        seen_incidents = set()
+        for _sent, ref, row in overdue:
+            alert = self.core._delivery_alert_origin(row)
+            if alert is not None:
+                # Never escalate a Boss fallback alert or wrap a supervision alert inside another alert.
+                if alert.get("fallback"):
+                    continue
+                orig_unit, orig_ref = alert.get("unit"), alert.get("ref")
+                if not isinstance(orig_unit, str) or not orig_unit or not isinstance(orig_ref, str) or not orig_ref:
+                    continue
+                if (orig_unit, orig_ref) in seen_incidents:
+                    continue
+                st = conn.execute(
+                    "SELECT state, accepted_at FROM letter_states WHERE box=? AND letter_id=?",
+                    (orig_unit, orig_ref)).fetchone()
+                if not st or st["state"] != "delivered" or st["accepted_at"] is not None:
+                    continue
+                if orig_ref not in selection_mod.formal_refs(conn, orig_unit, (orig_ref,), now=at, _seen_alerts=(ref,)):
+                    continue
+                orig_reason = (
+                    "vacant" if not self.core.due_consumers(conn, orig_unit)
+                    else "quota" if self.core._delivery_unit_quota_blocked(conn, orig_unit)
+                    else "normal"
+                )
+                seen_incidents.add((orig_unit, orig_ref))
+                incidents.append((orig_unit, orig_ref, orig_reason))
+            else:
+                if unit == operator or (unit, ref) in seen_incidents:
+                    continue
+                seen_incidents.add((unit, ref))
+                incidents.append((unit, ref, reason))
+        if not incidents:
+            return
+        grouped = {}
+        for orig_unit, orig_ref, orig_reason in incidents:
+            route = self.core._delivery_alert_route(
+                conn, orig_unit, at, orig_ref=orig_ref, window=window, operator=operator)
+            for recipient in route["targets"]:
+                grouped.setdefault((orig_unit, recipient, route["fallback"]), []).append((orig_ref, orig_reason))
+        operator_has_host = any(b.actor == operator and b.host_session_ref for b in self._bindings)
+        for (orig_unit, recipient, fallback), items in grouped.items():
+            target_set = {orig_ref for orig_ref, _ in items}
+            first_ref, first_reason = items[0]
+            first_project = self.core._delivery_alert_work_project(conn, first_ref)
+            existing = conn.execute(
+                "SELECT l.letter_id, s.state, s.accepted_at,"
+                " json_extract(l.meta_json,'$.delivery_alert.ref') AS orig_ref,"
+                " json_extract(l.meta_json,'$.delivery_alert.fallback') AS is_fallback"
+                " FROM letters l JOIN letter_states s ON s.letter_id=l.letter_id"
+                " WHERE l.from_actor=? AND s.box=? AND json_valid(l.meta_json)"
+                " AND json_extract(l.meta_json,'$.system')='delivery.unconfirmed'"
+                " AND json_extract(l.meta_json,'$.delivery_alert.unit')=?",
+                (core_mod.SYSTEM_MAIL_SENDER, recipient, orig_unit)).fetchall()
+            active = []
+            for row in existing:
+                if bool(row["is_fallback"]) != fallback:
+                    continue
+                ex_ref = row["orig_ref"]
+                if ex_ref in target_set:
+                    active.append(row)
+                    continue
+                if isinstance(ex_ref, str) and ex_ref and self.core._delivery_alert_work_project(conn, ex_ref) == first_project:
+                    ex_st = conn.execute(
+                        "SELECT state, accepted_at FROM letter_states WHERE box=? AND letter_id=?",
+                        (orig_unit, ex_ref)).fetchone()
+                    if (ex_st and ex_st["state"] == "delivered" and ex_st["accepted_at"] is None
+                            and ex_ref in selection_mod.formal_refs(conn, orig_unit, (ex_ref,), now=at)):
+                        active.append(row)
+            if active:
+                if (any(row["state"] == "delivered" and row["accepted_at"] is None for row in active)
+                        and (recipient != operator or operator_has_host)):
+                    row = due_mod.get(conn, due_mod.due_key("batch", recipient))
+                    if not row or row["state"] != "armed":
+                        self.core._arm_batch_due(
+                            conn, [{"box": recipient}], touched=[recipient], now_ts=at,
+                            need="coordinate", informational=False)
+                continue
+            locale = self.core._locale_of(cfg, recipient)
+            self._warn_unaccepted(conn, orig_unit, first_ref, recipient, at, locale, first_reason, fallback=fallback)
 
     def _notify_tool(self, conn, row):
         binding = conn.execute("SELECT actor FROM bindings WHERE binding_id=? AND generation=? AND state='active' AND revoked_at IS NULL",
@@ -1092,7 +1331,7 @@ class Officed:
         return path
 
     def _dispatch(self, actions):
-        """提交后写持久帧，再启动对应的 Codex 消费者。"""
+        """提交后写持久帧，再通知正在等待的宿主。"""
         sender = getattr(self, "dispatch", None)
         if sender is None or not actions:
             return
@@ -1110,11 +1349,11 @@ class Officed:
             with self._frames_ready:
                 self._frame_seq += 1
                 self._frames_ready.notify_all()
+        targets = set()
         for action in written:
-            sent_to = set()
             for binding in self._bindings:
                 ref = binding.host_session_ref
-                if binding.ctx.get("surface") != "codex" or not ref or ref in sent_to:
+                if binding.ctx.get("surface") != "codex" or not ref:
                     continue
                 try:
                     if action.get("unit") not in self._carried_units(binding):
@@ -1123,12 +1362,14 @@ class Officed:
                         if (worker_mod.quota_blocked(conn, binding.binding_id, binding.generation)
                                 or selection_mod.own_alert_only(conn, binding.host_session_ref, action.get('refs'), action.get('unit'))):
                             continue
-                    sent_to.add(ref)
-                    subprocess.Popen(self._codex_command(binding, "send", action["due_key"]),
-                                     env=self._codex_env(),
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
                 except Exception as exc:  # The frame is durable; the regular poll can still pick it up.
-                    self._log(f"Codex 消费者未启动 {ref} {action.get('due_key')}：{type(exc).__name__}: {exc}")
+                    self._log(f"Codex 消费者检查失败 {ref} {action.get('due_key')}：{type(exc).__name__}: {exc}")
+                    continue
+                targets.add(ref)
+        if targets:
+            with self._frames_ready:
+                self._codex_pending.update(dict.fromkeys(sorted(targets)))
+                self._frames_ready.notify_all()
 
     # ------------------------------------------------- 唤醒回执（同一条受控连接上）
     #: 帧文件仍是持久记录（`delivery/dispatch.py` 的边界不变：socket 是宿主→Core 方向）。
@@ -1174,27 +1415,25 @@ class Officed:
     AWAIT_DEFAULT_MS = 25000
     AWAIT_MAX_MS = 60000
 
-    def _await_wake(self, units, binding, wait_ms, skip):
+    def _await_wake(self, units, binding, wait_ms, skip, disconnected=None):
         """Wait for a persisted frame. Snapshot the signal before scanning to avoid missing one."""
         skip = set(skip or ())
         units = list(units or ())
         deadline = time.monotonic() + max(0, min(int(wait_ms), self.AWAIT_MAX_MS)) / 1000.0
-        while not self._stop.is_set():
+        def stopped():
+            return self._stop.is_set() or (disconnected and disconnected())
+
+        while not stopped():
             with self._frames_ready:
                 seq = self._frame_seq
             frames = self._frames_of(units, binding, skip)
             if frames:
                 return frames
             with self._frames_ready:
-                if self._stop.is_set():
+                if not self._frames_ready.wait_for(lambda: stopped() or self._frame_seq != seq,
+                                                   deadline - time.monotonic()):
                     break
-                if self._frame_seq != seq:
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._frames_ready.wait(remaining)
-        return [] if self._stop.is_set() else self._frames_of(units, binding, skip)
+        return [] if stopped() else self._frames_of(units, binding, skip)
 
     def _ack_ready(self, frame, binding):
         """Acknowledge only the current binding's exact frame after native receipt.
@@ -1242,7 +1481,7 @@ class Officed:
                     return True
         return False
 
-    def _wake_op(self, req, binding):
+    def _wake_op(self, req, binding, disconnected=None):
         """Read the binding's wake frames or acknowledge an observed delivery."""
         asked = req.get("unit")
         # 显式给了单元：只读它；没给：**个人箱 + 现任岗位**，由服务端现算（宿主不扫目录）。
@@ -1255,7 +1494,7 @@ class Officed:
         if req.get("op") == "round.await":
             wait_ms = req.get("wait_ms")
             frames = self._await_wake(units, binding, self.AWAIT_DEFAULT_MS if wait_ms is None
-                                      else wait_ms, req.get("skip"))
+                                      else wait_ms, req.get("skip"), disconnected)
             if frames:
                 # 岗位单元按**当前**可信绑定重核：等的那几十秒里可能换了任，旧持有者不得取走
                 # 写着新持有者责任的那一帧。
@@ -1330,8 +1569,22 @@ class Officed:
                 self._server.close()
             except OSError:
                 pass
+        if self._codex_poller is not None and self._codex_poller is not threading.current_thread():
+            self._codex_poller.join()
         if not self._serving:
             self._cleanup_listener()
+
+
+def _routine_backup(core, home):
+    backups = home / "backups"
+    directory = backups / "routine"
+    if backups.is_symlink() or directory.is_symlink():
+        raise ValueError("Office backup directories must not be symbolic links")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with directory_lock(directory, exclusive=True):
+        dest = directory / f"snapshot-{time.time_ns()}-{uuid.uuid4().hex[:8]}"
+        result = core.store_snapshot(dest)
+        return {**result, **prune_backups(dest, pattern=r"snapshot-\d+-[0-9a-f]{8}", marker="office_core.db")}
 
 
 def main(argv=None):
@@ -1341,10 +1594,11 @@ def main(argv=None):
     ap.add_argument("--socket", default=None, help="unix socket path (default <home>/sock/officed.sock)")
     ap.add_argument("--descriptor", default=None, help="descriptor path (default <socket dir>/officed.json)")
     ap.add_argument("--version", action="store_true")
-    # 场景 8 的存储段：**停下来做**的两件运维动作，不是线路 op（守护进程不参与还原）。
-    ap.add_argument("--backup", metavar="DEST", help="snapshot <home> into an empty DEST, then exit")
-    ap.add_argument("--restore", metavar="SNAP", help="restore SNAP into an empty --home, then exit")
-    ap.add_argument("--gc", action="store_true", help="delete artifact objects no submission references")
+    maintenance = ap.add_mutually_exclusive_group()
+    maintenance.add_argument("--backup", metavar="DEST", help="keep a snapshot of <home> in an empty DEST")
+    maintenance.add_argument("--routine-backup", action="store_true", help="take a snapshot and keep the latest three routine snapshots")
+    maintenance.add_argument("--restore", metavar="SNAP", help="restore SNAP into an empty --home, then exit")
+    maintenance.add_argument("--gc", action="store_true", help="delete artifact objects no submission references")
     args = ap.parse_args(argv)
     if args.version:
         print("officed 0.1 (W439)")
@@ -1357,14 +1611,17 @@ def main(argv=None):
         if any(path and not Path(path).expanduser().resolve().is_relative_to(root) for path in paths):
             print("officed: test paths must be inside OFFICE_TEST_ROOT", file=sys.stderr)
             return 3
-    if args.backup or args.restore or args.gc:
+    if args.backup or args.routine_backup or args.restore or args.gc:
         # 备份/清扫只碰**已经存在**的 home（还原的前提正好相反：目标就是空的）。
-        if (args.backup or args.gc) and not (home / "office_core.db").is_file():
+        if (args.backup or args.routine_backup or args.gc) and not (home / "office_core.db").is_file():
             print("officed: 这个 home 还没有库：%s" % (home / "office_core.db"), file=sys.stderr)
             return 2
         daemon_core = core_mod.Core(home, registered_refs={})
         try:
-            done = (daemon_core.store_snapshot(args.backup) if args.backup
+            if args.backup and Path(args.backup).expanduser().resolve().is_relative_to((home / "backups/routine").resolve()):
+                raise ValueError("Choose a manual backup directory outside backups/routine")
+            done = (_routine_backup(daemon_core, home) if args.routine_backup
+                    else daemon_core.store_snapshot(args.backup) if args.backup
                     else daemon_core.store_restore(args.restore) if args.restore
                     else daemon_core.store_gc())
         except Exception as exc:         # 运维动作的边界：一句原因 + 非零退出，不抛栈给运维看
@@ -1394,22 +1651,28 @@ def main(argv=None):
         role = conn.execute("SELECT host_session_ref FROM bindings WHERE binding_id=? AND state='active'"
                             " AND revoked_at IS NULL", (unit,)).fetchone()
         sessions = [b for b in daemon._bindings if b.actor in who and b.host_session_ref
-                    and (b.actor == unit or (role and role["host_session_ref"] == b.host_session_ref))
+                    and (b.actor == unit or role is None or role["host_session_ref"] == b.host_session_ref)
                     and worker_mod.quota_bindings(conn, b.binding_id, b.generation)]
         if sessions and all(worker_mod.quota_blocked(conn, b.binding_id, b.generation) for b in sessions):
             return {"reason": "quota_blocked"}
-        daemon.core._recover_rounds(conn, unit, time.time(), unsent_only=True)
-        window, batch = daemon.core._selection_timing()
-        plan = selection_mod.select(conn, unit, window=window, batch=batch)
+        at = time.time()
+        daemon.core._recover_rounds(conn, unit, at, unsent_only=True)
+        cfg = daemon.core._config()
+        window, batch = daemon.core._selection_timing(conn, cfg)
+        plan = selection_mod.select(conn, unit, window=window, batch=batch, now=at)
+        deliver = plan.get("deliver") or ()
+        # Reuse this round's selection; only a blocked unit pays for another read.
+        daemon._warn_blocked(conn, unit, at, "normal", plan=plan, window=window, cfg=cfg)
         # ★ 冻结的是**这一轮选中的全部 ref**：`deliver` 与 `carry` 都进了 `round_ref`（Core 按这个
         #   顺序 INSERT）。只报 `deliver` 会让"帧的 refs"比"真冻结的 refs"少一截 —— 宿主按帧带着
         #   的那批信受理，受理的却只是其中一部分，差额（通知/回执/抄送）永远没人送。
-        return {"refs": list(plan.get("deliver") or ()) + list(plan.get("carry") or ()),
+        return {"refs": [*deliver, *(plan.get("carry") or ())],
                 "reason": plan.get("reason"), "hold_until": plan.get("hold_until"),
-                "bad_created_at": plan.get("bad_created_at")}
+                "bad_created_at": plan.get("bad_created_at"),
+                "locale": daemon.core._locale_of(cfg, unit)}
 
-    daemon.handlers = build_handlers(daemon.core, begin_round=begin_round,
-                                     observe=daemon._observe_tool, notify=daemon._notify_tool)
+    daemon.handlers = build_handlers(daemon.core, begin_round=begin_round, notify=daemon._notify_tool,
+                                     warn=daemon._warn_blocked)
     daemon.dispatch = dispatch_mod.wake_host(box_dir_for=daemon.box_dir_for)
 
     print("officed: home=%s socket=%s bindings=%d descriptors=%s"

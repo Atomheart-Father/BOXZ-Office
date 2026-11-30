@@ -195,11 +195,6 @@ class BindingOperations:
             " updated_at=excluded.updated_at, revoked_at=NULL",
             (binding_id, actor, generation, instance, channel_lifetime_ref, host_session_ref,
              "active", installed_at or now, now))
-        # The governance answer is cached per connection for one transaction (Core keeps it in
-        # `_gov_cache` because `_can_manage` asks it once per row). A binding row is exactly what
-        # that answer is derived from, so every writer here drops the cache rather than leaving a
-        # verdict computed from rows this statement just changed.
-        self._gov_cache.clear()
         # R2 C（admin 124418）：每次真实变更追一条 binding_events 事实。
         # 首次登记 = registered；同键换代次/实例/通道 = rebound；从 revoked 重启用亦记。
         event_op = "registered" if row is None else "rebound"
@@ -225,16 +220,20 @@ class BindingOperations:
             with self._txn() as conn:
                 return self._binding_revoke_apply(conn, binding_id, now_ms=now_ms, now=now)
 
-    def _binding_revoke_apply(self, conn, binding_id, *, now_ms, now):
+    def _binding_revoke_apply(self, conn, binding_id, *, now_ms, now, vacate=False):
         """在**调用方事务**里撤销一条 Binding（W432 P2 抽出，行为与 binding_revoke 逐字一致）。"""
         row = conn.execute("SELECT * FROM bindings WHERE binding_id=?", (binding_id,)).fetchone()
         if row is None:
             raise self.CoreError("not_found", f"binding {binding_id!r} 未登记", en=f"binding {binding_id!r} is not registered")
         if row["state"] == "revoked":
             return {"ok": True, "binding_id": binding_id, "state": "revoked", "changed": False}
+        now_ts = now_ms / 1000
+        roles = (position["role"] for position in self._positions_of(conn, row["actor"]))
+        before = self._pending_position_approval_routes(conn, now_ts, roles)
         conn.execute("UPDATE bindings SET state='revoked', revoked_at=?, updated_at=?"
                      " WHERE binding_id=?", (now, now, binding_id))
-        self._gov_cache.clear()      # the rows governance is derived from just changed
+        if vacate:
+            conn.execute("UPDATE position_holders SET holder=NULL, updated_at=? WHERE position=?", (now, binding_id))
         conn.execute(
             "INSERT INTO binding_events(binding_id, actor, op, generation, instance,"
             " channel_lifetime_ref, acted_at, acted_at_ms, prev_generation, prev_instance,"
@@ -243,6 +242,7 @@ class BindingOperations:
              row["channel_lifetime_ref"] or "", now, now_ms,
              row["generation"], row["instance"], row["channel_lifetime_ref"] or "",
              (row["host_session_ref"] or "") if "host_session_ref" in row.keys() else ""))
+        self._reroute_pending_approvals(conn, before, now_ts)
         return {"ok": True, "binding_id": binding_id, "state": "revoked", "changed": True}
 
     @staticmethod
@@ -396,15 +396,6 @@ class BindingOperations:
             management = bool(self._managed_project_refs(conn, actor, now_ts=now_ts))
         return {"ok": True, "actor": actor, "governance": administrator,
                 "management": management, "actions": {"project.manage": management}}
-
-    # ---------------------------------------------------------------- W70 / #14 带 scope 的信箱判权
-    @staticmethod
-    def mailbox_scope(box):
-        """把信箱（席位）映射为授权 scope 对象引用 `seats.<box>`。
-
-        管理资格与 Grant 的覆盖判定共用这一稳定引用，不另造命名空间。
-        """
-        return ["seats.%s" % box]
 
     def identity_whoami(self, actor, *, now_ts=None):
         """只读：如实回答**入口给出的身份**（r3 §12：员工知道自己的地址）。

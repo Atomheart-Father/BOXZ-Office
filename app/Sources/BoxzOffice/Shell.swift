@@ -14,6 +14,7 @@ struct Shell: View {
                     switch desk.page {
                     case .org: OrgPage(desk: desk)
                     case .work: WorkPage(desk: desk)
+                    case .resources: ResourcesPage(desk: desk)
                     case .usage: UsagePage(desk: desk)
                     case .settings: SettingsPage(desk: desk)
                     case .host: HarnessPage(desk: desk)
@@ -68,9 +69,10 @@ struct TopBar: View {
             Spacer(minLength: 0)
             if mark && desk.writes.mode == .isolated { Chip(text: tr("隔离写入", "Isolated"), style: .mid).fixedSize() }       // 只在隔离 home（测试）上标
             if refresh {
-                Button(tr("刷新", "Refresh")) { Task { await desk.refresh() } }
+                Button(tr("刷新", "Refresh")) { Task { await desk.refreshFromToolbar() } }
                     .buttonStyle(.plain).font(Theme.Font.tab).foregroundStyle(Theme.ink2).lineLimit(1).fixedSize()
                     .padding(.horizontal, 10).frame(minHeight: Theme.control).keyboardShortcut("r").focusRing()
+                    .accessibilityIdentifier("shell.refresh")
             }
             BossButton(desk: desk).fixedSize()
         }
@@ -111,7 +113,7 @@ private struct BossButton: View {
                 if !desk.book.unresolved.isEmpty { Text(tr("未决", "Unresolved")).font(Theme.Font.sub).foregroundStyle(Theme.bad) }
                 if let box = desk.inbox.value, let requests = desk.requests.value {
                     let approvals = requests.items.filter { $0.bossCanApprove == true }.count
-                    CountBlock(n: box.waiting + approvals, lowerBound: !box.complete || !requests.complete || desk.requestCursor != nil)
+                    CountBlock(n: box.waiting + approvals, lowerBound: !box.waitingIsExact || !requests.complete || desk.requestCursor != nil)
                 } else { Text(tr("未知", "Unknown")).font(Theme.Font.sub) }
             }
             .padding(.leading, 12).padding(.trailing, 6).frame(height: Theme.control)
