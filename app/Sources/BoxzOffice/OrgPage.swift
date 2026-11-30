@@ -2,7 +2,7 @@ import SwiftUI
 import OfficeClient
 
 /// Studio：老板 → 项目（01 02 03）→ 经理 / 岗位。事实全部来自 office.lookup（项目明细）与 work.list，不自己推。
-/// 版式取自设计稿 A-组织：68 标题、76 窄体编号、直角连线、红色主块只表示"有信在等你"。
+/// 版式取自设计稿 A-组织：68 标题、76 窄体编号、直角连线。
 struct OrgPage: View {
     @ObservedObject var desk: DeskModel
     private let colSpacing: CGFloat = 40
@@ -51,10 +51,10 @@ struct OrgPage: View {
         String(format: "%02d", (all.firstIndex(of: p) ?? 0) + 1)
     }
 
-    // MARK: 顶部：老板 · 标题 · 统计 · 红块
+    // MARK: 顶部：老板 · 标题 · 统计
     private var titleBlock: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Studio").font(Theme.Font.viewTitle).tracking(Theme.Track.viewTitle).padding(.vertical, -6).lineLimit(1).fixedSize()
+            Text(Page.org.title).font(Theme.Font.viewTitle).tracking(Theme.Track.viewTitle).padding(.vertical, -6).lineLimit(1).fixedSize()
             if let address = desk.adminApproval.value?.studioAddress {
                 Button {
                     if address == "@Boss" { desk.drawer = .inbox }
@@ -74,17 +74,11 @@ struct OrgPage: View {
                 titleBlock
                 Spacer(minLength: 0)
                 stats.padding(.bottom, 4)
-                WaitingBlock(panel: desk.inbox) { desk.drawer = .inbox }
             }
-            // 窗口窄时：标题一行，统计和红块换到下面，不让标题被挤成一字一行。
+            // 窗口窄时把统计放到标题下方。
             VStack(alignment: .leading, spacing: 22) {
                 titleBlock
-                HStack(alignment: .bottom, spacing: 32) {
-                    stats
-                    Spacer(minLength: 0)
-                    WaitingBlock(panel: desk.inbox) { desk.drawer = .inbox }
-                }
-                .padding(.leading, 30)
+                stats.padding(.leading, 30)
             }
         }
         .overlay(alignment: .topLeading) {
@@ -111,7 +105,6 @@ struct OrgPage: View {
             } else {
                 Stat(value: tr("未知", "Unknown"), label: tr("工作", "Work"))
             }
-            Stat(value: tr("未知", "Unknown"), label: tr("正在干活", "Working"), muted: true)      // 没有后端事实源（裁决 D3）；只在这里写一次
         }
     }
 }
@@ -225,7 +218,6 @@ private struct SeatRow: View {
                     Rectangle().fill(Theme.wire).frame(width: Theme.Line.outline, height: isLast ? mid : g.size.height).offset(x: lineX - 0.75)
                     Rectangle().fill(Theme.wire).frame(width: lampLeft - lineX, height: Theme.Line.outline).offset(x: lineX, y: mid - 0.75)
                     Lamp(kind: .unknown).offset(x: lampLeft, y: mid - Theme.marker / 2)
-                        .help(tr("正在干活：未知（后端没有这个事实）", "Working: unknown (the office has no such fact)"))
                 }
             }
             .allowsHitTesting(false)

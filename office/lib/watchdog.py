@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from typing import Literal
 
 
+def shell_tool(name):
+    return isinstance(name, str) and name.lower() in ("bash", "shell", "execute", "terminal")
+
+
 @dataclass(frozen=True)
 class ToolCall:
     binding_id: str

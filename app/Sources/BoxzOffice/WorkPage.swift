@@ -3,21 +3,22 @@ import OfficeClient
 
 /// Work：已完成 Work 的来历图。每个项目一页；只画已完成的，节点之间只有"依据"和"修改"两种线，从左到右 = 从来源到后续；
 /// 没有任何关系的放在图下方。节点上写承办人、承办用量和审核轮次。
-/// 数据：work.list（谁完成了）+ 每件已完成的 work.get(history)（关系、审核轮次、用量卡）。
+/// 数据来自带摘要的已完成 Work 列表。
 struct WorkPage: View {
     @ObservedObject var desk: DeskModel
     @State private var reviewOpen = false
 
     var body: some View {
+        let nodes = desk.doneInTab.map { NodeFacts(row: $0, desk: desk) }
         PageScaffold {
-            PageTitle(title: "Work", fixture: simulated) { stats }
+            PageTitle(title: Page.work.title, fixture: nodes.contains { $0.usage.simulated }) { stats }
             Text(tr("已完成 Work 分析", "Completed-Work analysis")).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 2)
             if reviewOpen { reviewList.padding(.top, 18) }
             if let tab = desk.currentWorkTab {
                 ProjectTabs(desk: desk, current: tab).padding(.top, 26)
                 PanelBody(panel: desk.completed) { list in
                     Text(tr("本页 \(list.items.count) / 共 \(list.total)", "This page \(list.items.count) / \(list.total) total")).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 12)
-                    graph()
+                    graph(nodes, rows: list.items)
                     HStack {
                         if desk.completedCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadCompleted(cursor: nil) } } }
                         if list.hasMore, let next = list.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadCompleted(cursor: next) } } }
@@ -94,12 +95,7 @@ struct WorkPage: View {
 
     // MARK: 图
 
-    private func facts(_ rows: [WorkRow]) -> [NodeFacts] { rows.map { NodeFacts(row: $0, desk: desk) } }
-    private var simulated: Bool { facts(desk.doneInTab).contains { $0.usage.simulated } }
-
-    @ViewBuilder private func graph() -> some View {
-        let rows = desk.doneInTab
-        let all = facts(rows)
+    @ViewBuilder private func graph(_ all: [NodeFacts], rows: [WorkRow]) -> some View {
         let byRef = Dictionary(uniqueKeysWithValues: all.map { ($0.row.ref, $0) })
         let g = WorkGraph(refs: rows.map(\.ref), relations: Dictionary(uniqueKeysWithValues: all.compactMap { f in f.relations.map { (f.row.ref, $0) } }))
         let layout = GraphLayout(graph: g)
@@ -180,18 +176,15 @@ struct WorkPage: View {
 @MainActor struct NodeFacts {
     static var unknown: String { tr("未知", "Unknown") }
     let row: WorkRow
-    let panel: Panel<WorkDetail>
     let usage: (card: WorkUsageCard?, simulated: Bool)
 
     init(row: WorkRow, desk: DeskModel) {
         self.row = row
-        panel = desk.workDetails[row.ref] ?? .loading
-        usage = panel.value.map { desk.usageCard($0) } ?? (nil, false)
+        usage = desk.usageCard(row.ref, row.summary?.usage)
     }
-    var loading: Bool { if case .loading = panel { return true }; return false }
     /// 我指向谁；没读到 = nil。
-    var relations: [WorkRelation]? { panel.value?.relations }
-    var rounds: Int? { panel.value?.reviewRounds }
+    var relations: [WorkRelation]? { row.summary?.relations }
+    var rounds: Int? { row.summary?.reviewRounds }
     var spent: UsageCell? { usage.card.flatMap { $0.covered ? $0.assignee?.cell : nil } }
     /// 承办用的模型（没拆 / 没读到 = 空 = "未知"）。
     var assigneeModels: [String] { (usage.card?.assigneeModels ?? []).map { $0 ?? Self.unknown } }
@@ -203,10 +196,10 @@ struct WorkPage: View {
     var modelText: String { assigneeModels.isEmpty ? Self.unknown : assigneeModels.joined(separator: "、") }
 
     static func n(_ v: Int?) -> String { v.map(TokenFmt.short) ?? unknown }
-    var inText: String { loading ? "…" : Self.n(spent?.tokensIn) }
-    var outText: String { loading ? "…" : Self.n(spent?.tokensOut) }
-    var cacheText: String { loading ? "…" : Self.n(spent?.tokensCache) }
-    var roundsText: String { loading ? "…" : (rounds.map { tr("\($0) 轮", "\($0)") } ?? Self.unknown) }
+    var inText: String { Self.n(spent?.tokensIn) }
+    var outText: String { Self.n(spent?.tokensOut) }
+    var cacheText: String { Self.n(spent?.tokensCache) }
+    var roundsText: String { rounds.map { tr("\($0) 轮", "\($0)") } ?? Self.unknown }
 }
 
 // MARK: - 节点

@@ -34,6 +34,7 @@ const STRIP = new Set([
 	"channel_lifetime_ref", "channelLifetimeRef", "host_session_ref", "hostSessionRef", "session_token",
 	"endpoint", "socket", "socket_path", "socketPath",
 	"act_key", "now_ts", "created_at", "acted_at", "timestamp",
+	"operation_ref",
 	"expected_version", "change_set", "digest", "sha256", "grants", "grant_ref", "grant_version",
 ]);
 
@@ -58,6 +59,15 @@ function canonical(v) {
 
 function digest(v) {
 	return createHash("sha256").update(JSON.stringify(canonical(v))).digest("hex").slice(0, 16);
+}
+
+// ★ W24: an operation_ref is chosen by the caller before the first send, so it survives a lost answer
+//   and a rebuilt adapter without a journal. Deriving the key (rather than caching it) means every host
+//   process reaches the same Core idempotency record; different refs are different operations even when
+//   every business field is identical. Core still checks the parameter digest, so reusing one ref for
+//   different fields is a conflict, never a silent replay.
+function operationKey(op, ref) {
+	return `opref:${op}:${createHash("sha256").update(ref, "utf8").digest("hex").slice(0, 32)}`;
 }
 
 function normalizeDescriptor(d) {
@@ -210,12 +220,15 @@ export function buildBody(tool, args) {
 }
 
 // ★ W229 R3（R3-W229.1 第 2 条）：结果未知时的续接回执。
-//   作用域只有普通发信/回信这两条既有工具：结果未知时把**这次**操作的身份（actor/op/业务参数摘要/
-//   act_key/签发时间）编成一个不透明回执交给模型；续接时原样带回来 ⇒ 适配器还原成**同一个**
-//   act_key ⇒ Core 的 (actor, op, act_key) 幂等域回放首次结果、端点按它派生同一个 letter id。
+//   作用域是普通发信/回信，以及 W24 的 Work/申请创建：结果未知时把**这次**操作的身份
+//   （actor/op/业务参数摘要/act_key/签发时间）编成一个不透明回执交给模型；续接时原样带回来
+//   ⇒ 适配器还原成**同一个** act_key ⇒ Core 的 (actor, op, act_key) 幂等域回放首次结果。
 //   它不是权限凭证：身份仍来自受控 ctx，回执里的字段逐项与本次调用比对，不一致就明确拒绝，
-//   既不猜新动作也不按正文去重；新发一封不带回执 ⇒ 照常铸新动作（内容相同也是两封）。
+//   既不猜新动作也不按正文去重；新动作不带回执 ⇒ 照常铸新动作（内容相同也是两笔）。
+//   ★ W24：创建类动作还接受**调用方先取定**的 operation_ref；即使 Core 已提交而回包在适配器
+//   重启前丢失（模型连 retry_ref 都没看到），同一个 operation_ref 仍会派生出同一个 act_key。
 const RETRY_REF_PREFIX = "r1.";
+const CREATE_OPS = new Set(["work.create", "request.create"]);
 const RETRY_OPS = new Set(["letter.send"]);
 // ★ W229 R3.2（R3-W229.2 第 ② 条）：**不设客户端时间门**。回执里带 `t` 只是给人看，
 //   不参与判定：多久之后能续接，取决于 Core 里那条动作事实还在不在（Core 不删 actions，
@@ -254,15 +267,20 @@ const MSG = {
 	retry_ref_invalid: () => fill("retry_ref_invalid", {}),
 	retry_ref_mismatch: (why) => fill("retry_ref_mismatch", { why }),
 	retry_hint: () => fill("retry_hint", {}),
+	retry_hint_create: () => fill("retry_hint_create", {}),
 	outcome_unknown_letter: () => fill("outcome_unknown_letter", {}),
+	outcome_unknown_create: () => fill("outcome_unknown_create", {}),
 	outcome_unknown_write: () => fill("outcome_unknown_write", {}),
 };
 
+function previewWork(item) {
+	if (!item.objective || item.objective.length <= 80) return item;
+	const chars = Array.from(item.objective);
+	return chars.length > 80 ? { ...item, objective: chars.slice(0, 80).join("") + "…" } : item;
+}
+
 function publicTodo(todo) {
-	const items = todo.items.slice(0, 20).map(item => {
-		const chars = Array.from(item.objective || "");
-		return chars.length > 80 ? { ...item, objective: chars.slice(0, 80).join("") + "…" } : item;
-	});
+	const items = todo.items.slice(0, 20).map(previewWork);
 	return { ...todo, ...(todo.items.length > items.length ? { omitted: todo.items.length - items.length } : {}), items };
 }
 
@@ -270,7 +288,8 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 	const trusted = trustedFrom(endpoint);
 	const say = (key, ...a) => MSG[key](...a)[normLocale(locale()) === "en" ? 1 : 0];
 	let seq = 0;
-	// work_ref -> latest observed version; session-local and lost on restart.
+	// work_ref -> last full-detail/create version, or the result of a write that carried an
+	// expected_version. A list preview or a versionless withdraw/review never becomes a write baseline.
 	const versions = new Map();
 	// ★ W229 R3.3（R3-W229.3）：**非信件**写动作保留原来的同进程续接 —— 结果未知时同一份业务参数
 	//   再调一次复用同一个 act_key（Core 的 (actor, op, act_key) 幂等域会回放首次结果，不会建第二笔）。
@@ -286,8 +305,10 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 	}
 
 	function observe(result) {
-		if (result?.work_ref && Number.isInteger(result.version) && result.version >= (versions.get(result.work_ref) ?? -Infinity))
-			versions.set(result.work_ref, result.version);
+		const ref = result?.work_ref;
+		if (!ref || !Number.isInteger(result.version) || result.version < (versions.get(ref) ?? -Infinity)) return;
+		if (result.state === "Done" || result.state === "Cancelled") versions.delete(ref);
+		else versions.set(ref, result.version);
 	}
 
 	async function send(body) {
@@ -319,21 +340,30 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 			};
 		}
 		let body = buildBody(tool, args);
-		if (name === "office_letter_list") body.limit ??= 50;
+		if (name === "office_letter_list" || name === "office_usage_read") body.limit ??= 50;
 		if (name === "office_letter_read") body.accept_on_read = true;
 		if (tool.write) {
 			// ★ W229 R3：回执只在适配器里解释，绝不作为业务字段上线路。
 			const retryArg = typeof body.retry_ref === "string" ? body.retry_ref.trim() : "";
 			delete body.retry_ref;
+			// ★ W24：创建类动作的显式操作身份。模型在第一次发送前就能取定它，所以即使 Core 已提交、
+			//   回包在适配器重启前丢失（连 retry_ref 都没拿到），恢复后仍能回到同一条 Core 动作记录。
+			//   它不从业务参数推导；不同 operation_ref 就是两次主动创建，字段完全相同也一样。
+			const create = CREATE_OPS.has(tool.op);
+			const operationArg = create && typeof args?.operation_ref === "string" ? args.operation_ref.trim() : "";
 			const usesReceipt = RETRY_OPS.has(tool.op), k = digest([name, body]);
-			const pending = !usesReceipt && unresolved.get(k);
+			// 没有显式 operation_ref 的旧创建调用仍走同进程未决续接；只有带显式身份时才跨进程/宿主确定。
+			const unknownText = tool.op === "letter.send" ? "outcome_unknown_letter"
+				: create ? "outcome_unknown_create" : "outcome_unknown_write";
+			const rememberUnknown = !usesReceipt && !operationArg && !retryArg;
+			const pending = rememberUnknown && unresolved.get(k);
 			if (pending) body = pending;
 			else if (body.expected_version === undefined && tool.op !== "work.review" && versions.has(body.work_ref))
 				body.expected_version = versions.get(body.work_ref);
 			else if (trusted && body.expected_version === undefined && (tool.op === "work.update" || tool.op === "work.publish"))
 				return {ok:false, error:"work_version_required", sent:false, message:normLocale(locale()) === "en"
-					? "Read this Work in this session or supply expected_version from a prior read."
-					: "先在当前会话读这件 Work，或提供此前读到的 expected_version。"};
+					? "Read the Work with office_work_get, or supply expected_version from a prior read."
+					: "请先用 office_work_get 读这件 Work，或提供此前读到的 expected_version。"};
 			let actKey;
 			if (retryArg) {
 				// 续接：回执必须与**这次身份、这个动作、这份业务参数**一致（没有时间门）；
@@ -346,18 +376,20 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 				if (parsed.o !== tool.op) {
 					return { ok: false, error: "retry_ref_op_mismatch", message: say("retry_ref_mismatch", "op"), sent: false };
 				}
-				if (parsed.d !== k) {
+				if (parsed.d !== k || (operationArg && operationKey(tool.op, operationArg) !== parsed.k)) {
 					return { ok: false, error: "retry_ref_payload_mismatch", message: say("retry_ref_mismatch", "payload"), sent: false };
 				}
 				actKey = parsed.k;      // 回执自描述、无签名：它不是凭证/授权，只用来沿用原操作键；
 				                        // 真正拦住越界的是上面三项一致性 + Core 自己的身份与冲突保护。
-			} else if (usesReceipt) {
-				actKey = mintKey(tool.op);      // 信件：不带回执就是新的一封（不替用户判"是不是同一次"）
+			} else if (operationArg) {
+				actKey = operationKey(tool.op, operationArg);
+			} else if (pending) {
+				actKey = pending.act_key;        // 旧调用：同一进程内结果未知后原样重试才续接
 			} else {
-				actKey = pending?.act_key ?? mintKey(tool.op);
+				actKey = mintKey(tool.op);       // 成功后再调、或进程重启后无显式身份，都是新动作
 			}
 			body.act_key = actKey;
-			const sentBody = pending || (!usesReceipt && structuredClone(body));
+			const sentBody = pending || (rememberUnknown && structuredClone(body));
 			if (sentBody) body = sentBody;
 			let res;
 			for (let i = 0; ; i++) {
@@ -367,20 +399,26 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 			}
 			const retryLostAuthority = (pending || retryArg) && res?.ok === false && res.error === "unauthorized_attempt";
 			if (outcomeOf(res) === OUTCOMES.unknown || retryLostAuthority) {
-				if (!usesReceipt) unresolved.set(k, sentBody);
-				const out = { ...res, error: "outcome_unknown",
-					message: say(usesReceipt ? "outcome_unknown_letter" : "outcome_unknown_write") };
-				if (usesReceipt && trusted?.actor) {
-					// 给**同一次**操作的续接回执；模型主动新发（不带它）不受影响。
+				if (rememberUnknown) unresolved.set(k, sentBody);
+				const out = { ...res, error: "outcome_unknown", message: say(unknownText) };
+				delete out.message_en;
+				if ((usesReceipt || create) && trusted?.actor) {
+					// 给**同一次**操作的续接回执；模型主动新动作（不带它）不受影响。
 					out.retry_ref = makeRetryRef({ actor: trusted.actor, op: tool.op, paramsDigest: k,
 						actKey: body.act_key, at: now() });
-					out.retry_hint = say("retry_hint");
+					out.retry_hint = say(create ? "retry_hint_create" : "retry_hint");
 				}
 				return out;
 			}
 			// Busy and unsent retries do not resolve an earlier unknown write.
-			if (!pending || res?.ok !== false || (res.error !== "busy" && res.sent !== false)) unresolved.delete(k);
-			if (res?.ok !== false) observe(res);
+			if (unresolved.get(k)?.act_key === actKey
+				&& (res?.ok !== false || (res.error !== "busy" && res.sent !== false))) unresolved.delete(k);
+			if (res?.ok !== false) {
+				if (tool.op === "work.create") observe(res);
+				else if (body.expected_version !== undefined) {
+					observe(res);
+				}
+			}
 			return res;
 		}
 		let res = await send(body);
@@ -389,8 +427,11 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 			res = await send(body);
 		}
 		if (tool.op === "work.get" && res && res.ok !== false) observe(res);
-		if (tool.op === "work.list" && res?.ok !== false && Array.isArray(res?.items))
-			for (const item of res.items) observe(item);
+		if (tool.op === "work.list" && res?.ok !== false && Array.isArray(res?.items)) {
+			// Deliberately no observe(): a list item is a preview, not the full contract this
+			// session read. Caching it would let a later write auto-upgrade over unseen fields.
+			res = { ...res, items: res.items.map(previewWork) };
+		}
 		if (tool.op === "work.runnable" && res?.ok !== false && Array.isArray(res?.items)) res = publicTodo(res);
 		if (tool.op === "work.get" && res?.ok !== false && Array.isArray(res?.todo?.items)) res = { ...res, todo: publicTodo(res.todo) };
 		return res;

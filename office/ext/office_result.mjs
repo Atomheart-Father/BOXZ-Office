@@ -87,12 +87,14 @@ export function renderToolResult(result, locale = DEFAULT_LOCALE) {
 		const code = result.error ?? "error";
 		const head = idx ? `Not done: ${code}` : `未完成：${code}`;
 		const lines = [head];
+		const {message_en: english, message_zh: chinese, ...fields} = result;
+		const localizedMessage = (idx ? english : chinese) || result.message;
 		// the wire message is "code: text"; the head line already names the code
-		const msg = result.message ? String(result.message).replace(new RegExp(`^${code}: `), "") : "";
+		const endpointGuide = code === "no_controlled_endpoint" && NO_ENDPOINT_STATE[result.state]?.[idx];
+		const msg = !endpointGuide && localizedMessage ? String(localizedMessage).replace(new RegExp(`^${code}: `), "") : "";
 		if (msg) lines.push(msg);
 		// 原因可证实时用具体那句（业务口径在本共享层，不在宿主里）；否则用兜底那句。
-		const g = (code === "no_controlled_endpoint" && NO_ENDPOINT_STATE[result.state]?.[idx])
-			|| GUIDE[code]?.[idx];
+		const g = endpointGuide || GUIDE[code]?.[idx];
 		if (g) lines.push(g);
 		const d = result.detail;
 		// detail values the message already names are not repeated
@@ -103,13 +105,14 @@ export function renderToolResult(result, locale = DEFAULT_LOCALE) {
 		if (result.retry_hint) lines.push(String(result.retry_hint));
 		if (Object.keys(extra).length) lines.push(JSON.stringify(extra));
 		if (result.reason_code) lines.push(`reason_code=${result.reason_code}`);
-		return { content: [{ type: "text", text: lines.join("\n") }], details: result, isError: true };
+		const details = { ...fields, message: endpointGuide || localizedMessage };
+		return { content: [{ type: "text", text: lines.join("\n") }], details, isError: true };
 	}
 	const shown = compact(result ?? null);
 	// No indentation: the layout carries no information for the model and is paid on every call.
 	// Field set and order are unchanged -- this is the one place the text shape is decided, and both
 	// entries (CLI and MCP) print exactly this.
-	return { content: [{ type: "text", text: JSON.stringify(shown ?? null) }], details: result };
+	return { content: [{ type: "text", text: JSON.stringify(shown ?? null) }], details: shown };
 }
 
 /**

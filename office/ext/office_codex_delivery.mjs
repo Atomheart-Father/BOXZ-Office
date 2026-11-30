@@ -1,7 +1,7 @@
 import {spawn, spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {createInterface} from 'node:readline';
-import {handleClaudeHook, recordCodexUnsent} from './office_claude_hook.mjs';
+import {handleSerialDelivery, recordCodexUnsent} from './office_serial_delivery.mjs';
 import {nativeDescriptor, openSession} from './office_socket.mjs';
 import {reportCodexUsage} from './office_codex_usage.mjs';
 
@@ -9,15 +9,18 @@ async function reportTurn(core, turn) {
   const report = (kind, ts, fields = {}) => core.handle({op:'host.event', kind, ts, turn_id:turn.id,
     act_key:'codex:observation:' + kind + ':' + turn.id, ...fields});
   const outcome = {completed:'completed', failed:'failed', interrupted:'interrupted'}[turn.status];
-  if (!outcome || !Number.isFinite(turn.completedAt)) return;
+  if (!outcome || !Number.isFinite(turn.completedAt)) return false;
   const failure = turn.error?.codexErrorInfo;
   const category = typeof failure === 'string' ? failure : Object.keys(failure || {})[0];
   const status = failure?.[category]?.httpStatusCode;
-  if (outcome === 'failed' && failure === 'usageLimitExceeded')
-    await report('quota', turn.completedAt, {reason:'quota_exhausted', status:429});
-  await report('turn_end', turn.completedAt, {...(outcome ? {outcome} : {}),
+  if (outcome === 'failed' && failure === 'usageLimitExceeded') {
+    const quota = await report('quota', turn.completedAt, {reason:'quota_exhausted', status:429});
+    if (quota?.ok !== true) return false;
+  }
+  const ended = await report('turn_end', turn.completedAt, {outcome,
     ...(outcome === 'failed' && category ? {reason:category} : {}),
     ...(Number.isInteger(status) ? {status} : {})});
+  return ended?.ok === true;
 }
 
 const [mode, session, arg, monitoredTurn] = process.argv.slice(2);
@@ -25,11 +28,12 @@ const dueKey = mode === 'send' ? arg : undefined;
 const candidates = mode === 'poll' && arg ? JSON.parse(arg) : [];
 const wanted = new Set(candidates.map(row => row.token));
 const nativeRefs = new Set(candidates.map(row => row.native_ref).filter(ref => typeof ref === 'string' && ref));
+const needsPayload = candidates.some(row => !nativeRefs.has(row.native_ref));
 const earliest = Math.min(...candidates.map(row => row.begun_ts).filter(Number.isFinite));
 try {
   if (mode === 'monitor') {
     const event = JSON.parse(readFileSync(0, 'utf8'));
-    await handleClaudeHook({event, mode, descriptorPath:nativeDescriptor(null, 'codex', event.session_id),
+    await handleSerialDelivery({event, mode, descriptorPath:nativeDescriptor(null, 'codex', event.session_id),
       hostPid:process.ppid, codexNative:true});
     process.exit(0);
   }
@@ -40,7 +44,7 @@ try {
     promptMatches: (prompt, expected) => typeof prompt === 'string' && prompt === expected,
     stopCanStart: false, waitMs: 1, dueKey, codexNative: true};
   {
-    let result = await handleClaudeHook({...options, mode: 'prepare'});
+    let result = await handleSerialDelivery({...options, mode: 'prepare'});
     const retry = result?.reason === 'pending' && typeof result.text === 'string';
     const handed = result?.status === 'handoff';
     if (!handed && !retry && mode === 'send') process.exit(0);
@@ -54,7 +58,7 @@ try {
     const timer = setTimeout(() => { timedOut = true; child.kill(); rl.close(); }, 10000);
     const call = (id, method, params) => child.stdin.write(JSON.stringify({id, method, params}) + '\n');
     async function enqueue() {
-      const permission = await handleClaudeHook({...options, mode:'authorize', expectedOffer:result.state?.offer});
+      const permission = await handleSerialDelivery({...options, mode:'authorize', expectedOffer:result.state?.offer});
       if (permission?.allowed !== true || timedOut || child.exitCode !== null) {
         if (permission && !permission.allowed && !permission.unknown) unsent = false;
         finished = true;
@@ -63,18 +67,40 @@ try {
       nativeWrite = true;
       call(2, 'thread/queue/add', {threadId:ref, clientUserMessageId:marker, input:[{type:'text', text:result.text}]});
       if (result.state?.frame?.kind === 'batch_round')
-        await handleClaudeHook({...options, mode:'attempted', expectedOffer:result.state.offer});
+        await handleSerialDelivery({...options, mode:'attempted', expectedOffer:result.state.offer});
     }
     let usageTurn, markerFound = false, firstPage = true, currentTurn;
     let marker = result.text?.split('\n', 1)[0];
     call(1, 'initialize', {clientInfo: {name: 'office', version: '1'}, capabilities: {experimentalApi: true}});
     const stream = rl[Symbol.asyncIterator]();
+    async function exchange(id, method, params) {
+      if (timedOut || child.exitCode !== null) return;
+      call(id, method, params);
+      for (let next; !(next = await stream.next()).done;) {
+        const msg = JSON.parse(next.value);
+        if (msg.id === id) return msg.result;
+      }
+    }
+    const codexQueue = {
+      async read(clientMarker) {
+        let cursor;
+        do {
+          const page = await exchange(8, 'thread/queue/list', {threadId:ref, limit:100, cursor});
+          const item = page?.data?.find(entry => entry.clientUserMessageId === clientMarker);
+          if (item) return item;
+          cursor = page?.nextCursor;
+        } while (cursor);
+      },
+      update: (id, text) => exchange(9, 'thread/queue/update', {
+        threadId:ref, queuedSubmissionId:id, input:[{type:'text', text}],
+      }),
+    };
     for (let next; !(next = await stream.next()).done;) {
       const msg = JSON.parse(next.value);
       if (msg.id === 1 && msg.result) {
         if (retry) call(5, 'thread/queue/list', {threadId: ref, limit: 100});
         else if (handed) await enqueue();
-        else call(6, 'thread/turns/list', {threadId: ref, limit: wanted.size ? 20 : 1, sortDirection: 'desc', itemsView: wanted.size ? 'full' : 'notLoaded'});
+        else call(6, 'thread/turns/list', {threadId: ref, limit: wanted.size ? 20 : 1, sortDirection: 'desc', itemsView: needsPayload ? 'full' : 'notLoaded'});
       }
       if (msg.error) {
         console.error('office codex delivery: RPC', JSON.stringify(msg.error));
@@ -82,8 +108,14 @@ try {
         if (msg.id === 2) finished = true;
         break;
       }
-      if (msg.id === 2 && msg.result?.queuedSubmission?.clientUserMessageId === marker)
+      if (msg.id === 2 && msg.result?.queuedSubmission?.clientUserMessageId === marker) {
+        // Other units dispatched in the same pass can ride before we open an idle Desktop.
+        const queuedItem = msg.result.queuedSubmission;
+        if (queuedItem.id)
+          await handleSerialDelivery({...options, mode:'append', expectedOffer:result.state?.offer, queuedItem, codexQueue});
+        if (timedOut || child.exitCode !== null) break;
         call(3, 'thread/turns/list', {threadId: ref, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded'});
+      }
       if (msg.id === 3) {
         const turns = msg.result?.data, latest = turns?.[0];
         if (!Array.isArray(turns) || (turns.length && (!['completed', 'interrupted', 'failed'].includes(latest?.status) || !Number.isFinite(latest.completedAt)))) {
@@ -104,8 +136,12 @@ try {
       }
       if (msg.id === 5) {
         if (!Array.isArray(msg.result?.data)) break;
-        if (msg.result.data.some(x => x.clientUserMessageId === marker)) {
-          await handleClaudeHook({...options, mode:'seen', expectedOffer:result.offer, event:{...options.event, client_id:marker}});
+        const queuedItem = msg.result.data.find(x => x.clientUserMessageId === marker);
+        if (queuedItem) {
+          await handleSerialDelivery({...options, mode:'seen', expectedOffer:result.offer, event:{...options.event, client_id:marker}});
+          if (result.batch)
+            await handleSerialDelivery({...options, mode:'append', expectedOffer:result.offer, queuedItem, codexQueue});
+          if (timedOut || child.exitCode !== null) break;
           call(3, 'thread/turns/list', {threadId: ref, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded'});
           continue;
         }
@@ -116,18 +152,23 @@ try {
         const terminal = turn => ['completed', 'interrupted', 'failed'].includes(turn?.status) && Boolean(turn.id);
         const turns = msg.result.data;
         const initial = firstPage; if (initial) { currentTurn = turns[0]; firstPage = false; }
-        if (initial && monitoredTurn && currentTurn?.id === monitoredTurn && terminal(currentTurn)) {
+        const nativeTerminalViaPoll = monitoredTurn && currentTurn?.id === monitoredTurn
+          && terminal(currentTurn) && Number.isFinite(currentTurn.completedAt);
+        if (initial && nativeTerminalViaPoll) {
           const bound = openSession({nativeSession});
           if (bound?.ok) {
-            try { await reportTurn(bound.core, currentTurn); }
-            finally { await bound.core.close(); }
+            // Keep the monitor eligible until the native facts commit; a generic Stop would close it.
+            try {
+              if (!await reportTurn(bound.core, currentTurn))
+                console.error('office codex delivery: native terminal not confirmed', currentTurn.id);
+            } finally { await bound.core.close(); }
           }
         }
         for (const turn of turns) for (const item of turn.items || []) {
           if (item.type !== 'userMessage' || item.clientId === marker || item.content?.length !== 1
               || typeof item.content[0]?.text !== 'string' || !item.clientId?.startsWith('[Office wake ')
               || ![...item.content[0].text.matchAll(/\[Office wake ([a-f0-9]{32})\]/g)].some(match => wanted.has(match[1]))) continue;
-          const seen = await handleClaudeHook({...options, mode:'history', event:{...options.event, prompt_id:turn.id,
+          const seen = await handleSerialDelivery({...options, mode:'history', event:{...options.event, prompt_id:turn.id,
             client_id:item.clientId, prompt:item.content[0].text,
             terminal_ts:terminal(turn) && Number.isFinite(turn.completedAt) ? turn.completedAt : undefined}});
           for (const token of seen?.tokens || []) wanted.delete(token);
@@ -147,17 +188,18 @@ try {
           && item.clientId === marker && item.content?.length === 1
           && (result.batch || item.content[0]?.text === result.text)));
         if (found) {
-          await handleClaudeHook({...options, mode:'seen', expectedOffer:result.offer, event:{...options.event, client_id:marker}});
+          await handleSerialDelivery({...options, mode:'seen', expectedOffer:result.offer, event:{...options.event, client_id:marker}});
           markerFound = true;
           const prompt = found.items.find(item => item.type === 'userMessage' && item.clientId === marker).content[0].text;
           const evidence = {...options.event, prompt_id:found.id, prompt, started_ts:found.startedAt,
             terminal_ts:terminal(found) && Number.isFinite(found.completedAt) ? found.completedAt : undefined,
             historical:found.id !== currentTurn?.id, aborted: found.status !== 'completed'};
           if (result.batch) {
-            const receipt = await handleClaudeHook({...options, mode:'receipt', expectedOffer:result.offer, event:evidence});
+            const receipt = await handleSerialDelivery({...options, mode:'receipt', expectedOffer:result.offer, event:evidence});
             for (const token of receipt?.tokens || []) wanted.delete(token);
           } else if (!result.batch) {
-            const observe = (name, nativeStart = false) => handleClaudeHook({...options, mode:'observe', nativeStart,
+            const observe = (name, nativeStart = false) => handleSerialDelivery({...options, mode:'observe', nativeStart,
+              nativeTerminalViaPoll: nativeTerminalViaPoll && found.id === currentTurn.id,
               event: {...evidence, hook_event_name:name}});
             const opened = await observe('UserPromptSubmit', true);
             if (opened?.reason === 'prompt') await observe('PostModelRequest', true);
@@ -167,7 +209,8 @@ try {
         }
         if (initial && currentTurn && terminal(currentTurn) && Number.isFinite(currentTurn.completedAt)
             && !(found?.id === currentTurn.id && !result.batch)) {
-          await handleClaudeHook({...options, mode:'observe', event:{...options.event, prompt_id:currentTurn.id,
+          await handleSerialDelivery({...options, mode:'observe', nativeTerminalViaPoll,
+            event:{...options.event, prompt_id:currentTurn.id,
             terminal_ts:currentTurn.completedAt, hook_event_name:'Stop'}});
           usageTurn = currentTurn.id;
         }
@@ -177,7 +220,8 @@ try {
               cursor:msg.result.nextCursor});
             continue;
           }
-          result = await handleClaudeHook({...options, mode:'prepare', absentMarker:marker, expectedOffer:result.offer});
+          result = await handleSerialDelivery({...options, mode:'prepare', absentMarker:marker, expectedOffer:result.offer,
+            observedAttempted:result.queueAttempted});
           if (result?.status === 'handoff') {
             unsent = result.state;
             nativeWrite = false;
@@ -188,7 +232,8 @@ try {
         }
         const times = turns.map(turn => turn.startedAt).filter(Number.isFinite);
         if (wanted.size && msg.result.nextCursor && (!times.length || Math.min(...times) >= Math.floor(earliest))) {
-          call(6, 'thread/turns/list', {threadId:ref, limit:20, sortDirection:'desc', itemsView:'full', cursor:msg.result.nextCursor});
+          call(6, 'thread/turns/list', {threadId:ref, limit:20, sortDirection:'desc',
+            itemsView:marker || needsPayload ? 'full' : 'notLoaded', cursor:msg.result.nextCursor});
           continue;
         }
         if (usageTurn) { call(7, 'thread/read', {threadId:ref, includeTurns:false}); continue; }
@@ -207,7 +252,18 @@ try {
       }
     }
     clearTimeout(timer); child.kill();
-    if (!finished) console.error('office codex delivery:', timedOut ? 'app-server timed out' : 'queue outcome unknown');
+    if (!finished) {
+      const attempted = Boolean(result.state?.queueAttempted || result.queueAttempted || nativeWrite);
+      if (timedOut) {
+        // The app-server never confirmed the native queue/history stage. The old mail must stay
+        // unknown (never blindly resent), but its local serial slot must not block later valid mail.
+        try {
+          await handleSerialDelivery({...options, mode:'abandon', attempted,
+            expectedOffer:result.state?.offer || result.offer});
+        } catch (e) { console.error('office codex delivery: abandon', e.message); }
+      }
+      console.error('office codex delivery:', timedOut ? 'app-server timed out' : 'queue outcome unknown');
+    }
     } finally { if (unsent && !nativeWrite) recordCodexUnsent(descriptorPath, unsent); }
   }
 } catch (e) { console.error('office codex delivery: unknown', e.message); }

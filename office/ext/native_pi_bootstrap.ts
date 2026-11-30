@@ -6,7 +6,7 @@ import {sessionIdentity, piEndpointIdentity} from './office_pi_session.mjs';
 import {readDescriptor, createPiRoundClient, createPiHostEvents, releaseVersion} from './office_pi_round.mjs';
 // 本宿主的薄适配器：共享工具表 + 共享调用路径，登记成原生 Pi 工具（直接 `-e` 与安装两种形态同一个文件）。
 import officePiTools from './office_pi_tools.ts';
-import {createWakeLoop} from './office_wake_loop.mjs';
+import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
 import {createOfficeSocket} from './office_socket.mjs';
 // “哪些名字是本扩展的工具”只有一处答案：共享 spec 的 `TOOL_NAMES`（本宿主适配器注册时用的同一份）。
 import {TOOL_NAMES} from './office_tool_spec.mjs';
@@ -194,9 +194,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
   //     · 循环之间**有最小间隔**（我实测过：`awaitRound` 瞬时返回会满载空转直到 OOM）；
   //     · 空闲时收到 wake ⇒ 按 Core `round.begin` 原样发送唯一 batch text；先记录 anchor payload，
   //       exact before_agent_start 记 admission，同会话顺序 agent_start 记 run/accepted，settled 消费。
-  let wakeLoop: {start: (ctx?: any) => unknown; stop: () => void; onWakeFrame?: (frame: any, ctx: any) => unknown;
-    modelProgress?: (ev: any) => any; turnClosed?: (turnId: string) => any;
-    reportUsage?: (entries: any[], actKey: string) => any} | null = null;
+  let wakeLoop: ReturnType<typeof createWakeLoop> | null = null;
   let hostEvents: {observe: (kind: string, ev: any) => Promise<any>} | null = null;
   let hostClient: any = null;
   let currentTurnId = '';
@@ -222,7 +220,8 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     if (!box) { stopWakeLoop(); return; }          // 没有唯一身份 ⇒ 不猜、不等待
     let desc: any = null;
     // 端点描述就是宿主交付的那一份（路径由 runtime 给）；本宿主不按箱名去目录里挑。
-    try { desc = readDescriptor(process.env.OFFICE_ENDPOINT_FILE || ''); } catch { desc = null; }
+    const endpointPath = process.env.OFFICE_ENDPOINT_FILE || '';
+    try { desc = readDescriptor(endpointPath); } catch { desc = null; }
     if (!desc || typeof desc.socketPath !== 'string' || !desc.socketPath) {
       return;                                                                      // 端点还没好：留给下次安全点
     }
@@ -250,6 +249,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
         diag: (m: string) => wakeLog('wake: ' + String(m)),
         diagFailure: (m: string) => wakeLog('wake-fail: ' + String(m)),
         host: {
+          monitor: hostMonitorStore({path:endpointPath, endpoint:desc}, (m: string) => wakeLog('wake-fail: ' + m)),
           restoreAdmission: true,
           conditionalOwner: true,
           receiptEntries: (eventCtx: any) => eventCtx?.sessionManager?.getBranch?.(),
@@ -283,40 +283,10 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
       wakeLoopIdentity = identity;
       const loop = wakeLoop;              // 局部引用：TS 的 null 收窄不跨闭包
       // 观测口与客户端同生共死：没连上就没有观测，也不替哪条事实编造身份（身份只由 socket 的可信 ctx 定）。
-      hostEvents = createPiHostEvents({client});
+      hostEvents = createPiHostEvents({client:{hostEvent: (kind: string, at: number, fields: any) =>
+        (kind === 'quota' || kind === 'turn_end') && fields.act_key
+          ? loop.reportMonitor([kind, at, fields]) : client.hostEvent(kind, at, fields)}});
       hostClient = client;
-      const resourceEvents = hostEvents;
-      // Pi exposes the exact SKILL.md path for skills loaded into this session.
-      const reportSkills = async () => {
-        const paths = new Set(host.getCommands().filter((c: any) => c.source === 'skill').map((c: any) => c.sourceInfo?.path));
-        const reported = new Set<string>();
-        const socket = createOfficeSocket({socketPath: desc.socketPath, tokenFile: desc.tokenFile});
-        try {
-          for (const state of ['Active', 'Submitted']) {
-            let cursor: string | null = null;
-            do {
-              const page: any = await socket.handle({op: 'work.list', role: 'assigned', state, ...(cursor ? {cursor} : {})});
-              if (!page || page.ok === false) return;
-              for (const work of page.items || []) {
-                const status: any = await socket.handle({op: 'resource.status', target_kind: 'work', target_ref: work.work_ref});
-                for (const item of status?.items || []) {
-                  if (resourceEvents !== hostEvents) return;
-                  const {resource_ref, locator} = item;
-                  if (item.kind !== 'skill' || item.digest || reported.has(resource_ref)
-                      || resolve(locator) !== locator || basename(locator) !== 'SKILL.md') continue;
-                  const loaded = paths.has(locator);
-                  if (!loaded && item.loaded !== true) continue;
-                  reported.add(resource_ref);
-                  await resourceEvents.observe('resource', {fields: {resource_ref, loaded,
-                    act_key: `pi:resource:${randomUUID()}`}});
-                }
-              }
-              cursor = page.next_cursor || null;
-            } while (cursor);
-          }
-        } finally { socket.close(); }
-      };
-      void reportSkills().catch((e) => wakeLog(`resource observation failed: ${String(e)}`));
       // ★ W3：这一份**实际加载**的产物自报的版本，每次起这条会话报一次（`loaded`）。
       //   有可信标识就发：Core 落 `binding_state.loaded` 并答 `changed/previous` —— 同一个进程换到 B
       //   （重载/新进程重新解析安装入口）就是 `changed:true`，同一版重开进程就是 `changed:false`。
@@ -422,7 +392,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
         if (fiveHour || (code === '1310' && /每周|每月/.test(error.message)))
           observe('quota', {ts:at, fields:{status:429, reason:'quota_exhausted',
             ...(fiveHour ? {limit_window:'five_hour'} : {}),
-            act_key:`pi:quota:${currentTurnId || message.timestamp || randomUUID()}`}});
+            act_key:`pi:quota:${currentTurnId || message.timestamp}`}});
       } catch { /* A malformed provider error is not quota evidence. */ }
     } else if (['stop', 'length', 'toolUse'].includes(message.stopReason) && Number.isFinite(message.timestamp)
         && currentTurnId && Array.isArray(message.content) && message.content.length) {
@@ -475,10 +445,10 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     // Retried only at Pi's existing boundary, with a completion actually observed.
     for (const id of toolsInFlight.keys()) finishTool(id);
     // 这一回合的门关了，且问出它关的是**哪一次尝试**，随 `turn_end` 一起报（Core 按它清心跳到期项）。
-    // 实测 `turn_end.messageEntryId` 是本回合的真身份，但这条线上没有读者读 `turn_id`，所以不送。
     let closed: any = null;
     try { closed = wakeLoop?.turnClosed?.(currentTurnId); } catch { /* 观测不影响回合状态 */ }
-    await observe('turn_end', { turnId: currentTurnId, attemptId: closed && closed.attempt_id });
+    await observe('turn_end', {turnId:currentTurnId, attemptId:closed?.attempt_id,
+      fields:currentTurnId ? {act_key:`pi:turn_end:${currentTurnId}`} : undefined});
     reportUsage(event, ctx);
     if (!ctx.signal?.aborted && event.outcome === 'completed' && event.toolResults?.length && Array.isArray(event.entries)) {
       const draft = await wakeLoop?.insertAtToolBoundary(ctx);

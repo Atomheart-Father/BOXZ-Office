@@ -63,14 +63,17 @@ def stage(commit, destination):
             shutil.copytree(app, path / "App.noindex" / app.name, symlinks=True)
         (path / "DEPLOY_SOURCE.json").write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")
         office = path / "office"
-        for entry in ("bin/office-cli", "officed.py", "ext/office-mcp-server.mjs",
+        for entry in ("bin/office-cli", "bin/office-agy", "officed.py", "ext/office-mcp-server.mjs",
                       "ext/native_pi_bootstrap.ts", "opencode/postoffice.ts",
-                      "ext/office_claude_install.mjs", "ext/office_claude_hook.mjs"):
+                      "ext/office_claude_install.mjs", "ext/office_claude_hook.mjs",
+                      "ext/office_dsh.mjs", "ext/office_agy.mjs"):
             if not (office / entry).is_file():
                 raise ValueError(f"release missing {entry}")
         run("node", str(office / "bin/office-cli"), "--help", stdout=subprocess.DEVNULL)
+        run("node", str(office / "bin/office-agy"), "--help", stdout=subprocess.DEVNULL)
         run(sys.executable, str(office / "officed.py"), "--help", stdout=subprocess.DEVNULL)
-        for entry in ("ext/office-mcp-server.mjs", "ext/office_claude_install.mjs", "ext/office_claude_hook.mjs"):
+        for entry in ("ext/office-mcp-server.mjs", "ext/office_claude_install.mjs", "ext/office_claude_hook.mjs",
+                      "ext/office_dsh.mjs", "ext/office_agy.mjs"):
             run("node", "--check", str(office / entry), stdout=subprocess.DEVNULL)
         with tempfile.TemporaryDirectory(prefix="office-release-check-") as tmp:
             for entry in ("ext/native_pi_bootstrap.ts", "opencode/postoffice.ts"):

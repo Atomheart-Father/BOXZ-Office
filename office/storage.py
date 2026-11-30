@@ -20,9 +20,35 @@ from pathlib import Path
 
 
 SCHEMA_VERSION = "office-core/5"
+HOST_PROGRESS_KINDS = ("model_progress", "tool_progress")
+HOST_PROGRESS_RETENTION = 7 * 24 * 60 * 60
+_PROGRESS_FLOOR_KEY = "host_progress_floor"
+_PROGRESS_AT_SQL = "CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$._progress_at') END"
+_PROGRESS_KIND_SQL = "CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.kind') END"
+_PROGRESS_ACTIONS_SQL = (f"op='host.event' AND {_PROGRESS_KIND_SQL} IN ({', '.join(map(repr, HOST_PROGRESS_KINDS))})"
+                         f" AND typeof({_PROGRESS_AT_SQL}) IN ('integer','real')")
 _CONFIG_COMMIT_LOCK_STATE = threading.local()
 _CONFIG_BACKUP_KEEP = 20
 _CONFIG_ROLE_BACKUP_RE = re.compile(r"^config\.role\.\d{20,}-[0-9a-f]+\.bak$")
+
+
+def prune_backups(newest, *, pattern, marker):
+    """Keep the just-published backup and two older managed backups under the caller's lock."""
+    pruned = 0
+    failures = []
+    try:
+        older = [(path.stat().st_mtime_ns, path) for path in newest.parent.iterdir()
+                 if path != newest and re.fullmatch(pattern, path.name) and not path.is_symlink() and path.is_dir()
+                 and not (path / ".keep").exists() and not (path / marker).is_symlink() and (path / marker).is_file()]
+        for _, path in sorted(older, reverse=True)[2:]:
+            try:
+                shutil.rmtree(path)
+                pruned += 1
+            except OSError:
+                failures.append(path.name)
+    except OSError:
+        failures.append(newest.parent.name)
+    return {"pruned": pruned, "retention_errors": failures}
 
 
 def _config_lock_depth(home):
@@ -127,7 +153,7 @@ def _backup_config_locked(root, raw_bytes):
     return backup
 
 
-def _atomic_config_write(path, payload):
+def _atomic_config_write(path, payload, *, exclusive=False):
     """Publish config bytes atomically while retaining the current target mode."""
     path = Path(path)
     temp = path.with_name(".%s.tmp-%s-%s" % (path.name, os.getpid(), uuid.uuid4().hex[:8]))
@@ -137,13 +163,17 @@ def _atomic_config_write(path, payload):
             mode = os.stat(path).st_mode & 0o7777
         except OSError:
             mode = None
-        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as stream:
             fd = None
             stream.write(payload)
             if mode is not None:
                 os.fchmod(stream.fileno(), mode)
-        os.replace(str(temp), str(path))
+        if exclusive:
+            os.link(temp, path)
+            temp.unlink()
+        else:
+            os.replace(str(temp), str(path))
     except BaseException:
         if fd is not None:
             os.close(fd)
@@ -235,6 +265,15 @@ def _schema_lock(db_path):
             _SCHEMA_LOCKS[key] = lk
         return lk
 
+
+
+def read_workspace_map(home):
+    """Return the local workspace mapping; an unavailable map never implies a default root."""
+    try:
+        data = json.loads((Path(home) / "workspace-map.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _schema_is_current_readonly(db_path, *, verify_definitions=False):
@@ -603,6 +642,12 @@ def required_columns_from_schema(schema_ddl):
 REQUIRED_COLUMNS = required_columns_from_schema(SCHEMA)
 _SYSTEM_FACT_INDEX = ("CREATE INDEX IF NOT EXISTS ix_letters_system_fact ON letters(from_actor, "
                       "CASE WHEN json_valid(meta_json) THEN json_extract(meta_json,'$.fact_key') END)")
+_DERIVED_INDEXES = {
+    "ix_letters_system_fact": _SYSTEM_FACT_INDEX,
+    "ix_letter_states_box": "CREATE INDEX IF NOT EXISTS ix_letter_states_box ON letter_states(box, state, letter_id)",
+    "ix_actions_progress_age": (f"CREATE INDEX IF NOT EXISTS ix_actions_progress_age ON actions({_PROGRESS_AT_SQL})"
+                                f" WHERE {_PROGRESS_ACTIONS_SQL}"),
+}
 
 
 
@@ -658,15 +703,27 @@ def _schema_definitions_match(conn):
         tables, indexes = _schema_groups(SCHEMA)
         for stmt in (*tables, *indexes):
             expected.execute(stmt)
-        expected.execute(_SYSTEM_FACT_INDEX)
+        for definition in _DERIVED_INDEXES.values():
+            expected.execute(definition)
         wanted = {row[0]: row[1:] for row in expected.execute(query)}
     found = {row[0]: row[1:] for row in conn.execute(query)}
-    if "ix_letters_system_fact" not in found:
-        del wanted["ix_letters_system_fact"]
+    for name in _DERIVED_INDEXES.keys() - found.keys():
+        del wanted[name]
     if any(found.get(name) != definition for name, definition in wanted.items()):
         return False
     return not any(name not in wanted and kind in ("trigger", "index") and table in wanted
                    for name, (kind, table, _) in found.items())
+
+
+@contextlib.contextmanager
+def directory_lock(directory, *, exclusive):
+    """Coordinate filesystem maintenance across processes without taking the business write lock."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -683,11 +740,12 @@ def _restore_lock(home):
 
 
 class Storage:
-    def __init__(self, db_path, artifacts=None):
+    def __init__(self, db_path, artifacts=None, *, txn_context=None):
         self.db_path = Path(db_path)
         self.artifacts = Path(artifacts) if artifacts else self.db_path.parent / "artifacts"
         self._ready = False
         self._write_lock = threading.RLock()
+        self._txn_context = txn_context
 
     @staticmethod
     def _is_sqlite_busy(exc):
@@ -720,7 +778,7 @@ class Storage:
         if self._ready:
             return
         if _schema_is_current_readonly(self.db_path):
-            self._ensure_system_fact_index()
+            self._ensure_derived_indexes()
             self._ready = True
             return
 
@@ -788,19 +846,19 @@ class Storage:
         if not _schema_is_current_readonly(self.db_path):
             raise StorageError("schema_initialization_failed", "当前 Core schema 初始化后校验失败",
                                en="Current Core schema failed verification after initialization")
-        self._ensure_system_fact_index()
+        self._ensure_derived_indexes()
         self._ready = True
 
-    def _ensure_system_fact_index(self):
+    def _ensure_derived_indexes(self):
         conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         try:
-            conn.execute(_SYSTEM_FACT_INDEX)
+            for definition in _DERIVED_INDEXES.values():
+                conn.execute(definition)
         finally:
             conn.close()
 
-    def snapshot(self, dest, refs=()):
-        """场景 8：本 home 存成 dest（须空）。库走 SQLite `backup()`——WAL 下拷文件会丢最近提交、
-        中断会留下半个事务。`refs` 是 `subs` 引用的对象地址：缺一个就不是可用快照。"""
+    def snapshot(self, dest, refs=(), *, transaction=None, referenced=None):
+        """Copy one WAL snapshot and all its finalized objects, including unreferenced ones."""
         dest = Path(dest)
         if not self.db_path.is_file():
             raise StorageError("not_found", "这个 home 还没有库：%s" % self.db_path,
@@ -813,19 +871,30 @@ class Storage:
         # 暂存名唯一：两个进程同时备份同一个 DEST 互不踩（确定性名字会被后起的 rmtree 掉）。
         staging = Path(tempfile.mkdtemp(dir=dest.parent, prefix=dest.name + ".partial-"))
         try:
-            with contextlib.closing(sqlite3.connect(str(self.db_path), timeout=30)) as src, \
-                    contextlib.closing(sqlite3.connect(str(staging / self.db_path.name))) as dst:
-                src.backup(dst)             # 在线一致性快照，不是文件拷贝
-            if self.artifacts.is_dir():
-                shutil.copytree(self.artifacts, staging / "artifacts", dirs_exist_ok=True)
+            with directory_lock(self.db_path.parent, exclusive=False):
+                with contextlib.closing(sqlite3.connect(str(self.db_path), timeout=30)) as src:
+                    with (transaction or self.transaction)():
+                        # Pin the WAL read view and directory membership at the same publish boundary.
+                        src.execute("BEGIN")
+                        src.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
+                        entries = ({p.name for p in self.artifacts.iterdir()
+                                    if not re.fullmatch(r"\.tmp-[a-f0-9]{16}", p.name)}
+                                   if self.artifacts.is_dir() else None)
+                    with contextlib.closing(sqlite3.connect(str(staging / self.db_path.name))) as dst:
+                        src.backup(dst)
+                        if referenced is not None:
+                            dst.row_factory = sqlite3.Row
+                            refs = set(refs) | referenced(dst)
+                if entries is not None:
+                    def ignore_new(directory, names):
+                        return set(names) - entries if Path(directory) == self.artifacts else ()
+                    shutil.copytree(self.artifacts, staging / "artifacts", ignore=ignore_new)
             facts = snapshot_facts(staging, refs)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)      # 拒绝不留半成品
             raise
         try:
-            if dest.is_dir():
-                dest.rmdir()                                # 只可能是空目录
-            staging.rename(dest)
+            staging.rename(dest)                            # atomically replaces an empty directory
         except OSError:
             shutil.rmtree(staging, ignore_errors=True)
             raise StorageError("conflict", "目标在落位前被别人占了：%s" % dest,
@@ -911,7 +980,8 @@ class Storage:
                 else:
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute("BEGIN IMMEDIATE")
-                yield conn
+                with (self._txn_context() if self._txn_context is not None else contextlib.nullcontext()):
+                    yield conn
                 conn.execute("COMMIT")
             except BaseException as exc:
                 try:
@@ -930,6 +1000,26 @@ class Storage:
                 raise
             finally:
                 conn.close()
+
+    @staticmethod
+    def progress_is_expired(conn, event_ts):
+        row = conn.execute("SELECT v FROM meta WHERE k=?", (_PROGRESS_FLOOR_KEY,)).fetchone()
+        return row is not None and event_ts <= float(row[0])
+
+    PROGRESS_PRUNE_LIMIT = 1000
+
+    def expire_progress_actions(self, *, now_ts=None):
+        cutoff = (time.time() if now_ts is None else now_ts) - HOST_PROGRESS_RETENTION
+        with self.transaction() as conn:
+            # Retire the event time in the same transaction as its receipts. Never move
+            # the floor backward after pruning, even if the service clock moves backward.
+            cutoff = conn.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET"
+                                  " v=max(CAST(meta.v AS REAL),CAST(excluded.v AS REAL)) RETURNING v",
+                                  (_PROGRESS_FLOOR_KEY, cutoff)).fetchone()[0]
+            return conn.execute(f"DELETE FROM actions WHERE rowid IN (SELECT rowid FROM actions"
+                                f" WHERE {_PROGRESS_ACTIONS_SQL} AND ({_PROGRESS_AT_SQL})<=?"
+                                f" ORDER BY {_PROGRESS_AT_SQL} LIMIT ?)",
+                                (float(cutoff), self.PROGRESS_PRUNE_LIMIT)).rowcount
 
     @staticmethod
     def action_replay(conn, actor, op, act_key, params):

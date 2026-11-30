@@ -9,5 +9,10 @@ public enum Lang: String, CaseIterable, Sendable {
 
 public func tr(_ zh: String, _ en: String) -> String { Lang.current == .en ? en : zh }
 
+func officeMessage(_ frame: [String: Any]) -> String? {
+    if Lang.current == .en, let message = frame["message_en"] as? String { return message }
+    return frame["message"] as? String
+}
+
 /// 英文单复数：1 个用单数。
 public func pl(_ n: Int, _ word: String) -> String { n == 1 ? word : word + "s" }

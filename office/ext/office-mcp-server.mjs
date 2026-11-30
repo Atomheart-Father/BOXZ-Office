@@ -28,7 +28,7 @@ import { randomUUID } from "node:crypto";
 // carrying on with the default mailbox (production on a workstation).
 let CFG = {};
 const argv = process.argv.slice(2);
-const nativeModes = new Map([["--codex-native", "codex"], ["--claude-native", "claude"]]);
+const nativeModes = new Map([["--codex-native", "codex"], ["--claude-native", "claude"], ["--agy-native", "agy"]]);
 const surface = argv.map((arg) => nativeModes.get(arg)).find(Boolean);
 try { CFG = splitFlags(argv.filter((arg) => !nativeModes.has(arg))).values; }
 catch (e) { process.stderr.write(`office-mcp-server: ${e.message}\n`); process.exit(2); }
@@ -37,14 +37,22 @@ const sessions = new Map();
 const LOCALE = CFG.locale || process.env.OFFICE_LOCALE || "en";
 const loadedVersion = releaseVersion(import.meta.url)?.version ?? null;
 const joinTool = OFFICE_TOOLS.find(({ op }) => op === "request.create");
+const IDENTITY_FIELDS = ["actor", "bindingId", "generation", "instance", "hostSessionRef", "authorityRef", "socketPath", "tokenFile"];
+const CODEX_READ_RETRY_DELAYS_MS = [100, 200, 300, 400, 500, 500];
+const UNSENT_CONNECT_ERRORS = new Set(["ENOENT", "ECONNREFUSED"]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sameIdentity = (a, b) => Boolean(a && b && IDENTITY_FIELDS.every((k) => a[k] === b[k]));
+const isUnsentConnectError = (res) => Boolean(
+	res && res.ok === false && res.sent === false && res.error === "socket_error"
+	&& UNSENT_CONNECT_ERRORS.has(res.message)
+);
 
 function connect(ref) {
 	const key = surface ? ref : "";
 	const s = openSession({ home: CFG.home, box: CFG.box, descriptor: CFG.descriptor,
 		locale: LOCALE, nativeSession: surface ? { surface, ref } : undefined });
 	const previous = sessions.get(key);
-	if (s.ok && previous && ["actor", "bindingId", "generation", "instance", "socketPath", "tokenFile"]
-		.every(k => previous.endpoint[k] === s.endpoint[k])) {
+	if (s.ok && previous && sameIdentity(previous.endpoint, s.endpoint)) {
 		void s.core.close();
 		return previous;
 	}
@@ -73,9 +81,9 @@ async function joinEntry(args, home, ref) {
 function toolResult(res) {
 	const rendered = renderToolResult(res, LOCALE);
 	const out = { content: rendered.content, isError: rendered.isError === true };
-	// Structured copy: the same object the text renders, so a host that reads only one of them still
-	// gets the whole fact (retry_ref included) and never has to parse prose back into fields.
-	if (res && typeof res === "object" && !Array.isArray(res)) out.structuredContent = res;
+	// Hosts can consume either representation without bringing back the discarded internal fields.
+	if (rendered.details && typeof rendered.details === "object" && !Array.isArray(rendered.details))
+		out.structuredContent = rendered.details;
 	return out;
 }
 
@@ -104,19 +112,33 @@ async function handle(msg) {
 				return toolResult({ ok: false, error: "unknown_tool",
 					message: `未知工具 ${name}`, sent: false });
 			}
-			const ref = surface === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : params?._meta?.threadId;
+			const ref = surface === "claude" ? process.env.CLAUDE_CODE_SESSION_ID
+				: surface === "agy" ? params?._meta?.["antigravity.google/conversation_id"]
+				: params?._meta?.threadId;
 			const session = connect(ref);
 			const { office: o, problem: p, home } = session;
 			if (!o && p.state === "registered_pending" && surface && name === "office_request_create"
 				&& params?.arguments?.kind === "join") return toolResult(await joinEntry(params.arguments, home, ref));
 			if (!o) return toolResult(p);
-			const res = await o.callTool(name, params?.arguments ?? {});
-			if (surface && res?.ok !== false && !session.loaded) {
+			let activeSession = session;
+			let res = await activeSession.office.callTool(name, params?.arguments ?? {});
+			if (surface === "codex" && name === "office_letter_read" && isUnsentConnectError(res)) {
+				const initial = activeSession.endpoint;
+				for (const delayMs of CODEX_READ_RETRY_DELAYS_MS) {
+					await sleep(delayMs);
+					const next = connect(ref);
+					if (!next.office || !sameIdentity(next.endpoint, initial)) break;
+					activeSession = next;
+					res = await activeSession.office.callTool(name, params?.arguments ?? {});
+					if (!isUnsentConnectError(res)) break;
+				}
+			}
+			if (surface && res?.ok !== false && !activeSession.loaded) {
 				try {
-					session.loading ??= session.core.handle({op: "host.event", kind: "loaded",
+					activeSession.loading ??= activeSession.core.handle({op: "host.event", kind: "loaded",
 						ts: Date.now() / 1000, version: loadedVersion, act_key: `mcp:loaded:${randomUUID()}`})
-						.then(result => { if (result?.ok === true) session.loaded = true; }).finally(() => { session.loading = null; });
-					await session.loading;
+						.then(result => { if (result?.ok === true) activeSession.loaded = true; }).finally(() => { activeSession.loading = null; });
+					await activeSession.loading;
 				} catch { /* a failed observation must not replace the business result */ }
 			}
 			return toolResult(res);

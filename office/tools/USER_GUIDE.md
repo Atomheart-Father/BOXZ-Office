@@ -5,7 +5,7 @@ BOXZ OFFICE 把本机的项目、岗位、信件和 Work 放在一起。App 供�
 ## 第一次：从空邮局建起一个项目
 
 1. **打开 App。** 在安装时选择的 Office home 中双击 `BOXZ OFFICE.app`。默认 home 是 `~/office11`；如果安装时选了别的目录，以那个目录为准。App 连接失败时，先检查服务是否已启动，再点右上角“刷新”。
-2. **让未来项目经理的 AI 会话登记个人信箱。** 在已安装 Office 的 Codex、Claude Code、OpenCode 或 Pi 中打开该会话，让 agent 调用：
+2. **让未来项目经理的 AI 会话登记个人信箱。** 在已启用 Office 接入的 Codex、Claude Code、OpenCode、Pi 或 DeepSeek Harness 中打开该会话，让 agent 调用：
 
    ```javascript
    office_request_create({"kind":"join","reason":"开通个人信箱"})
@@ -39,7 +39,13 @@ BOXZ OFFICE 把本机的项目、岗位、信件和 Work 放在一起。App 供�
 
    这里有意省略 `target`：这是申请**当前会话本人**担任新岗位。返回 `pending` 时记下申请编号与版本；申请尚未获批，不要当成项目已经建成。
 5. **用户在 App 审批。** 打开待办抽屉的“待批权限”，核对项目、岗位和申请会话，选择批准并确认。批准成功后，项目与经理岗位创建，岗位绑定该会话并取得项目管理权。页面未显示时点“刷新”；结果为未知时先重新读取申请状态，再决定是否重试。
-6. **创建第一项 Work。** 回到同一经理会话，用 `office_lookup({})` 找到实际的项目编号，然后调用：
+6. **创建第一项 Work。** 回到同一经理会话，先用 `office_lookup({})` 找到实际的项目编号，再定向查看这个项目：
+
+   ```javascript
+   office_lookup({"project_ref": "prj-1"})
+   ```
+
+   有该项目管理权时，返回的 `workspace_refs` 是这个项目已登记的工作区引用名；把它们中的一个填进 `scope` 就能明确交付范围。没有管理权的人不会看到这个字段。这里只有逻辑引用名，不是本机路径。
 
    ```javascript
    office_work_create({
@@ -47,7 +53,8 @@ BOXZ OFFICE 把本机的项目、岗位、信件和 Work 放在一起。App 供�
      "objective": "整理推广项目的第一份说明",
      "assignee": "@promo.lead",
      "reviewer": "none",
-     "scope": "promo"
+     "scope": "promo",
+     "operation_ref": "promo-work-001"
    })
    ```
 
@@ -82,12 +89,14 @@ BOXZ OFFICE 把本机的项目、岗位、信件和 Work 放在一起。App 供�
 | **宿主 Hosts** | 看已登记会话、所用宿主、岗位承载和投递状态；按界面提供的操作查看或处理会话下线。下线、撤绑定与归档个人信箱是不同动作。 |
 | **工作 Work** | 按项目查看进行、待审、完成等工作，打开详情看目标、承办人、审核人、提交和资料；有权者按页面动作审核或管理。 |
 | **用量 Usage** | 查看已记录的线程用量及已知归属；未覆盖、未知或估算项按页面实际显示，不能当作精确费用账单。 |
-| **设置 Settings** | 设置管理员审批、界面语言和主题。有可用的管理员会话时才能开启管理员审批。没有绑定或绑定撤销后，Studio 显示 @Boss，组织申请交给 Boss。 |
+| **设置 Settings** | 设置管理员审批、信件合批时间、界面语言和主题。合批默认 90 秒，设置为 0 会跳过合批等待；仅供参考的信仍随行动信投递。有可用的管理员会话时才能开启管理员审批。没有绑定或绑定撤销后，Studio 显示 @Boss，组织申请交给 Boss。 |
 | **待办 / 信件** | 看给自己的信和待批权限；打开正文、写信、回信、归档或处理申请。每次写操作按界面提示确认，结果显示为完成、拒绝或未知等实际状态。 |
 
 ## 申请、岗位和权限
 
-申请从 `office_request_create` 发起，用 `office_request_list` 查状态、版本和当前会话可决定的事项。申请人可用 `office_request_withdraw` 撤回尚待处理的申请。有权审批者用 `office_request_decide`，填 `request_ref`、`expected_version` 和 `decision`：`approve` 批准、`refuse` 拒绝、`to_user` 转用户；有条件或拿不准时说明 `reason`。版本冲突时先重新读取，不用旧版本替别人决定。已批准的指定读信申请，可由原审批人或 Boss 用 `office_request_revoke` 收回。
+申请从 `office_request_create` 发起。项目内的审批项优先交项目经理，组织审批项交管理员，必须由用户决定的事项交 Boss。某一级没有可办的人时，跳到下一级。用 `office_request_list` 查分到本人的待批项及当前版本；申请人仍可查看和撤回自己的申请。
+
+用 `office_request_decide` 填 `request_ref`、`expected_version`、`decision`。能作决定时用 `approve` 批准或 `refuse` 拒绝；需要上一层决定时用 `escalate` 逐级转办，并在 `reason` 说明原因。需要明确交 Boss 时可用 `to_user`。如果其他人已经结清申请，旧提醒会显示结论，重复审批只返回当前状态。已批准的读信申请可由原审批人或 Boss 用 `office_request_revoke` 收回。
 
 | 目的 | 使用方式与区别 |
 |---|---|
@@ -102,7 +111,9 @@ BOXZ OFFICE 把本机的项目、岗位、信件和 Work 放在一起。App 供�
 
 岗位地址以 `@` 标识，用岗位地址派工或发信，责任和信箱跟岗位走；个人地址指向个人信箱。`office_position_profile` 读取职责及是否可改；Boss、现任或所属项目经理可用 `office_position_duties_set`，提供完整新 `duties` 和读取到的原样 `expected_duties`，避免覆盖别人的更新。
 
-`office_position_knowledge_read` 读岗位经验与版本；现任或汇报线上级可用 `office_position_knowledge_update` 的 `add`、`replace`、`remove`、`restore` 维护。修改或删除条目先读取其版本，恢复旧快照用当前岗位版本与 `to_version`；`when` 可限制经验随哪些项目或路径的派工送达。不确定版本时重读，不自行猜测。
+`office_position_knowledge_read` 读岗位经验与版本。现任或汇报线上级可用 `office_position_knowledge_update` 增加、改写、删除或恢复经验。修改或删除使用条目的版本，恢复使用当前岗位版本与 `to_version`。
+
+写入时可选 `use_for`。通用经验（`general`）出现在岗位上下文，派工统筹（`plan`）随指定项目的管理清单首页出现，承办交付（`execute`）和审阅验收（`review`）随当前责任人的单件 Work 详情出现。可用 `when` 限定项目，单件 Work 还可以匹配材料路径。未选用途的旧条目有范围时，可在 Work 详情补足匹配的经验。每次最多带两条、正文合计 800 字。直接派到个人名下时，仅在此人只有一个岗位时自动匹配。完整内容可从岗位经验入口查阅。
 
 ## 信件：从发出到办完
 
@@ -114,7 +125,7 @@ office_letter_send({
 })
 ```
 
-仅供参考时把 `intent` 改成 `fyi`、省略 `need`；FYI 和抄送不会单独触发唤醒。需要行动的主送信进入合批，接收方应读正文并完成实际要求。`office_letter_list` 支持 `limit` 和 `cursor`，需要历史时用 `include_archived`；`office_letter_read` 用完整 `letter_id` 打开，带 `target` 可选择有权读取的收件箱。
+仅供参考时把 `intent` 改成 `fyi`、省略 `need`；FYI 和抄送不会单独触发唤醒。需要行动的主送信进入合批，接收方应读正文并完成实际要求。`office_letter_list` 默认列个人箱，查岗位箱可填 `target: "@岗位"`，翻页时带同一个 `target` 和上一页的 `next_cursor`。需要历史时用 `include_archived`；`office_letter_read` 用完整 `letter_id` 打开，带 `target` 可选择有权读取的收件箱。
 
 回本人收件箱的普通信时，可用 `office_letter_send` 填 `reply_to`，省略 `to` 由系统找原发件人；要发给其他对象则明确写 `to`。原发件人收到主送后，原信才按回信规则收纳；`keep_open: true` 可保持原信打开。`office_letter_archive` 可手动整理本人或本会话承载岗位的信；同一封投到多个岗位、无法唯一判断时，填 `unit`。归档只是整理，不代替执行和回信。
 
@@ -122,7 +133,7 @@ office_letter_send({
 
 ## Work：查看、派发、交付和等待
 
-- `office_work_list` 默认列与本人有关的 Work；`role` 可选 `assigned`、`review`、`managed`、`all`，可按 `project_ref` / `state` 过滤，用 `next_cursor` 续页。项目概览可用 `role: "all", top_level: true`。
+- `office_work_list` 默认列与本人有关的 Work，长目标显示预览，全文用 `office_work_get` 查看。`role` 可选 `assigned`、`review`、`managed`、`all`，可按 `project_ref` / `state` 过滤，用 `next_cursor` 续页。项目概览可用 `role: "all", top_level: true`。
 - `office_work_runnable` 查看当前可动手的事项，可用 `unit` 收窄到个人箱或当前承载岗位。`office_work_get` 打开具体 Work，取完整目标、责任、当前版本和可用动作；可选 `history: true`、`todo: true`。子工作和关系应从返回结果查看。
 - 项目经理用 `office_work_create` 派工。除目标、承办、审核安排、scope 外，可填写 `acceptance`、资料 `references`、与其他 Work 的 `relations`。一项 Work 应表达一个可交付结果；需要另做的成果另建并关联。
 - `office_work_update` 的 `action` 分别是 `assign` 改承办、`reviewer` 改审核安排、`edit` 改目标或验收、`references` 管参考和关系、`wait` 记等待、`continue` 解除等待、`cancel` 取消。根据所选动作填写对应字段，例如 wait 的 `reason` / `on`，continue 的 `note`；先用 `office_work_get` 取最新版本，必要时填 `expected_version`。并非人人都能执行全部动作。
@@ -144,17 +155,50 @@ office_work_review({"work_ref":"prj-1/W1", "sub_ref":"prj-1/W1/S1", "decision":"
 
 例如需要等另一项工作时，承办人先记录 `office_work_update({"work_ref":"prj-1/W1", "action":"wait", "reason":"等待资料", "on":"prj-1/W2"})`，解除后调用 `office_work_update({"work_ref":"prj-1/W1", "action":"continue", "note":"资料已到"})`。操作前先读取最新状态与版本；如果该项 Work 为免审，最终提交会直接完成，不再调用审核。
 
+### 重启风险与 operation_ref
+
+如果创建 Work 或申请时可能遇到回包丢失、宿主适配器重启（连 `retry_ref` 都没拿到），在**第一次调用前**为这次创建取一个稳定编号，填进 `operation_ref`。重试同一次创建时，原样复用该编号和其余参数。故意再建一项时换新值。例如：
+
+```javascript
+office_request_create({
+  "kind": "holder", "position": "promo.lead", "reason": "接任推广项目负责人",
+  "operation_ref": "promo-holder-001"
+})
+```
+
+同一个 `operation_ref` 在重启后仍回到第一次的结果；不同的 `operation_ref` 即使其它字段完全相同，也是两次主动创建。旧调用不填 `operation_ref` 仍按原样工作（同一适配器进程内的未决续接），但不能跨适配器重启保证“同一次”。
+
 ## 资源、用量与运行状态
 
-`office_resource_register` 登记一种 `kind`（`skill`、`mcp`、`material`）及实际 `locator`，已知时可带 `digest`（`sha256:` 加 64 位小写十六进制）。它返回资源编号；`office_resource_assign` / `office_resource_unassign` 用 `target_kind`（`position` 或 `work`）、`target_ref`、`resource_ref` 分配或取消。`office_resource_status` 以相同目标查看已分配、已加载和可用状态：没有观测时是未知，不应说已加载。登记不是自动安装或授予无关权限。
+App 的「资源」页分为 Skills 和 MCP，每项一个开关。托管 MCP 由老板或在任管理员控制全局开关。全局启用时，项目默认继承，项目经理可以在该项目的工作区单独禁用。全局关闭时，项目无法启用。重新开启全局会保留项目原先的禁用选择。DeepSeek Harness 沿用全局 MCP 设置。Codex 和 Pi 的项目配置仍需宿主授予工作区信任。资源修改在宿主下次启动或重载时生效，由多个项目共用的工作区只读。
 
-`office_usage_read` 默认查本人已记录用量，填 `project_ref` 查可见项目，`group_by: "binding"` 按会话绑定分组。`office_release_status` 查看项目版本和窗口实际加载情况；老板省略项目时可查有效绑定、额度和投递事实。未上报即未知，不能用“后台已升级”推断某个旧会话已经加载。
+在「资源」点击「扫描本机 MCP」，从已接入宿主的配置读取本机进程和本机 HTTP 连接。可以安全共用的连接自动加入清单，项目独有的连接留在项目内。扫描会更新邮局清单，宿主配置由资源开关应用，再在宿主下次启动或重载时生效。安装新 MCP 或更新宿主配置后，可再次扫描。
+
+经理可在已绑定的会话内执行 `office-cli --json resources list --project-ref prj-1` 查托管 MCP 的资源 ID 和当前状态。禁用时使用 `office-cli resources set <资源ID> shared --project-ref prj-1 --enabled=false --expected-enabled=true`。有多个工作区时带上 `--workspace-ref`。
+
+资源只走 App 的 Resources 页：它读取本机 Skills/MCP 的真实清单，右上角 Refresh 做一次显式本机 MCP 扫描，每项一个开关，按全局或项目工作区写入宿主配置。这里不另设通用的登记/分配入口。
+
+`office_usage_read` 默认查本人已记录用量，填 `project_ref` 查可见项目，`group_by: "binding"` 按会话绑定分组。工具每页默认显示 50 条明细，包括用量分组和没有记录的 Work。要继续查看，以相同条件把返回的 `next_cursor` 填入 `cursor`。每页的合计都覆盖查询时有权看到的完整数据，期间有新记录或权限变化，合计也会更新。
+
+`office_release_status` 查看项目版本和窗口实际加载情况；老板省略项目时可查有效绑定、额度和投递事实。未上报即未知，不能用“后台已升级”推断某个旧会话已经加载。
 
 ## 命令行和宿主说明
 
 安装后的 `office-cli --help` 列出当前可用命令；其参数遵循同一工具合同。命令从当前受控端点取得身份，不能用 `--actor` 冒充别人。CLI 中对象参数采用 JSON 字符串，例如 `--create '{"position":{...}}'`；布尔字段用 `--final` 或 `--enabled=false`。有些命令把 `target` 列为必需位置参数；上面的“当前会话申请本人任职”请直接使用宿主工具示例，不要凭空补一个目标。
 
 正常接收依赖宿主当前会话和后台服务：行动信进入合批；忙时可能稍后处理；用户主动中止或会话不可用时，不应把已落箱当作已读。若发现未接续，先用 App 的宿主 / 信件页或 `office_release_status`、`office_letter_list` 查看真实状态，再恢复正确的原会话。需要重载时沿各宿主原生入口，不靠重复发信催出重复工作。
+
+## 备份
+
+安装成功后保留最近三份安装回滚备份。要额外保留某一份，可在该备份目录中创建 `.keep` 文件。安装回滚备份保存 App 和配置入口。业务快照另存当时的数据库及邮局成果库。
+
+运行以下命令前，把 `office_home` 设为本次安装使用的目录。`--routine-backup` 在 `backups/routine` 保留最近三份。在该目录之外用 `--backup` 创建长期保留的快照。目标目录须为空或尚未创建，其父目录须已存在。
+
+```sh
+office_home="${POSTOFFICE_HOME:-$HOME/office11}"
+python3 "$office_home/runtime/office/officed.py" --home "$office_home" --routine-backup
+python3 "$office_home/runtime/office/officed.py" --home "$office_home" --backup "$HOME/office-manual-backup"
+```
 
 ## 停用或移除接入
 

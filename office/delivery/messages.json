@@ -9,8 +9,16 @@
   "idle_work_body": "%s 的宿主报告空闲，当前仍有可办 Work。请核查并协调。",
   "tool_stall_subject": "工具疑似停滞：%s",
   "tool_stall_body": "%s 的当前 shell 长时间没有进展，关联进程树采样也未见活动。请核查。",
+  "delivery_unconfirmed_subject": "投递超时：%s",
+  "delivery_unconfirmed_body": "信件 %s 到期 20 分钟仍未确认受理。请检查该单元的原生会话或额度状态。原信仍在收件箱。",
+  "delivery_unconfirmed_subject_vacant": "岗位空缺，行动信待处理：%s",
+  "delivery_unconfirmed_body_vacant": "信件 %s 到达已超过 20 分钟，但岗位当前没有可受理的现任。请项目授权经理安排受理。原信仍在收件箱。",
+  "delivery_unconfirmed_subject_quota": "额度阻断，行动信待处理：%s",
+  "delivery_unconfirmed_body_quota": "信件 %s 到达已超过 20 分钟，宿主额度阻断中。请处理额度或安排恢复。原信仍在收件箱。",
+  "delivery_unconfirmed_need": "核查投递阻塞并安排受理",
   "empty_batch": "本轮 %s 没有可投的信。",
   "batch_header": "本轮 %s 有 %d 封信：",
+  "fyi_summary": "其中 %d 封 FYI，按需查收。",
   "unavailable_letter": "- %s｜（这封信此刻读不到，请先查清再处理）",
   "letter": "- %s｜%s｜%s｜需要：%s",
   "unspecified_need": "（未写）",
@@ -38,7 +46,7 @@
   },
   "work_returned": {
     "subject": "Work 已退回：%s",
-    "body": "你的 Work %s 已被退回。\n退回理由：%s\n请从 office_work_get 核对当前要求，修改后提交。",
+    "body": "工作 %s 已退回（退回时版本 v%d）。\n理由：%s\n用 office_work_get 读取当前版本和要求。修改并确认提交成功后，再通知审核人。",
     "need": "处理退回要求并重新提交"
   },
   "work_stage_accepted": {
@@ -50,5 +58,57 @@
     "subject": "待审核 Work：%s",
     "body": "Work %s 已提交待审核。\n目标：%s\n请用 office_work_get 读取当前提交并审核。",
     "need": "审核当前提交"
+  },
+  "en": {
+    "delivery_unconfirmed_subject": "Delivery overdue: %s",
+    "delivery_unconfirmed_body": "Letter %s is still unaccepted 20 minutes after it was due. Check that unit's native session or quota. The letter remains in its inbox.",
+    "delivery_unconfirmed_subject_vacant": "Vacant position with pending action mail: %s",
+    "delivery_unconfirmed_body_vacant": "Letter %s has waited over 20 minutes and the position has no incumbent. Ask the project-authorized manager to arrange handling. The letter remains in its inbox.",
+    "delivery_unconfirmed_subject_quota": "Quota-blocked action mail: %s",
+    "delivery_unconfirmed_body_quota": "Letter %s has waited over 20 minutes while the host is quota-blocked. Resolve or restore quota. The letter remains in its inbox.",
+    "delivery_unconfirmed_need": "Inspect blocked delivery and arrange handling",
+    "empty_batch": "No mail to deliver to %s.",
+    "batch_header": "%s has %d letters:",
+    "fyi_summary": "FYI: %d (open inbox if needed).",
+    "unavailable_letter": "- %s | Currently unavailable",
+    "letter": "- %s | %s | %s | Action: %s",
+    "unspecified_need": "None specified",
+    "read_instruction": "Read with office_letter_read. To reply, set reply_to to the original letter ID.",
+    "tool_batch": "Office delivered these letters:",
+    "work_assigned": {
+      "subject": "New work: %s",
+      "body": "You have been assigned %s.\nObjective: %s\nRead the current requirements with office_work_get, then complete and submit the work. Record a wait if blocked.",
+      "need": "Start and submit the work"
+    },
+    "work_unassigned": {
+      "subject": "Work reassigned: %s",
+      "body": "%s has been reassigned.\nReason: %s\nStop working under the previous assignment.",
+      "need": "Stop work under the previous assignment"
+    },
+    "work_review_unassigned": {
+      "subject": "Review reassigned: %s",
+      "body": "The previous reviewer for %s has been released.\nReason: %s\nStop reviewing under the previous assignment.",
+      "need": "Stop the previous review"
+    },
+    "work_cancelled": {
+      "subject": "Work cancelled: %s",
+      "body": "%s has been cancelled.\nReason: %s\nStop work under the previous assignment.",
+      "need": "Stop work under the previous assignment"
+    },
+    "work_returned": {
+      "subject": "Work returned: %s",
+      "body": "%s was returned at version v%d.\nReason: %s\nOpen office_work_get for the current version and requirements. Confirm the revised submission succeeded before notifying the reviewer.",
+      "need": "Revise and submit the work again"
+    },
+    "work_stage_accepted": {
+      "subject": "Stage accepted: %s",
+      "body": "The stage submission for %s was accepted: %s. Use office_work_get to check the current requirements and continue the work.",
+      "need": "Continue the work"
+    },
+    "work_review_requested": {
+      "subject": "Review requested: %s",
+      "body": "%s is ready for review.\nObjective: %s\nUse office_work_get to read and review the current submission.",
+      "need": "Review the current submission"
+    }
   }
 }

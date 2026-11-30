@@ -1,4 +1,5 @@
-"""岗位知识条目、可恢复的版本快照、通用摘要与派工匹配。"""
+"""岗位知识条目、可恢复的版本快照、通用摘要与 Work 匹配。"""
+import base64
 import json
 import posixpath
 from pathlib import Path
@@ -10,6 +11,9 @@ WHEN_ITEM_MAX = 120
 DEFAULT_SECTION = "实践"
 OPS = ("add", "replace", "remove", "restore")
 HISTORY_SHOWN = 50           # 读口最多列几条快照索引
+USE_FOR = ("general", "plan", "execute", "review")
+CONTEXT_LIMIT = 800          # 每次按用途自动展示的正文字数
+_USE_MARKER = "OFFICE_KNOWLEDGE_USE:"
 
 TEXT = json.loads((Path(__file__).with_name("position_knowledge_text.json")).read_text(encoding="utf-8"))
 
@@ -81,29 +85,70 @@ def normalize_when(when):
     return out
 
 
-def _hits(when, project_ref, paths):
+def _match_rank(when, project_ref, paths):
+    if not when:
+        return 1
     ref = (project_ref or "").strip().lower()
     segs = [s for s in (_path_segments(p) for p in (paths or ())) if s]
+    rank = 0
     for w in when:
         if _is_path(w):
             ws = _path_segments(w)
-            if any(s[:len(ws)] == ws for s in segs):      # 按段前缀：office/lib 不命中 office/library
-                return True
+            if ws and any(s[:len(ws)] == ws for s in segs):
+                return 3
         elif ref and w == ref:
-            return True
-    return False
+            rank = 2
+    return rank
 
 
-def select(conn, role, project_ref=None, paths=()):
-    """派工时附带的条目：本岗现行条目里只取 `when` 命中者（按项目引用相等、路径按段前缀）。确定性，无模型。"""
-    return [e for e in _live(conn, role) if e["when"] and _hits(e["when"], project_ref, paths)]
+def _context_entries(entries, use_for, project_ref=None, paths=()):
+    ranks = []
+    for entry in entries:
+        classified = entry.get("use_for") == use_for
+        legacy = use_for in ("execute", "review") and "use_for" not in entry and entry["when"]
+        if classified or legacy:
+            rank = _match_rank(entry["when"], project_ref, paths)
+            ranks.append((classified, rank, entry))
+    shown, remaining = [], CONTEXT_LIMIT
+    for _, rank, entry in sorted(ranks, key=lambda item: item[:2], reverse=True):
+        if rank and len(entry["text"]) <= remaining:
+            shown.append(entry)
+            remaining -= len(entry["text"])
+            if len(shown) == 2:
+                break
+    return shown
+
+
+def context(conn, position, use_for, project_ref=None, paths=()):
+    shown = _context_entries(_live(conn, position), use_for, project_ref, paths)
+    if shown:
+        return {"position": position, "use_for": use_for,
+                "entries": [{k: e[k] for k in ("id", "version", "text")} for e in shown]}
+
+
+def _stored_when(when, use_for=None):
+    # 旧库与快照都保存字符串列表。旧版本会将此保留标记视为不匹配的项目引用；
+    # 旧写入口将无斜线的选择器转为小写，不能意外写出该标记。
+    if use_for == "general" and when:
+        raise Refused("invalid_request", "general_scope")
+    if not use_for:
+        return when
+    scope = json.dumps([use_for, when], ensure_ascii=False, separators=(",", ":")).encode()
+    return [_USE_MARKER + base64.urlsafe_b64encode(scope).decode()]
 
 
 # ------------------------------------------------------------------ 读
 def _entry(r):
-    return {"id": r["entry_id"], "section": r["section"], "text": r["text"], "why": r["why"],
-            "when": json.loads(r["when_json"]), "version": r["version"],
-            "updated_by": r["updated_by"], "updated_at": r["updated_at"]}
+    when = json.loads(r["when_json"])
+    use_for = None
+    if len(when) == 1 and when[0].startswith(_USE_MARKER) and "/" not in when[0]:
+        use_for, when = json.loads(base64.urlsafe_b64decode(when[0][len(_USE_MARKER):]))
+    entry = {"id": r["entry_id"], "section": r["section"], "text": r["text"], "why": r["why"],
+             "when": when, "version": r["version"],
+             "updated_by": r["updated_by"], "updated_at": r["updated_at"]}
+    if use_for:
+        entry["use_for"] = use_for
+    return entry
 
 
 def _live(conn, position):
@@ -179,7 +224,7 @@ def apply(conn, position, actor, now, **kw):
     return out
 
 
-def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, why=None, when=None,
+def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, why=None, when=None, use_for=None,
           expected_version=None, to_version=None):
     """在**调用方事务**里做一次写；返回结果事实。合并全由代码做，模型只给增量。
 
@@ -193,6 +238,8 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
         raise Refused("invalid_request", "position_required")
     if op not in OPS:
         raise Refused("invalid_request", "op_unknown")
+    if use_for is not None and (use_for not in USE_FOR or op not in ("add", "replace")):
+        raise Refused("invalid_request", "use_for_invalid")
     for name, v in (("id", id), ("section", section), ("why", why)):
         if v is not None and not isinstance(v, str):
             raise Refused("invalid_request", "field_type", field=name)
@@ -225,7 +272,8 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
         changed = "K%d" % _next_id(conn, position)
         conn.execute("INSERT INTO knowledge VALUES(?,?,?,?,?,?,?,?,?,NULL)",
                      (position, changed, (section or "").strip() or DEFAULT_SECTION, body,
-                      (why or "").strip(), json.dumps(normalize_when(when), ensure_ascii=False), 1, actor, now))
+                      (why or "").strip(), json.dumps(_stored_when(normalize_when(when), use_for), ensure_ascii=False),
+                      1, actor, now))
         after_entries = _live(conn, position)
     else:
         if not id or not id.strip():
@@ -245,11 +293,13 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
             if len(body) > ENTRY_LIMIT and len(body) > len(cur["text"]):
                 raise Refused("invalid_request", "entry_too_long", limit=ENTRY_LIMIT, chars=len(body),
                               before=len(cur["text"]))
+            use_for = use_for if use_for is not None else cur.get("use_for")
+            selectors = normalize_when(when) if when is not None else cur["when"]
             conn.execute(
                 "UPDATE knowledge SET text=?, why=?, when_json=?, section=?, version=version+1, updated_by=?, "
                 "updated_at=? WHERE position=? AND entry_id=?",
                 (body, (why if why is not None else cur["why"]).strip(),
-                 json.dumps(normalize_when(when) if when is not None else cur["when"], ensure_ascii=False),
+                 json.dumps(_stored_when(selectors, use_for), ensure_ascii=False),
                  (section or "").strip() or cur["section"], actor, now, position, id))
         after_entries = _live(conn, position)
     body_after = render(position, after_entries)
@@ -258,7 +308,8 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
         oldest = sorted(after_entries, key=lambda e: (e["updated_at"], e["id"]))[:5]
         raise Refused("invalid_request", "over_limit", limit=LIMIT, before=before, chars=after,
                       oldest=[{"id": e["id"], "chars": len(e["text"]), "updated_at": e["updated_at"]} for e in oldest])
-    metadata = [{k: e[k] for k in ("section", "text", "why", "when")} for e in after_entries]
+    metadata = [dict(section=e["section"], text=e["text"], why=e["why"],
+                     when=_stored_when(e["when"], e.get("use_for"))) for e in after_entries]
     snapshot = body_after + "# office-knowledge-metadata-v1 " + json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
     conn.execute("INSERT INTO knowledge_snapshot VALUES(?,?,?)", (position, now_ver, snapshot))
     return {"ok": True, "position": position, "op": op, "id": changed, "version": now_ver,
@@ -267,33 +318,25 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
 
 
 # ------------------------------------------------------------------ 上下文合同
-def summary(conn, position, spec):
-    """送进 `office.context` 的**本岗**摘要：职责 + 通用条目（`when` 为空），总字数不超过 `LIMIT`。
+def summary(conn, position, spec, *, include_classified=True):
+    """送进 `office.context` 的**本岗**摘要：职责 + 通用条目，总字数不超过 `LIMIT`。
 
-    只读本岗自己的行；别的岗位、历史、快照都不碰。装不下的按序截断并记 `omitted`（读口取全）；
-    有 `when` 的条目只数个数（`scoped`），随派工送达。
+    沿用旧通用条目的顺序。显式归到通用分区的经验追加至多两条。完整知识可单独读取。
     """
     duties = [d.strip() for d in ((spec or {}).get("duties") or []) if isinstance(d, str) and d.strip()]
     entries = _live(conn, position)
-    general = [e for e in entries if not e["when"]]
+    legacy = [e for e in entries if "use_for" not in e and not e["when"]]
+    general = [e for e in entries if e.get("use_for") == "general"] if include_classified else []
+    picked = legacy + _context_entries(general, "general")
     shown, used = [], 0
-    for e in general:
+    for e in picked:
         n = len(e["text"])
         if used + n > LIMIT:
             break
-        shown.append({"id": e["id"], "section": e["section"], "text": e["text"]})
+        fields = ("id", "version", "text") if "use_for" in e else ("id", "section", "text")
+        shown.append({k: e[k] for k in fields})
         used += n
     return {"duties": duties,
             "knowledge": {"entries": shown, "chars": used, "limit": LIMIT,
-                          "omitted": len(general) - len(shown), "scoped": len(entries) - len(general)}}
-
-
-def dispatch_lines(conn, roles, project_ref=None, paths=()):
-    """派工通知里附带的经验行：受派人每个岗位里 `when` 命中这件 Work 的条目（没有就是空列表；派工信是中文）。"""
-    out = []
-    for role in roles:
-        hit = select(conn, role, project_ref, paths)
-        if hit:
-            out.append(TEXT["dispatch"].format(role=role))
-            out += ["- " + e["text"].replace("\n", " ") for e in hit]
-    return out
+                          "omitted": len(legacy) + len(general) - len(shown),
+                          "scoped": len(entries) - len(legacy) - len(general)}}

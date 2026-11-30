@@ -3,12 +3,22 @@ import json
 import re
 import time
 
-
+from work_flow import WORK_SUBMITTED
+from work_result import _chunks, current_submissions, responsible_people
+from work_runnable import (ASSIGNEE_NOTICE_EVENTS, _open_dependencies, assignee_ready,
+                           can_review_submission, submitter_facts, submitter_state)
+from lib import host_discovery
+from lib.grant import GRANT_EXPIRY_JOIN
 
 SYSTEM_MAIL_SENDER = "postoffice"
 _WORK_NOTICE_SYSTEMS = {
     "work.blocked", "work.delegated", "work.assigned", "work.returned", "work.unblocked", "work.stage_accepted",
     "work.review_requested", "work.unassigned", "work.review_unassigned", "work.cancelled",
+}
+_APPROVAL_NOTICES = {"request.pending": "request-pending", "request.to_user": "request-to_user"}
+_APPROVAL_OUTCOMES = {
+    "done": "已批准", "refused": "已拒绝", "withdrawn": "已撤回", "revoked": "已收回", "referred": "已转办",
+    "items_handled": "已处理你负责的审批项",
 }
 
 NEED_PURE_NEG = frozenset({"仅告知", "无需回复", "无需单独回复", "不用回复", "无需操作", "无需处理",
@@ -22,7 +32,7 @@ _NEED_STRIP = re.compile(r"[\s，,。.;；:：!！?？（）()\[\]【】\"'“�
 
 def letter_read_accepts(letter_id, direction, accept_on_read, surface):
     return bool(letter_id and direction == "inbox" and accept_on_read is True
-                and surface in ("pi", "opencode", "codex", "claude"))
+                and surface in host_discovery.HOSTS)
 
 
 def normalize_need(text):
@@ -113,7 +123,8 @@ class MailOperations:
                               if raw else row["body_sha256"])
         return out
     def system_letter(self, *, letter_id, boxes, subject, body, need="", kind, headers=None, now_ts=None,
-                      fact_key=None, work_ref=None, sub_ref=None, conn=None, _observed_ctx=None, monitor_route=None):
+                      fact_key=None, work_ref=None, sub_ref=None, conn=None, _observed_ctx=None, monitor_route=None,
+                      approval_items=None, delivery_alert=None):
         """邮局自己的系统信（闹钟、广播汇总、交接、对外发送被拒）：由持有 Core 的进程内宿主（邮差）记入同一信件账，
         发信人固定为 postoffice。不是线路操作（不在 handle 里），会话无法以它的名义发信。
         幂等 = letter_id + 正文；不是普通信（meta 标 system），不能被改撤。
@@ -145,6 +156,10 @@ class MailOperations:
             meta["sub_ref"] = sub_ref
         if monitor_route is not None:
             meta['monitor_route'] = monitor_route
+        if delivery_alert is not None:
+            meta["delivery_alert"] = delivery_alert
+        if approval_items:
+            meta["approval_items"] = approval_items
         if fact_key is not None:
             # §1.3 "`meta_json.fact_key` 按事实及责任去重": the fact, plus who must act on it, is
             # what makes two sends the same send. Stored beside `system` so a reader can answer
@@ -353,6 +368,8 @@ class MailOperations:
         alerts = (facts or {}).get("_derived_alerts", {})
         if row["letter_id"] in alerts and not alerts[row["letter_id"]]:
             return verdict(True, "alert_obsolete")
+        if row["letter_id"] in (facts or {}).get("_settled_request_notices", {}):
+            return verdict(True, "request_handled")
         if klass == "cc":
             # 抄送副本：写入即终结。它不是待投递项（`round_begin` 跳过 cc），不存在"投递前被抽走"；
             # 收件人在 Core/页面上照旧看得到这份副本。
@@ -488,8 +505,33 @@ class MailOperations:
         return next((box for (box,) in rows if (allowed is None or box in allowed)
                      and self._may_accept_for(conn, box, actor)), default_box)
 
+    def _inbox_waiting_count(self, conn, box):
+        # The badge needs current reply facts, not full contents or the displayed page.
+        candidates = conn.execute(
+            "SELECT l.letter_id,l.from_actor,l.meta_json,l.need,s.state,s.category,s.state_reason,"
+            " s.accepted_at,s.content_override_json FROM letter_states s JOIN letters l USING(letter_id)"
+            " WHERE s.box=? AND s.state IN ('delivered','read') AND s.category IS NOT 'cc'"
+            " AND s.state_reason IS NOT 'replied'"
+            " AND (s.content_override_json IS NOT NULL OR (lower(trim(l.need)) NOT IN"
+            " (SELECT value FROM json_each(?)) AND (l.from_actor<>? OR trim(l.need)<>'')))",
+            (box, json.dumps(sorted(NEED_PURE_NEG)), self.SYSTEM_MAIL_SENDER))
+        def eligible(row):
+            kind = self._system_kind(row["meta_json"])
+            return (kind not in _APPROVAL_NOTICES
+                    and not (kind in _WORK_NOTICE_SYSTEMS and row["from_actor"] == self.SYSTEM_MAIL_SENDER)
+                    and not (kind is None and (
+                        row["from_actor"] == self.NOTICE_SENDER or self._derived_meta(row["meta_json"]))))
+
+        waiting = 0
+        while rows := candidates.fetchmany(200):
+            # Work and approval notices have their own counters; don't resolve their state for this badge.
+            replies = [row for row in rows if eligible(row)]
+            facts = self._mail_facts(conn, replies, box=box) if replies else {}
+            waiting += sum(self._letter_lifecycle(row, row, facts=facts, box=box)["needs_reply"] for row in replies)
+        return waiting
+
     def letter_read(self, actor, *, letter_id=None, target=None, direction="inbox", include_archived=False, archived_only=False,
-                    cursor=None, limit=None, accept_on_read=False, now_ts=None):
+                    cursor=None, limit=None, accept_on_read=False, with_waiting_count=False, now_ts=None):
         """A native tool opening an inbound letter can record delivery in the same transaction."""
         self._check_actor(actor)
         if direction not in ("inbox", "sent"):
@@ -503,6 +545,7 @@ class MailOperations:
             raise self.CoreError("invalid_request", "target 必须是非空信箱名", en="target must be a non-empty mailbox name")
         box = box.strip().removeprefix("@")
         receipt = letter_read_accepts(letter_id, direction, accept_on_read, (self._pending_ctx_ctx() or {}).get("surface"))
+        operator = self._request_user()
         with self._txn(read_only=not receipt) as conn:
             if letter_id and target is None and direction != "sent":
                 box = self._letter_recipient_unit(conn, actor, letter_id, box)
@@ -581,18 +624,19 @@ class MailOperations:
                     raise self.CoreError("forbidden", "不是该信件的收件人", en="Not a recipient of this letter", letter_id=letter_id, box=box)
                 if st["state"] == "archived" and not include_archived:
                     raise self.CoreError("not_found", "该信件在本箱已归档（默认读路径不返回）", en="This letter is archived in this box (the default read path does not return it)", letter_id=letter_id)
+                facts = self._mail_facts(conn, [{**row, "state_reason": st["state_reason"]}], box=box,
+                                         operator=operator)
                 c = self._letter_content(row, st)
+                c.update(self._request_notice_content(facts, letter_id, body=True))
                 page = self._body_page(c["body"], cursor, limit)
                 if (receipt and st["state"] == "delivered" and st["accepted_at"] is None
                         and st["category"] != "cc" and self._may_accept_for(conn, box, actor)):
                     accepted = self._record_round_letter_accept(conn, actor, box, letter_id, "direct_read", now_ts)
                     st = {**st, "accepted_at": accepted["accepted_at"], "accepted_channel": accepted["channel"]}
                 heads = self._imported_header_lines(row["meta_json"], box)
-                _life = self._letter_lifecycle(
-                    row, st,
-                    facts=self._mail_facts(conn, [row], box=box))
+                _life = self._letter_lifecycle(row, st, facts=facts)
                 from delivery.selection import unresolved_refs
-                unresolved = letter_id in unresolved_refs(conn, box)
+                unresolved = letter_id in unresolved_refs(conn, box, only=(letter_id,))
                 return {"ok": True, "box": box, "state": st["state"], "letter": {
                     "letter_id": row["letter_id"], "from": row["from_actor"],
                     "created_at": row["created_at"], "subject": c["subject"], "need": c["need"],
@@ -603,6 +647,7 @@ class MailOperations:
                     # ★ W362：这封信对收件人还要不要动作（派生值；事实仍是 state/state_reason）
                     **_life,
                     "delivery_unresolved": unresolved,
+                    "delivery_takeover": self._delivery_takeover_fact(row, facts, box, operator, st),
                     "accepted_at": self._now_text(st),
                     "accepted_channel": (st["accepted_channel"]
                                          if "accepted_channel" in st.keys() else None),
@@ -613,7 +658,7 @@ class MailOperations:
             if archived_only:
                 where += " AND s.state='archived'"
             elif not include_archived:
-                where += " AND s.state<>'archived'"
+                where += " AND s.state IN ('delivered','read')"
             params = [box]
             if paged:
                 if limit is not None and (type(limit) is not int or not 1 <= limit <= 200):
@@ -642,9 +687,9 @@ class MailOperations:
             more = paged and len(rows) > limit
             if more:
                 rows.pop()
-            _facts = self._mail_facts(conn, rows, box=box)
+            _facts = self._mail_facts(conn, rows, box=box, operator=operator)
             from delivery.selection import unresolved_refs
-            unresolved = unresolved_refs(conn, box)
+            unresolved = unresolved_refs(conn, box, only=(row["letter_id"] for row in rows))
             out = []
             for r in rows:
                 if r["content_override_json"]:
@@ -652,6 +697,7 @@ class MailOperations:
                 else:
                     c = {**letter_fields(r, r, ("subject", "need")), "body_sha256": r["body_sha256"],
                          "content_version": r["content_version"] or 1}
+                c.update(self._request_notice_content(_facts, r["letter_id"]))
                 heads = self._imported_header_lines(r["meta_json"], box)
                 out.append({"letter_id": r["letter_id"], "from": r["from_actor"], "created_at": r["created_at"],
                             "subject": c["subject"], "body_sha256": c["body_sha256"],
@@ -661,6 +707,7 @@ class MailOperations:
                             # ★ W362：待办/计数只认这个派生值，不再让每个消费者自己拿 kind+need 推。
                             **self._letter_lifecycle(r, r, facts=_facts, box=box),
                             "delivery_unresolved": r["letter_id"] in unresolved,
+                            "delivery_takeover": self._delivery_takeover_fact(r, _facts, box, operator),
                             # 受理事实的原始字段（通道 + 时间）：`terminal` 的判据就在它上面，
                             # 读侧要核"凭什么说送到了"时不必再问一次。
                             "accepted_at": self._now_text(r),
@@ -669,6 +716,8 @@ class MailOperations:
                             "system": r["from_actor"] == self.NOTICE_SENDER or self._derived_meta(r["meta_json"]),
                             "system_kind": self._system_kind(r["meta_json"])})
             result = {"ok": True, "box": box, "count": count if paged else len(rows), "letters": out}
+            if with_waiting_count and not archived_only:
+                result["waiting_count"] = self._inbox_waiting_count(conn, box)
             if paged:
                 result.update(has_more=more, next_cursor=rows[-1]["letter_id"] if more else None)
             return result
@@ -683,7 +732,7 @@ class MailOperations:
         return value if isinstance(value, str) else None
 
     def _record_letter_reply(self, conn, actor, letter_id, reply_to, recipients, keep_open, now):
-        """Link the sent reply and file only the recipient unit that this session can answer for."""
+        """Link the sent reply; only a closing reply files and settles the answered copy."""
         if not isinstance(reply_to, str) or reply_to == letter_id:
             return {"original": "not_filed"}
         originals = conn.execute(
@@ -706,8 +755,9 @@ class MailOperations:
             r["box"]: ["回复原信：" + reply_to] for r in recipients if r.get("category") != "cc"
         })
         conn.execute("UPDATE letter_states SET state=CASE WHEN ? THEN state ELSE 'archived' END,"
-                     " state_reason='replied', updated_at=? WHERE letter_id=? AND box=?",
-                     (bool(keep_open), now, reply_to, box))
+                     " state_reason=CASE WHEN ? THEN state_reason ELSE 'replied' END,"
+                     " updated_at=? WHERE letter_id=? AND box=?",
+                     (bool(keep_open), bool(keep_open), now, reply_to, box))
         return {"reply_to": reply_to, "original": "kept_open" if keep_open else "filed"}
 
     @staticmethod
@@ -729,15 +779,250 @@ class MailOperations:
         return ref if isinstance(ref, str) and ref else None
 
     @classmethod
-    def _mail_facts(cls, conn, rows, *, box=None):
+    def _delivery_alert_work_project(cls, conn, letter_id):
+        """Authoritative project_ref for a trusted Work notice, or None."""
+        if not isinstance(letter_id, str) or not letter_id:
+            return None
+        row = conn.execute(
+            "SELECT from_actor, meta_json FROM letters WHERE letter_id=?", (letter_id,)).fetchone()
+        if not row:
+            return None
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        trusted = ((row["from_actor"] == cls.NOTICE_SENDER and bool(meta.get("notice")))
+                   or (row["from_actor"] == cls.SYSTEM_MAIL_SENDER
+                       and meta.get("system") in _WORK_NOTICE_SYSTEMS))
+        if not trusted:
+            return None
+        work_ref = cls._notice_work_ref(row["meta_json"])
+        if not work_ref:
+            return None
+        work = conn.execute("SELECT project_ref FROM work WHERE work_ref=?", (work_ref,)).fetchone()
+        return work["project_ref"] if work and work["project_ref"] else None
+
+    @classmethod
+    def _delivery_alert_managers(cls, conn, unit, now_ts=None, *, orig_ref=None):
+        """Current live authorized managers for a blocked delivery, preferring trusted Work project."""
+        holders_cache = {}
+
+        def live_holders(position):
+            if position not in holders_cache:
+                holders_cache[position] = set(cls._live_holders(conn, position))
+            return holders_cache[position]
+
+        def eligible(candidate, blocked_actors):
+            if not isinstance(candidate, str) or not candidate.strip():
+                return False
+            candidate = candidate.strip()
+            if candidate == unit:
+                return False
+            holders = live_holders(candidate)
+            return bool(holders) and not (holders <= blocked_actors)
+
+        def project_managers(project_ref, blocked_actors):
+            return sorted({
+                g["subject_ref"]
+                for g in cls._project_grants_rows(conn, project_ref, now_ts)
+                if eligible(g["subject_ref"], blocked_actors)
+            })
+
+        pos = conn.execute("SELECT project_ref, reports_to FROM position_holders WHERE position=?",
+                           (unit,)).fetchone()
+        blocked_actors = {unit, *live_holders(unit)} if pos is not None else {unit}
+
+        work_project = cls._delivery_alert_work_project(conn, orig_ref)
+        if work_project:
+            return project_managers(work_project, blocked_actors)
+
+        if pos is not None:
+            if pos["project_ref"]:
+                return project_managers(pos["project_ref"], blocked_actors)
+            up = pos["reports_to"].strip() if isinstance(pos["reports_to"], str) else ""
+            return [up] if eligible(up, blocked_actors) else []
+
+        held = conn.execute("SELECT reports_to FROM position_holders WHERE holder=?", (unit,)).fetchall()
+        return sorted({
+            r["reports_to"].strip() for r in held
+            if isinstance(r["reports_to"], str) and eligible(r["reports_to"].strip(), blocked_actors)
+        })
+
+    _DELIVERY_ALERT_TIMEOUT = 20 * 60
+
+    @staticmethod
+    def _delivery_alert_letter_id(unit, ref, recipient):
+        return "delivery-unconfirmed-" + hashlib.sha256(f"{unit}\0{ref}\0{recipient}".encode()).hexdigest()[:24]
+
+    @classmethod
+    def _delivery_boss_taken_over(cls, conn, unit, orig_ref, operator):
+        """True when Boss already accepted the fallback supervision letter for this original blocked root."""
+        if not operator or not unit or not orig_ref:
+            return False
+        boss_id = cls._delivery_alert_letter_id(unit, orig_ref, operator)
+        return conn.execute(
+            "SELECT 1 FROM letters l JOIN letter_states s ON s.letter_id=l.letter_id"
+            " WHERE l.letter_id=? AND l.from_actor=? AND s.box=?"
+            " AND s.accepted_at IS NOT NULL AND json_valid(l.meta_json)"
+            " AND json_extract(l.meta_json,'$.system')='delivery.unconfirmed'"
+            " AND COALESCE(json_extract(l.meta_json,'$.delivery_alert.fallback'), 0)=1",
+            (boss_id, cls.SYSTEM_MAIL_SENDER, operator)).fetchone() is not None
+
+    @classmethod
+    def _delivery_alert_origin(cls, row):
+        """Return trusted delivery.unconfirmed metadata dict for a system supervision letter, else None."""
+        if not row or row["from_actor"] != cls.SYSTEM_MAIL_SENDER:
+            return None
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(meta, dict) or meta.get("system") != "delivery.unconfirmed":
+            return None
+        alert = meta.get("delivery_alert")
+        return alert if isinstance(alert, dict) else {}
+
+    @classmethod
+    def _delivery_takeover_fact(cls, row, facts, box, operator, state=None):
+        """A current, unaccepted fallback alert in the operator's own box, or False.
+
+        `_derived_alerts` is the same routing/revalidation result that the mail facts already use;
+        this only exposes whether the App may offer its one takeover action. A single-letter read
+        keeps the letter row and the recipient state in separate rows, so accept the state row explicitly.
+        """
+        status = state if state is not None else row
+        if (not operator or box != operator or status["state"] != "delivered"
+                or status["accepted_at"] is not None):
+            return False
+        alert = cls._delivery_alert_origin(row)
+        if not alert or alert.get("fallback") is not True:
+            return False
+        unit, ref = alert.get("unit"), alert.get("ref")
+        if not isinstance(unit, str) or not unit or not isinstance(ref, str) or not ref:
+            return False
+        if row["letter_id"] != cls._delivery_alert_letter_id(unit, ref, operator):
+            return False
+        return bool((facts or {}).get("_derived_alerts", {}).get(row["letter_id"]))
+
+    @classmethod
+    def _delivery_alert_window(cls, conn, window=None):
+        if window is not None:
+            return float(window)
+        active = cls._active_txn_core() if hasattr(cls, "_active_txn_core") else None
+        if active is not None:
+            return float(active._selection_timing(conn)[0])
+        saved = conn.execute("SELECT v FROM meta WHERE k='delivery_batch_window_seconds'").fetchone()
+        if saved is not None:
+            return float(int(saved[0]))
+        from policy_snapshot import resolve_timing
+        return float(resolve_timing(None)["normal_window"])
+
+    @classmethod
+    def _delivery_alert_operator(cls, operator=None):
+        if operator is not None:
+            return operator
+        active = cls._active_txn_core() if hasattr(cls, "_active_txn_core") else None
+        return active._request_user() if active is not None else None
+
+    @classmethod
+    def _delivery_unit_quota_blocked(cls, conn, unit):
+        """True only when every active host-backed carrier session for `unit` is explicitly quota-blocked."""
+        from delivery.worker import quota_blocked
+
+        pos = conn.execute("SELECT 1 FROM position_holders WHERE position=?", (unit,)).fetchone()
+        if pos is not None:
+            role = conn.execute(
+                "SELECT binding_id, generation, host_session_ref FROM bindings"
+                " WHERE binding_id=? AND state='active' AND revoked_at IS NULL", (unit,)).fetchone()
+            if role is not None and role["host_session_ref"]:
+                return bool(quota_blocked(conn, role["binding_id"], role["generation"]))
+            holders = sorted(set(cls._live_holders(conn, unit)))
+            if not holders:
+                return False
+            rows = conn.execute(
+                "SELECT binding_id, generation, host_session_ref FROM bindings"
+                " WHERE state='active' AND revoked_at IS NULL AND actor IN (%s)" % ",".join("?" * len(holders)),
+                tuple(holders)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT binding_id, generation, host_session_ref FROM bindings"
+                " WHERE actor=? AND state='active' AND revoked_at IS NULL", (unit,)).fetchall()
+        sessions = [(r["binding_id"], r["generation"]) for r in rows if r["host_session_ref"]]
+        return bool(sessions) and all(quota_blocked(conn, bid, gen) for bid, gen in sessions)
+
+    @classmethod
+    def _delivery_manager_timed_out(cls, conn, manager, orig_unit, orig_ref, now_ts, window, *, _seen_alerts=()):
+        """True when `manager`'s unaccepted supervision letter for this blocked unit reached the existing timeout."""
+        from delivery.selection import _epoch, formal_refs
+
+        rows = conn.execute(
+            "SELECT l.letter_id, l.created_at,"
+            " json_extract(l.meta_json,'$.delivery_alert.ref') AS alert_ref"
+            " FROM letters l JOIN letter_states s ON s.letter_id=l.letter_id"
+            " WHERE l.from_actor=? AND s.box=? AND s.state='delivered' AND s.accepted_at IS NULL"
+            " AND json_valid(l.meta_json)"
+            " AND json_extract(l.meta_json,'$.system')='delivery.unconfirmed'"
+            " AND json_extract(l.meta_json,'$.delivery_alert.unit')=?"
+            " AND COALESCE(json_extract(l.meta_json,'$.delivery_alert.fallback'), 0)=0",
+            (cls.SYSTEM_MAIL_SENDER, manager, orig_unit)).fetchall()
+        if not rows:
+            return False
+        seen = frozenset(_seen_alerts)
+        orig_project = cls._delivery_alert_work_project(conn, orig_ref)
+        threshold = float(window) + cls._DELIVERY_ALERT_TIMEOUT
+        for row in rows:
+            sent = _epoch(row["created_at"])
+            if sent is None or float(now_ts) - sent < threshold:
+                continue
+            d_ref = row["alert_ref"]
+            if not isinstance(d_ref, str) or not d_ref:
+                continue
+            if d_ref != orig_ref and cls._delivery_alert_work_project(conn, d_ref) != orig_project:
+                continue
+            st = conn.execute(
+                "SELECT state, accepted_at FROM letter_states WHERE box=? AND letter_id=?",
+                (orig_unit, d_ref)).fetchone()
+            if not st or st["state"] != "delivered" or st["accepted_at"] is not None:
+                continue
+            if d_ref in formal_refs(conn, orig_unit, (d_ref,), now=now_ts, _seen_alerts=seen | {row["letter_id"]}):
+                return True
+        return False
+
+    @classmethod
+    def _delivery_alert_route(cls, conn, unit, now_ts=None, *, orig_ref=None, window=None, operator=None,
+                              _seen_alerts=()):
+        """Shared routing and deliverability rule for delivery.unconfirmed generation and re-validation."""
+        now = time.time() if now_ts is None else float(now_ts)
+        win = cls._delivery_alert_window(conn, window)
+        op = cls._delivery_alert_operator(operator)
+        managers = cls._delivery_alert_managers(conn, unit, now, orig_ref=orig_ref)
+        if cls._delivery_boss_taken_over(conn, unit, orig_ref, op):
+            return {"managers": managers, "available": [], "fallback": True, "boss_taken": True,
+                    "targets": [op] if op and op != unit else [], "operator": op}
+        available = [
+            m for m in managers
+            if not cls._archived_recipients(conn, (m,))
+            and not cls._delivery_unit_quota_blocked(conn, m)
+            and not cls._delivery_manager_timed_out(conn, m, unit, orig_ref, now, win, _seen_alerts=_seen_alerts)
+        ]
+        fallback = not available
+        targets = available if available else ([op] if op and op != unit else [])
+        return {"managers": managers, "available": available, "fallback": fallback, "boss_taken": False,
+                "targets": targets, "operator": op}
+
+    @classmethod
+    def _mail_facts(cls, conn, rows, *, box=None, now_ts=None, operator=None, _seen_alerts=()):
         """Batch current facts for Work notices and generated alerts in this read."""
-        facts = cls._work_notice_facts(conn, [cls._notice_work_ref(r["meta_json"]) for r in rows])
         from delivery.due import tool_alert_version
         from delivery.worker import quota_blocked
 
+        now = time.time() if now_ts is None else float(now_ts)
         alert_refs, origins = set(), {}
-        tools, quotas, failures, interruptions, idle = {}, {}, {}, {}, {}
-        monitor_routes = {}
+        tools, quotas, failures, interruptions, idle, delivery_alerts = {}, {}, {}, {}, {}, {}
+        monitor_routes, request_notices = {}, {}
+        review_refs = set()
         for row in rows:
             if row["from_actor"] != cls.SYSTEM_MAIL_SENDER:
                 continue
@@ -748,11 +1033,22 @@ class MailOperations:
             if not isinstance(meta, dict):
                 continue
             kind, fact = meta.get("system"), meta.get("fact_key")
-            if kind not in ("tool.due", "model.silent", "quota.exhausted", "turn.failed", "turn.interrupted", "idle.work"):
+            if kind == "work.review_requested" and isinstance(meta.get("work_ref"), str):
+                review_refs.add(meta["work_ref"])
+            if isinstance(kind, str) and kind in _APPROVAL_NOTICES and isinstance(fact, str):
+                parts = fact.split(":", 2)
+                if len(parts) == 3 and parts[0] == _APPROVAL_NOTICES[kind]:
+                    rerouted = "state_reason" in row.keys() and row["state_reason"] == "request_rerouted"
+                    request_notices[row["letter_id"]] = (parts[1], box or parts[2], meta.get("approval_items"), rerouted)
+            if kind not in ("tool.due", "model.silent", "quota.exhausted", "turn.failed",
+                            "turn.interrupted", "idle.work", "delivery.unconfirmed"):
                 continue
             # Retired model-silence letters remain readable history only.
             ref = row["letter_id"]
             alert_refs.add(ref)
+            if kind == "delivery.unconfirmed":
+                delivery_alerts[ref] = meta.get("delivery_alert")
+                continue
             route = meta.get('monitor_route')
             if isinstance(route, dict) and kind in ('tool.due', 'quota.exhausted', 'turn.failed'):
                 monitor_routes[ref] = route
@@ -768,6 +1064,7 @@ class MailOperations:
                 interruptions[ref] = fact
             elif kind == "idle.work":
                 idle[ref] = fact
+        facts = cls._work_notice_facts(conn, [cls._notice_work_ref(r["meta_json"]) for r in rows], review_refs)
         runnable_by_actor = {}
         manager_projects = {}
 
@@ -779,12 +1076,12 @@ class MailOperations:
 
         def managed_projects(manager):
             if manager not in manager_projects:
-                grants = conn.execute("SELECT g.project_ref,g.expires_at FROM grants g JOIN position_holders p"
-                                      " ON p.position=g.subject_ref AND p.project_ref=g.project_ref"
+                grants = conn.execute("SELECT g.project_ref,g.expires_at,d.due_at FROM grants g JOIN position_holders p"
+                                      f" ON p.position=g.subject_ref AND p.project_ref=g.project_ref {GRANT_EXPIRY_JOIN}"
                                       " WHERE g.subject_ref=? AND g.revoked_at IS NULL AND json(g.actions_json)=json_array('project.manage')",
                                       (manager,)).fetchall()
-                now = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
-                manager_projects[manager] = {g['project_ref'] for g in grants if not cls._expiry_expired(g['expires_at'], now)}
+                manager_projects[manager] = {g['project_ref'] for g in grants
+                                             if not cls._expiry_expired(g['expires_at'], now, g['due_at'])}
             return manager_projects[manager]
         def record_origins(refs, matches):
             origins.update({ref: matches[fact] for ref, fact in refs.items() if fact in matches})
@@ -874,45 +1171,128 @@ class MailOperations:
                     or not (managed_projects(box).intersection(projects)
                             & {item['project_ref'] for item in runnable_items(actor)})):
                 del origins[ref]
+        if delivery_alerts:
+            from delivery.selection import formal_refs
+            seen = frozenset(_seen_alerts)
+            routes = {}
+            for ref, alert in delivery_alerts.items():
+                if ref in seen or not isinstance(alert, dict):
+                    continue
+                unit, orig_ref = alert.get("unit"), alert.get("ref")
+                if not isinstance(unit, str) or not unit or not isinstance(orig_ref, str) or not orig_ref:
+                    continue
+                st = conn.execute(
+                    "SELECT state, accepted_at FROM letter_states WHERE box=? AND letter_id=?",
+                    (unit, orig_ref)).fetchone()
+                if not st or st["state"] != "delivered" or st["accepted_at"] is not None:
+                    continue
+                if orig_ref not in formal_refs(conn, unit, (orig_ref,), now=now, _seen_alerts=seen | {ref}):
+                    continue
+                key = (unit, orig_ref)
+                if key not in routes:
+                    routes[key] = cls._delivery_alert_route(
+                        conn, unit, now, orig_ref=orig_ref, operator=operator,
+                        _seen_alerts=seen | {ref})
+                route = routes[key]
+                if alert.get("fallback"):
+                    op = route["operator"]
+                    op_ok = (box is None or op is None or box == op)
+                    authorized = op_ok and route["fallback"]
+                else:
+                    managers = set(route["managers"])
+                    authorized = (not route["boss_taken"]) and (
+                        (box in managers) if box is not None else bool(managers))
+                if authorized:
+                    origins[ref] = ""
         facts["_derived_alerts"] = {ref: ref in origins for ref in alert_refs}
         facts["_alert_origins"] = origins
+        if request_notices:
+            refs = json.dumps(sorted({ref for ref, _, _, _ in request_notices.values()}))
+            requests = {r["request_ref"]: r for r in conn.execute(
+                "SELECT request_ref,state,decider_ref,result_json FROM handover_requests"
+                " WHERE request_ref IN (SELECT value FROM json_each(?))", (refs,))}
+            settled = {}
+            for letter, (ref, recipient, items, rerouted) in request_notices.items():
+                request = requests.get(ref)
+                if request is None:
+                    continue
+                state = request["state"]
+                if state == "pending" and (rerouted or request["decider_ref"] not in (None, recipient)):
+                    state = "referred"
+                if state == "pending" and items:
+                    result = json.loads(request["result_json"] or "{}")
+                    approved = result.get("approved") or {}
+                    escalated = result.get("escalated") or {}
+                    moved = {key for key, tier in items.items() if escalated.get(key, 0) > tier}
+                    if all(item in approved or item in moved for item in items):
+                        state = "referred" if moved else "items_handled"
+                if state in _APPROVAL_OUTCOMES:
+                    settled[letter] = (ref, _APPROVAL_OUTCOMES[state])
+            facts["_settled_request_notices"] = settled
         return facts
+
+    @staticmethod
+    def _request_notice_content(facts, letter_id, *, body=False):
+        outcome = facts.get("_settled_request_notices", {}).get(letter_id)
+        if outcome is None:
+            return {}
+        ref, status = outcome
+        text = f"申请 {ref} {status}。你无需再次处理。"
+        content = {"subject": f"申请{status}：{ref}", "need": "无需处理",
+                   "body_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+        if body:
+            content["body"] = text
+        return content
+
+    def _archive_work_notices(self, conn, work_ref, *systems, box=None,
+                              include_read=True, unaccepted_only=False):
+        states = "state IN ('delivered','read')" if include_read else "state='delivered'"
+        unaccepted = " AND accepted_at IS NULL" if unaccepted_only else ""
+        recipient = " AND box=?" if box is not None else ""
+        marks = ",".join("?" for _ in systems)
+        args = (self.SYSTEM_MAIL_SENDER, work_ref, *systems)
+        if box is not None:
+            args = (box, *args)
+        conn.execute(
+            "UPDATE letter_states SET state='archived',state_reason='obsolete'"
+            f" WHERE {states}{unaccepted}{recipient} AND letter_id IN"
+            " (SELECT letter_id FROM letters WHERE from_actor=? AND json_valid(meta_json)"
+            f" AND json_extract(meta_json,'$.work_ref')=? AND json_extract(meta_json,'$.system') IN ({marks}))",
+            args)
+
     @classmethod
-    def _work_notice_facts(cls, conn, work_refs):
+    def _work_notice_facts(cls, conn, work_refs, review_refs):
         """Batch the current Work, waiting segment and effective submission facts used in mail."""
         refs = [r for r in {str(x) for x in (work_refs or ()) if x}]
         out = {}
         if not refs:
             return out
-        for i in range(0, len(refs), 500):                   # SQLite 变量上限内分批
-            chunk = refs[i:i + 500]
+        for chunk in _chunks(refs, size=500):                # SQLite 变量上限内分批
             # `waiting_json` 是 `wait_resolved` 那一支需要的（同一条查询、同一张表，不新增查询）。
             q = ("SELECT work_ref, state, assignee_ref, reviewer_ref, waiting_json,"
                  " CASE WHEN json_valid(waiting_json) THEN json_extract(waiting_json,'$.key') END AS wait_key"
                  " FROM work WHERE work_ref IN (%s)" % ",".join("?" * len(chunk)))
+            open_deps = _open_dependencies(conn, chunk)
             for r in conn.execute(q, chunk).fetchall():
                 out[r["work_ref"]] = {"state": r["state"], "assignee": r["assignee_ref"],
                                       "reviewer": r["reviewer_ref"], "sub": None,
-                                      "waiting": bool(r["waiting_json"]), "wait_key": r["wait_key"]}
-        if not out:
-            return out
-        # 当前待审提交：同一批 Work 的最新 effective 提交（与 `_current_sub` 同表同义，只批量取）。
-        found = list(out)
-        for i in range(0, len(found), 500):
-            chunk = found[i:i + 500]
-            q = ("SELECT work_ref, sub_ref, submitted_by FROM subs WHERE state=? AND work_ref IN (%s)"
-                 % ",".join("?" * len(chunk)))
-            for r in conn.execute(q, [cls.SUB_EFFECTIVE] + chunk).fetchall():
-                out[r["work_ref"]]["sub"] = r["sub_ref"]
-                reviewer = out[r["work_ref"]]["reviewer"]
-                holder = conn.execute("SELECT holder FROM position_holders WHERE position=?", (reviewer,)).fetchone()
-                person = holder[0] if holder else reviewer
-                if person:
-                    from office_core import _work_module
-                    same = _work_module("work_runnable.py", "office_work_runnable").same_submitter(
-                        conn, r["work_ref"], r["sub_ref"], r["submitted_by"], person)
-                    out[r["work_ref"]]["review_unavailable"] = same is not False
+                                      "waiting": bool(r["waiting_json"]), "wait_key": r["wait_key"],
+                                      "dependency_open": bool(open_deps.get(r["work_ref"]))}
+        if review_refs:
+            pending = [ref for ref in review_refs if ref in out and out[ref]["state"] == WORK_SUBMITTED]
+            current = current_submissions(conn, pending)
+            reviewers = {out[ref]["reviewer"] for ref in current if out[ref]["reviewer"]}
+            people = responsible_people(conn, sorted(reviewers))
+            facts = submitter_facts(
+                conn, [(ref, sub["sub_ref"], sub["submitted_by"]) for ref, sub in current.items()])
+            for ref, sub in current.items():
+                reviewer = out[ref]["reviewer"]
+                out[ref]["sub"] = sub["sub_ref"]
+                own = submitter_state(facts.get((ref, sub["sub_ref"])),
+                                      sub["submitted_by"], people.get(reviewer))
+                out[ref]["review_unavailable"] = not can_review_submission(out[ref]["state"], sub, own)
         return out
+
     @classmethod
     def _work_notice_lifecycle(cls, row, *, classified_notice, box=None, archived, reason,
                                accepted, facts=None):
@@ -934,7 +1314,7 @@ class MailOperations:
             work_ref = cls._notice_work_ref(row["meta_json"])
         f = (facts or {}).get(work_ref) or {}
         if system == "work.delegated":
-            wait_key = str(click.get("fact_key") or "").removesuffix(":delegated")
+            wait_key = str(click.get("fact_key") or "").partition(":delegated")[0]
             if not f or f.get("state") != cls.WORK_ACTIVE or f.get("assignee") != box or f.get("wait_key") != wait_key:
                 return verdict(True, "work_obsolete")
         if notice in ("cancelled", "unassigned", "review_unassigned"):
@@ -950,16 +1330,72 @@ class MailOperations:
                 return verdict(True, "work_obsolete")
             if system == "work.blocked" and f["wait_key"] != str(click.get("fact_key") or "").removesuffix(":escalated"):
                 return verdict(True, "work_obsolete")
-            if notice in ("assigned", "returned", "invalidated", "stage_accepted"):
-                if state != cls.WORK_ACTIVE or isinstance(assignee, str) and box and assignee != box:
+            if notice in ASSIGNEE_NOTICE_EVENTS or notice == "invalidated":
+                if (not assignee_ready(state, f.get("waiting"), f.get("dependency_open"))
+                        or isinstance(assignee, str) and box and assignee != box):
                     return verdict(True, "work_obsolete")
             if notice == "wait_resolved" and (state != cls.WORK_ACTIVE or not f.get("waiting")):
                 return verdict(True, "work_obsolete")
             if notice == "review_requested":
                 want = click.get("sub_ref")
-                if state != "Submitted" or f.get("reviewer") != box or f.get("review_unavailable") or want and want != f.get("sub"):
+                current = f.get("sub")
+                if (state != WORK_SUBMITTED or f.get("reviewer") != box or f.get("review_unavailable")
+                        or not current or want and want != current):
                     return verdict(True, "work_obsolete")
         return verdict(False)
+
+    def _delivery_takeover_guard(self, conn, actor, letter_id, now_ts=None):
+        """Only the operator's own, current, unaccepted fallback alert may be taken over.
+
+        This is intentionally narrower than `letter.accept`: the App button is not a second
+        acceptance channel for ordinary mail, another person's box, or a supervisor alert whose
+        original letter has already been accepted/retracted or whose managers are deliverable again.
+        """
+        operator = self._request_user()
+        if actor != operator:
+            raise self.CoreError("forbidden", "只有当前操作者可以接手投递监督告警",
+                                 en="Only the current operator can take over a delivery supervision alert",
+                                 reason_code="operator_required")
+        row = conn.execute(
+            "SELECT l.*, s.box, s.state, s.accepted_at, s.accepted_channel, s.retracted_at"
+            " FROM letters l JOIN letter_states s USING(letter_id)"
+            " WHERE l.letter_id=? AND s.box=?", (letter_id, actor)).fetchone()
+        if row is None:
+            raise self.CoreError("not_found", "没有这封本人信箱里的信",
+                                 en="No such letter in your own mailbox", letter_id=letter_id)
+        # 不在这里重写原信/路由判据：读端与写端共用同一份 _mail_facts + _delivery_takeover_fact。
+        # 这样 Work 取消后旧卡片（读端已 terminal=alert_obsolete）不会在写端漏过。
+        facts = self._mail_facts(conn, [row], box=actor, now_ts=now_ts, operator=operator)
+        if not self._delivery_takeover_fact(row, facts, actor, operator, row):
+            alert = self._delivery_alert_origin(row)
+            if not alert or alert.get("fallback") is not True:
+                raise self.CoreError("conflict", "这封信不是投递监督兜底告警，不能接手",
+                                     en="This letter is not a delivery supervision fallback alert",
+                                     reason_code="not_delivery_takeover", letter_id=letter_id)
+            raise self.CoreError("conflict", "这封告警已经不再等待接手",
+                                 en="This alert is no longer waiting for takeover",
+                                 reason_code="stale_delivery_alert", letter_id=letter_id)
+        return row
+
+    def delivery_takeover(self, actor, *, letter_id, act_key, now_ts=None):
+        """Boss takes over a current unaccepted fallback supervision alert.
+
+        The App cannot name a channel or a unit: this entry fixes the acceptance channel and uses
+        the existing `letter.accept` ledger/`accepted_at` fact. A replay with the same act_key
+        returns the first receipt even after the alert no longer qualifies.
+        """
+        self._check_actor(actor)
+        params = {"letter_id": letter_id, "channel": "app_boss_takeover", "unit": None}
+        with self._txn() as conn:
+            replay, digest = self.storage.action_replay(conn, actor, "letter.accept", act_key, params)
+            if replay is not None:
+                return replay
+            row = self._delivery_takeover_guard(conn, actor, letter_id, now_ts)
+            result = self._write_letter_accept(conn, actor, row["box"], letter_id, row,
+                                               "app_boss_takeover", now_ts)
+            self.storage.record_action(conn, actor, "letter.accept", act_key, digest, result, now_ts)
+            return result
+
     def letter_accept(self, actor, *, letter_id, channel, act_key, unit=None, now_ts=None):
         """Record the first delivery receipt for an exact current recipient, with replay."""
         self._check_actor(actor)

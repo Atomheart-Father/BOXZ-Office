@@ -36,7 +36,7 @@ export function installClaudeHooks(config, executable = process.execPath, entry 
 
 // Code's own plugin route: a plugin dir holding one MCP entry, listed in settings `env`, plus the home both
 // the hooks and the server resolve their per-session endpoint from. Identity is never written here.
-export function installClaudePlugin(config, dir, home, executable = process.execPath, entry = server) {
+export function installClaudePlugin(config, dir, home, executable = process.execPath, entry = server, publishedDir = dir) {
   if (!isAbsolute(home)) throw Error('home must be absolute');
   mkdirSync(join(dir, '.claude-plugin'), {recursive: true});
   writeFileSync(join(dir, '.claude-plugin/plugin.json'), JSON.stringify({name: 'office', version: '1.1.0'}));
@@ -44,19 +44,19 @@ export function installClaudePlugin(config, dir, home, executable = process.exec
     args: [entry, '--claude-native']}}}));
   const dirs = (config.env?.CLAUDE_CODE_PLUGIN_DIRS || '').split(delimiter).filter(Boolean);
   return {...config, env: {...config.env, POSTOFFICE_HOME: home,
-    CLAUDE_CODE_PLUGIN_DIRS: [...new Set([...dirs, dir])].join(delimiter)}};
+    CLAUDE_CODE_PLUGIN_DIRS: [...new Set([...dirs, publishedDir])].join(delimiter)}};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const file = process.argv[2] && resolve(process.argv[2]);
-  if (!file || process.argv.length !== 4) throw Error('usage: node office_claude_install.mjs SETTINGS_JSON OFFICE_HOME');
+  if (!file || ![4, 5].includes(process.argv.length)) throw Error('usage: node office_claude_install.mjs SETTINGS_JSON OFFICE_HOME [PUBLISHED_PLUGIN_DIR]');
   let now = {};
   try { now = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   const home = process.argv[3], ext = join(home, 'runtime/office/ext');
   const stable = existsSync(join(ext, 'office_claude_hook.mjs'));
   const node = isAbsolute(process.argv0) ? process.argv0 : process.execPath;
   const data = installClaudePlugin(installClaudeHooks(now, node, stable ? join(ext, basename(hook)) : hook),
-    join(dirname(file), 'office-plugin'), home, node, stable ? join(ext, basename(server)) : server);
+    join(dirname(file), 'office-plugin'), home, node, stable ? join(ext, basename(server)) : server, process.argv[4]);
   const temp = file + '.' + randomUUID();
   try { writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', {mode: 0o600, flag: 'wx'}); renameSync(temp, file); }
   finally { try { unlinkSync(temp); } catch (e) { if (e.code !== 'ENOENT') throw e; } }

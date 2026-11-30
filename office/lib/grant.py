@@ -6,12 +6,65 @@ revoking, showing and listing grants and the "does this actor's current grant co
 reading. Core owns the connection, the transaction, idempotency/audit storage and who the
 administrators are.
 """
+import datetime
 import json
 import re
+import time
 from pathlib import Path
+from delivery import due
 
 with open(Path(__file__).with_name("grant_actions.json"), encoding="utf-8") as _f:
     ACTIONS = {k: v for k, v in json.load(_f).items() if not k.startswith("_")}
+
+# A grant's deadline survives firing. Keep the historical local text for public display and
+# older readers, and use this indexed join whenever evaluating current authority.
+GRANT_EXPIRY_JOIN = "LEFT JOIN due d ON d.due_key='grant_expiry:' || g.grant_ref"
+_LOCAL_FORMAT = "%Y-%m-%d %H:%M:%S"
+_LOCAL_TEXT = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+
+
+def _expiry_date(text):
+    iso = text.replace(" ", "T", 1)
+    if iso.endswith(("Z", "z")):
+        iso = iso[:-1] + "+00:00"
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    try:
+        return datetime.datetime.strptime(iso, fmt + "%z")
+    except ValueError:
+        return datetime.datetime.strptime(iso, fmt)
+
+
+def _parse_expires_at(value, *, legacy=False):
+    if value is None:
+        return None
+    if not isinstance(value, str) or (legacy and not _LOCAL_TEXT.fullmatch(value)):
+        raise ValueError("invalid expiry timestamp")
+    if not (text := value.strip()):
+        return None
+    date = _expiry_date(text)
+    if date.tzinfo is not None:
+        return date.timestamp()
+    candidates = {date.replace(fold=fold).timestamp() for fold in (0, 1)}
+    candidates = {at for at in candidates if datetime.datetime.fromtimestamp(at) == date}
+    if not candidates or (len(candidates) > 1 and not legacy):
+        raise ValueError("nonexistent or ambiguous local expiry timestamp")
+    # For a legacy local time without an offset or a saved deadline, expire at the earlier fold.
+    return min(candidates)
+
+
+def _expiry_expired(expires_at, now_ts, deadline=None):
+    if expires_at is None:
+        return False
+    try:
+        if deadline is None:
+            deadline = _parse_expires_at(expires_at, legacy=True)
+    except (ValueError, OverflowError, OSError):
+        return True
+    return deadline <= now_ts
+
+
+def _display_expiry(expires_at, deadline):
+    return time.strftime(_LOCAL_FORMAT, time.localtime(deadline)) if deadline is not None else expires_at
 
 
 class GrantOperations:
@@ -49,14 +102,14 @@ class GrantOperations:
 
     def _validate_project_grant(self, conn, params):
         subject_ref, scope, actions = params["subject_ref"], params.get("scope"), params.get("actions")
-        try:      # ★ W401：到期时间在唯一写入口归一（解析不了的拒绝，不原样存）
-            expires_at = self._parse_expires_at(params.get("expires_at"))
-        except ValueError as e:
+        try:
+            deadline = self._parse_expires_at(params.get("expires_at"))
+        except (ValueError, OverflowError, OSError) as e:
             raise self.CoreError(
                 "invalid_request",
                 f"expires_at 无法解析：{params.get('expires_at')!r}。请用本机 `YYYY-MM-DD HH:MM:SS`、"
-                "`...T...Z` 或带 ±HH:MM 偏移的写法；留空表示不设到期",
-                en="expires_at must be local `YYYY-MM-DD HH:MM:SS`, an ISO `...T...Z`, or carry a ±HH:MM offset; leave it empty for no expiry",
+                "`...T...Z` 或带 ±HH:MM 偏移的写法；遇夏令时切换请用 UTC 或带偏移；留空表示不设到期",
+                en="expires_at must be an unambiguous local `YYYY-MM-DD HH:MM:SS`, an ISO `...T...Z`, or carry a ±HH:MM offset; leave it empty for no expiry",
                 field="expires_at") from e
         if not isinstance(scope, (list, tuple)) or len(scope) != 1:
             raise self.CoreError("invalid_request", "scope 是且只是一个项目引用", en="scope is exactly one project reference")
@@ -82,22 +135,26 @@ class GrantOperations:
             if conn.execute("SELECT 1 FROM grants WHERE grant_ref=?",
                             (grant_ref,)).fetchone() is not None:
                 raise self.CoreError("conflict", f"grant_ref {grant_ref!r} 已被占用", en=f"grant_ref {grant_ref!r} is already taken")
-        return expires_at
+        return deadline
 
     def _grant_insert(self, conn, actor, params, now_ts=None):
-        expires_at = self._validate_project_grant(conn, params)
+        deadline = self._validate_project_grant(conn, params)
         subject_ref, scope, actions = params["subject_ref"], params["scope"], params["actions"]
         grant_ref = params.get("grant_ref") or self._next_ref(conn, "grants", "G", "grant_ref")
         now = self._now(now_ts)
+        before = self._pending_approval_routes(conn, now_ts, projects=(scope[0],))
         conn.execute(
             "INSERT INTO grants(grant_ref, subject_ref, project_ref, scope_json, actions_json,"
             " granted_by, issued_at, expires_at, version) VALUES(?,?,?,?,?,?,?,?,1)",
             (grant_ref, subject_ref, scope[0], self.canonical_json(list(scope)),
-             self.canonical_json(sorted(set(actions))), actor, now, expires_at))
+             self.canonical_json(sorted(set(actions))), actor, now, _display_expiry(None, deadline)))
         conn.execute(
             "INSERT INTO grant_events(grant_ref, event, detail_json, actor, acted_at)"
             " VALUES(?,?,?,?,?)",
             (grant_ref, "create", self.canonical_json(params), actor, now))
+        if deadline is not None:
+            due.arm(conn, "grant_expiry", grant_ref, deadline, now_ts=now_ts)
+        self._reroute_pending_approvals(conn, before, now_ts)
         return {"ok": True, "grant_ref": grant_ref, "grant_version": 1, "subject_ref": subject_ref,
                 "scope": list(scope), "actions": sorted(set(actions)), "issued_at": now}
 
@@ -106,20 +163,48 @@ class GrantOperations:
         self._check_actor(actor)
         return self._request_as_op(actor, "grant.revoke", "revoke", grant_ref, {}, act_key, now_ts)
 
-    def _grant_revoke_in_txn(self, conn, actor, grant_ref, now):
+    def _grant_revoke_in_txn(self, conn, actor, grant_ref, now, now_ts=None):
         row = conn.execute("SELECT * FROM grants WHERE grant_ref=?", (grant_ref,)).fetchone()
         if row is None:
             raise self.CoreError("not_found", f"grant {grant_ref!r} 不存在", en=f"grant {grant_ref!r} does not exist")
         if row["revoked_at"]:
             raise self.CoreError("conflict", "该授权已撤销", en="This grant has been revoked", grant_ref=grant_ref)
         version = row["version"] + 1
+        before = self._pending_approval_routes(conn, now_ts, projects=(row["project_ref"],))
         conn.execute("UPDATE grants SET revoked_at=?, revoked_by=?, version=? WHERE grant_ref=?",
                      (now, actor, version, grant_ref))
+        if row["expires_at"]:
+            due.clear(conn, "grant_expiry", grant_ref, now_ts=now_ts)
         conn.execute(
             "INSERT INTO grant_events(grant_ref, event, detail_json, actor, acted_at)"
             " VALUES(?,?,?,?,?)",
             (grant_ref, "revoke", self.canonical_json({"revoked_by": actor}), actor, now))
+        self._reroute_pending_approvals(conn, before, now_ts)
         return {"ok": True, "grant_ref": grant_ref, "grant_version": version, "revoked_at": now, "revoked_by": actor}
+
+    def _restore_grant_deadlines(self):
+        with self._txn() as conn:
+            for row in conn.execute(
+                    "SELECT g.grant_ref,g.expires_at,d.due_at,"
+                    " CASE WHEN json_valid(e.detail_json) THEN json_extract(e.detail_json,'$.expires_at') END supplied"
+                    f" FROM grants g {GRANT_EXPIRY_JOIN}"
+                    " LEFT JOIN grant_events e ON e.grant_ref=g.grant_ref AND e.event='create'"
+                    " WHERE g.revoked_at IS NULL AND g.expires_at IS NOT NULL").fetchall():
+                deadline = row["due_at"]
+                try:
+                    # Old builds could lose an explicit offset when converting to local text.
+                    supplied = _expiry_date(row["supplied"].strip()) if isinstance(row["supplied"], str) else None
+                except ValueError:
+                    supplied = None
+                try:
+                    if supplied is not None and supplied.tzinfo is not None:
+                        deadline = supplied.timestamp()
+                    elif deadline is None:
+                        deadline = self._parse_expires_at(row["expires_at"], legacy=True)
+                except (ValueError, OverflowError, OSError):
+                    continue  # Unreadable legacy times remain expired.
+                if deadline != row["due_at"]:
+                    due.arm(conn, "grant_expiry", row["grant_ref"], deadline)
 
     def _grant_visible_to(self, conn, actor, row, *, see_all, now_ts=None):
         """**唯一**的授权可见规则：管理方看全部；其余只看与自己相关的。
@@ -138,7 +223,8 @@ class GrantOperations:
         """读一份授权的正文与事件。可见规则与 `grant_list` **同一条**（`_grant_visible_to`）。"""
         self._check_actor(actor)
         with self._txn(read_only=True) as conn:
-            row = conn.execute("SELECT * FROM grants WHERE grant_ref=?", (grant_ref,)).fetchone()
+            row = conn.execute(f"SELECT g.*,d.due_at FROM grants g {GRANT_EXPIRY_JOIN} WHERE g.grant_ref=?",
+                               (grant_ref,)).fetchone()
             if row is None:
                 raise self.CoreError("not_found", f"grant {grant_ref!r} 不存在", en=f"grant {grant_ref!r} does not exist")
             see_all = actor == self._request_user() or self._is_governance(conn, actor)
@@ -153,7 +239,7 @@ class GrantOperations:
                 "project_ref": row["project_ref"],
                 "scope": json.loads(row["scope_json"]), "actions": json.loads(row["actions_json"]),
                 "granted_by": row["granted_by"], "issued_at": row["issued_at"],
-                "expires_at": row["expires_at"], "version": row["version"],
+                "expires_at": _display_expiry(row["expires_at"], row["due_at"]), "version": row["version"],
                 "revoked_at": row["revoked_at"], "revoked_by": row["revoked_by"],
                 "events": [{"event": e["event"], "detail": json.loads(e["detail_json"]),
                             "actor": e["actor"], "acted_at": e["acted_at"]} for e in events],
@@ -169,11 +255,12 @@ class GrantOperations:
         `project_ref` 只筛与该范围有关的行（行的 project_ref 相同，或 scope 里含它）。
         """
         self._check_actor(actor)
+        now_ts = due.now() if now_ts is None else now_ts
         now = self._now(now_ts)
         # ★ H1：可见性是**一条**规则（`_grant_visible_to`），show 与 list 都问它。
         with self._txn(read_only=True) as conn:
             see_all = actor == self._request_user() or self._is_governance(conn, actor)
-            rows = conn.execute("SELECT * FROM grants").fetchall()
+            rows = conn.execute(f"SELECT g.*,d.due_at FROM grants g {GRANT_EXPIRY_JOIN}").fetchall()
             _visible = [(r, self._grant_visible_to(conn, actor, r, see_all=see_all, now_ts=now))
                         for r in rows]
         out = []
@@ -187,7 +274,7 @@ class GrantOperations:
                 continue
             if r["revoked_at"]:
                 state = "revoked"
-            elif self._expiry_expired(r["expires_at"], now):
+            elif self._expiry_expired(r["expires_at"], now_ts, r["due_at"]):
                 state = "expired"
             else:
                 state = "active"
@@ -197,7 +284,7 @@ class GrantOperations:
                         "project_ref": r["project_ref"], "scope": scope,
                         "actions": json.loads(r["actions_json"]),
                         "granted_by": r["granted_by"], "issued_at": r["issued_at"],
-                        "expires_at": r["expires_at"], "version": r["version"],
+                        "expires_at": _display_expiry(r["expires_at"], r["due_at"]), "version": r["version"],
                         "state": state, "revoked_at": r["revoked_at"],
                         "revoked_by": r["revoked_by"]})
         # 有效的在前；同一档里新的在前（两次稳定排序，不引额外键）

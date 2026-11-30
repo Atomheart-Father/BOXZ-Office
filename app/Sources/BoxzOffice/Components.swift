@@ -152,41 +152,13 @@ struct BoxButton: View {
 struct Stat: View {
     let value: String
     let label: String
-    var muted = false               // 没有事实源的"未知"：小一档、ink-3，不和真数字抢层级
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(value).font(muted ? Theme.Font.blockTitle : Theme.Font.stat).tracking(muted ? 0 : Theme.Track.stat)
-                .foregroundStyle(muted ? Theme.ink3 : Theme.ink)
+            Text(value).font(Theme.Font.stat).tracking(Theme.Track.stat).foregroundStyle(Theme.ink)
             Text(label).font(Theme.Font.small).foregroundStyle(Theme.ink3)
         }
         .fixedSize()
     }
-}
-
-/// 红色主块：有信在等你。零值变描边版。
-struct WaitingBlock: View {
-    let panel: Panel<Inbox>
-    let action: () -> Void
-    @State private var hover = false
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                if let box = panel.value {
-                    Text(bounded(box.waiting, atLeast: !box.complete)).font(Theme.Font.ctaNum).tracking(Theme.Track.stat)
-                    Text(tr("封信\n在等你", "letters\nwaiting")).font(Theme.Font.button).lineSpacing(0)
-                } else {
-                    FactText(panel: panel).font(Theme.Font.ctaNum)
-                    Text(tr("收件箱", "Inbox")).font(Theme.Font.button)
-                }
-            }
-            .padding(.leading, 14).padding(.trailing, 20).padding(.vertical, 12).frame(minHeight: 64)
-            .foregroundStyle(filled ? (hover ? Theme.paper : Theme.onRed) : (hover ? Theme.paper : Theme.ink))
-            .background(filled ? (hover ? Theme.ink : Theme.red) : (hover ? Theme.ink : .clear), ignoresSafeAreaEdges: [])
-            .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: filled ? 0 : Theme.Line.hair))
-        }
-        .buttonStyle(.plain).onHover { hover = $0 }.focusRing()
-    }
-    private var filled: Bool { (panel.value?.waiting ?? 0) > 0 }
 }
 
 /// Work 状态标记：01–04 就是后端四态；方框里的数字 + 旁边的文字，不靠颜色。

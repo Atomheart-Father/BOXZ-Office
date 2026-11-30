@@ -47,8 +47,8 @@
 			"zh": "本会话没有受控 Office 连接：既没有交付的描述文件，也不知道是哪个信箱（--box）。宿主只能确认没有连接，说不出原因（从未接入，或早先被解绑）；不要靠重载扩展、另起进程或自行重绑去猜。接入与否由用户决定：除非用户要求接入 Office，不要擅自接入、查项目或联系同事。"
 		},
 		"registered_pending": {
-			"en": "No controlled endpoint was found for this session. If Office access was just approved, try again shortly. If an existing connection fails, tell your manager.",
-			"zh": "未找到本会话的受控端点。如果接入刚获批准，可以稍后重试。已有连接失效时，请报告给负责人。"
+			"en": "If this session has never joined and the user wants it connected, call office_request_create with kind=join. If an existing connection stopped working, tell your manager.",
+			"zh": "如果本会话从未加入且用户已同意，请调用 office_request_create，kind 填 join。已有连接失效时，请报告给负责人。"
 		},
 		"unbound": {
 			"en": "This mailbox is no longer received by this session (unbound by management, e.g. notify-only). That is a normal management outcome, not a fault: do not try to restore receive rights, and do not reload extensions, start another process or re-bind yourself. Reconnecting is management's call, not yours.",

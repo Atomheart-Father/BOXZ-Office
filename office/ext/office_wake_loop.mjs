@@ -1,4 +1,6 @@
 import {createHash, randomUUID} from "node:crypto";
+import {closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeSync} from "node:fs";
+import {dirname, join} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 // ★ W439 首切片：本树只保留 Pi 原生片段，`office_daemon.mjs` 不在保留集里。这里改用
 //   **既有 socket 模块**之上的 Pi 侧投影（`office_pi_round.mjs`）：同一条受控 socket、一份方法表，
@@ -22,6 +24,81 @@ const DEFAULTS = {
 async function sleep(ms, signal) {
   try { await delay(ms, undefined, {signal}); }
   catch (error) { if (!signal.aborted) throw error; }
+}
+
+export function writeReceiptStore(path, store) {
+  mkdirSync(dirname(path), {recursive:true, mode:0o700});
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    try { writeSync(fd, JSON.stringify(store)); }
+    finally { closeSync(fd); }
+    renameSync(tmp, path);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* already absent */ }
+    throw error;
+  }
+}
+
+export function hostMonitorKey(endpoint) {
+  return createHash("sha256").update(JSON.stringify([
+    endpoint.authorityRef, endpoint.bindingId, endpoint.generation, endpoint.instance,
+  ])).digest("hex");
+}
+
+export function hostMonitorStore({path, endpoint}, diagFailure) {
+  const binding = [endpoint.bindingId, endpoint.generation, endpoint.instance];
+  const key = hostMonitorKey(endpoint), directory = join(dirname(path), ".host-monitor");
+  const events = [], written = new Set(), files = new Map();
+  function track(file, batch) {
+    files.set(file, batch);
+    for (const event of batch) written.add(event);
+  }
+  // Freeze the old shared snapshot under its own name before reading it. A
+  // loaded older writer may still replace that original path during upgrade.
+  try {
+    renameSync(join(directory, key + ".json"), join(directory, `${key}.0-${randomUUID()}.json`));
+  } catch (error) {
+    if (error.code !== "ENOENT") diagFailure(`monitor receipt could not be opened: ${error.message}`);
+  }
+  try {
+    for (const name of readdirSync(directory).sort()) {
+      if (!name.startsWith(key + ".") || name === key + ".json" || !name.endsWith(".json")) continue;
+      const file = join(directory, name);
+      try {
+        const batch = JSON.parse(readFileSync(file, "utf8"));
+        if (Array.isArray(batch)) { track(file, batch); for (const event of batch) events.push(event); }
+      } catch (error) {
+        if (error.code !== "ENOENT") diagFailure(`monitor receipt could not be read: ${error.message}`);
+      }
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") diagFailure(`monitor receipts could not be listed: ${error.message}`);
+  }
+  let stamp = 0;
+  return {binding, events, save() {
+    try {
+      const additions = events.filter(event => !written.has(event));
+      if (additions.length) {
+        stamp = Math.max(stamp + 1, Math.floor((performance.timeOrigin + performance.now()) * 1000));
+        const file = join(directory, `${key}.${stamp}-${randomUUID()}.json`);
+        writeReceiptStore(file, additions);
+        track(file, additions);
+      }
+      const pending = new Set(events);
+      for (const [file, batch] of files) {
+        if (batch.some(event => pending.has(event))) continue;
+        try { unlinkSync(file); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+        files.delete(file);
+        for (const event of batch) written.delete(event);
+      }
+      return true;
+    } catch (error) {
+      diagFailure(`monitor receipt could not be saved: ${error.message}`);
+      return false;
+    }
+  }};
 }
 
 /**
@@ -59,6 +136,8 @@ export function createWakeLoop({
     inflightRound: null,
     runningBatches: [],
     restoredReceipts: false,
+    unavailableReceiptUnits: new Set(),
+    receiptRefresh: 0,
     //: 本趟已看过、但**不能回执**的帧（在飞 / 拒帧）：它们仍在盘上，服务端每趟都会再给一遍。
     //  `skip`（服务端不存状态，由宿主给）就是为这个存在的；不清空它，循环会空转（实测 4 连发）。
     //  一轮落定（agentSettled）后清空：那时它们才该被重新看待。
@@ -100,25 +179,36 @@ export function createWakeLoop({
   }
 
   async function restoreReceipts(ctx) {
-    if (state.restoredReceipts || !host.receiptEntries) return;
-    const entries = await host.receiptEntries(ctx);
-    if (!Array.isArray(entries)) return;
+    const recoveringLate = host.recoverLateReceipts ? await host.recoverLateReceipts() : false;
+    if (state.restoredReceipts || !host.receiptEntries) return recoveringLate;
+    const revision = state.receiptRefresh;
+    const observed = await host.receiptEntries(ctx);
+    const entries = observed?.entries && !Array.isArray(observed) ? observed.entries : observed;
+    if (!Array.isArray(entries)) return recoveringLate;
     const latest = new Map();
     for (const e of entries) if (e.type === "custom" && e.customType === "office.receipt" && e.data?.token) latest.set(e.data.token, e.data);
     const personal = state.ownerTokens.get(box);
-    let retry = false;
+    let retry = observed?.pending === true, retrySoon = observed?.retrySoon === true;
     for (const saved of latest.values()) {
       if (saved.done || saved.sessionFile !== sessionFileFor(ctx) || !saved.harnessRef || !saved.unit || !saved.token) continue;
+      if (state.unavailableReceiptUnits.has(saved.unit)) continue;
       if (saved.actor !== personal.actor || saved.bindingId !== personal.binding_id
           || saved.generation !== personal.binding_gen || saved.instance !== personal.instance) continue;
       if (state.runningBatches.some(batch => batch.token === saved.token)) continue;
       const entry = entries.findLast(e => e.type === "custom_message" && typeof e.content === "string"
         && matchesMessage(e, {...saved, text: e.content}));
-      const text = host.receiptText ? await host.receiptText(saved, ctx) : entry?.content;
+      let text = entry?.content;
+      if (host.receiptFromCore) {
+        const prior = await client.roundState(saved.unit, saved.token);
+        if (prior?.reason_code === "unit_not_carried") { state.unavailableReceiptUnits.add(saved.unit); continue; }
+        if (isTransientReceipt(prior)) { retry = retrySoon = true; continue; }
+        text = prior?.payloads?.find(p => p.ref === saved.anchorRef && p.attempt_key === saved.attemptKey)?.text;
+      }
       if (typeof text !== "string" || sha256Text(text) !== saved.batchSha256) continue;
       if (!await registerOwner(ctx, saved.unit)) {
         const prior = await client.roundState(saved.unit, saved.token);
-        if (prior?.reason_code !== "unit_not_carried") retry = true;
+        if (prior?.reason_code === "unit_not_carried") state.unavailableReceiptUnits.add(saved.unit);
+        else if (prior?.code !== "not_found") retry = retrySoon = true;
         continue;
       }
       const end = saved.end?.type === "agent_settled" && typeof saved.end.aborted === "boolean"
@@ -126,7 +216,8 @@ export function createWakeLoop({
       state.runningBatches.push({...saved, text, ownerToken: state.ownerTokens.get(saved.unit).owner_token,
         end, accepted: false, restored: true});
     }
-    state.restoredReceipts = !retry;
+    state.restoredReceipts = !retry && revision === state.receiptRefresh;
+    return recoveringLate || retrySoon;
   }
 
   function requestPendingWake() {
@@ -134,6 +225,42 @@ export function createWakeLoop({
   }
 
   let receiptFlush;
+  // Pi emits an unkeyed terminal for the single native run selected at before_agent_start.
+  let piLate;
+  let monitorFlush;
+  let monitorRetryAt = 0, monitorSaved = true;
+  const monitorEvents = host.monitor?.events ?? [];
+  const monitorBinding = host.monitor?.binding;
+
+  async function flushMonitor(ctx) {
+    if (!monitorSaved && host.monitor) monitorSaved = host.monitor.save() === true;
+    if (!monitorEvents.length) return false;
+    if (performance.now() < monitorRetryAt) return true;
+    const head = monitorEvents[0];
+    return monitorFlush ??= (async () => {
+      while (!state.stopped && monitorEvents.length) {
+        const [kind, at, fields] = monitorEvents[0];
+        const result = await client.hostEvent(kind, at, monitorBinding ? {...fields, monitor_binding:monitorBinding} : fields);
+        if (!result || (!result.credential_changed && isTransientReceipt(result))) {
+          monitorRetryAt = performance.now() + Math.max(cfg.backoffBaseMs, Math.min(cfg.waitMs, 2000));
+          return true;
+        }
+        if (result.ok === false) diagFailure(`${kind} refused: ${result.code}`, ctx);
+        monitorEvents.shift();
+      }
+      return false;
+    })().finally(() => {
+      monitorFlush = null;
+      if (!state.stopped && (monitorEvents[0] !== head || !monitorSaved))
+        monitorSaved = host.monitor?.save() === true;
+    });
+  }
+
+  async function reportMonitor(...events) {
+    monitorEvents.push(...events);
+    monitorSaved = host.monitor?.save() === true;
+    if (await flushMonitor()) requestPendingWake();
+  }
 
   const hostUnavailable = () => state.busy || host.canWake?.() === false;
 
@@ -150,10 +277,11 @@ export function createWakeLoop({
   const sha256Text = (text) => createHash("sha256").update(text, "utf8").digest("hex");
   const hasRecorded = (result) => result &&
     (result.recorded === true || (typeof result.recorded === "number" && result.recorded > 0));
+  const staleOwner = (result) => ["owner_token_mismatch", "owner_binding_stale", "owner_unregistered"].includes(result?.reason_code);
+  const staleRun = (result) => staleOwner(result) || result?.reason_code === "run_owner_mismatch";
+  const frameBackoff = () => Math.min(cfg.backoffMaxMs, cfg.backoffBaseMs * 2 ** Math.min(state.frameFailures++, 6));
   // `created` 的形状与"个人箱先问"的顺序都只有一份，在 `office_daemon.mjs`（与 OC2 插件共用）；
   // 这一层不各写一遍，否则同一个 Core 契约要改两处。
-  const acceptedSettle = (result) => result &&
-    (result.state === "accepted" || result.result === "accepted" || result.accepted === true);
   const sameStrings = (left, right) => Array.isArray(left) && Array.isArray(right) &&
     left.length === right.length && left.every((value, i) => value === right[i]);
 
@@ -183,13 +311,15 @@ export function createWakeLoop({
       return cfg.backoffBaseMs;
     }
     if (!hasCreatedFact(batch?.created) || batch.refused) {
+      if (state.ownerTokens.get(unit) === owner && staleOwner(batch)) {
+        state.ownerTokens.delete(unit);
+        return frameBackoff();
+      }
       diagFailure(`round.begin refused or did not confirm the batch for ${unit}`, ctx);
       return cfg.backoffBaseMs;
     }
     if (!isCreated(batch.created)) {
-      const wait = Math.min(cfg.backoffMaxMs, cfg.backoffBaseMs * 2 ** Math.min(state.frameFailures, 6));
-      state.frameFailures += 1;
-      return wait;
+      return frameBackoff();
     }
     state.frameFailures = 0;
     const token = batch.token;
@@ -303,19 +433,19 @@ export function createWakeLoop({
    * 一次处理：问受控通知入口要**本单元**的帧（单元由服务端自己算，不由宿主自报），逐帧判定，
    * 然后**只有真的受理/起轮之后才回执**。
    *
-   * ★ W439两条会真丢信的时序规则，就是这段的全部理由：
+   * ★ W439（fe_work `Lb8500b193e30`）两条会真丢信的时序规则，就是这段的全部理由：
    *   ① 拒帧 **绝不** ack：`wake.ack` 就是结清到期项的那一步；取到帧、发现不该发、却又 ack，
    *      等于让这封信既不在队列里、也不在任何人的轮里，只剩一条日志。拒帧 ⇒ 留痕 + 不 ack，
    *      行仍是 `armed`，daemon 下一拍重发。
    *   ② ack 在**原生受理之后**（`batch_handled` 内部已等到 `agent_start`），不是取到之后。
    *      否则 Pi 那一步失败时 due 已 clear，这次投递永久消失。
    */
-  async function tick(ctx) {
+  async function tick(ctx, waitMs = cfg.waitMs) {
     if (state.stopped) return 0;
     let got, failure;
     state.awaitingFrames = true;
     try {
-      got = await client.awaitFrames({waitMs: cfg.waitMs, skip: [...state.awaitSkip]});
+      got = await client.awaitFrames({waitMs, skip: [...state.awaitSkip]});
     } catch (e) {
       failure = String(e?.message || e);
     } finally {
@@ -329,6 +459,8 @@ export function createWakeLoop({
       return wait;
     }
     state.awaitFailures = 0;
+    for (const unit of Array.isArray(got.units) ? got.units : [])
+      if (state.unavailableReceiptUnits.delete(unit)) state.restoredReceipts = false;
     const frames = Array.isArray(got.frames) ? got.frames : [];
     // 到点没有帧是正常的一次等待（`round.await` 本身就阻塞），立刻再挂一次即可，不空转。
     if (!frames.length) return 0;
@@ -340,17 +472,19 @@ export function createWakeLoop({
         state.pending = frame;
         return 0;
       }
-      let verdict = "failed";
+      let verdict;
       try {
         verdict = await onWakeFrame(frame, ctx);
       } catch (e) {
         diagFailure(`frame handling failed: ${String(e?.message || e)} due_key=${dueKey}`, ctx);
+        backoff = Math.max(backoff, frameBackoff());
+        continue;
       }
       if (typeof verdict === "number" && verdict > 0) { backoff = Math.max(backoff, verdict); continue; }
-      if (verdict !== "batch_handled" && verdict !== "turn_requested") {
-        if (verdict === "work_check_unavailable") return cfg.backoffBaseMs;
-        const skipped = verdict === "obsolete_work" ? frame.attempt_key : dueKey;
-        if (skipped) state.awaitSkip.add(skipped);
+      if (verdict === "no_owner") { backoff = Math.max(backoff, frameBackoff()); continue; }
+      if (verdict !== "batch_handled") {
+        if (Number.isInteger(frame?.due_version)) state.awaitSkip.add(`${dueKey}#${frame.due_version}`);
+        else backoff = Math.max(backoff, frameBackoff());
         diag(`frame not acked (${verdict}) due_key=${dueKey}`, ctx);
       }
     }
@@ -360,48 +494,86 @@ export function createWakeLoop({
   /** Pi 的原生 pre-start 事件（形状严格；不匹配就什么都不记）。 */
   async function beforeAgentStart(event, ctx) {
     const message = event?.message, details = message?.details;
+    if (piLate && piLate.token === details?.officeRoundToken) return false;
+    piLate = null;
     if (event?.messageType === "custom" && message?.customType === "office-wake"
         && details?.officeRoundToken && details.officeRoundToken !== state.inflightRound?.token) {
       if (state.runningBatches.some(batch => batch.token === details.officeRoundToken)) return false;
-      const prior = await client.roundState(undefined, details.officeRoundToken);
-      const owner = state.ownerTokens.get(box);
-      const payload = prior?.payloads?.find(p => p.ref === details.officeAnchorRef
-        && p.attempt_key === details.officeAttemptKey && p.text === message.content
-        && p.payload_sha256 === details.officeBatchSha256 && p.binding_id === owner?.binding_id
-        && p.binding_gen === owner?.binding_gen && p.owner_instance === owner?.instance);
-      if (prior?.token !== details.officeRoundToken || prior.state !== "unknown" || prior.send_id !== details.officeWakeId
-          || prior.binding_id !== owner?.binding_id || prior.binding_gen !== owner?.binding_gen
-          || !payload || sha256Text(message.content) !== details.officeBatchSha256
-          || !await registerOwner(ctx, prior.box)) return false;
-      const cur = {unit: prior.box, token: prior.token, anchorRef: details.officeAnchorRef,
+      const cur = {token: details.officeRoundToken, anchorRef: details.officeAnchorRef,
         selectedRefs: details.officeSelectedRefs, attemptKey: details.officeAttemptKey,
         text: message.content, batchSha256: details.officeBatchSha256,
         sessionFile: sessionFileFor(ctx), associationId: details.officeWakeId,
-        ownerToken: state.ownerTokens.get(prior.box).owner_token, lateReceipt: true};
-      if (!cur.sessionFile || !matchesMessage(message, cur) || !await admitExact({text:cur.text, event, viaPiEvent:true}, ctx, cur)) return false;
-      state.runningBatches.push(cur);
+        submittedAt: new Date().toISOString(), lateReceipt: true, exactEnd: true};
+      if (!cur.sessionFile || typeof cur.text !== "string" || !matchesMessage(message, cur)
+          || sha256Text(cur.text) !== cur.batchSha256 || await attachLatePi(cur, ctx) === false) return false;
+      piLate = cur;
       return true;
     }
     return admitExact({text: (event && event.message && event.message.content) || "", event, viaPiEvent: true}, ctx);
   }
 
-  async function lateNativeStart(nativeId, ctx) {
-    if (typeof nativeId !== "string" || !nativeId) return false;
-    const prior = await client.roundState(undefined, undefined, nativeId);
+  async function attachLatePi(cur, ctx) {
+    if (state.stopped) return false;
     const owner = state.ownerTokens.get(box);
-    if (prior?.state !== "unknown" || !prior.token || prior.token === state.inflightRound?.token
-        || prior.binding_id !== owner?.binding_id || prior.binding_gen !== owner?.binding_gen
+    if (!owner) return;
+    let prior;
+    try { prior = await client.roundState(undefined, cur.token); }
+    catch { return; }
+    // Missing proof waits for the existing receipt flush; explicit mismatches retire the observation.
+    if (!prior || isTransientReceipt(prior)) return;
+    if (!pendingNativeRound(prior, owner) || prior.token !== cur.token || prior.send_id !== cur.associationId
+        || !prior.payloads?.some(p => p.ref === cur.anchorRef && p.attempt_key === cur.attemptKey && p.text === cur.text
+          && p.payload_sha256 === cur.batchSha256 && p.binding_id === owner.binding_id
+          && p.binding_gen === owner.binding_gen && p.owner_instance === owner.instance)) return false;
+    if (!await registerOwner(ctx, prior.box) || state.stopped) return;
+    cur.unit = prior.box;
+    cur.ownerToken = state.ownerTokens.get(prior.box).owner_token;
+    return admitExact({text:cur.text}, ctx, cur);
+  }
+
+  function pendingNativeRound(prior, owner) {
+    return owner && prior?.token && prior.send_id && ["begun", "unknown"].includes(prior.state)
+      && prior.binding_id === owner.binding_id && prior.binding_gen === owner.binding_gen;
+  }
+
+  async function lateNativeStart(nativeId, ctx, {onRetry, ended, exactEnd} = {}) {
+    if (state.stopped || typeof nativeId !== "string" || !nativeId) return false;
+    const owner = state.ownerTokens.get(box);
+    if (!owner) { onRetry?.(); return false; }
+    const prior = await client.roundState(undefined, undefined, nativeId);
+    if (isTransientReceipt(prior)) {
+      onRetry?.();
+      return false;
+    }
+    if (!pendingNativeRound(prior, owner)
         || state.runningBatches.some(batch => batch.token === prior.token)) return false;
-    const payload = prior.payloads?.find(p => p.binding_id === owner.binding_id && p.binding_gen === owner.binding_gen
+    const payloads = prior.payloads?.filter(p => p.binding_id === owner.binding_id && p.binding_gen === owner.binding_gen
       && p.owner_instance === owner.instance && typeof p.text === "string" && sha256Text(p.text) === p.payload_sha256);
-    if (!payload || !await registerOwner(ctx, prior.box)) return false;
+    if (payloads?.length !== 1) return false;
+    const [payload] = payloads;
+    const active = state.inflightRound;
+    if (active?.token === prior.token) {
+      if (!active.admissionRecorded) { onRetry?.(); return false; }
+      if (active.harnessRef !== nativeId || active.associationId !== prior.send_id || active.text !== payload.text ||
+          active.sessionFile !== sessionFileFor(ctx) || active.sequenceInvalidated) return false;
+      active.exactEnd = exactEnd;
+      if (!ended) state.busy = true;
+      await recordNativeStart(ctx, !ended, active);
+      return true;
+    }
+    if (!await registerOwner(ctx, prior.box)) { onRetry?.(); return false; }
     const cur = {unit:prior.box, token:prior.token, anchorRef:payload.ref, attemptKey:payload.attempt_key,
       text:payload.text, batchSha256:payload.payload_sha256, sessionFile:sessionFileFor(ctx),
-      associationId:prior.send_id, ownerToken:state.ownerTokens.get(prior.box).owner_token, lateReceipt:true};
+      associationId:prior.send_id, ownerToken:state.ownerTokens.get(prior.box).owner_token, lateReceipt:true, exactEnd};
     if (!cur.sessionFile || !await admitExact({text:cur.text, nativeMessageId:nativeId, beforeEnqueue:false}, ctx, cur)) return false;
     state.runningBatches.push(cur);
-    await agentStart(ctx);
+    if (!ended) state.busy = true;
+    await recordNativeStart(ctx, !ended, cur);
     return true;
+  }
+
+  function isTransientReceipt(result) {
+    return result?.unknown || result?.credential_changed || ["busy", "outcome_unknown", "internal"].includes(result?.code);
   }
 
   /**
@@ -412,10 +584,10 @@ export function createWakeLoop({
     return admitExact({text, nativeMessageId}, ctx);
   }
 
-  async function registerOwner(ctx, unit = box) {
+  async function registerOwner(ctx, unit = box, observedOwner) {
     if (state.ownerTokens.has(unit)) return true;
     try {
-      const prior = host.conditionalOwner ? await client.ownerShow(unit) : null;
+      const prior = host.conditionalOwner ? observedOwner ?? await client.ownerShow(unit) : null;
       if (state.stopped) return false;
       if (host.conditionalOwner && (!prior || prior.ok === false || (prior.registered !== false && !Number.isInteger(prior.owner_gen))))
         throw new Error("round.owner.show did not confirm the current generation");
@@ -429,6 +601,7 @@ export function createWakeLoop({
       }
       state.ownerTokens.set(unit, owner);
       diag(`Core round owner registered for unit=${unit}`, ctx);
+      host.ownerRegistered?.(unit, ctx);
       return true;
     } catch (e) {
       diagFailure(`round owner registration failed: ${String(e?.message || e)}`, ctx);
@@ -451,12 +624,16 @@ export function createWakeLoop({
         client.setConnBox?.(box);
         let next = cfg.backoffBaseMs;
         try {
-          await restoreReceipts(ctx);
+          const recovering = await restoreReceipts(ctx);
           await flushNativeReceipts(ctx);
+          const monitoring = await flushMonitor(ctx);
           next = cfg.backoffMaxMs;
           const blocked = state.inflightRound || state.pending
             || (!host.toolBoundary && !host.acceptWhileBusy && hostUnavailable());
-          next = blocked ? cfg.waitMs : await tick(ctx);
+          const retrying = recovering || monitoring || state.runningBatches.some(batch => !batch.unit);
+          const waitMs = retrying ? Math.min(cfg.waitMs, 2000) : cfg.waitMs;
+          next = blocked ? waitMs : await tick(ctx, waitMs);
+          if (retrying) next = Math.max(next, cfg.backoffBaseMs);
         } catch (e) {
           // 任何未预期异常都不许把循环打死（否则"关闭可退出"变成"静默死掉"）
           diagFailure(`wake loop error: ${String(e?.message || e)}`, ctx);
@@ -546,7 +723,7 @@ export function createWakeLoop({
     cur.beforeStartSeen = true;
     const fallback = {
       session_file: cur.sessionFile,
-      submitted_at: new Date().toISOString(),
+      submitted_at: cur.submittedAt || new Date().toISOString(),
       batch_sha256: cur.batchSha256,
     };
     // Pi exposes no native run id at before_agent_start; this exact content_time fallback is
@@ -580,11 +757,19 @@ export function createWakeLoop({
 
   async function agentStart(ctx, info) {
     state.busy = true;
+    if (piLate) {
+      if (piLate.sawStart || piLate.sessionFile !== sessionFileFor(ctx)) return false;
+      if (piLate.unit) return recordNativeStart(ctx, true, piLate);
+      piLate.sawStart = true;
+      state.runningBatches.push(piLate);
+      requestPendingWake();
+      return false;
+    }
     return recordNativeStart(ctx);
   }
 
-  async function recordNativeStart(ctx, modelStarting = true) {
-    const cur = state.runningBatches.find(batch => batch.lateReceipt && batch.beforeStartSeen && !batch.sawStart) || state.inflightRound;
+  async function recordNativeStart(ctx, modelStarting = true, cur =
+    state.runningBatches.find(batch => batch.lateReceipt && batch.beforeStartSeen && !batch.sawStart) || state.inflightRound) {
     if (!cur || cur.sequenceInvalidated) return false;
     if (!cur.beforeStartSeen) {
       await retainUnknown(cur, "Pi agent_start arrived without a matched preceding before_agent_start", ctx);
@@ -615,10 +800,8 @@ export function createWakeLoop({
       if ((!cur.restored || host.restoreAdmission) && !cur.admissionRecorded && !hasRecorded(await client.recordAdmission(cur.unit, cur.token, cur.harnessRef)))
         throw new Error("round.record_admission did not confirm the native start");
       cur.admissionRecorded = true;
-      const run = await client.runBegin(cur.unit, cur.token, cur.ownerToken, cur.harnessRef, cur.restored || cur.lateReceipt ? cur.text : undefined);
+      const run = await beginNativeRun(cur, ctx);
       if (!hasRecorded(run)) throw new Error("round.run_begin did not record the matched host run");
-      if (!cur.restored && !cur.lateReceipt && !acceptedSettle(await client.settle(cur.unit, cur.token, "accepted", cur.harnessRef)))
-        throw new Error("round.settle did not confirm accepted");
       cur.coreSettled = run.run_state === "settled";
       cur.accepted = true;
       if (modelStarting) await reportAttemptStarted(cur.attemptKey, ctx);
@@ -754,14 +937,20 @@ export function createWakeLoop({
   }
 
   async function agentSettled(event, ctx) {
+    const {nativeId, ...terminal} = event || {};
+    const piBatch = piLate;
+    piLate = null;
+    const exactly = (batch) => !nativeId || batch?.harnessRef === nativeId;
     await confirmToolBoundary(ctx, false);
-    if (typeof event?.aborted === "boolean" && state.inflightRound
+    if (typeof event?.aborted === "boolean" && state.inflightRound && exactly(state.inflightRound)
         && !state.runningBatches.some(batch => batch.lateReceipt && batch.sawStart && !batch.end))
       await retainUnknown(state.inflightRound, "native terminal without matching start", ctx);
-    state.pending = null;
-    state.busy = false;
-    state.activeAttempt = "";
-    state.modelProgress = {attemptId: "", turn: "", lastMs: 0};
+    if (!nativeId || state.runningBatches.some(batch => exactly(batch) && batch.attemptKey === state.activeAttempt)) {
+      state.pending = null;
+      state.busy = false;
+      state.activeAttempt = "";
+      state.modelProgress = {attemptId: "", turn: "", lastMs: 0};
+    }
     state.awaitSkip.clear();
     requestPendingWake();
     if (typeof event?.aborted !== "boolean") {
@@ -769,32 +958,79 @@ export function createWakeLoop({
       return false;
     }
     for (const batch of state.runningBatches)
-      if (!batch.end && !batch.restored && (!batch.lateReceipt || batch.sawStart) && batch.sessionFile === sessionFileFor(ctx)) {
-        batch.end = {...event, type: "agent_settled"};
-        await persistReceipt(batch, ctx);
+      if (exactly(batch) && !batch.end && (nativeId || batch === piBatch || (!batch.restored && !batch.exactEnd))
+          && (!batch.lateReceipt || batch.sawStart) && batch.sessionFile === sessionFileFor(ctx)) {
+        batch.end = {...terminal, type: "agent_settled"};
+        if (batch.unit) await persistReceipt(batch, ctx);
       }
     return flushNativeReceipts(ctx);
   }
 
+  async function beginNativeRun(batch, ctx, refusal) {
+    const {unit, token, harnessRef, text, ownerToken} = batch;
+    // The same Core transaction checks the original receipt and records acceptance and start.
+    const begin = owner => client.runBegin(unit, token, owner, harnessRef, text);
+    const result = refusal ?? await begin(ownerToken);
+    const runOwnerMismatch = result?.reason_code === "run_owner_mismatch";
+    if (!host.conditionalOwner || !harnessRef || typeof text !== "string" || !staleRun(result)) return result;
+
+    let owner = state.ownerTokens.get(unit);
+    if (!owner || (owner.owner_token === ownerToken && !runOwnerMismatch)) {
+      const personal = state.ownerTokens.get(box);
+      const prior = await client.ownerShow(unit);
+      if (!prior || prior.ok === false || !personal || state.stopped) return false;
+      if (prior.registered && !prior.revoked && prior.binding_id === personal.binding_id &&
+          prior.binding_gen === personal.binding_gen && prior.instance === personal.instance) return false;
+      if (state.ownerTokens.get(unit) === owner) state.ownerTokens.delete(unit);
+      // Use the same observed generation for the CAS. A concurrent winner keeps ownership.
+      if (!await registerOwner(ctx, unit, prior)) return false;
+      owner = state.ownerTokens.get(unit);
+    }
+    if (!owner || state.stopped) return false;
+    const run = await begin(owner.owner_token);
+    if (hasRecorded(run)) batch.ownerToken = owner.owner_token;
+    return run;
+  }
+
+  async function consumeNativeReceipt(batch, ctx) {
+    const consume = () => client.consume(batch.unit, batch.end, batch.ownerToken, batch.token);
+    const result = await consume();
+    if (hasRecorded(result)) return true;
+    if (!staleRun(result)) return false;
+    const run = await beginNativeRun(batch, ctx, result);
+    return hasRecorded(run) && (run.run_state === "settled" || hasRecorded(await consume()));
+  }
+
   function flushNativeReceipts(ctx) {
-    const pending = state.runningBatches.filter(batch => (!batch.lateReceipt || batch.sawStart) && (!batch.accepted || batch.end || batch.receiptPending || batch.ackPending) && batch !== state.inflightRound
+    const pending = state.runningBatches.filter(batch => (!batch.lateReceipt || batch.sawStart) && (!batch.accepted || batch.end || batch.coreSettled || batch.receiptPending || batch.ackPending) && batch !== state.inflightRound
       && batch.sessionFile === sessionFileFor(ctx));
     if (!pending.length) return false;
     return receiptFlush ??= (async () => {
       let recorded = false;
       for (const batch of pending) {
         try {
+          if (!batch.unit) {
+            const attached = await attachLatePi(batch, ctx);
+            if (attached !== true) {
+              if (attached === false) state.runningBatches.splice(state.runningBatches.indexOf(batch), 1);
+              continue;
+            }
+            if (batch === piLate && !batch.end) state.activeAttempt = batch.attemptKey;
+            batch.receiptPending = true;
+          }
           if (batch.receiptPending) {
             batch.receiptPending = !await persistReceipt(batch, ctx);
             if (batch.receiptPending) continue;
           }
           if (!batch.accepted && !await recordNativeReceipt(batch, ctx, !batch.end && state.activeAttempt === batch.attemptKey)) continue;
           else if (batch.ackPending && !batch.lateReceipt) batch.ackPending = !await ackFrame(batch, ctx);
-          if (batch.ackPending || (!batch.end && !batch.restored)) continue;
-          if (batch.end && !batch.coreSettled
-              && !hasRecorded(await client.consume(batch.unit, batch.end, batch.ownerToken, batch.token))) {
-            diagFailure("round.consume did not record the matched agent_settled", ctx);
-            continue;
+          if (batch.ackPending || (!batch.end && !batch.coreSettled)) continue;
+          if (batch.end && !batch.coreSettled) {
+            batch.coreSettled = await consumeNativeReceipt(batch, ctx);
+            if (!batch.coreSettled) {
+              diagFailure("round.consume did not record the matched agent_settled", ctx);
+              continue;
+            }
           }
           if (!await persistReceipt(batch, ctx, true)) continue;
           state.runningBatches.splice(state.runningBatches.indexOf(batch), 1);
@@ -869,10 +1105,11 @@ export function createWakeLoop({
       "before_agent_start_submitted", ctx, () => submittedExact(text, ctx, nativeMessageId)),
     beforeAgentStart: (event, ctx) => lifecycleBoundary(
       "before_agent_start", ctx, () => beforeAgentStart(event, ctx)),
-    lateNativeStart: (nativeId, ctx) => lifecycleBoundary(
-      "late_native_start", ctx, () => lateNativeStart(nativeId, ctx)),
+    lateNativeStart: (nativeId, ctx, options) => lifecycleBoundary(
+      "late_native_start", ctx, () => lateNativeStart(nativeId, ctx, options)),
     lateNativeRunning: () => state.runningBatches.some(batch => batch.lateReceipt && batch.sawStart && !batch.end),
-    canRetire: () => !state.inflightRound && !state.runningBatches.length,
+    canRetire: () => (!monitorEvents.length || monitorSaved) && !state.inflightRound
+      && !state.runningBatches.some(batch => !batch.restored || batch.end || batch.ackPending),
     agentStart: (ctx, info) => lifecycleBoundary(
       "agent_start", ctx, () => agentStart(ctx, info)),
     agentSettled: (event, ctx) => lifecycleBoundary(
@@ -881,10 +1118,16 @@ export function createWakeLoop({
     confirmToolBoundary,
     /** 宿主回合结束（Pi `turn_end`）：这一回合的增量到此为止。 */
     turnClosed: (turnId) => turnClosed(turnId),
+    retryReceipts() {
+      state.receiptRefresh += 1;
+      state.restoredReceipts = false;
+      requestPendingWake();
+    },
     /** 模型增量（`text_delta`/`thinking_delta`）：关联本端在跑的尝试，节流后上行。 */
     modelProgress: (ev) => modelProgress(ev),
     /** 原生用量（`usage.record`）：只发宿主从持久消息里读到的那一份，不推算、不留缓存。 */
     reportUsage: (entries, actKey) => reportUsage(entries, actKey),
+    reportMonitor,
     /** 受控通知入口（`round.await`）取回的一帧 —— 形状由投递层定，宿主不自造。 */
     onWakeFrame: (frame, ctx) => onWakeFrame(frame, ctx),
     /** 停（幂等）：中断本地等待并关掉长轮询 socket；run finally 随后用新连接撤销 owner。 */

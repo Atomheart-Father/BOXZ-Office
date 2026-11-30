@@ -3,8 +3,8 @@ import Foundation
 /// 个人 id（`employee-…`）怎么显示：只用同一次 lookup 里已有的事实，不编名字。
 ///   1. 这个 id 是某个岗位的 holder → 标题 = 岗位地址（同一个人持多个岗位就都写）；
 ///   2. 查不到 → 按上下文写"项目经理"或"个人身份"；标题里永远没有 id；
-///   3. id 固定缩写成 `employee-1234…abcd` 放次级行（同一个 id 到处一样）；完整 id 只在抽屉里出现。
-/// 不是个人 id 的（`postoffice`、`@project.builder` 这类地址 / 系统名）原样当标题，没有缩写行。
+///   3. id 固定缩写成 `employee-92d5…3a42` 放次级行（同一个 id 到处一样）；完整 id 只在抽屉里出现。
+/// 不是个人 id 的（`postoffice`、`@rev.player` 这类地址 / 系统名）原样当标题，没有缩写行。
 public struct PersonLabel: Sendable, Equatable {
     public enum Context: Sendable { case manager, person }
 

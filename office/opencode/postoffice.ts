@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
 import { openControlledEndpoint, createOfficeSocket, nativeDescriptor } from '../ext/office_socket.mjs';
@@ -7,7 +8,7 @@ import { createOfficeTools, validateArgs } from '../ext/office_tools.mjs';
 import { toolSpecs } from '../ext/office_tool_spec.mjs';
 import { renderToolResult } from '../ext/office_result.mjs';
 import { createPiRoundClient, releaseVersion } from '../ext/office_pi_round.mjs';
-import { createWakeLoop } from '../ext/office_wake_loop.mjs';
+import { createWakeLoop, hostMonitorKey, hostMonitorStore } from '../ext/office_wake_loop.mjs';
 import TOOL_TEXT from '../ext/office_tool_text.json' with { type: 'json' };
 
 const hintPath = (home: string, name: any) => typeof name === 'string' && /^(?:[A-Za-z0-9_.-]+|~[a-f0-9]{64})\.endpoint\.json$/.test(name)
@@ -16,6 +17,25 @@ export async function receiptPages(storage: any, prefix: string) {
   const entries: any[] = []; let after: string | undefined;
   do { const page = await storage.scan({prefix, ...(after ? {after} : {})}); entries.push(...page.entries); after = page.next; } while (after);
   return entries;
+}
+async function monitorSessions(home: string) {
+  const sock = join(home, 'sock');
+  const files = await readdir(join(sock, '.host-monitor')).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const keys = new Set(files.filter(name => name.endsWith('.json')).map(name => name.split('.', 1)[0]));
+  if (!keys.size) return [];
+  const sessions = [];
+  for (const name of await readdir(sock)) {
+    if (!name.startsWith('opencode-') && !name.startsWith('~')) continue;
+    const file = hintPath(home, name);
+    if (!file) continue;
+    const located = openControlledEndpoint({descriptor:file, envDescriptor:''});
+    const id = located.endpoint?.hostSessionRef;
+    if (located.ok && nativeDescriptor(home, 'opencode', id) === file && keys.has(hostMonitorKey(located.endpoint))) sessions.push(id);
+  }
+  return sessions;
 }
 async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: AbortSignal) {
     if (!endpoint.ok || !endpoint.endpoint.hostSessionRef) return;
@@ -36,21 +56,24 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
     let closed = false;
     let officeRunning = false, officeStep = '', officeStarted = 0, stepStarted = 0;
     let nativeTurn = '';
+    const lateClaims = new Map<string, {id:string; turn:string; created:number; retry:boolean; matched?:boolean; aborted?:boolean}>();
     const controller = new AbortController();
-    const loop = createWakeLoop({client, box: endpoint.endpoint.actor,
-      diagFailure: (message: string) => console.error('OpenCode Office:', message), host: {
+    const diagFailure = (message: string) => console.error('OpenCode Office:', message);
+    const loop = createWakeLoop({client, box: endpoint.endpoint.actor, diagFailure, host: {
       sessionRef: () => sessionID,
-      receiptEntries: async () => (await receiptPages(ctx.storage, `office.receipt.${sessionID}.`))
-        .map((e: any) => ({type:'custom', customType:'office.receipt', data:e.value})),
+      monitor: hostMonitorStore(endpoint, diagFailure),
+      receiptEntries: async () => {
+        const entries = await receiptPages(ctx.storage, `office.receipt.${sessionID}.`);
+        return entries.length && await ownsSession() ? entries.map(e => ({type:'custom', customType:'office.receipt', data:e.value})) : [];
+      },
+      receiptFromCore: true,
+      recoverLateReceipts: async () => {
+        for (const claim of lateClaims.values()) if (claim.retry) await recoverClaim(claim);
+        return [...lateClaims.values()].some(claim => claim.retry);
+      },
       saveReceipt: async (receipt: any) => {
         const key = `office.receipt.${sessionID}.${receipt.token}`;
         if (receipt.done) await ctx.storage.remove(key); else await ctx.storage.set(key, receipt);
-      },
-      receiptText: async (receipt: any) => {
-        if (!await ownsSession()) return;
-        const state = await client.roundState(receipt.unit, receipt.token);
-        if (state?.ok === false) { if (state.reason_code === 'unit_not_carried') return; throw new Error('round payload unavailable'); }
-        return state?.payloads?.find((p: any) => p.ref === receipt.anchorRef && p.attempt_key === receipt.attemptKey)?.text;
       },
       instanceId: () => `oc2:${endpoint.endpoint.instance}@${sessionID}`,
       acceptWhileBusy: true,
@@ -84,17 +107,38 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
     const responseHook = await ctx.session.hook('http.response', async (event: any) => {
       if (event.sessionID !== sessionID || event.response?.status !== 402 || !await ownsSession()) return;
       try {
-        const result = await client.hostEvent('quota', Date.now() / 1000, {
+        await loop.reportMonitor(['quota', Date.now() / 1000, {
           act_key: `oc2:quota:http:${randomUUID()}`, status: 402,
-        });
-        if (result?.ok === false) console.error(`OpenCode quota: ${result.code || 'unknown'}`);
+        }]);
       } catch (error) { console.error('OpenCode quota:', error); }
     });
     if (signal?.aborted) { await hook.dispose(); await responseHook.dispose(); await socket.close(); await client.close(); return; }
     const terminal = (event: any) => ['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(event.type);
+    async function recoverClaim(claim: NonNullable<ReturnType<typeof lateClaims.get>>) {
+      claim.retry = false;
+      const ended = claim.aborted !== undefined;
+      claim.matched = await loop.lateNativeStart(claim.id, {}, {ended: ended || !claim.turn || claim.turn !== nativeTurn,
+        exactEnd:true, onRetry:() => { claim.retry = true; }});
+      if (claim.matched) {
+        if (claim.aborted !== undefined) await finishClaim(claim);
+        else if (claim.turn && claim.turn === nativeTurn) {
+          officeRunning = Number.isFinite(claim.created); officeStarted = claim.created; officeStep = '';
+        }
+      }
+      if (!claim.retry && (!claim.matched || !claim.turn)) lateClaims.delete(claim.id);
+      return claim.matched;
+    }
+    async function finishClaim(claim: NonNullable<ReturnType<typeof lateClaims.get>>) {
+      lateClaims.delete(claim.id);
+      await loop.agentSettled({nativeId:claim.id, aborted:claim.aborted}, {});
+    }
     async function reportEnd(event: any, endedTurn = nativeTurn) {
       officeRunning = false; officeStep = '';
       const closed = loop.turnClosed('');
+      for (const claim of lateClaims.values()) if (endedTurn && claim.turn === endedTurn) {
+        claim.aborted = event.type !== 'session.execution.succeeded';
+        if (claim.matched) await finishClaim(claim);
+      }
       await loop.agentSettled({aborted: event.type !== 'session.execution.succeeded'}, {});
       const error = event.data?.error;
       const outcome = event.type === 'session.execution.succeeded' ? 'completed'
@@ -102,20 +146,31 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
         : event.data?.reason === 'user' ? 'cancelled' : 'interrupted';
       const reason = outcome === 'failed' ? error?.type
         : outcome === 'interrupted' && event.data?.reason === 'superseded' ? 'superseded' : undefined;
-      const result = await client.hostEvent('turn_end', event.created / 1000, {
+      const at = event.created / 1000;
+      const events = [];
+      if (event.type === 'session.execution.failed' && typeof event.id === 'string' && event.id && Number.isFinite(at)
+          && ((error?.type === 'provider.quota' && error.status === 402)
+            || (error?.type === 'provider.go-limit' && error.status === 429))
+          && await ownsSession().catch(() => false)) {
+        events.push(['quota', at, {
+          act_key:`oc2:quota:${event.id}`, status:error.status,
+          ...(error.type === 'provider.go-limit' ? {reason:'quota_exhausted'} : {}),
+        }]);
+      }
+      events.push(['turn_end', at, {
         act_key: `oc2:turn_end:${event.id}`, ...(closed?.attempt_id ? {attempt_id: closed.attempt_id} : {}),
         ...(endedTurn ? {turn_id:endedTurn} : {}), ...(outcome ? {outcome} : {}),
         ...(typeof reason === 'string' ? {reason} : {}),
         ...(Number.isInteger(error?.status) && error.status >= 100 && error.status <= 599 ? {status:error.status} : {}),
-      });
-      if (result?.ok === false) throw new Error(`OpenCode turn_end: ${result.code || 'unknown'}`);
+      }]);
+      await loop.reportMonitor(...events);
       if (nativeTurn === endedTurn) nativeTurn = '';
       const session = await ctx.session.get({sessionID});
       const idle = session?.time?.idle, busy = session?.time?.busy;
       if (endedTurn && session?.id === sessionID && session?.location?.directory === directory
           && Number.isFinite(idle) && Number.isFinite(busy) && idle >= busy && idle >= event.created) {
-        await client.hostEvent('session_idle', idle / 1000, {native_id:endedTurn, process_pid:process.pid,
-          act_key:`oc2:idle:${sessionID}:${idle}`});
+        await loop.reportMonitor(['session_idle', idle / 1000, {native_id:endedTurn, process_pid:process.pid,
+          act_key:`oc2:idle:${sessionID}:${idle}`}]);
       }
     }
     const toolsInFlight = new Map<string, {revision: number; seen: Set<string>; turn: string; skill?: string; name?: string}>();
@@ -151,14 +206,18 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
         state.seen.add(signature);
         state.revision += 1;
       }
-      const result = await client.hostEvent(kind, event.created / 1000, {
+      const fields = {
         act_key: `oc2:tool:${event.id}`, turn_id: state.turn, native_id: data.id,
         ...(kind === 'tool_start' ? {process_pid:process.pid, ...(state.name ? {tool_name:state.name} : {})} : {}),
         ...(kind === 'tool_progress' ? {version: String(state.revision)} : {}),
         ...(kind === 'tool_end' ? {outcome: event.type === 'session.tool.success'
           && !(Number.isInteger(data.metadata?.exit) && data.metadata.exit !== 0) ? 'ok' : 'error'} : {}),
-      });
-      if (result?.ok === false) throw new Error(`OpenCode ${kind}: ${result.code || 'unknown'}`);
+      };
+      if (kind === 'tool_end') await loop.reportMonitor([kind, event.created / 1000, fields]);
+      else {
+        const result = await client.hostEvent(kind, event.created / 1000, fields);
+        if (result?.ok === false) throw new Error(`OpenCode ${kind}: ${result.code || 'unknown'}`);
+      }
       if (kind === 'tool_end') {
         toolsInFlight.delete(key);
         if (event.type === 'session.tool.success' && ['office_work_publish', 'office_work_review'].includes(state.name || '')) {
@@ -170,18 +229,6 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
               usage.refs.add(ref); stepUsage.set(data.assistantMessageID, usage);
             }
           } catch { /* No exact committed reference: leave usage unassigned. */ }
-        }
-        if (event.type === 'session.tool.success' && state.skill === 'opencode'
-            && data.metadata?.directory === 'skill://opencode') {
-          const context = await client.context();
-          const position = context?.positions?.find((p: any) => p.role === endpoint.endpoint.bindingId);
-          for (const resource of position?.resources || []) {
-            if (resource.kind !== 'skill' || resource.locator !== 'skill://opencode/SKILL.md') continue;
-            const observed = await client.hostEvent('resource', Math.floor(event.created / 1000), {
-              act_key: `oc2:resource:${event.id}:${resource.resource_ref}`, resource_ref: resource.resource_ref, loaded: true, usable: true,
-            });
-            if (observed?.ok === false) throw new Error(`OpenCode resource: ${observed.code || 'unknown'}`);
-          }
         }
       }
     }
@@ -207,7 +254,7 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
       const result = await client.usageRecord([entry], `oc2:usage:${event.id}`);
       if (result?.ok === false) throw new Error(`OpenCode usage: ${result.code || 'unknown'}`);
     }
-    async function reportProgress(event: any) {
+    async function reportProgress(event: any, ownsDelta?: boolean) {
       const data = event.data;
       if (data?.sessionID !== sessionID) return;
       if (event.type === 'session.inbox.delivered') { officeRunning = false; officeStep = ''; }
@@ -218,7 +265,7 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
       if (event.type === 'session.step.ended' && data.assistantMessageID === officeStep) officeStep = '';
       if (event.type === 'session.text.delta' && officeRunning && officeStep && data.assistantMessageID === officeStep
           && typeof event.id === 'string' && event.id && Number.isFinite(event.created) && event.created >= stepStarted
-          && typeof data.delta === 'string' && data.delta && await ownsSession())
+          && typeof data.delta === 'string' && data.delta && (ownsDelta ?? await ownsSession()))
         await loop.modelProgress({turnId:officeStep});
     }
     async function drain(current: any) {
@@ -243,31 +290,21 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
     void (async () => {
       for await (const event of ctx.event.subscribe({signal: controller.signal})) {
         try {
-          const error = event.data?.error;
           if (event.data?.sessionID === sessionID && Number.isFinite(event.created) && event.id
               && event.type === 'session.execution.started' && await ownsSession()) {
             const turn = event.id;
             if (typeof turn === 'string' && turn) {
               nativeTurn = turn;
-              await client.hostEvent('turn_start', event.created / 1000,
-                {turn_id:turn, process_pid:process.pid, act_key:`oc2:turn_start:${event.id}`});
+              await loop.reportMonitor(['turn_start', event.created / 1000,
+                {turn_id:turn, process_pid:process.pid, act_key:`oc2:turn_start:${event.id}`}]);
             }
           }
-          if (event.type === 'session.execution.failed' && event.data?.sessionID === sessionID
-              && ((error?.type === 'provider.quota' && error.status === 402)
-                || (error?.type === 'provider.go-limit' && error.status === 429))
-              && typeof event.id === 'string' && event.id && Number.isFinite(event.created) && await ownsSession()) {
-            const result = await client.hostEvent('quota', event.created / 1000, {
-              act_key: `oc2:quota:${event.id}`, status: error.status,
-              ...(error.type === 'provider.go-limit' ? {reason: 'quota_exhausted'} : {}),
-            });
-            if (result?.ok === false) throw new Error(`OpenCode quota: ${result.code || 'unknown'}`);
-          }
           const step = stepUsage.get(event.data?.assistantMessageID);
+          let ownsDelta: boolean | undefined;
           if (event.type === 'session.text.delta' && event.data?.sessionID === sessionID
               && event.id && step?.startId && !step.progress && Number.isFinite(step.started)
               && Number.isFinite(event.created) && event.created >= step.started!
-              && typeof event.data.delta === 'string' && event.data.delta.trim() && await ownsSession()) {
+              && typeof event.data.delta === 'string' && event.data.delta.trim() && (ownsDelta = await ownsSession())) {
             const result = await client.hostEvent('model_progress', step.started! / 1000, {
               act_key: `oc2:progress:${step.startId}`, native_id: step.startId, turn_id: step.turn,
             });
@@ -277,10 +314,12 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
           await reportUsage(event);
           if (event.data?.sessionID === sessionID && terminal(event)) { stepUsage.clear(); toolNames.clear(); }
           if (event.type === 'session.inbox.delivered' && event.data?.sessionID === sessionID
-              && event.data.inboxID && event.data.inboxID !== pending?.messageID
-              && await loop.lateNativeStart(event.data.inboxID, {})) {
-            officeRunning = Number.isFinite(event.created); officeStarted = event.created; officeStep = '';
-            continue;
+              && event.data.inboxID && event.data.inboxID !== pending?.messageID) {
+            if (lateClaims.has(event.data.inboxID)) continue;
+            const claim = {id:event.data.inboxID, turn:nativeTurn, created:event.created, retry:false};
+            lateClaims.set(claim.id, claim);
+            if (await recoverClaim(claim)) continue;
+            if (claim.retry) loop.retryReceipts();
           }
           if (pending && event.data?.sessionID === sessionID) {
             pending.events.push({event, turn:nativeTurn});
@@ -292,7 +331,7 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
             await drain(pending);
           } else if (event.data?.sessionID === sessionID && terminal(event)) {
             await reportEnd(event);
-          } else await reportProgress(event);
+          } else await reportProgress(event, ownsDelta);
         } catch (error) { console.error('OpenCode Office event:', error); }
       }
     })().catch(() => {});
@@ -399,6 +438,12 @@ export function createOfficePlugin(configuredHome?: string) { return {
         delay = Math.min(delay * 2, 4000);
       }
     };
+    const recoverSession = (id: string) => retry(async () => {
+      if (await owns(id) && !recovery.signal.aborted) await attached(id);
+    });
+    void retry(() => monitorSessions(home)).then(ids => {
+      for (const id of ids || []) void recoverSession(id);
+    });
     void (async () => {
       remembered = hintPath(home, await retry(() => ctx.storage.get('office.endpoint')));
       if (recovery.signal.aborted) return;
@@ -407,7 +452,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
       const entries = await retry(() => receiptPages(ctx.storage, 'office.receipt.'));
       if (!entries || recovery.signal.aborted) return;
       for (const id of new Set(entries.map((entry: any) => entry.value?.sessionFile).filter(Boolean)))
-        void retry(async () => { if (!await owns(id as string) || recovery.signal.aborted) return; await attached(id as string); });
+        void recoverSession(id as string);
     })();
     return async () => {
       recovery.abort();

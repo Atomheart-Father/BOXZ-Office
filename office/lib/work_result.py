@@ -51,6 +51,82 @@ def _positions_held(conn, actor):
             if r["position"]}
 
 
+def _chunks(refs, size=200):
+    """Keep batched queries below SQLite's parameter limit."""
+    for start in range(0, len(refs), size):
+        chunk = refs[start:start + size]
+        if chunk:
+            yield chunk
+
+
+def responsible_people(conn, addresses):
+    """Resolve current holders, keeping vacant positions distinct from personal addresses."""
+    people = {address: address for address in addresses}
+    for chunk in _chunks(list(people)):
+        marks = ",".join("?" * len(chunk))
+        people.update(conn.execute(
+            f"SELECT position, holder FROM position_holders WHERE position IN ({marks})", chunk))
+    return people
+
+
+def scope_covers(grant_scope, ref):
+    """授权覆盖判定：精确相同，或授权项是被引用的父前缀（按 / 分段）。"""
+    if ref in grant_scope:
+        return True
+    parts = ref.split("/")
+    for i in range(1, len(parts)):
+        if "/".join(parts[:i]) in grant_scope:
+            return True
+    return False
+
+
+def require_registered_scopes(conn, project_ref, scopes):
+    registered = {r["ref"] for r in conn.execute(
+        "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'",
+        (project_ref,)).fetchall()}
+    for s in scopes:
+        if registered and s != project_ref and not scope_covers(registered, s):
+            raise ResultRefused("out_of_scope",
+                                "工作区 %r 不属于项目 %s 的已登记范围" % (s, project_ref),
+                                en="%r is not a registered workspace of %s" % (s, project_ref),
+                                project_ref=project_ref, scope=s,
+                                reason_code="workspace_not_registered")
+
+
+def current_submissions(conn, work_refs, *, verify=True):
+    """Select the effective submission in the current epoch from one shared query.
+
+    Automatic publication can use a compact projection to detect even a damaged
+    pending row. Displaying, accepting or delivering a review requires verification.
+    """
+    current = {}
+    fields = "s.*" if verify else "s.work_ref, s.sub_ref, s.submitted_by, s.final"
+    for chunk in _chunks(list(dict.fromkeys(work_refs))):
+        marks = ",".join("?" * len(chunk))
+        for sub in conn.execute(
+                f"SELECT {fields} FROM subs s JOIN work w USING (work_ref)"
+                " WHERE s.state='effective' AND s.epoch_at_submit=w.epoch"
+                f" AND s.work_ref IN ({marks}) ORDER BY s.work_ref, s.seq", chunk):
+            ref = sub["work_ref"]
+            if not verify:
+                current[ref] = sub
+            elif ref not in current and _valid_submission(sub):
+                current[ref] = sub
+    return current
+
+
+def _valid_submission(sub):
+    changes = change_set_of(sub["change_set_json"])
+    try:
+        return sub["sub_digest"] == digest_change_set(changes)
+    except (KeyError, TypeError):
+        return False
+
+
+def current_submission(conn, work_ref):
+    return current_submissions(conn, [work_ref]).get(work_ref)
+
+
 def require_actor(actor):
     """受控身份那一句：这一族模块共用**一份**判据与一份话术（曾经五处各写一遍）。"""
     if not isinstance(actor, str) or not actor:
@@ -88,11 +164,7 @@ def _work_row(conn, work_ref, *, or_none=False):
 
 
 def digest_change_set(change_set):
-    """`sub_digest`：只对准确成果集合本身算摘要（与 Core 的 `digest_change_set` 逐字节相同）。
-
-    同一份清单在两个地方算摘要就会有两个 `sub_digest`，而读面拿它判"这一份提交的摘要还等于
-    它自己吗"—— 两处算法漂一点，一份正常提交就会被当成"摘要不符"而不再可审。
-    """
+    """Hash the exact artifact manifest shared by submission, review, and readback."""
     items = sorted((str(c["ref"]), str(c["exact_version"]), str(c["op"])) for c in change_set)
     encoded = json.dumps(items, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -120,15 +192,8 @@ def change_set_of(raw):
     return [c for c in items if isinstance(c, dict)] if isinstance(items, list) else []
 
 
-def check_ref_shape(ref, *, what="ref"):
-    """成果路径的形态：非空、无空白、**没有空段或 `..` 段**、不开头也不结尾于 `/`。
-
-    这一条与 Core 的 `check_ref` 同一条规则（含"没有空段"），但那一份在 `office_core.py`
-    （本模块不 import 它）——
-    一份成果清单会被写进 `subs.change_set_json` 并被 `work.read` 按 ref 找回来，所以"这个 ref
-    能不能安全地当路径用"必须在**写进来的那一刻**判，不能等到端点打开文件时才发现
-    （那时库里已经存了一条指向工作区外的引用）。
-    """
+def check_ref_shape(ref, *, what="ref", path=True):
+    """Validate logical references and the stricter subset used as artifact paths."""
     require_text(ref, what, limit=200)
     if any(ch.isspace() for ch in ref):
         raise ResultRefused("invalid_request", "%s 不能含空白" % what,
@@ -136,9 +201,10 @@ def check_ref_shape(ref, *, what="ref"):
     if ref.startswith("/") or ref.endswith("/"):
         raise ResultRefused("invalid_request", "%s 不能以 / 开头或结尾" % what,
                             en="%s must not start or end with /" % what, field=what)
-    if "" in ref.split("/") or ".." in ref.split("/"):
-        raise ResultRefused("invalid_request", "%s 不能含 .. 段" % what,
-                            en="%s must not contain a .. segment" % what, field=what)
+    parts = ref.split("/")
+    if ".." in parts or (path and "" in parts):
+        raise ResultRefused("invalid_request", "%s 不能含空段或 .. 段" % what,
+                            en="%s must not contain empty or .. segments" % what, field=what)
     return ref
 
 
@@ -286,55 +352,20 @@ def require_read_work(conn, actor, row, prow, *, management=None, holders=None):
                             en="this Work is not readable by you", work_ref=row["work_ref"])
 
 
-def _housing(conn, sub, row=None):
-    """这份提交所属的 Work 行与项目行。"""
-    if row is None:
-        row = _work_row(conn, sub["work_ref"], or_none=True)
-    if row is None:
-        raise ResultRefused("not_found", "提交 %r 不属于任何 Work" % sub["sub_ref"],
-                            en="submission %r belongs to no Work" % sub["sub_ref"],
-                            sub_ref=sub["sub_ref"])
-    return row, conn.execute("SELECT * FROM projects WHERE project_ref=?",
-                             (row["project_ref"],)).fetchone()
+def _latest_with_state(conn, work_ref, state):
+    return conn.execute("SELECT * FROM subs WHERE work_ref=? AND state=? ORDER BY seq DESC LIMIT 1",
+                        (work_ref, state)).fetchone()
 
 
-#: 挑一份提交的三种问法。**一个选择器**，差异写成显式参数 —— 三处各写一遍就是三个能漂的答案：
-#: `table`      = 桌上那一份（先 effective 再 accepted，工具不给 sub_ref 时读它）
-#: `final`      = Done 的指向（最后一份 accepted，没有就是最后一份 effective；历史 33 件只有后者）
-#: `latest`     = 最近一份（不限状态；履历与成果链要看全部版本时用）
-PICK_TABLE, PICK_FINAL, PICK_LATEST = "table", "final", "latest"
-
-
-def pick_sub(conn, work_ref, *, how=PICK_TABLE, row=None):
-    """从这件 Work 的提交里挑一份 —— **唯一**的选择判据。
-
-    `how` 的三个值见上面常数。`row` 可传已取到的 Work 行（调用方为判权已经查过，不重复查）。
-    挑不到就是 None（"没有这一份"是合法答案，不抛）。
-
-    三条规则本来各有道理，不该合并成一条：
-      · 桌上那一份**先 effective**：一份被退回的提交仍然要能被替换/撤回，所以它不是"最终"；
-      · Done 的指向**先 accepted**：终态看的是被采纳的那一份，而 33 件历史 Done 只有 effective；
-      · 履历/成果链要的是**全部版本**，所以它挑的是最近那一份（不限状态）。
-    三个问法共用一个"取最近"规则，差在优先级。
-    """
-    if row is None:
-        row = _work_row(conn, work_ref)
-    if how == PICK_FINAL:
-        rows = conn.execute("SELECT * FROM subs WHERE work_ref=? AND state IN (?,?)"
-                            " ORDER BY seq DESC", (work_ref, "effective", "accepted")).fetchall()
-        for s in rows:
-            if s["state"] == "accepted":
-                return s
-        return rows[0] if rows else None
-    if how == PICK_LATEST:
-        return conn.execute("SELECT * FROM subs WHERE work_ref=? ORDER BY seq DESC LIMIT 1",
-                            (work_ref,)).fetchone()
-    for state in ("effective", "accepted"):
-        hit = conn.execute("SELECT * FROM subs WHERE work_ref=? AND state=? ORDER BY seq DESC LIMIT 1",
-                           (work_ref, state)).fetchone()
-        if hit is not None:
-            return hit
-    return None
+def final_submission(conn, work):
+    """Follow the completion decision; keep the old fallback for unmarked history."""
+    ref = work["work_ref"]
+    state = {"review_accept": "accepted", "final_unaudited": "effective"}.get(work["completion_basis"])
+    if state is not None:
+        return conn.execute(
+            "SELECT * FROM subs WHERE work_ref=? AND state=? AND final=1 AND epoch_at_submit=?"
+            " ORDER BY seq DESC LIMIT 1", (ref, state, work["epoch"])).fetchone()
+    return _latest_with_state(conn, ref, "accepted") or _latest_with_state(conn, ref, "effective")
 
 
 def _match_path(changes, path):
@@ -365,7 +396,7 @@ def _match_path(changes, path):
 def _previous_sub_with(conn, sub, ref):
     """同一件 Work 里、比这份更早、且把这个 `ref` 当**写入**的那一份 —— "旧版仍可读"的指向。"""
     for r in conn.execute("SELECT sub_ref, change_set_json FROM subs WHERE work_ref=? AND seq<? "
-                          "ORDER BY seq DESC", (sub["work_ref"], sub["seq"])).fetchall():
+                          "ORDER BY seq DESC", (sub["work_ref"], sub["seq"])):
         for c in change_set_of(r["change_set_json"]):
             if isinstance(c, dict) and c.get("ref") == ref and (c.get("op") or WRITE) != DELETE:
                 return r["sub_ref"]
@@ -400,24 +431,27 @@ def read_by_path(conn, actor, *, work_ref=None, sub_ref=None, path=None, managem
     三种"读不到"分开：这一项是**删除记录**（没有字节，旧版仍可读，`reason_code` 点名）/
     这一项**真的不在**这份提交里 / 这次提交或这件 Work **不存在**。
     """
-    row = None
-    if sub_ref is None:
+    if sub_ref is not None:
+        sub = _sub_row(conn, sub_ref)
+        row = _work_row(conn, sub["work_ref"])
+    else:
         if work_ref is None:
             raise ResultRefused("invalid_request", "需要 work_ref 或 sub_ref",
                                 en="work_ref or sub_ref is required", field="work_ref")
         row = _work_row(conn, work_ref)
-        sub = pick_sub(conn, work_ref, row=row)
+    prow = conn.execute("SELECT * FROM projects WHERE project_ref=?", (row["project_ref"],)).fetchone()
+    require_read_work(conn, actor, row, prow, management=management, holders=holders)
+    if sub_ref is None:
+        if row["state"] == "Done":
+            sub = final_submission(conn, row)
+        else:
+            sub = current_submission(conn, work_ref) or _latest_with_state(conn, work_ref, "accepted")
         if sub is None:
             raise ResultRefused("not_found",
                                 "%s 还没有待审或最终的提交（要读历史提交请给 sub_ref）" % work_ref,
                                 en="%s has no pending or final submission (pass sub_ref to read an "
                                    "earlier one)" % work_ref, work_ref=work_ref)
-    else:
-        sub = _sub_row(conn, sub_ref)
-    # 先判读权，再按路径定位，以免向无权者泄露提交内容。
     changes = change_set_of(sub["change_set_json"])
-    row, prow = _housing(conn, sub, row=row)
-    require_read_work(conn, actor, row, prow, management=management, holders=holders)  # 先判权
     if path is None:
         if len(changes) != 1:
             raise ResultRefused("invalid_request", "这次提交有多个文件，需要 path 选一个",

@@ -1,0 +1,366 @@
+#!/usr/bin/env node
+// Interactive terminal entry for Antigravity CLI with BOXZ OFFICE auto-wake.
+//
+// Directly reuses `createAgyAdapter` (`office/ext/office_agy.mjs`) over official `agy acp --stdio`:
+//   * normal user prompts stream interactively in the terminal;
+//   * incoming Office action letters wake the live session automatically (idle immediate start,
+//     busy auto-queue and post-turn continuation) with zero manual check or Ctrl+Enter;
+//   * native tool permissions are preserved interactively unless passed through to `agy acp`;
+//   * zero duplicate delivery, wake, or recovery state machine.
+
+import { spawn } from "node:child_process";
+import { lstatSync, readlinkSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { createAgyAdapter } from "../ext/office_agy.mjs";
+
+const USAGE = `Usage: office-agy [options] [-- <extra agy acp flags>]
+
+Interactive Antigravity CLI session with BOXZ OFFICE ACP automatic wake.
+
+Options:
+  --home DIR            Office home directory (default: $POSTOFFICE_HOME or ~/office11)
+  --cwd DIR             Workspace directory for the session (default: current directory)
+  --resume, -r ID       Resume an existing Antigravity session ID
+  --agy BIN             Antigravity CLI executable (default: $OFFICE_AGY_BIN or agy)
+  --app-data-dir DIR    Forward --app-data-dir to agy acp
+  --gemini-dir DIR      Forward --gemini-dir to agy acp
+  --debug               Print agy acp stderr diagnostics
+  -h, --help            Show this help
+
+Interactive commands:
+  /cancel               Cancel the active turn (also Ctrl+C)
+  /exit, /quit          Close the session cleanly (also Ctrl+D)
+`;
+
+function defaultHome() {
+	if (process.env.POSTOFFICE_HOME) return process.env.POSTOFFICE_HOME;
+	try {
+		const entry = process.argv[1];
+		if (entry && lstatSync(entry).isSymbolicLink()) {
+			const target = resolve(dirname(entry), readlinkSync(entry));
+			if (target.endsWith("/runtime/office/bin/office-agy")) {
+				return target.slice(0, -"/runtime/office/bin/office-agy".length);
+			}
+		}
+	} catch { /* fall back to standard Office home */ }
+	return join(homedir(), "office11");
+}
+
+function parseArgs(argv) {
+	let home = defaultHome();
+	let agyBin = process.env.OFFICE_AGY_BIN || "agy";
+	let cwd = process.cwd();
+	let resume = "";
+	let appDataDir = "antigravity-cli";
+	let geminiDir = ".gemini";
+	let debug = false;
+	const agyArgs = [];
+	let passthrough = false;
+	for (let i = 0; i < argv.length; i += 1) {
+		const arg = argv[i];
+		if (passthrough) { agyArgs.push(arg); continue; }
+		if (arg === "--") { passthrough = true; continue; }
+		if (arg === "-h" || arg === "--help") { process.stdout.write(USAGE); process.exit(0); }
+		if (arg === "--debug") { debug = true; continue; }
+		if (arg === "--home" && i + 1 < argv.length) { home = argv[++i]; continue; }
+		if (arg.startsWith("--home=")) { home = arg.slice("--home=".length); continue; }
+		if (arg === "--agy" && i + 1 < argv.length) { agyBin = argv[++i]; continue; }
+		if (arg.startsWith("--agy=")) { agyBin = arg.slice("--agy=".length); continue; }
+		if (arg === "--cwd" && i + 1 < argv.length) { cwd = argv[++i]; continue; }
+		if (arg.startsWith("--cwd=")) { cwd = arg.slice("--cwd=".length); continue; }
+		if ((arg === "--resume" || arg === "-r") && i + 1 < argv.length) { resume = argv[++i]; continue; }
+		if (arg.startsWith("--resume=")) { resume = arg.slice("--resume=".length); continue; }
+		if ((arg === "--app-data-dir" || arg === "--app_data_dir") && i + 1 < argv.length) {
+			appDataDir = argv[++i];
+			agyArgs.push("--app-data-dir", appDataDir);
+			continue;
+		}
+		if ((arg === "--gemini-dir" || arg === "--gemini_dir") && i + 1 < argv.length) {
+			geminiDir = argv[++i];
+			agyArgs.push("--gemini-dir", geminiDir);
+			continue;
+		}
+		agyArgs.push(arg);
+	}
+	return { home: resolve(home), agyBin, cwd: resolve(cwd), resume, appDataDir, geminiDir, debug, agyArgs };
+}
+
+async function main() {
+	const cfg = parseArgs(process.argv.slice(2));
+	const childArgs = ["acp", "--stdio", ...cfg.agyArgs.filter((a) => a !== "--stdio" && a !== "acp")];
+	const child = spawn(cfg.agyBin, childArgs, { cwd: cfg.cwd, stdio: ["pipe", "pipe", "pipe"] });
+	const stderrChunks = [];
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk) => {
+		stderrChunks.push(chunk);
+		if (stderrChunks.length > 40) stderrChunks.shift();
+		if (cfg.debug) process.stderr.write(chunk);
+	});
+
+	let nextRpcId = 1;
+	const pendingClient = new Map();
+	const resolvers = new Map();
+	const userQueue = [];
+	let sessionId = "";
+	let inFlightUser = false;
+	let streamingOutput = false;
+	let pendingPermission = null;
+	let ready = false;
+	let shuttingDown = false;
+
+	const writeToAcp = (obj) => {
+		if (!child.stdin || child.stdin.destroyed) throw new Error("agy acp stdin unavailable");
+		child.stdin.write(JSON.stringify(obj) + "\n");
+	};
+
+	const adapter = createAgyAdapter({
+		home: cfg.home,
+		acpSend: (obj) => {
+			if (obj?.method === "session/prompt") {
+				if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
+				const label = inFlightUser ? "[office] auto-wake queued while busy" : "[office] auto-wake turn started";
+				process.stdout.write(`\n${label}\n`);
+			}
+			writeToAcp(obj);
+		},
+		acpPid: () => child.pid || process.pid,
+		geminiDir: cfg.geminiDir,
+		appDataDir: cfg.appDataDir,
+		diagFailure: (msg) => process.stderr.write(`\n[office-agy] ${msg}\n`),
+	});
+
+	const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "you> " });
+
+	function showPrompt() {
+		if (!ready || shuttingDown || pendingPermission || inFlightUser || adapter.internalPrompts.size > 0) return;
+		if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
+		rl.prompt();
+	}
+
+	function callClient(method, params) {
+		const id = nextRpcId++;
+		const out = adapter.handleClientRequest({ jsonrpc: "2.0", id, method, params });
+		pendingClient.set(id, out);
+		return new Promise((resolvePromise, rejectPromise) => {
+			resolvers.set(id, { resolve: resolvePromise, reject: rejectPromise });
+			try {
+				writeToAcp(out);
+			} catch (err) {
+				pendingClient.delete(id);
+				resolvers.delete(id);
+				rejectPromise(err);
+			}
+		});
+	}
+
+	function flushUserQueue() {
+		if (shuttingDown || !ready || !sessionId || pendingPermission || inFlightUser || adapter.internalPrompts.size > 0) {
+			showPrompt();
+			return;
+		}
+		if (userQueue.length === 0) {
+			showPrompt();
+			return;
+		}
+		const text = userQueue.shift();
+		inFlightUser = true;
+		callClient("session/prompt", { sessionId, prompt: [{ type: "text", text }] })
+			.then((res) => {
+				if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
+				if (res?.error) process.stderr.write(`[error] ${res.error.message || JSON.stringify(res.error)}\n`);
+			})
+			.catch((err) => {
+				if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
+				process.stderr.write(`[error] ${err?.message || err}\n`);
+			})
+			.finally(() => {
+				inFlightUser = false;
+				flushUserQueue();
+			});
+	}
+
+	function handlePermissionRequest(msg) {
+		const toolCall = msg.params?.toolCall || {};
+		const toolName = String(toolCall.title || toolCall.name || toolCall.kind || "tool");
+		const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
+		const reply = (opt) => writeToAcp({
+			jsonrpc: "2.0",
+			id: msg.id,
+			result: { outcome: opt ? { outcome: "selected", optionId: opt.optionId } : { outcome: "cancelled" } },
+		});
+		if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
+		const lines = options.map((opt, idx) => `  ${idx + 1}. ${opt.name || opt.optionId || opt.kind}`);
+		process.stdout.write(
+			`\n[permission] ${toolName}\n${lines.join("\n")}\n`
+			+ `Choose 1-${options.length} (or c to cancel; empty input does not approve): `
+		);
+		pendingPermission = { options, reply };
+	}
+
+	function renderUpdate(msg) {
+		const update = msg.params?.update || {};
+		const kind = update.sessionUpdate;
+		if (kind === "agent_message_chunk") {
+			const text = update.content?.text;
+			if (typeof text === "string" && text) {
+				process.stdout.write(text);
+				streamingOutput = !text.endsWith("\n");
+			}
+		} else if (kind === "tool_call") {
+			if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
+			const name = update.title || update.name || "tool";
+			process.stdout.write(`[tool] ${name}\n`);
+		}
+	}
+
+	let acpBuf = "";
+	child.stdout.setEncoding("utf8");
+	child.stdout.on("data", (chunk) => {
+		acpBuf += chunk;
+		let nl;
+		while ((nl = acpBuf.indexOf("\n")) >= 0) {
+			const line = acpBuf.slice(0, nl).trim();
+			acpBuf = acpBuf.slice(nl + 1);
+			if (!line) continue;
+			let msg;
+			try { msg = JSON.parse(line); } catch { continue; }
+			const hadInternal = msg.id !== undefined && adapter.internalPrompts.has(msg.id);
+			const verdict = adapter.handleAcpMessage(msg, pendingClient);
+			if (msg.id !== undefined && !msg.method) pendingClient.delete(msg.id);
+			if (hadInternal && !verdict.forward) {
+				if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
+				const stop = msg.result?.stopReason || (msg.error ? "error" : "done");
+				process.stdout.write(`[office] auto-wake turn settled (${stop})\n`);
+				flushUserQueue();
+				continue;
+			}
+			if (!verdict.forward) continue;
+			const out = verdict.message;
+			if (out.id !== undefined && !out.method && resolvers.has(out.id)) {
+				const { resolve: res } = resolvers.get(out.id);
+				resolvers.delete(out.id);
+				res(out);
+			} else if (out.method === "session/request_permission" && out.id !== undefined) {
+				handlePermissionRequest(out);
+			} else if (out.method === "session/update") {
+				renderUpdate(out);
+			}
+		}
+	});
+
+	function shutdown(code = 0) {
+		if (shuttingDown) return;
+		shuttingDown = true;
+		rl.close();
+		void adapter.closeAll().finally(() => {
+			if (child.exitCode === null && !child.killed) child.kill("SIGTERM");
+			process.exit(code);
+		});
+	}
+
+	rl.on("line", (raw) => {
+		const line = raw.trim();
+		if (pendingPermission) {
+			const p = pendingPermission;
+			const ans = line.toLowerCase();
+			if (!ans) {
+				process.stdout.write(`Empty input does not approve. Choose 1-${p.options.length} (or c to cancel): `);
+				return;
+			}
+			if (ans === "c" || ans === "cancel") {
+				pendingPermission = null;
+				p.reply(null);
+				return;
+			}
+			const idx = /^\d+$/.test(ans) ? Number(ans) - 1 : -1;
+			if (idx >= 0 && idx < p.options.length) {
+				pendingPermission = null;
+				p.reply(p.options[idx]);
+				return;
+			}
+			process.stdout.write(`Invalid choice. Choose 1-${p.options.length} (or c to cancel): `);
+			return;
+		}
+		if (!line) { showPrompt(); return; }
+		if (line === "/exit" || line === "/quit") { shutdown(0); return; }
+		if (line === "/cancel") {
+			if (sessionId) writeToAcp({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+			return;
+		}
+		if (!ready || !sessionId) {
+			userQueue.push(line);
+			return;
+		}
+		if (inFlightUser || adapter.internalPrompts.size > 0) {
+			userQueue.push(line);
+			process.stdout.write("[queued while busy]\n");
+			return;
+		}
+		userQueue.push(line);
+		flushUserQueue();
+	});
+
+	rl.on("SIGINT", () => {
+		if (sessionId && (inFlightUser || adapter.internalPrompts.size > 0)) {
+			process.stdout.write("\n[cancelling turn]\n");
+			writeToAcp({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+		} else {
+			process.stdout.write("\n");
+			shutdown(0);
+		}
+	});
+	rl.on("close", () => shutdown(0));
+	process.on("SIGTERM", () => shutdown(0));
+	child.on("exit", (code) => {
+		if (!shuttingDown && code) {
+			process.stderr.write(`[office-agy] agy acp exited (${code})${stderrChunks.length ? `:\n${stderrChunks.join("")}` : ""}\n`);
+		}
+		shutdown(code ?? 0);
+	});
+	child.on("error", (err) => {
+		process.stderr.write(`[office-agy] failed to start ${cfg.agyBin}: ${err.message}\n`);
+		shutdown(1);
+	});
+
+	const initRes = await callClient("initialize", {
+		protocolVersion: 1,
+		clientInfo: { name: "office-agy", version: "1.0.0" },
+		clientCapabilities: {},
+	});
+	if (initRes?.error) {
+		process.stderr.write(`[office-agy] initialize failed: ${initRes.error.message || JSON.stringify(initRes.error)}\n`);
+		shutdown(1);
+		return;
+	}
+	const openMethod = cfg.resume ? "session/load" : "session/new";
+	const openParams = cfg.resume
+		? { sessionId: cfg.resume, cwd: cfg.cwd, mcpServers: [] }
+		: { cwd: cfg.cwd, mcpServers: [] };
+	const openRes = await callClient(openMethod, openParams);
+	if (openRes?.error) {
+		process.stderr.write(`[office-agy] ${openMethod} failed: ${openRes.error.message || JSON.stringify(openRes.error)}\n`);
+		shutdown(1);
+		return;
+	}
+	sessionId = openRes.result?.sessionId || cfg.resume;
+	if (!sessionId) {
+		process.stderr.write("[office-agy] ACP server did not return a sessionId\n");
+		shutdown(1);
+		return;
+	}
+	ready = true;
+	process.stdout.write(
+		`BOXZ OFFICE · Antigravity CLI (auto-wake ACP)\n`
+		+ `session: ${sessionId}\n`
+		+ `home: ${cfg.home}  cwd: ${cfg.cwd}\n`
+		+ `Commands: /cancel  /exit  (Ctrl+C cancels active turn; Ctrl+D exits)\n`
+	);
+	flushUserQueue();
+}
+
+main().catch((err) => {
+	process.stderr.write(`[office-agy] ${err?.stack || err}\n`);
+	process.exit(1);
+});

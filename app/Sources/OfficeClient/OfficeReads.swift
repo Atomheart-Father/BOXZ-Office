@@ -15,6 +15,104 @@ enum ReadOp: String {
     case requests = "request.list"
     case hosts = "release.status"
     case usage = "usage.read"
+    case resourceInventory = "resource.inventory"
+}
+
+public struct NativeResourceHost: Decodable, Sendable {
+    public let host: String
+    public let enabled: Bool?
+    public let canToggle: Bool
+    public let source: String
+    /// 已安装的宿主的原生条目是否仍是 Office 登记的同一条连接。缺省 = 后端没报。
+    public let managedMatch: Bool?
+    /// 后端说这个宿主是否装了；缺省 = 没报，不拿它推断冲突。
+    public let installed: Bool?
+
+    public init(host: String, enabled: Bool?, canToggle: Bool, source: String,
+                managedMatch: Bool? = nil, installed: Bool? = nil) {
+        self.host = host
+        self.enabled = enabled
+        self.canToggle = canToggle
+        self.source = source
+        self.managedMatch = managedMatch
+        self.installed = installed
+    }
+}
+
+public struct ManagedResourceControl: Decodable, Sendable {
+    public let enabled: Bool
+    public let canToggle: Bool
+    public let blockedByGlobal: Bool?
+    public let needsReconcile: Bool?
+    /// 后端只在“这一行本来可操作、但项目开关被宿主边界限制”时给值；目前是 `agy_global_only`。
+    public let projectControl: String?
+
+    public init(enabled: Bool, canToggle: Bool, blockedByGlobal: Bool? = nil,
+                needsReconcile: Bool? = nil, projectControl: String? = nil) {
+        self.enabled = enabled
+        self.canToggle = canToggle
+        self.blockedByGlobal = blockedByGlobal
+        self.needsReconcile = needsReconcile
+        self.projectControl = projectControl
+    }
+}
+
+/// The one Office action for a managed resource. `apply` is the same-direction
+/// reconciliation of an already-registered intent; it must not turn into a
+/// Disable+Enable pair just because one native host has not received it yet.
+public struct NativeResourceAction: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable { case apply, enable, disable }
+    public let kind: Kind
+    public let enabled: Bool
+    public let expected: Bool
+}
+
+public extension NativeResource {
+    var action: NativeResourceAction? {
+        guard let control = managedControl, control.canToggle else { return nil }
+        if control.needsReconcile == true {
+            return NativeResourceAction(kind: .apply, enabled: control.enabled,
+                                        expected: control.enabled)
+        }
+        let target = !control.enabled
+        return NativeResourceAction(kind: target ? .enable : .disable, enabled: target,
+                                    expected: control.enabled)
+    }
+}
+
+public struct NativeResource: Decodable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let kind: String
+    public let hosts: [NativeResourceHost]
+    public let managedControl: ManagedResourceControl?
+
+    /// 同名条目存在但不是 Office 登记的连接。absent host 的 managed_match 也是 false，
+    /// 所以只在已安装且不可写的宿主上认冲突，避免把“还没写”误报成冲突。
+    public var hasHostConflict: Bool {
+        hosts.contains { $0.installed == true && $0.managedMatch == false && !$0.canToggle }
+    }
+
+    /// 至少一个已安装宿主的原生条目与登记连接一致。
+    public var hasMatchedHost: Bool {
+        hosts.contains { $0.installed == true && $0.managedMatch == true }
+    }
+
+    /// AGY 的项目 MCP 配置不覆盖继承的全局条目；这一行只在全局开关上可操作。
+    public var isAGYGlobalOnly: Bool {
+        managedControl?.projectControl == "agy_global_only"
+    }
+}
+
+public struct NativeResourceInventory: Decodable, Sendable {
+    public let items: [NativeResource]
+    public let workspaceRefs: [String]
+    public let workspaceRef: String?
+    public let sharedWorkspace: Bool
+
+    public func items(ofKind kind: String) -> [NativeResource] {
+        items.filter { $0.kind == kind }
+    }
 }
 
 public struct LetterRow: Sendable, Equatable, Identifiable {
@@ -33,6 +131,21 @@ public struct LetterRow: Sendable, Equatable, Identifiable {
     /// R5：服务端 meta.system 的种类（request.pending / request.to_user / …）；普通信 null。后端没返回这一列 = nil。
     public let systemKind: String?
     public var deliveryUnresolved: Bool? = nil
+    /// Core 现算的“当前操作者本人箱里、仍有效且未受理的投递监督兜底告警”。只有它为 true 才出现接手动作。
+    public let deliveryTakeover: Bool?
+    /// 这一箱看到的正文版本；修订会递增。展开正文用它做身份，刷新不改则不重读。
+    public let contentVersion: Int
+
+    public init(id: String, from: String, subject: String, createdAt: String, state: String,
+                letterClass: String, needsReply: Bool, accepted: Bool?, terminal: Bool?,
+                system: Bool, systemKind: String?, deliveryUnresolved: Bool? = nil,
+                deliveryTakeover: Bool? = nil, contentVersion: Int = 1) {
+        self.id = id; self.from = from; self.subject = subject; self.createdAt = createdAt
+        self.state = state; self.letterClass = letterClass; self.needsReply = needsReply
+        self.accepted = accepted; self.terminal = terminal; self.system = system
+        self.systemKind = systemKind; self.deliveryUnresolved = deliveryUnresolved
+        self.deliveryTakeover = deliveryTakeover; self.contentVersion = contentVersion
+    }
 
     /// 申请类的系统信（只在"待批权限"里处理，信件列表不重复显示）：后端给了 system_kind 就只认那两类；
     /// R5 上线前后端不给 system_kind（nil）：按结构判——系统发的、要回复的信（这里本来就回不了，要去"待批权限"处理）。
@@ -47,8 +160,9 @@ public struct LetterRow: Sendable, Equatable, Identifiable {
 }
 
 extension Inbox {
-    /// 在等老板的信：要回复、且不是申请类系统信（后者在"待批权限"里）。读不全时只是下限（`complete` 为假）。
-    public var waiting: Int { letters.filter { $0.needsReply && !$0.isRequestNotice }.count }
+    /// 在等老板的信：不含独立列在审批页的组织申请。
+    public var waiting: Int { waitingCount ?? letters.filter { $0.needsReply && !$0.isRequestNotice }.count }
+    public var waitingIsExact: Bool { waitingCount != nil || complete }
 
 }
 
@@ -105,7 +219,14 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     public let reviewer: String
     public let waiting: Bool
     public let version: Int
+    public internal(set) var summary: WorkSummary? = nil
     public var id: String { ref }
+}
+
+public struct WorkSummary: Sendable, Equatable {
+    public let relations: [WorkRelation]?
+    public let reviewRounds: Int?
+    public let usage: WorkUsageCard?
 }
 
 public struct WorkList: Sendable, Equatable {
@@ -150,9 +271,9 @@ public struct WorkDetail: Sendable, Equatable {
     public let relations: [WorkRelation]?
     /// 谁指向我（work.get 的 relations.reversed：归属父 / 下游 / 修正者）。target = 对端那件 Work。nil = 没给（未知）。
     public let reversed: [WorkRelation]?
-    /// 已作出的审核轮次数（work.get history.reviews.count）。nil = 没给（未知），不是 0 轮。
+    /// 已作出的审核轮次数。nil = 没给（未知），不是 0 轮。
     public let reviewRounds: Int?
-    /// 用量卡（work.get history.usage）。nil = 后端没给（未知）。
+    /// 用量卡。nil = 后端没给（未知）。
     public let usage: WorkUsageCard?
 
     /// 审核入口只在这时出现：后端对当前身份说 available_actions 含 review、Work 在待审、且有当前提交。
@@ -175,6 +296,7 @@ public struct Inbox: Sendable, Equatable {
     public let count: Int
     public let letters: [LetterRow]
     public internal(set) var nextCursor: String? = nil
+    public internal(set) var waitingCount: Int? = nil
     /// 后端报的总数和这次读到的行数一致才算读全；不一致，"几封在等你"只是下限。
     public var complete: Bool { count == letters.count }
 }
@@ -195,19 +317,32 @@ public struct OfficeReads: Sendable {
     let socket: OfficeSocket
     public init(socket: OfficeSocket = OfficeSocket()) { self.socket = socket }
 
+    public func nativeResources(project: String?, workspace: String?) -> Outcome<NativeResourceInventory> {
+        var args: [String: Any] = [:]
+        args["project_ref"] = project
+        args["workspace_ref"] = workspace
+        return call(.resourceInventory, args) { result in
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            guard let data = try? JSONSerialization.data(withJSONObject: result) else { return nil }
+            return try? decoder.decode(NativeResourceInventory.self, from: data)
+        }
+    }
+
     /// 老板自己的 actor（office.context）。
     public func whoami() -> Outcome<String> {
         context().map(\.actor)
     }
 
     public func context() -> Outcome<OfficeContext> {
-        call(.whoami) { r in
+        call(.whoami, ["summary": true]) { r in
             guard let actor = r["actor"] as? String else { return nil }
             let approval = (r["admin_approval"] as? [String: Any]).map {
                 AdminApproval(switchOn: $0["enabled"] as? Bool, hasApprover: $0["available"] as? Bool,
                               position: $0["position"] as? String)
             }
-            return OfficeContext(actor: actor, adminApproval: approval)
+            return OfficeContext(actor: actor, adminApproval: approval,
+                                 batchWindowSeconds: r["batch_window_seconds"] as? Int)
         }
     }
 
@@ -221,25 +356,18 @@ public struct OfficeReads: Sendable {
         }
     }
 
-    /// 项目列表 + 每个项目的明细（岗位、参与人）。一个项目读不到就整页未知：不把缺的当成"没有岗位"。
+    /// 一次读取可见项目和各项目的岗位、参与人。
     public func projectDetails() -> Outcome<[ProjectDetail]> {
-        let refs: Outcome<[String]> = call(.lookup) { r in
-            (r["projects"] as? [[String: Any]])?.compactMap { $0["project_ref"] as? String }
-        }
-        return refs.flatMap { refs in
-            var out: [ProjectDetail] = []
-            for ref in refs {
-                let one: Outcome<ProjectDetail> = call(.lookup, ["project_ref": ref]) { r in
-                    guard let p = (r["projects"] as? [[String: Any]])?.first, let ref = p["project_ref"] as? String,
-                          let name = p["name"] as? String else { return nil }
-                    return ProjectDetail(ref: ref, name: name, managers: Self.parties(p["managers"]),
-                                         positions: Self.parties(p["positions"]),
-                                         participants: Self.parties(p["work_participants"]))
-                }
-                guard case .ok(let d) = one else { return one.map { [$0] } }      // 失败原样带出去
-                out.append(d)
+        call(.lookup, ["roster": true]) { r in
+            guard let rows = r["projects"] as? [[String: Any]] else { return nil }
+            let projects = rows.compactMap { p -> ProjectDetail? in
+                guard let ref = p["project_ref"] as? String, let name = p["name"] as? String,
+                      p["positions"] is [[String: Any]], p["work_participants"] is [[String: Any]] else { return nil }
+                return ProjectDetail(ref: ref, name: name, managers: Self.parties(p["managers"]),
+                                     positions: Self.parties(p["positions"]),
+                                     participants: Self.parties(p["work_participants"]))
             }
-            return .ok(out)
+            return projects.count == rows.count ? projects : nil
         }
     }
 
@@ -254,15 +382,24 @@ public struct OfficeReads: Sendable {
     }
 
     /// 老板可读的全部 Work（role=all），一页 200；还有更多时 `hasMore` 为真，不装作读全了。
-    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil) -> Outcome<WorkList> {
+    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false) -> Outcome<WorkList> {
         var params: [String: Any] = ["role": role, "limit": limit]
         params["state"] = state
         params["project_ref"] = projectRef
         params["cursor"] = cursor
         params["reviewable"] = reviewable
+        if summary { params["summary"] = true }
         return call(.workList, params) { r in
             guard let rows = r["items"] as? [[String: Any]] else { return nil }
-            let items = rows.compactMap(Self.workRow)
+            let items = rows.compactMap { fields -> WorkRow? in
+                guard var row = Self.workRow(fields) else { return nil }
+                if let summary = fields["summary"] as? [String: Any] {
+                    row.summary = WorkSummary(relations: Self.relations(fields["relations"]),
+                                              reviewRounds: summary["review_count"] as? Int,
+                                              usage: (summary["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse))
+                }
+                return row
+            }
             guard items.count == rows.count else { return nil }
             let more = r["has_more"] as? Bool ?? false
             let next = r["next_cursor"] as? String
@@ -281,16 +418,19 @@ public struct OfficeReads: Sendable {
         return (t["in"] as? Int, t["out"] as? Int, t["cache"] as? Int)
     }
 
-    public func workDetail(_ ref: String) -> Outcome<WorkDetail> {
-        call(.workGet, ["work_ref": ref, "history": true]) { r in
+    public func workDetail(_ ref: String, history: Bool = true) -> Outcome<WorkDetail> {
+        let section = history ? "history" : "summary"
+        return call(.workGet, ["work_ref": ref, section: true]) { r in
             guard let row = Self.workRow(r) else { return nil }
+            let history = r["history"] as? [String: Any]
+            let summary = r["summary"] as? [String: Any]
             return WorkDetail(row: row, acceptance: r["acceptance"] as? String ?? "",
                               reviewMode: r["review_mode"] as? String ?? "", createdAt: r["created_at"] as? String ?? "",
                               current: Self.submission(r["current_submission"]), final: Self.submission(r["final_submission"]),
                               availableActions: r["available_actions"] as? [String],
                               relations: Self.relations(r["relations"]), reversed: Self.relations(r["relations"], "reversed"),
-                              reviewRounds: ((r["history"] as? [String: Any])?["reviews"] as? [String: Any])?["count"] as? Int,
-                              usage: ((r["history"] as? [String: Any])?["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse))
+                              reviewRounds: summary?["review_count"] as? Int ?? (history?["reviews"] as? [String: Any])?["count"] as? Int,
+                              usage: ((summary ?? history)?["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse))
         }
     }
 
@@ -334,14 +474,14 @@ public struct OfficeReads: Sendable {
     }
 
     /// 读信箱。`target` 省略 = 自己的箱；给了就是直读那个地址的箱（老板可读，后端判权）。
-    public func inbox(target: String? = nil, archived: Bool = false, cursor: String? = nil) -> Outcome<Inbox> {
+    public func inbox(target: String? = nil, archived: Bool = false, cursor: String? = nil,
+                      withWaitingCount: Bool = false) -> Outcome<Inbox> {
         var args: [String: Any] = [:]
         args["target"] = target
-        if archived {
-            args["archived_only"] = true
-            args["limit"] = 20
-            args["cursor"] = cursor
-        }
+        args["limit"] = 20
+        args["cursor"] = cursor
+        if archived { args["archived_only"] = true }
+        if withWaitingCount { args["with_waiting_count"] = true }
         return call(.letter, args) { r in
             guard let box = r["box"] as? String, let rows = r["letters"] as? [[String: Any]] else { return nil }
             let letters = rows.compactMap { l -> LetterRow? in
@@ -354,13 +494,16 @@ public struct OfficeReads: Sendable {
                                  accepted: l["accepted"] as? Bool,
                                  terminal: l["terminal"] as? Bool,
                                  system: system,
-                                 systemKind: l["system_kind"] as? String, deliveryUnresolved: l["delivery_unresolved"] as? Bool)
+                                 systemKind: l["system_kind"] as? String, deliveryUnresolved: l["delivery_unresolved"] as? Bool,
+                                 deliveryTakeover: l["delivery_takeover"] as? Bool,
+                                 contentVersion: l["content_version"] as? Int ?? 1)
             }
             // 有一封读不懂就是整页读不懂：宁可"未知"，也不把少了的行当成零。
             guard letters.count == rows.count else { return nil }
             return Inbox(box: box, count: r["count"] as? Int ?? letters.count,
                          letters: letters.sorted { $0.createdAt > $1.createdAt },
-                         nextCursor: r["next_cursor"] as? String)
+                         nextCursor: r["next_cursor"] as? String,
+                         waitingCount: r["waiting_count"] as? Int)
         }
     }
 
@@ -403,10 +546,10 @@ public struct OfficeReads: Sendable {
             }
             let code = frame["code"] as? String ?? ""
             if ["unknown", "outcome_unknown", "internal", "busy"].contains(code) {
-                return .unknown(detail: frame["message"] as? String ?? tr("后端报告结果未知", "The office reports the result as unknown"))
+                return .unknown(detail: officeMessage(frame) ?? tr("后端报告结果未知", "The office reports the result as unknown"))
             }
             guard !code.isEmpty else { return .unknown(detail: tr("答复既不是成功也不是拒绝", "Reply is neither success nor refusal")) }
-            return .refused(code: code, message: frame["message"] as? String ?? "")
+            return .refused(code: code, message: officeMessage(frame) ?? "")
         }
     }
 }

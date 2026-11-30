@@ -198,6 +198,7 @@ public struct AdminApproval: Sendable, Equatable {
 public struct OfficeContext: Sendable {
     public let actor: String
     public let adminApproval: AdminApproval?
+    public let batchWindowSeconds: Int?
 }
 
 /// 运行时读受控端点。演示和截图显式注入夹具。
@@ -258,8 +259,47 @@ public struct ContractSource: Sendable {
         loaded?.admin ?? (context ?? reads.context()).map { $0.adminApproval ?? AdminApproval(switchOn: nil, hasApprover: nil) }
     }
 
-    static let builtinRequests = #"{"items":[]}"#
-    static let builtinHosts = #"{"bindings":[]}"#
-    static let builtinThreads = #"{"groups":[]}"#
-    static let builtinAdmin = "{}"
+    static let builtinRequests = """
+    {"items":[
+     {"request_ref":"HR-101","version":2,"state":"pending","kind":"grant","applicant":"fe_work","target":"fe_shell",
+      "position":null,"reason":"需要读 prj-2 的设计稿","created_at":"2026-11-21 03:40:12","items":["grant:prj-2/read"],"approvable":["grant:prj-2/read"]},
+     {"request_ref":"HR-102","version":1,"state":"pending","kind":"holder","applicant":"rev_player","target":"pi_operator",
+      "position":"@rev.player","reason":"rev_player 额度用完，先让 pi_operator 顶班","created_at":"2026-11-21 04:02:55","items":["holder:@rev.player"],"approvable":["holder:@rev.player"]},
+     {"request_ref":"HR-103","version":1,"state":"pending","kind":"project","applicant":"office_director","target":"office_review",
+      "position":null,"reason":"新开一个评审项目","created_at":"2026-11-21 04:11:03","items":["project:create"],"approvable":[]},
+     {"request_ref":"HR-104","version":3,"state":"pending","kind":"grant","applicant":"fe_settings","target":"fe_work",
+      "position":null,"reason":"读写 prj-1，并顶替 rev_player 的岗位","created_at":"2026-11-21 04:20:41",
+      "items":["grant:prj-1/read","grant:prj-1/write","holder:@rev.player"],"approved":["grant:prj-1/read"],
+      "approvable":["grant:prj-1/write","holder:@rev.player"]}
+    ],"next_cursor":null}
+    """
+
+    static let builtinHosts = """
+    {"bindings":[
+     {"binding_id":"office_ui","actor":"office_ui","host_session_ref":"oc:8f2a…c91d","harness":"opencode","quota":null},
+     {"binding_id":"fe_shell","actor":"fe_shell","host_session_ref":"oc:41bd…7e02","harness":"opencode","quota":null},
+     {"binding_id":"fe_work","actor":"fe_work","host_session_ref":"oc:77c1…0a44","harness":"opencode","quota":"exhausted"},
+     {"binding_id":"postoffice_codex","actor":"postoffice_codex","host_session_ref":"cx:5aa0…3b77","harness":"codex","quota":null},
+     {"binding_id":"postoffice_admin","actor":"postoffice_admin","host_session_ref":"cx:9d31…0088","harness":"codex","quota":null},
+     {"binding_id":"office_runtime","actor":"office_runtime","host_session_ref":"cl:21c4…e5f0","harness":"claude","quota":null},
+     {"binding_id":"fe_settings","actor":"fe_settings","host_session_ref":null,"harness":"pi","quota":null},
+     {"binding_id":"office_probe","actor":"office_probe","host_session_ref":null,"harness":null,"quota":null}
+    ]}
+    """
+
+    static let builtinThreads = """
+    {"groups":[
+     {"binding_id":"office_ui","actor":"office_ui","harness":"opencode","position":null,"events":41,"estimated_events":0,"tokens":{"in":2492400,"out":41200,"cache":2310000}},
+     {"binding_id":"fe_shell","actor":"fe_shell","harness":"opencode","position":null,"events":22,"estimated_events":3,"tokens":{"in":1276100,"out":22800,"cache":1180000}},
+     {"binding_id":"fe_work","actor":"fe_work","harness":"opencode","position":"fe.work","events":30,"estimated_events":0,"tokens":{"in":310000,"out":70400,"cache":0}},
+     {"binding_id":"postoffice_codex","actor":"postoffice_codex","harness":"codex","position":null,"events":88,"estimated_events":0,"tokens":{"in":4720000,"out":133000,"cache":4200000}},
+     {"binding_id":"office_runtime","actor":"office_runtime","harness":"claude","position":null,"events":12,"estimated_events":0,"tokens":{"in":88000,"out":19000,"cache":null}},
+     {"binding_id":"office_probe","actor":"office_probe","harness":null,"position":null,"events":5,"estimated_events":0,"tokens":{"in":null,"out":null,"cache":null}},
+     {"binding_id":null,"actor":"office_ui","harness":null,"position":null,"events":2,"estimated_events":0,"tokens":{"in":null,"out":null,"cache":null}}
+    ]}
+    """
+
+    static let builtinAdmin = """
+    {"switch_on":true,"has_approver":true}
+    """
 }

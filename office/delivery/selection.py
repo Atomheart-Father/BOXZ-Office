@@ -97,7 +97,7 @@ def _item(row, origins):
             "meta": meta, "alert_origin": origins.get(ref)}
 
 
-def candidates(conn, box, *, only=None, exclude=None, own_round=None):
+def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_reserved=False, now=None, _seen_alerts=()):
     """This box's deliverable letters, oldest first, as plain dicts.
 
     Deliverable means: the state row is `delivered` (not archived/read-legacy), the copy has not been
@@ -107,6 +107,7 @@ def candidates(conn, box, *, only=None, exclude=None, own_round=None):
 
     `only`/`exclude` are the caller's ref filters (`round_begin(only_refs=, exclude_refs=)`), applied
     here rather than at the round so "what would go" and "what goes" see the same list.
+    Supervision can include reserved refs without making them selectable for another send.
     """
     keep = set(only) if only is not None else None
     if keep == set():
@@ -115,23 +116,27 @@ def candidates(conn, box, *, only=None, exclude=None, own_round=None):
         "SELECT l.letter_id, l.from_actor, l.created_at, l.subject, l.need, l.meta_json, s.state, s.state_reason,"
         " s.accepted_at, s.category, s.logical_address, s.content_override_json"
         " FROM letter_states s JOIN letters l ON l.letter_id=s.letter_id"
-        " WHERE s.box=? AND s.state='delivered' AND s.accepted_at IS NULL" +
+        " WHERE s.box=? AND s.state='delivered' AND s.accepted_at IS NULL"
+        " AND COALESCE(s.category,'to')<>'cc'" +
         (" AND s.letter_id IN (SELECT value FROM json_each(?))" if keep is not None else "") +
         # No `ORDER BY l.created_at`: the column can hold both text and epoch rows during the
         # transition, and SQLite sorts numbers before text, so a mixed table would silently reorder
         # the queue (measured: the epoch row jumped ahead of an older text row). Ordering happens in
         # Python on the parsed value instead, which is the only shape this module reasons about.
         " ORDER BY s.letter_id", (box,) if keep is None else (box, json.dumps(sorted(keep)))).fetchall()
-    drop = set(exclude or ()) | set(_reserved_refs(conn, box, own_round))
+    drop = set(exclude or ())
+    if not include_reserved:
+        drop.update(_reserved_refs(conn, box, own_round))
     rows = [row for row in rows if row["letter_id"] not in drop]
     if not rows:
         return []
     from office_core import Core
-    facts = Core._mail_facts(conn, rows, box=box)
+    facts = Core._mail_facts(conn, rows, box=box, now_ts=now, _seen_alerts=_seen_alerts)
     out = []
     for row in rows:
         life = Core._letter_lifecycle(row, row, facts=facts, box=box)
-        if life["terminal"] and (life["letter_class"] == "work_notice" or life["terminal_reason"] == "alert_obsolete"):
+        if life["terminal"] and (life["letter_class"] == "work_notice"
+                or life["terminal_reason"] in ("alert_obsolete", "request_handled")):
             continue
         out.append(_item(row, facts["_alert_origins"]))
     # Unparseable rows last, then oldest first, then by ref so the answer is stable across passes.
@@ -178,25 +183,27 @@ def pending_delivery_count(conn, box):
     return automatic_pending_count(conn, box) + len(_reserved_refs(conn, box, include_unknown=False))
 
 
-def unresolved_refs(conn, box, *, reserved=None, normal=None):
+def unresolved_refs(conn, box, *, only=None):
     """Reserved sends without acceptance, including authorized but still in-flight."""
-    reserved = set(_reserved_refs(conn, box)) if reserved is None else reserved
-    normal = set(_reserved_refs(conn, box, include_unknown=False)) if normal is None else normal
-    unknown = reserved - normal
-    authorized = conn.execute(
-        "SELECT DISTINCT rr.ref FROM round_ref rr JOIN round r ON r.token=rr.token"
+    sql = (
+        "SELECT rr.ref FROM round_ref rr JOIN round r ON r.token=rr.token"
         " JOIN letter_states s ON (s.box,s.letter_id)=(rr.box,rr.ref)"
         " WHERE rr.box=? AND rr.ref_state='active' AND s.state='delivered' AND s.accepted_at IS NULL"
-        " AND r.state='begun' AND r.send_id<>'-'", (box,))
-    return unknown | {row[0] for row in authorized}
+        " AND (r.state='unknown' OR (r.state='begun' AND r.send_id<>'-'))")
+    if only is not None:
+        refs = tuple(only)
+        if not refs:
+            return set()
+        return {row[0] for row in conn.execute(
+            sql + " AND rr.ref IN (SELECT value FROM json_each(?))", (box, json.dumps(refs)))}
+    return {row[0] for row in conn.execute(sql, (box,))}
 
 
 def delivery_projection(conn, box):
     """Keep the existing count while separating selectable work from uncertain sends."""
     automatic = automatic_pending_count(conn, box)
-    reserved = set(_reserved_refs(conn, box))
     normal = set(_reserved_refs(conn, box, include_unknown=False))
-    unresolved = unresolved_refs(conn, box, reserved=reserved, normal=normal)
+    unresolved = unresolved_refs(conn, box)
     letters = sorted(unresolved)
     return {"pending": automatic + len(normal), "automatic": automatic,
             "in_flight": len(normal - unresolved),
@@ -224,6 +231,25 @@ def own_alert_only(conn, session, refs, box, *, items=None):
 
 
 
+def _has_cc(conn, box, *, only=None, exclude=None):
+    """Whether a CC copy exists for the cc_wait answer, without loading the long CC history."""
+    sql = ("SELECT 1 FROM letter_states s WHERE s.box=? AND s.state='delivered'"
+           " AND s.accepted_at IS NULL AND s.category='cc'")
+    args = [box]
+    if only is not None:
+        values = [ref for ref in only if isinstance(ref, str) and ref]
+        if not values:
+            return False
+        sql += " AND s.letter_id IN (SELECT value FROM json_each(?))"
+        args.append(json.dumps(sorted(values)))
+    if exclude:
+        values = [ref for ref in exclude if isinstance(ref, str) and ref]
+        if values:
+            sql += " AND s.letter_id NOT IN (SELECT value FROM json_each(?))"
+            args.append(json.dumps(sorted(values)))
+    return conn.execute(sql + " LIMIT 1", args).fetchone() is not None
+
+
 def select(conn, box, *, window, batch, now=None, only=None, exclude=None):
     """`{deliver, carry, hold_until, reason, unread, would_deliver}` — the one selection answer.
 
@@ -238,7 +264,7 @@ def select(conn, box, *, window, batch, now=None, only=None, exclude=None):
     at = time.time() if now is None else float(now)
     window = max(0.0, float(window))
     batch = max(0, int(batch))
-    items = candidates(conn, box, only=only, exclude=exclude)
+    items = candidates(conn, box, only=only, exclude=exclude, now=at)
     # A row whose `created_at` cannot be read as a time cannot be given a window, so it must not be
     # sent on a guess. It is named in `bad_created_at` — visible in the log and to whoever fixes the
     # row — instead of being sorted to 1970 and pushed to the front of the queue.
@@ -247,7 +273,6 @@ def select(conn, box, *, window, batch, now=None, only=None, exclude=None):
     formal, passive = _formal_and_passive(conn, box, items)
     ride = [item for item in items if item["kind"] in ("receipt", "notice")]
     ride.extend(item for item in items if item["ref"] in passive)
-    cc = [item for item in items if item["kind"] == "cc"]
 
     due = [item for item in formal if at - item["created_at"] >= window]
     if due:
@@ -276,7 +301,7 @@ def select(conn, box, *, window, batch, now=None, only=None, exclude=None):
     if in_round:
         return {"deliver": [], "carry": [], "hold_until": None, "reason": "unread_reminder",
                 "unread": True, "in_round": in_round}
-    if cc:
+    if _has_cc(conn, box, only=only, exclude=exclude):
         return _with_bad({"deliver": [], "carry": [], "hold_until": None, "reason": "cc_wait",
                           "unread": False}, bad)
     return _with_bad({"deliver": [], "carry": [], "hold_until": None, "reason": "receipts_wait",
@@ -293,6 +318,13 @@ def _reserved_refs(conn, box, own_round=None, *, include_unknown=True):
         " AND rr.ref_state='active'"
         " ORDER BY rr.rowid", (box, own_round, include_unknown))
     return list(dict.fromkeys(row[0] for row in rows))
+
+
+def formal_refs(conn, box, refs, *, now=None, _seen_alerts=()):
+    """Return actionable refs for supervision, including uncertain handoffs."""
+    return [item["ref"] for item in candidates(conn, box, only=refs, include_reserved=True,
+                                               now=now, _seen_alerts=_seen_alerts)
+            if item["kind"] in FORMAL_KINDS]
 
 
 def _with_bad(answer, bad):

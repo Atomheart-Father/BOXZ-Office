@@ -21,10 +21,12 @@ enum Prefs {
 struct SettingsPage: View {
     @ObservedObject var desk: DeskModel
     @AppStorage(Prefs.appearanceKey) private var appearance = "system"
+    @State private var batchDraft: (expected: Int, text: String)?
+    private let batchAction = "batch-window"
 
     var body: some View {
         PageScaffold {
-                PageTitle(title: "Settings") { EmptyView() }
+                PageTitle(title: Page.settings.title) { EmptyView() }
                 section(tr("管理员审批", "Admin approval")) {
                     row(tr("现任管理员", "Current admin"), sub: nil) { Text(adminHolderText).font(Theme.Font.body).foregroundStyle(Theme.ink2) }
                     row(tr("审批开关", "Approval switch"), sub: nil) {
@@ -46,6 +48,20 @@ struct SettingsPage: View {
                         }
                     }
                 }
+                section(tr("投递", "Delivery")) {
+                    row(tr("合批时间", "Batch window"), sub: nil) {
+                        if let current = desk.batchWindowSeconds {
+                            batchWindowField(current)
+                        } else {
+                            Text(tr("当前不可用", "Unavailable")).font(Theme.Font.body).foregroundStyle(Theme.ink3)
+                        }
+                    }
+                    if desk.batchWindowSeconds != nil {
+                        Text(tr("0 秒跳过合批等待。", "Set to 0 to skip the batching delay."))
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 8)
+                    }
+                    ActionBox(desk: desk, key: batchAction)
+                }
                 section(tr("界面", "Interface")) {
                     row(tr("语言", "Language"), sub: nil) {
                         Segmented(options: [("zh", "中文"), ("en", "English")],
@@ -56,6 +72,37 @@ struct SettingsPage: View {
                     }
                 }
                 .onChange(of: appearance) { _ in Prefs.applyAppearance() }
+        }
+    }
+
+    private func batchWindowField(_ current: Int) -> some View {
+        let value = Int((batchDraft?.text ?? String(current)).trimmingCharacters(in: .whitespaces))
+        let waiting = desk.book.unresolved[batchAction]
+        return HStack(spacing: 10) {
+            TextField("", text: Binding(
+                get: { batchDraft?.text ?? String(current) },
+                set: { batchDraft = (batchDraft?.expected ?? current, $0) }
+            ))
+            .accessibilityLabel(tr("合批秒数", "Batch window in seconds"))
+            .textFieldStyle(.plain).font(Theme.Font.mono)
+            .multilineTextAlignment(.trailing)
+            .padding(8).frame(width: 88)
+            .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
+            .disabled(waiting != nil)
+            Text(tr("秒", "sec")).font(Theme.Font.body).foregroundStyle(Theme.ink2)
+            if desk.book.isHeld(batchAction), let waiting {
+                BoxButton(title: tr("查看未决操作", "View unresolved save")) {
+                    desk.beginAction(batchAction, waiting.intent)
+                }
+            } else {
+                BoxButton(title: tr("保存", "Save"),
+                          disabled: value == nil || (value ?? -1) < 0 || value == current || waiting != nil) {
+                    guard let value else { return }
+                    desk.beginAction(batchAction, .batchWindow(seconds: value, expected: batchDraft?.expected ?? current))
+                    if desk.actions[batchAction]?.phase == .editing { desk.confirmAction(batchAction) }
+                    batchDraft = nil
+                }
+            }
         }
     }
 

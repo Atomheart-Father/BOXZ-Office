@@ -8,13 +8,15 @@
 import hashlib
 import json
 import time
+from functools import cache
+from itertools import chain, islice
 from pathlib import Path
 
 from delivery.selection import delivery_projection
 from delivery.worker import quota_state
-from work_history import usage_sum
+from work_history import USAGE_KEYS, UsageSum, combine_usage
 from work_release import not_releaser, release_projects
-from work_result import may_read_work
+from work_result import _positions_held, may_read_work
 
 TEXT = json.loads(Path(__file__).with_name("work_usage_text.json").read_text(encoding="utf-8"))
 ACTION = "usage.record"
@@ -90,7 +92,7 @@ class UsageOperations:
             self.storage.record_action(conn, actor, ACTION, act_key, digest, out, now_ts)
             return out
 
-    def usage_read(self, actor, *, project_ref=None, group_by=None, now_ts=None):
+    def usage_read(self, actor, *, project_ref=None, group_by=None, limit=None, cursor=None, now_ts=None):
         """`project_ref` 缺省 = 我自己的用量；给了 = 这个项目里我读得到的 Work（读权 = `work.list role=all`）。
         `counted` 已计入（逐 Work×角色，只合计 token）；`uncovered`：`missing` 宿主没报的格各缺几条，
         个人视图另有 `unassigned` 归不到 Work 的（未归属只在个人汇总里出现），项目视图另有 `works` 还没有
@@ -99,46 +101,87 @@ class UsageOperations:
         if group_by not in (None, "binding") or (group_by == "binding" and project_ref is not None):
             raise self.CoreError("invalid_request", "group_by=binding 不与 project_ref 同用",
                                  en="group_by must be binding, without project_ref", field="group_by")
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 200):
+            raise self.CoreError("invalid_request", "limit 须为 1..200 的整数",
+                                 en="limit must be an integer from 1 to 200", field="limit")
+        if cursor is not None and not isinstance(cursor, str):
+            raise self.CoreError("invalid_request", "请使用上一页的 next_cursor",
+                                 en="Use the previous page's next_cursor", field="cursor")
+        by_binding = group_by == "binding"
+        fields = ("binding_id", "actor", "harness", "position") if by_binding else ("work_ref", "role_in_work")
+        group_columns = ", ".join(fields)
+        order = group_columns if by_binding else "work_ref IS NULL, " + group_columns
         with self._txn(read_only=True) as conn:
             eligible = f"at >= COALESCE(({ISSUED_AT.format('usage.binding_id')}), at)"
-            if group_by == "binding":
-                where = "" if actor == self._request_user() else "actor=? AND "
-                rows = conn.execute(f"SELECT * FROM usage WHERE {where}{eligible} ORDER BY at, entry_id",
-                                    () if not where else (actor,)).fetchall()
-            elif project_ref is None:
-                rows = conn.execute(f"SELECT * FROM usage WHERE actor=? AND {eligible} ORDER BY at, entry_id",
-                                    (actor,)).fetchall()
-            else:
+            where, params = "actor=? AND ", (actor,)
+            if by_binding and actor == self._request_user():
+                where, params = "", ()
+            if project_ref is not None:
                 project = conn.execute("SELECT * FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
+                holders = _positions_held(conn, actor) if project and project["visibility"] == "private" else None
+                manage = cache(lambda pr: self._can_manage_project(conn, actor, pr, now_ts))
                 refs = [w["work_ref"] for w in conn.execute("SELECT * FROM work WHERE project_ref=?", (project_ref,))
-                        if may_read_work(conn, actor, w, project,
-                                         management=lambda pr: self._can_manage_project(conn, actor, pr, now_ts))]
-                rows = conn.execute("SELECT * FROM usage WHERE work_ref IN (SELECT value FROM json_each(?))"
-                                    f" AND {eligible} ORDER BY at, entry_id", (json.dumps(refs),)).fetchall()
-        if group_by == "binding":
-            fields = ("binding_id", "actor", "harness", "position")
-            by_binding = {}
-            for row in rows:
-                by_binding.setdefault(tuple(row[k] for k in fields), []).append(row)
-            groups = [{**dict(zip(fields, key)), **usage_sum(items)} for key, items in
-                      sorted(by_binding.items(), key=lambda pair: tuple(v or "" for v in pair[0]))]
-            return {"ok": True, "actor": actor, "project_ref": None, "group_by": group_by,
-                    "groups": groups, "total": usage_sum(rows)}
-        by_work_role = {}
-        for r in rows:
-            by_work_role.setdefault((r["work_ref"], r["role_in_work"]), []).append(r)
-        groups = [{"work_ref": w, "role": role, "unassigned": w is None, **usage_sum(items)}
-                  for (w, role), items in sorted(by_work_role.items(), key=lambda pair: (
-                      pair[0][0] is None, pair[0][0] or "", pair[0][1] or ""))]
-        counted, lost = [r for r in rows if r["work_ref"]], [r for r in rows if not r["work_ref"]]
-        uncovered = {"missing": {k: sum(r[c] is None for r in counted) for k, c in (
-            ("in", "tokens_in"), ("out", "tokens_out"), ("cache", "tokens_cache"))}}
-        if project_ref is None:
-            uncovered["unassigned"] = usage_sum(lost) if lost else None
+                        if may_read_work(conn, actor, w, project, management=manage, holders=holders)]
+                where, params = "work_ref IN (SELECT value FROM json_each(?)) AND ", (json.dumps(refs),)
+            conn.create_aggregate("usage_sum", 5, UsageSum)
+            rows = conn.execute(
+                f"SELECT {group_columns}, usage_sum(harness, attribution, tokens_in, tokens_out, tokens_cache) AS totals"
+                f" FROM usage WHERE {where}{eligible} GROUP BY {group_columns} ORDER BY {order}", params).fetchall()
+        groups, missing = [], dict.fromkeys(USAGE_KEYS, 0)
+        for row in rows:
+            totals = json.loads(row["totals"])
+            gaps = totals.pop("missing")
+            if by_binding:
+                key = {field: row[field] for field in fields}
+            else:
+                work_ref = row["work_ref"]
+                key = {"work_ref": work_ref, "role": row["role_in_work"], "unassigned": work_ref is None}
+                if work_ref:
+                    for k in USAGE_KEYS:
+                        missing[k] += gaps[k]
+            groups.append({**key, **totals})
+        out = {"ok": True, "actor": actor, "project_ref": project_ref,
+               "groups": groups, "total": combine_usage(groups)}
+        if by_binding:
+            out["group_by"] = group_by
         else:
-            uncovered["works"] = sorted(set(refs) - {r["work_ref"] for r in counted})
-        return {"ok": True, "actor": actor, "project_ref": project_ref, "groups": groups,
-                "counted": usage_sum(counted), "uncovered": uncovered, "total": usage_sum(rows)}
+            counted = [r for r in groups if r["work_ref"]]
+            uncovered = {"missing": missing}
+            if project_ref is None:
+                lost = [r for r in groups if not r["work_ref"]]
+                uncovered["unassigned"] = combine_usage(lost) if lost else None
+            else:
+                uncovered["works"] = sorted(set(refs) - {r["work_ref"] for r in counted})
+            out.update(counted=combine_usage(counted), uncovered=uncovered)
+        if limit is not None or cursor is not None:
+            keys = fields if by_binding else ("work_ref", "role")
+            self._page_usage_details(out, keys, limit or 50, cursor)
+        return out
+
+    def _page_usage_details(self, out, keys, limit, cursor):
+        uncovered = out.get("uncovered", {})
+        details = chain((([g[key] for key in keys], g) for g in out["groups"]),
+                        (([ref], ref) for ref in uncovered.get("works", ())))
+        if cursor is not None:
+            # Resume after the precise visible group, even if earlier groups were added.
+            try:
+                anchor = json.loads(cursor)
+            except ValueError:
+                anchor = None
+            if not any(key == anchor for key, _ in details):
+                raise self.CoreError("invalid_request", "用量明细已变化或游标无效，请从首页重读",
+                                     en="Usage details changed or the cursor is invalid. Read the first page again.",
+                                     field="cursor")
+        page = list(islice(details, limit))
+        if next(details, None) is not None:
+            out["next_cursor"] = json.dumps(page[-1][0], ensure_ascii=False, separators=(",", ":"))
+        if cursor is not None or "next_cursor" in out:
+            out["group_count"] = len(out["groups"])
+            if "works" in uncovered:
+                uncovered["work_count"] = len(uncovered["works"])
+        out["groups"] = [item for _, item in page if isinstance(item, dict)]
+        if "works" in uncovered:
+            uncovered["works"] = [item for _, item in page if isinstance(item, str)]
 
     def release_status(self, actor, *, project_ref=None, now_ts=None):
         """本项目的发版和窗口。跨项目发版沿用登记时的全项目授权要求。"""
@@ -195,7 +238,7 @@ class UsageOperations:
             if operator:
                 ref = row["host_session_ref"]
                 prefix, _, native_id = row["binding_id"].partition("-")
-                harness = prefix if ref and native_id == ref and prefix in ("codex", "claude", "opencode") else None
+                harness = prefix if ref and native_id == ref and prefix in ("codex", "claude", "opencode", "dsh", "agy") else None
                 if ref and Path(ref).is_absolute() and Path(ref).suffix == ".jsonl":
                     harness = "pi"
                 position = "@" + row["actor"] if self._is_position_address(conn, row["actor"]) else None

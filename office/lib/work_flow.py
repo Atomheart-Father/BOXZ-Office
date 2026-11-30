@@ -15,9 +15,11 @@ import hashlib
 import json
 
 from position_knowledge import TEXT as KNOWLEDGE_TEXT
-from work_result import (ResultRefused, _work_row, record_result, digest_change_set, now_text,
-                         change_set_of, require_actor, require_version, _positions_held)
-from work_runnable import _holders, _open_dependencies, same_submitter
+from work_result import (ResultRefused, _work_row, record_result, now_text,
+                         require_actor, require_version, _positions_held, current_submission,
+                         require_registered_scopes, scope_covers)
+from work_runnable import (_holders, _open_dependencies, assignee_ready, can_replace_submission, can_review_submission,
+                           is_active_stage_submission, same_submitter)
 
 WORK_ACTIVE, WORK_SUBMITTED, WORK_DONE, WORK_CANCELLED = "Active", "Submitted", "Done", "Cancelled"
 SUB_EFFECTIVE, SUB_ACCEPTED, SUB_RETURNED, SUB_REPLACED = "effective", "accepted", "returned", "replaced"
@@ -39,38 +41,16 @@ def _scopes(row):
     return json.loads(row["resource_scope_json"] or "null") or [row["scope_ref"]]
 
 
-def _outside_scope(scope, change_set, scope_covers=None):
-    """哪些成果落在交付范围之外：`change_set.ref` 自带交付范围前缀（`r/publish` 就这么拼），
-    所以判据只有一条 —— ref 是否在 Work 的某个范围之下。★ 曾经还有第二个坐标（"登记根落在范围内"），
-    而登记根是从 `scope[0]` 反查的 ⇒ 恒真、单范围时整条判据形同虚设，已删。`scope_covers` 给了就一并问。"""
-    from work_artifact import scope_contains
-    out = []
-    for c in change_set:
-        if not isinstance(c, dict):
-            continue
-        ref = c.get("ref") or ""
-        if scope_covers is not None and scope_covers(scope, ref):
-            continue
-        if scope_contains(scope, ref):
-            continue
-        out.append(ref)
-    return out
-
-
-def _current_sub(conn, row):
-    """桌上那一份：本期 effective 提交、且摘要仍等于它自己的 change_set（与读面同一组条件）。
-
-    **不看 Work 状态**：免审 Work 交了阶段成果仍停在 Active，但那份确实在桌上（再交要写 `replaces`，
-    撤回也要认得它）；"是否进入审核"由调用方另判。以前用 `state != Submitted` 当门，免审 Work
-    于是永远看不见自己那份提交（能重复交付、撤不回来）。摘要被改坏的那份不算现行提交。"""
-    for s in conn.execute("SELECT * FROM subs WHERE work_ref=? AND state=? ORDER BY seq",
-                          (row["work_ref"], SUB_EFFECTIVE)).fetchall():
-        if s["epoch_at_submit"] != row["epoch"]:
-            continue
-        if s["sub_digest"] != digest_change_set(change_set_of(s["change_set_json"])):
-            continue
-        return s
-    return None
+def _outside_scope(scope, change_set):
+    # Old Work scopes may carry surrounding slashes. Artifact refs are relative.
+    scopes = {s.strip("/") for s in scope if s and s.strip("/")}
+    outside = []
+    for item in change_set:
+        if isinstance(item, dict):
+            ref = item.get("ref") or ""
+            if not scope_covers(scopes, ref.lstrip("/")):
+                outside.append(ref)
+    return outside
 
 
 def _review_ref(work_ref, n):
@@ -110,7 +90,7 @@ def _require_open(row, work_ref, what):
 
 def _require_current_sub(conn, row, sub_ref):
     """`sub_ref` 必须正是这件 Work 现在**待审**的那一份（两处同一句话、同一份事实）。"""
-    current = _current_sub(conn, row)
+    current = current_submission(conn, row["work_ref"])
     if current is None or current["sub_ref"] != sub_ref:
         raise ResultRefused("conflict", "%s 不是 %s 当前待审的提交" % (sub_ref, row["work_ref"]),
                             en="%s is not the current submission of %s" % (sub_ref, row["work_ref"]),
@@ -119,31 +99,22 @@ def _require_current_sub(conn, row, sub_ref):
 
 
 def release_dependents(conn, work_ref):
-    """这件 Work 完成后，**所有前置都满足**的下游（`waits_for` 指向它）：`[{work_ref, assignee,
-    reviewer, objective}]`。取消/未完成的前置算不满足，`removed_at` 的不算依赖。发信归投递。
-
-    "还有没有开着的 `waits_for`"就是可续判据那一条（`work_runnable._open_waits`，批量）——
-    这里不再自己写一遍同义的 SQL：两份只会一处放宽、一处没改。
-    """
-    downs = [r["work_ref"] for r in conn.execute(
-        "SELECT DISTINCT work_ref FROM work_relations"
-        " WHERE target_work_ref=? AND relation='waits_for' AND removed_at IS NULL",
-        (work_ref,)).fetchall()]
-    still_open = _open_dependencies(conn, downs)
-    out = []
-    for ref in downs:
-        down = _work_row(conn, ref, or_none=True)
-        if down is None or down["state"] in (WORK_DONE, WORK_CANCELLED) or ref in still_open:
-            continue
-        out.append({"work_ref": down["work_ref"], "assignee": down["assignee_ref"],
-                    "reviewer": down["reviewer_ref"], "objective": down["objective"]})
-    return out
+    """Still-open dependents whose remaining prerequisites are all satisfied."""
+    candidates = conn.execute(
+        "SELECT DISTINCT w.work_ref, w.assignee_ref AS assignee, w.reviewer_ref AS reviewer,"
+        " w.objective, w.state, w.waiting_json"
+        " FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
+        " WHERE r.target_work_ref=? AND r.relation='waits_for' AND r.removed_at IS NULL", (work_ref,)).fetchall()
+    blocked = _open_dependencies(conn, (row["work_ref"] for row in candidates))
+    return [{"work_ref": row["work_ref"], "assignee": row["assignee"],
+             "reviewer": row["reviewer"], "objective": row["objective"]}
+            for row in candidates if assignee_ready(row["state"], row["waiting_json"], row["work_ref"] in blocked)]
 
 
 # --------------------------------------------------------------------------- publish
 
 def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=None,
-         scope_covers=None, now_ts=None, person=None):
+         now_ts=None, person=None):
     """交付前的**业务预检**（承办/状态/范围/版本/在途）：`publish` 与 Core 的"落字节之前"共用它
     —— 同一个函数调两次，不是两套规则。返回 `(row, pending, now)`，不成立就抛 `ResultRefused`。"""
     row = _work_row(conn, work_ref)
@@ -154,8 +125,14 @@ def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=N
                                % (row["assignee_ref"], work_ref),
                             work_ref=work_ref, reason_code="not_assignee", needs="assignee")
     _require_open(row, work_ref, "交付")
+    if _open_dependencies(conn, [work_ref]).get(work_ref):
+        raise ResultRefused("conflict",
+                            "%s 还有未完成的前置，不能正式提交" % work_ref,
+                            en="%s still waits for unfinished prerequisites and cannot be submitted"
+                               % work_ref, work_ref=work_ref, reason_code="dependency_open")
     scope = _scopes(row)
-    out_of_scope = _outside_scope(scope, change_set, scope_covers)
+    require_registered_scopes(conn, row["project_ref"], scope)
+    out_of_scope = _outside_scope(scope, change_set)
     if out_of_scope:
         raise ResultRefused("out_of_scope",
                             "提交成果超出 Work 交付范围 %s：%s" % (scope, sorted(out_of_scope)),
@@ -165,17 +142,25 @@ def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=N
     require_version(row, expected_version, work_ref)
 
     now = now_text(now_ts)
-    pending = _current_sub(conn, row)
+    pending = current_submission(conn, row["work_ref"])
     if pending is not None:
+        submitter = same_submitter(conn, work_ref, pending["sub_ref"], pending["submitted_by"], person)
+        stage = is_active_stage_submission(row["state"], pending["final"])
         if replaces != pending["sub_ref"]:
+            if stage:
+                zh = ("已有阶段提交 %s：继续交付请写 replaces=%s，或先撤回"
+                      if submitter is True else "已有阶段提交 %s：继续交付请写 replaces=%s")
+                en = ("Stage submission %s is already on the table: pass replaces=%s, or withdraw it"
+                      if submitter is True else "Stage submission %s is already on the table: pass replaces=%s")
+            else:
+                zh = "已有待审提交 %s：替换要写 replaces=%s，或先撤回"
+                en = "Submission %s is already awaiting review: pass replaces=%s, or withdraw it"
             raise ResultRefused("conflict",
-                                "已有待审提交 %s：替换要写 replaces=%s，或先撤回"
-                                % (pending["sub_ref"], pending["sub_ref"]),
-                                en="Submission %s is already awaiting review: pass replaces=%s, or withdraw it"
-                                   % (pending["sub_ref"], pending["sub_ref"]),
+                                zh % (pending["sub_ref"], pending["sub_ref"]),
+                                en=en % (pending["sub_ref"], pending["sub_ref"]),
                                 work_ref=work_ref, current_sub=pending["sub_ref"],
                                 reason_code="pending_submission")
-        if same_submitter(conn, work_ref, pending["sub_ref"], pending["submitted_by"], person) is not True:
+        if not can_replace_submission(row["state"], pending["final"], submitter):
             raise ResultRefused("unauthorized_attempt", "只能替换本人的在途提交",
                                 en="You can only replace your own submission in flight",
                                 sub_ref=pending["sub_ref"], reason_code="not_submitter", needs="submitter")
@@ -189,11 +174,11 @@ def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=N
 
 
 def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, note="",
-            replaces=None, expected_version=None, final=False, now_ts=None, scope_covers=None,
-            operator=None, commit_snapshot=None):
+            replaces=None, expected_version=None, final=False, now_ts=None,
+            operator=None, commit_snapshot=None, locale=None):
     """交付一件 Work 的成果。返回这次提交的事实（含哪些下游因此被解开）。
 
-    在**调用方的事务里**执行；不自己开事务、不提交。
+    在调用方的事务里执行。返回结果和本次是否写入，重放无需发信。
     """
     require_actor(actor)
     note = note or ""
@@ -201,12 +186,12 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
                                           {"work_ref": work_ref, "change_set": change_set, "note": note,
                                            "replaces": replaces, "final": final})
     if replay is not None:
-        return replay
+        return replay, False
 
     person = operator() if operator else actor
     row, pending, now = plan(conn, actor, work_ref=work_ref, change_set=change_set,
                              expected_version=expected_version, replaces=replaces,
-                             scope_covers=scope_covers, now_ts=now_ts, person=person)
+                             now_ts=now_ts, person=person)
     if commit_snapshot is not None:
         commit_snapshot()
     if pending is not None and replaces:                 # 预检只读，替换在这里落（一次）
@@ -233,34 +218,42 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
               "replaced": replaces, "completion_basis": sets.get("completion_basis"),
               "unblocked": release_dependents(conn, work_ref) if completed else []}
     storage.record_action(conn, actor, "work.publish", act_key, digest, result, now_ts)
-    return result
+    if _returned(conn, row):
+        _add_experience(conn, result, row["assignee_ref"], "execute", locale)
+    return result, True
 
 
 # --------------------------------------------------------------------------- review
 
-def review_experience(conn, row):
-    """已有退回记录才建议沉淀经验，个人名下仅在岗位唯一时可定位。"""
-    if not conn.execute("SELECT 1 FROM reviews WHERE work_ref=? AND epoch=? AND decision='return' LIMIT 1",
-                        (row["work_ref"], row["epoch"])).fetchone():
-        return None
-    assignee = row["assignee_ref"]
-    if conn.execute("SELECT 1 FROM position_holders WHERE position=?", (assignee,)).fetchone():
-        position = assignee
-    else:
-        positions = _positions_held(conn, assignee)
-        if len(positions) != 1:
-            return None
-        position = positions.pop()
-    return {"position": position, "hint": KNOWLEDGE_TEXT["review_followup"]}
+def knowledge_position(conn, recipient):
+    if conn.execute("SELECT 1 FROM position_holders WHERE position=?", (recipient,)).fetchone():
+        return recipient
+    positions = _positions_held(conn, recipient)
+    return positions.pop() if len(positions) == 1 else None
+
+
+def _returned(conn, row):
+    return conn.execute("SELECT 1 FROM reviews WHERE work_ref=? AND epoch=? AND decision='return' LIMIT 1",
+                        (row["work_ref"], row["epoch"])).fetchone() is not None
+
+
+def _add_experience(conn, result, recipient, use_for, locale):
+    # The action already checked the recipient. Use exactly the same position as work.get.
+    if position := knowledge_position(conn, recipient):
+        texts = KNOWLEDGE_TEXT[f"{use_for}_followup"]
+        language = locale().lower().split("-")[0] if locale else "en"
+        work_ref = result["work_ref"]
+        result["position_experience"] = {"position": position, "use_for": use_for, "source_ref": work_ref,
+                                         "hint": texts.get(language, texts["en"]).format(work=work_ref)}
 
 
 def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, evidence=None,
-           act_key, now_ts=None, operator=None):
+           act_key, now_ts=None, operator=None, locale=None):
     """对当前那一份提交作出判断（accept / return）。返回判定后的事实。
 
     accept **最终版**让 Work 完成并把下游解开；accept 中间版（`subs.final=0`）只把那一份记为通过，
     Work 回到 Active 等下一份（规格 §6 W1：中途提交和审核不关闭 Work）；return 同样回 Active。
-    在**调用方的事务里**执行。
+    在调用方的事务里执行。返回结果和本次是否写入，重放无需发信。
     """
     require_actor(actor)
     if decision not in DECISIONS:
@@ -273,7 +266,8 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
               "reason": reason, "evidence": evidence}
     replay, digest = storage.action_replay(conn, actor, "work.review", act_key, params)
     if replay is not None:
-        return replay
+        replay.pop("position_experience", None)   # Older receipts included the advisory text.
+        return replay, False
 
     row = _work_row(conn, work_ref)
     if row["state"] != WORK_SUBMITTED:
@@ -284,11 +278,11 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
     current = _require_current_sub(conn, row, sub_ref)
     person = operator() if operator else actor
     own = same_submitter(conn, work_ref, sub_ref, current["submitted_by"], person)
-    if own is None:
-        raise ResultRefused("unauthorized_attempt", "这份旧岗位提交无法核实经办人，请重新发布",
-                            en="This older position submission has no verified submitter. Publish it again.",
-                            sub_ref=sub_ref, reason_code="operator_unverifiable")
-    if own:
+    if not can_review_submission(row["state"], current, own):
+        if own is None:
+            raise ResultRefused("unauthorized_attempt", "这份旧岗位提交无法核实经办人，请重新发布",
+                                en="This older position submission has no verified submitter. Publish it again.",
+                                sub_ref=sub_ref, reason_code="operator_unverifiable")
         raise ResultRefused("unauthorized_attempt", "不能审核自己提交的内容",
                             en="You cannot review your own submission",
                             sub_ref=sub_ref, reason_code="self_review", needs="reviewer")
@@ -301,6 +295,11 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
 
     now = now_text(now_ts)
     accepted = decision == "accept"
+    if accepted and _open_dependencies(conn, [work_ref]).get(work_ref):
+        raise ResultRefused("conflict",
+                            "%s 还有未完成的前置，不能通过审核" % work_ref,
+                            en="%s still waits for unfinished prerequisites and cannot be accepted"
+                               % work_ref, work_ref=work_ref, reason_code="dependency_open")
     closes = accepted and bool(current["final"])      # 只有"最终版通过"才结束 Work
     # 审核**自己**那一行：`reviews` 是"这一份提交被怎么判的"的唯一出处。履历的轮次、退回意见、
     # 依据都从它读；只改 `subs.state` 会让"审过几轮"没有事实，读面只能靠事件去猜。
@@ -328,7 +327,7 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
               "decision": decision, "version": version, "state": sets["state"],
               "completion_basis": sets.get("completion_basis"),
               "unblocked": release_dependents(conn, work_ref) if closes else []}
-    if closes and (experience := review_experience(conn, row)):
-        result["position_experience"] = experience
     storage.record_action(conn, actor, "work.review", act_key, digest, result, now_ts)
-    return result
+    if (not accepted and isinstance(evidence, list) and any(evidence)) or (closes and _returned(conn, row)):
+        _add_experience(conn, result, row["reviewer_ref"], "review", locale)
+    return result, True
