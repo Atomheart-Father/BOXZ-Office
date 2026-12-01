@@ -458,7 +458,9 @@ export function createWakeLoop({
       state.awaitFailures += 1;
       return wait;
     }
+    const recovered = state.awaitFailures > 0;
     state.awaitFailures = 0;
+    if (recovered) diag("wake wait reconnected", ctx);
     for (const unit of Array.isArray(got.units) ? got.units : [])
       if (state.unavailableReceiptUnits.delete(unit)) state.restoredReceipts = false;
     const frames = Array.isArray(got.frames) ? got.frames : [];

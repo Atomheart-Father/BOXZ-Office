@@ -38,8 +38,7 @@ const REVIEWER = S("_shared/REVIEWER");
 // ★ W24: creating a Work or a request is one operation, not "whatever has the same fields". The caller
 //   can name it before the first send; the adapter derives the same act_key from that name in any later
 //   process or host. `retry_ref` remains the answer-side continuation receipt for an unknown outcome.
-const OPERATION_REF = S("_shared/OPERATION_REF");
-const RETRY_REF = S("_shared/RETRY_REF");
+const OPERATION_ID = { operation_ref: S("_shared/OPERATION_REF"), retry_ref: S("_shared/RETRY_REF") };
 const REFERENCE = textFields("_shared/REFERENCE");
 const RESOURCE_REFERENCE = {
 	type: "object",
@@ -72,8 +71,7 @@ const REQUEST_TOOLS = [
 		position: S("_shared/APPOINTMENT_POSITION"), quotes: QUOTES,
 		params: { type: "object", ...textFields("office_request_create/params") },
 		create: { type: "object", ...textFields("office_request_create/create") },
-		operation_ref: OPERATION_REF,
-		retry_ref: RETRY_REF,
+		...OPERATION_ID,
 	}, ["kind", "reason"]],
 	["request.decide", {
 		request_ref: REQUEST_REF, quotes: QUOTES, reason: S("office_request_decide/reason"),
@@ -172,8 +170,7 @@ export const OFFICE_TOOLS = [
 				references: { type: "array", items: { anyOf: [{ type: "string" }, RESOURCE_REFERENCE] }, ...REFERENCE },
 				relations: { type: "array", items: RELATION, ...textFields("office_work_create/relations") },
 				scope: S("office_work_create/scope"),
-				operation_ref: OPERATION_REF,
-				retry_ref: RETRY_REF,
+				...OPERATION_ID,
 			},
 			required: ["project_ref", "objective", "assignee", "reviewer"],
 			additionalProperties: false,
@@ -323,12 +320,13 @@ export const OFFICE_TOOLS = [
 		},
 	},
 	{
-		name: "office_project_create", op: "project.create", write: true,
+		name: "office_project_create", op: "project.create", write: true, operation_namespace: "request.create",
 		label: textPair("office_project_create/label"),
 		description: textPair("office_project_create/description"),
 		parameters: {
 			type: "object",
 			properties: {
+				...OPERATION_ID,
 				name: S("office_project_create/name"),
 				// ★ W361：岗位负责人按**明确任职人（holder）**派生，不是"在岗候选"；也不要求候选非空。
 				owner_ref: S("office_project_create/owner_ref"),
@@ -342,12 +340,13 @@ export const OFFICE_TOOLS = [
 		},
 	},
 	{
-		name: "office_grant_create", op: "grant.create", write: true,
+		name: "office_grant_create", op: "grant.create", write: true, operation_namespace: "request.create",
 		label: textPair("office_grant_create/label"),
 		description: textPair("office_grant_create/description"),
 		parameters: {
 			type: "object",
 			properties: {
+				...OPERATION_ID,
 				subject_ref: S("office_grant_create/subject_ref"),
 				scope: { type: "array", items: { type: "string" }, ...textFields("office_grant_create/scope") },
 				actions: { type: "array", items: { type: "string" }, ...textFields("office_grant_create/actions") },
@@ -359,13 +358,13 @@ export const OFFICE_TOOLS = [
 		},
 	},
 	{
-		name: "office_grant_revoke", op: "grant.revoke", write: true,
+		name: "office_grant_revoke", op: "grant.revoke", write: true, operation_namespace: "request.create",
 		business_fields: ["grant_ref"],   // see office_grant_show: the tool acts on this ref
 		label: textPair("office_grant_revoke/label"),
 		description: textPair("office_grant_revoke/description"),
 		parameters: {
 			type: "object",
-			properties: { grant_ref: S("office_grant_revoke/grant_ref") },
+			properties: { ...OPERATION_ID, grant_ref: S("office_grant_revoke/grant_ref") },
 			required: ["grant_ref"],
 			additionalProperties: false,
 		},
@@ -467,7 +466,7 @@ export const OFFICE_TOOLS = [
 				// ★ W229 R3：结果未知时的续接回执。只有上一回答里给出的那个值可以原样带回来；
 				//   它不是权限凭证、不改变身份，只是让适配器把这**同一次**发信还原成同一个
 				//   act_key（Core 与端点据它回放/同一封信）。新发一封就不填。
-				retry_ref: S("office_letter_send/retry_ref"),
+				...OPERATION_ID,
 			},
 			required: ["subject", "intent", "body"],
 			additionalProperties: false,

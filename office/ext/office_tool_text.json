@@ -52,8 +52,8 @@
 			"zh": "审核者：员工信箱名或只有一人在岗的岗位；不需要审核写 none"
 		},
 		"OPERATION_REF": {
-			"en": "Your stable id for this one create. Reuse it unchanged to retry after a lost answer or restart; a new create needs a new id.",
-			"zh": "你为这一次创建取定的稳定编号。回包丢失或重启后原样复用就是同一次；新的创建换新编号。"
+			"en": "Required for a new operation except join. Choose a unique id before calling and reuse it with the same fields after a lost answer or restart.",
+			"zh": "新操作必填（join 除外）。调用前取定唯一编号，回包丢失或重启后用同一编号和同样的参数重试。"
 		},
 		"RETRY_REF": {
 			"en": "Only if an earlier call returned outcome_unknown: pass its retry_ref unchanged with the same fields to continue that same operation.",

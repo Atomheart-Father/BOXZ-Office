@@ -1015,6 +1015,7 @@ class MailOperations:
     @classmethod
     def _mail_facts(cls, conn, rows, *, box=None, now_ts=None, operator=None, _seen_alerts=()):
         """Batch current facts for Work notices and generated alerts in this read."""
+        from delivery.coord import supervision_route
         from delivery.due import tool_alert_version
         from delivery.worker import quota_blocked
 
@@ -1022,7 +1023,7 @@ class MailOperations:
         alert_refs, origins = set(), {}
         tools, quotas, failures, interruptions, idle, delivery_alerts = {}, {}, {}, {}, {}, {}
         monitor_routes, request_notices = {}, {}
-        review_refs = set()
+        review_refs, block_refs = set(), set()
         for row in rows:
             if row["from_actor"] != cls.SYSTEM_MAIL_SENDER:
                 continue
@@ -1033,6 +1034,8 @@ class MailOperations:
             if not isinstance(meta, dict):
                 continue
             kind, fact = meta.get("system"), meta.get("fact_key")
+            if kind == "work.blocked" and isinstance(meta.get("work_ref"), str):
+                block_refs.add(meta["work_ref"])
             if kind == "work.review_requested" and isinstance(meta.get("work_ref"), str):
                 review_refs.add(meta["work_ref"])
             if isinstance(kind, str) and kind in _APPROVAL_NOTICES and isinstance(fact, str):
@@ -1065,6 +1068,12 @@ class MailOperations:
             elif kind == "idle.work":
                 idle[ref] = fact
         facts = cls._work_notice_facts(conn, [cls._notice_work_ref(r["meta_json"]) for r in rows], review_refs)
+        routes = {}
+        for ref in block_refs.intersection(facts):
+            project = facts[ref]["project_ref"]
+            if project not in routes:
+                routes[project] = supervision_route(cls, conn, project, now, operator=operator)
+            facts[ref]["block_route"] = routes[project]
         runnable_by_actor = {}
         manager_projects = {}
 
@@ -1269,12 +1278,12 @@ class MailOperations:
             return out
         for chunk in _chunks(refs, size=500):                # SQLite 变量上限内分批
             # `waiting_json` 是 `wait_resolved` 那一支需要的（同一条查询、同一张表，不新增查询）。
-            q = ("SELECT work_ref, state, assignee_ref, reviewer_ref, waiting_json,"
+            q = ("SELECT work_ref, project_ref, state, assignee_ref, reviewer_ref, waiting_json,"
                  " CASE WHEN json_valid(waiting_json) THEN json_extract(waiting_json,'$.key') END AS wait_key"
                  " FROM work WHERE work_ref IN (%s)" % ",".join("?" * len(chunk)))
             open_deps = _open_dependencies(conn, chunk)
             for r in conn.execute(q, chunk).fetchall():
-                out[r["work_ref"]] = {"state": r["state"], "assignee": r["assignee_ref"],
+                out[r["work_ref"]] = {"state": r["state"], "project_ref": r["project_ref"], "assignee": r["assignee_ref"],
                                       "reviewer": r["reviewer_ref"], "sub": None,
                                       "waiting": bool(r["waiting_json"]), "wait_key": r["wait_key"],
                                       "dependency_open": bool(open_deps.get(r["work_ref"]))}
@@ -1328,8 +1337,15 @@ class MailOperations:
             state, assignee = f.get("state"), f.get("assignee")
             if state in (cls.WORK_DONE, cls.WORK_CANCELLED):
                 return verdict(True, "work_obsolete")
-            if system == "work.blocked" and f["wait_key"] != str(click.get("fact_key") or "").removesuffix(":escalated"):
-                return verdict(True, "work_obsolete")
+            if system == "work.blocked":
+                from delivery.coord import SUPERVISION_NEED, block_key
+                route = f.get("block_route")
+                if state != cls.WORK_ACTIVE or f["wait_key"] != block_key(click.get("fact_key")):
+                    return verdict(True, "work_obsolete")
+                if route is not None and box:
+                    recipients, fallback = route
+                    if box not in recipients or (row["need"] == SUPERVISION_NEED) != fallback:
+                        return verdict(True, "work_obsolete")
             if notice in ASSIGNEE_NOTICE_EVENTS or notice == "invalidated":
                 if (not assignee_ready(state, f.get("waiting"), f.get("dependency_open"))
                         or isinstance(assignee, str) and box and assignee != box):
@@ -1639,9 +1655,16 @@ class MailOperations:
                 "SELECT l.letter_id, l.from_actor, l.meta_json, l.need, s.state, s.category, "
                 "s.content_override_json, s.state_reason, s.accepted_at FROM letter_states s"
                 " JOIN letters l USING(letter_id) WHERE s.box=? AND s.state='delivered'", (box,)).fetchall()
-            completed, _, _, _, _ = self._terminal_report(conn, rows, box=box)
+            completed, _, kind_map, _, _ = self._terminal_report(conn, rows, box=box)
             pending = unresolved_refs(conn, box)
-            archived = [ref for ref in completed if ref not in pending]
+            # The Boss is a human operator with no AI carrier surface, so notice/receipt
+            # copies never get accepted_at. Only in the human operator's own box, archive
+            # those no-action copies too; AI boxes keep the accepted_at protection.
+            selected = list(completed)
+            if box == self._request_user():
+                selected.extend(ref for ref, klass in kind_map.items()
+                                if klass in self.NO_ACTION_CLASSES)
+            archived = [ref for ref in dict.fromkeys(selected) if ref not in pending]
             now = self._now(now_ts)
             conn.executemany("UPDATE letter_states SET state='archived', updated_at=? WHERE box=? AND letter_id=?",
                              ((now, box, ref) for ref in archived))

@@ -66,8 +66,8 @@ function digest(v) {
 //   process reaches the same Core idempotency record; different refs are different operations even when
 //   every business field is identical. Core still checks the parameter digest, so reusing one ref for
 //   different fields is a conflict, never a silent replay.
-function operationKey(op, ref) {
-	return `opref:${op}:${createHash("sha256").update(ref, "utf8").digest("hex").slice(0, 32)}`;
+function operationKey(tool, ref) {
+	return `opref:${tool.operation_namespace ?? tool.op}:${createHash("sha256").update(ref, "utf8").digest("hex").slice(0, 32)}`;
 }
 
 function normalizeDescriptor(d) {
@@ -149,8 +149,10 @@ export function validateArgs(tool, args = {}) {
 	const spec = tool.parameters ?? {};
 	const props = spec.properties ?? {};
 	const allowed = Object.keys(props);
-	const required = tool.op === "letter.send" && args?.intent == null
-		? spec.required.map(k => k === "intent" ? "need" : k) : spec.required ?? [];
+	const required = [...(spec.required ?? [])].map(k =>
+		tool.op === "letter.send" && args?.intent == null && k === "intent" ? "need" : k);
+	if (needsOperationRef(tool, args) && !(typeof args?.retry_ref === "string" && args.retry_ref.trim()))
+		required.push("operation_ref");
 	const given = Object.keys(args ?? {});
 	const unknown = given.filter((k) => !Object.hasOwn(props, k));
 	const missing = required.filter((k) => {
@@ -228,8 +230,10 @@ export function buildBody(tool, args) {
 //   ★ W24：创建类动作还接受**调用方先取定**的 operation_ref；即使 Core 已提交而回包在适配器
 //   重启前丢失（模型连 retry_ref 都没看到），同一个 operation_ref 仍会派生出同一个 act_key。
 const RETRY_REF_PREFIX = "r1.";
-const CREATE_OPS = new Set(["work.create", "request.create"]);
-const RETRY_OPS = new Set(["letter.send"]);
+function needsOperationRef(tool, args) {
+	return Object.hasOwn(tool.parameters?.properties ?? {}, "operation_ref")
+		&& !(tool.op === "request.create" && args?.kind === "join");
+}
 // ★ W229 R3.2（R3-W229.2 第 ② 条）：**不设客户端时间门**。回执里带 `t` 只是给人看，
 //   不参与判定：多久之后能续接，取决于 Core 里那条动作事实还在不在（Core 不删 actions，
 //   所以同键重放就一直回放首次结果）。过期后要求"当新信重发"反而会制造重复。
@@ -266,10 +270,8 @@ const MSG = {
 	unknown_tool: (n) => fill("unknown_tool", { name: n }),
 	retry_ref_invalid: () => fill("retry_ref_invalid", {}),
 	retry_ref_mismatch: (why) => fill("retry_ref_mismatch", { why }),
-	retry_hint: () => fill("retry_hint", {}),
-	retry_hint_create: () => fill("retry_hint_create", {}),
-	outcome_unknown_letter: () => fill("outcome_unknown_letter", {}),
-	outcome_unknown_create: () => fill("outcome_unknown_create", {}),
+	operation_retry_hint: () => fill("operation_retry_hint", {}),
+	outcome_unknown_operation: () => fill("outcome_unknown_operation", {}),
 	outcome_unknown_write: () => fill("outcome_unknown_write", {}),
 };
 
@@ -291,10 +293,8 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 	// work_ref -> last full-detail/create version, or the result of a write that carried an
 	// expected_version. A list preview or a versionless withdraw/review never becomes a write baseline.
 	const versions = new Map();
-	// ★ W229 R3.3（R3-W229.3）：**非信件**写动作保留原来的同进程续接 —— 结果未知时同一份业务参数
-	//   再调一次复用同一个 act_key（Core 的 (actor, op, act_key) 幂等域会回放首次结果，不会建第二笔）。
-	//   成功一次之后这条记录删掉，所以"做完了再调一次"仍是新动作；进程重启后认不出（如实说）。
-	//   未决项保留原始请求；发信仍只通过 retry_ref 续接。
+	// Other writes retain their original payload for same-process retry after an unknown result.
+	// Creation and sending use the caller's operation reference across restarts.
 	const unresolved = new Map();
 	INSTANCE_SEQ += 1;
 	const instanceTag = `${PROC_NONCE}${INSTANCE_SEQ.toString(36)}`;
@@ -349,13 +349,11 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 			// ★ W24：创建类动作的显式操作身份。模型在第一次发送前就能取定它，所以即使 Core 已提交、
 			//   回包在适配器重启前丢失（连 retry_ref 都没拿到），恢复后仍能回到同一条 Core 动作记录。
 			//   它不从业务参数推导；不同 operation_ref 就是两次主动创建，字段完全相同也一样。
-			const create = CREATE_OPS.has(tool.op);
-			const operationArg = create && typeof args?.operation_ref === "string" ? args.operation_ref.trim() : "";
-			const usesReceipt = RETRY_OPS.has(tool.op), k = digest([name, body]);
-			// 没有显式 operation_ref 的旧创建调用仍走同进程未决续接；只有带显式身份时才跨进程/宿主确定。
-			const unknownText = tool.op === "letter.send" ? "outcome_unknown_letter"
-				: create ? "outcome_unknown_create" : "outcome_unknown_write";
-			const rememberUnknown = !usesReceipt && !operationArg && !retryArg;
+			const identified = needsOperationRef(tool, args);
+			const operationArg = identified && typeof args?.operation_ref === "string" ? args.operation_ref.trim() : "";
+			const k = digest([name, body]);
+			const unknownText = identified ? "outcome_unknown_operation" : "outcome_unknown_write";
+			const rememberUnknown = !identified && !retryArg;
 			const pending = rememberUnknown && unresolved.get(k);
 			if (pending) body = pending;
 			else if (body.expected_version === undefined && tool.op !== "work.review" && versions.has(body.work_ref))
@@ -376,17 +374,17 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 				if (parsed.o !== tool.op) {
 					return { ok: false, error: "retry_ref_op_mismatch", message: say("retry_ref_mismatch", "op"), sent: false };
 				}
-				if (parsed.d !== k || (operationArg && operationKey(tool.op, operationArg) !== parsed.k)) {
+				if (parsed.d !== k || (operationArg && operationKey(tool, operationArg) !== parsed.k)) {
 					return { ok: false, error: "retry_ref_payload_mismatch", message: say("retry_ref_mismatch", "payload"), sent: false };
 				}
 				actKey = parsed.k;      // 回执自描述、无签名：它不是凭证/授权，只用来沿用原操作键；
 				                        // 真正拦住越界的是上面三项一致性 + Core 自己的身份与冲突保护。
 			} else if (operationArg) {
-				actKey = operationKey(tool.op, operationArg);
+				actKey = operationKey(tool, operationArg);
 			} else if (pending) {
-				actKey = pending.act_key;        // 旧调用：同一进程内结果未知后原样重试才续接
+				actKey = pending.act_key;        // 同一进程内结果未知后原样重试才续接
 			} else {
-				actKey = mintKey(tool.op);       // 成功后再调、或进程重启后无显式身份，都是新动作
+				actKey = mintKey(tool.op);       // 带版本或天然幂等的动作沿用原有键
 			}
 			body.act_key = actKey;
 			const sentBody = pending || (rememberUnknown && structuredClone(body));
@@ -402,11 +400,11 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 				if (rememberUnknown) unresolved.set(k, sentBody);
 				const out = { ...res, error: "outcome_unknown", message: say(unknownText) };
 				delete out.message_en;
-				if ((usesReceipt || create) && trusted?.actor) {
+				if (identified && trusted?.actor) {
 					// 给**同一次**操作的续接回执；模型主动新动作（不带它）不受影响。
 					out.retry_ref = makeRetryRef({ actor: trusted.actor, op: tool.op, paramsDigest: k,
 						actKey: body.act_key, at: now() });
-					out.retry_hint = say(create ? "retry_hint_create" : "retry_hint");
+					out.retry_hint = say("operation_retry_hint");
 				}
 				return out;
 			}

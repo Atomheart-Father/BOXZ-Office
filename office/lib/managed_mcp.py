@@ -12,7 +12,7 @@ import json
 import re
 from contextlib import nullcontext
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import urlsplit
 
 from lib import host_discovery, mcp_native, native_resources
 from lib.native_resources import ConfigConflict as ConflictError, ConfigWriteError as ControlError
@@ -20,13 +20,27 @@ from lib.native_resources import ConfigConflict as ConflictError, ConfigWriteErr
 
 HOSTS = mcp_native.HOSTS
 NAME = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")
-SECRET_KEY = re.compile(r"(?i)(token|secret|password|passwd|api[_-]?key|credential|authorization|^auth$)")
 ROOT = Path("shared-resources") / "mcp"
 DSH_MARKER = mcp_native.DSH_MARKER
 
 
 class DefinitionError(ValueError):
     """The shared definition itself is invalid."""
+
+
+def _host_relative_launch(definition):
+    if definition["transport"] != "stdio":
+        return False
+    command, cwd = definition["command"], definition.get("cwd")
+    if "/" in command and not Path(command).is_absolute() or cwd and not Path(cwd).is_absolute():
+        return True
+    args = definition.get("args", ())
+    if cwd or not args or args[0].startswith("-"):
+        return False
+    script = Path(args[0])
+    return (not script.is_absolute()
+            and re.fullmatch(r"node(?:js)?|python[\d.]*|bun|bash|sh|zsh", Path(command).name) is not None
+            and (args[0].startswith(("./", "../")) or script.suffix in (".js", ".cjs", ".mjs", ".ts", ".py", ".sh")))
 
 
 def _string_map(raw, name, field):
@@ -39,28 +53,43 @@ def _string_map(raw, name, field):
     return mapped
 
 
-def scan_has_credentials(*, args=(), env=(), headers=(), url=""):
-    if headers or any(SECRET_KEY.search(key) for key in env):
-        return True
-    for arg in args:
-        key, assignment, value = arg.partition("=")
-        if ((arg.startswith("-") or assignment) and SECRET_KEY.search(key.lstrip("-"))
-                or key in ("-H", "--header")):
-            return True
-        if _credential_url(value if assignment and key.startswith("-") else arg):
-            return True
-    return _credential_url(url)
+# Automatic sharing accepts launch metadata with a known shape, never arbitrary payloads.
+LAUNCH_WORDS = frozenset({
+    "mcp", "stdio", "serena", "start-mcp-server", "-y", "--yes", "--project-from-cwd",
+    "--context", "ide", "codex", "claude-code", "--open-web-dashboard", "true", "false",
+    "--transport", "--from", "git+https://github.com/oraios/serena",
+})
+SCRIPT_ARG = re.compile(r"(?:/|\.{1,2}/)?(?:[\w.-]+/)*[\w.-]+\.(?:[cm]?js|ts|py|sh)\Z")
+MCP_PACKAGE = re.compile(r"(?:@[a-z0-9_.-]+/)?(?:mcp[-._][a-z0-9_.-]+|[a-z0-9_.-]+[-._]mcp)(?:@[\d.]+)?\Z")
+LOG_LEVELS = {"trace", "debug", "info", "warn", "warning", "error", "critical", "fatal"}
+# Interpreters/package launchers need a script/package argument; a bare one would open an
+# interactive REPL and never speak MCP.
+BARE_LAUNCHER = re.compile(r"node(?:js)?|python[\d.]*|bun|bash|sh|zsh|uvx|npx|bunx\Z")
 
 
-def _credential_url(url):
-    if not url.startswith(("http://", "https://")):
+def bare_launcher(command, args):
+    return not args and BARE_LAUNCHER.fullmatch(Path(str(command or "")).name) is not None
+
+
+def scan_is_portable(*, command="", args=(), env=None, headers=(), url=""):
+    if headers or (env and (not isinstance(env, dict) or any(
+            key != "LOG_LEVEL" or not isinstance(value, str) or value.lower() not in LOG_LEVELS
+            for key, value in env.items()))):
         return False
-    try:
-        address = urlsplit(url)
-    except ValueError:
+    if url:
+        try:
+            addr = urlsplit(url)
+            return (addr.scheme in ("http", "https") and addr.hostname is not None
+                    and addr.username is None and not addr.query and not addr.fragment
+                    and addr.path.rstrip("/") in ("", "/mcp", "/sse"))
+        except ValueError:
+            return False
+    if bare_launcher(command, args):
         return False
-    return address.username is not None or any(
-        SECRET_KEY.search(key) for key, _ in parse_qsl(address.query, keep_blank_values=True))
+    runner = Path(command).name
+    return all(arg in LAUNCH_WORDS or SCRIPT_ARG.fullmatch(arg)
+               or (runner in ("uvx", "npx", "bunx") and MCP_PACKAGE.fullmatch(arg))
+               for arg in args)
 
 
 def _normalize(raw, name):
@@ -112,10 +141,10 @@ def _normalize(raw, name):
             raise DefinitionError(f"{name}: 需要 http(s) URL")
         headers = _string_map(raw, name, "headers")
         definition.update(url=url, headers=headers)
-    if definition.get("discovered") and scan_has_credentials(
-            args=definition.get("args", ()), env=definition.get("env", ()),
+    if definition.get("discovered") and not scan_is_portable(
+            command=definition.get("command", ""), args=definition.get("args", ()), env=definition.get("env"),
             headers=definition.get("headers", ()), url=definition.get("url", "")):
-        raise DefinitionError(f"{name}: scanned connection contains authentication")
+        raise DefinitionError(f"{name}: scanned connection has host-private launch settings")
     return definition
 
 
@@ -385,9 +414,10 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
             definition = _effective(office_home, registered, ws)
             identity = f"mcp\0shared\0{name}"
         item_id = hashlib.sha256(identity.encode()).hexdigest()
+        host_relative = not scoped_only and registered.get("discovered") and _host_relative_launch(registered)
         project_inherits = ws is not None and not scoped_only
         blocked_by_global = project_inherits and not registered["enabled"]
-        hosts, can_toggle, applied = [], bool(writable and not blocked_by_global), []
+        hosts, can_toggle, applied = [], bool(writable and not blocked_by_global and not host_relative), []
         agy_project_global_only = False
         for host in HOSTS:
             if installed.get(host) is None:
@@ -434,6 +464,8 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
             row["managed_control"]["project_control"] = "agy_global_only"
         if registered.get("discovered"):
             row["managed_control"]["discovered"] = True
+        if host_relative:
+            row["managed_control"]["host_relative_launch"] = True
         if mismatch:
             row["managed_control"]["needs_reconcile"] = True
         if blocked_by_global:
@@ -477,6 +509,8 @@ class _Control:
             definition = _load(self.office_home).get(self.name)
             if definition is None:
                 raise DefinitionError(f"未登记共享 MCP：{self.name}")
+            if definition.get("discovered") and _host_relative_launch(definition):
+                raise ConflictError(f"{self.name}: the launch path depends on the original host")
             if self.workspace is not None and enabled and not definition["enabled"]:
                 raise ConflictError(f"{self.name}: global master switch is off")
             workspaces = tuple(dict.fromkeys(workspaces))
@@ -565,6 +599,9 @@ def sync(office_home, *, workspace=None, names=None, existing_only=False, scoped
     """Sync one scope; global controls call :func:`_sync_scopes` for all projects."""
     ws = None if workspace is None else Path(workspace).resolve()
     definitions = _load_scoped(office_home, ws) if scoped else _load(office_home)
+    if not scoped:
+        definitions = {name: definition for name, definition in definitions.items()
+                       if not (definition.get("discovered") and _host_relative_launch(definition))}
     selected = [name for name in sorted(definitions) if names is None or name in names]
     results = {}
     dsh_result = None

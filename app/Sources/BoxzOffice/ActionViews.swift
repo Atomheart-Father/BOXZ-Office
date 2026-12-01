@@ -239,8 +239,12 @@ private struct RequestRow: View {
         Text(cancel ? tr("撤岗时同时取消该岗位承办的未完成 Work；单独审核的 Work 须先换审或取消", "Retirement cancels unfinished Work assigned to this position; other Work it reviews must first be reassigned or cancelled") : tr("撤岗时不取消 Work；仍有未完成职责时须先处理", "Do not cancel Work; outstanding duties must be resolved first"))
             .font(Theme.Font.f14.weight(.semibold))
     }
-    if request.paramsText != "{}" {
-        Text(tr("申请参数", "Request parameters")).font(Theme.Font.small.weight(.semibold))
-        Text(verbatim: request.paramsText).font(Theme.Font.small).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    if !request.paramsText.isEmpty {
+        DisclosureGroup(tr("查看原始参数", "Raw parameters")) {
+            Text(verbatim: request.paramsText).font(Theme.Font.small)
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(Theme.Font.small)
+        .foregroundStyle(Theme.ink3)
     }
 }

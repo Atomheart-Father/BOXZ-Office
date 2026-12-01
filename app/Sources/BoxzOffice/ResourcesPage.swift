@@ -329,7 +329,7 @@ struct ResourcesPage: View {
         DisclosureGroup(isExpanded: expanded) {
             if expanded.wrappedValue {
                 if items.isEmpty {
-                    Text(title == "MCP" ? emptyMCPText : tr("暂无共用 Skill", "No shared skills"))
+                    Text(title == "MCP" ? emptyMCPText : tr("未发现 Skill", "No skills found"))
                         .font(Theme.Font.small).foregroundStyle(Theme.ink3)
                 } else {
                     resourceRows(items, workspace: workspace, readOnly: readOnly)
@@ -359,7 +359,7 @@ struct ResourcesPage: View {
                         $0.retry(for: item, project: project, workspace: workspace)
                     }
                     if let action = retry?.action ?? item.action, !desk.isFixture {
-                        BoxButton(title: actionTitle(action), primary: action.enabled) {
+                        BoxButton(title: actionTitle(action, item: item), primary: action.enabled) {
                             set(item.id, intent: retry ?? ResourceToggle(action: action, project: project, workspace: workspace))
                         }
                         .disabled(editing)
@@ -373,18 +373,41 @@ struct ResourcesPage: View {
         }
     }
 
-    private func actionTitle(_ action: NativeResourceAction) -> String {
+    private func actionTitle(_ action: NativeResourceAction, item: NativeResource) -> String {
         switch action.kind {
         case .apply: action.enabled ? tr("应用", "Apply") : tr("同步停用", "Apply off")
         case .enable: tr("启用", "Enable")
-        case .disable: tr("禁用", "Disable")
+        case .disable: item.skillInherited == true || item.skillSourceUnavailable == true || item.skillConflict == true
+            ? tr("移除链接", "Remove links") : tr("禁用", "Disable")
         }
     }
 
     /// 只写清单能证明的事实：登记、已应用/待应用/冲突。
     /// absent host 的 managed_match 也是 false；只读范围不把它误报成冲突。
     private func resourceStatus(_ item: NativeResource, readOnly: Bool) -> String {
-        guard item.managedControl != nil else { return tr("宿主原生", "Native skill") }
+        if item.kind == "skill" {
+            var parts: [String] = []
+            if let source = item.sourceWorkspace {
+                let folder = URL(fileURLWithPath: source).lastPathComponent
+                parts.append(tr("来源：\(folder)", "Source: \(folder)"))
+            }
+            if item.skillSourceUnavailable == true { parts.append(tr("原件不可用", "Source unavailable")) }
+            if item.skillInherited == true { parts.append(tr("继承全局", "Inherited from global")) }
+            if item.skillConflict == true { parts.append(tr("同名冲突", "Name conflict")) }
+            if item.hosts.contains(where: { $0.linked == true }) {
+                parts.append(tr("当前范围已链接", "Linked in this scope"))
+            }
+            for (state, label) in [(true as Bool?, tr("可用", "Available")),
+                                    (false as Bool?, tr("未启用", "Off")),
+                                    (nil, tr("状态未知", "Unknown"))] {
+                let hosts = item.hosts.filter { $0.enabled == state }.map { hostName($0.host) }
+                if !hosts.isEmpty { parts.append("\(label) \(hosts.joined(separator: ", "))") }
+            }
+            return parts.joined(separator: " · ")
+        }
+        if item.managedControl?.hostRelativeLaunch == true {
+            return tr("启动路径依赖原宿主 · 在宿主中管理", "Launch path depends on the original host · Manage there")
+        }
         var parts = [tr("已登记", "Registered")]
         if !readOnly, item.hasHostConflict {
             parts.append(tr("冲突", "Conflict"))
@@ -440,7 +463,9 @@ struct ResourcesPage: View {
             }
             let panel = Panel.done(result)
             let updated = panel.value?.items.first { $0.id == id }
-            let complete = updated.map(intent.complete(in:)) == true
+            let removedMissing = current.skillSourceUnavailable == true && !intent.action.enabled
+                && panel.value != nil && updated == nil
+            let complete = removedMissing || updated.map(intent.complete(in:)) == true
             let retry = unknown && !complete && updated.map {
                 intent.retry(for: $0, project: project, workspace: workspace) != nil
             } == true

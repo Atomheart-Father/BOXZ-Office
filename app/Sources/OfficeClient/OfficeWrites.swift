@@ -118,10 +118,15 @@ public struct MCPScanSummary: Sendable, Equatable {
 public struct OfficeWrites: Sendable {
     let socket: OfficeSocket
     public let mode: WriteMode
+    /// Resource visibility/scan serially invoke native host CLIs and legitimately exceed the
+    /// 8s read timeout. Tests can inject a small value instead of waiting a real minute.
+    public let resourceTimeout: TimeInterval
 
-    public init(socket: OfficeSocket = OfficeSocket(), mode: WriteMode? = nil) {
+    public init(socket: OfficeSocket = OfficeSocket(), mode: WriteMode? = nil,
+                resourceTimeout: TimeInterval? = nil) {
         self.socket = socket
         self.mode = mode ?? WriteGate.mode(home: socket.home)
+        self.resourceTimeout = resourceTimeout ?? (socket.timeout == 8 ? 60 : socket.timeout)
     }
 
     /// 批 / 拒申请。`expectedVersion` 必带：别人先动过就拿到版本冲突，不会盖掉。
@@ -145,14 +150,14 @@ public struct OfficeWrites: Sendable {
                                    "expected_enabled": expected, "act_key": actKey]
         args["project_ref"] = project
         args["workspace_ref"] = workspace
-        return send("resource.visibility", args)
+        return send("resource.visibility", args, timeout: resourceTimeout)
     }
 
     public func scanLocalMCP(project: String?, workspace: String?, actKey: String) -> WriteOutcome {
         var args: [String: Any] = ["act_key": actKey]
         args["project_ref"] = project
         args["workspace_ref"] = workspace
-        return send("resource.mcp_scan", args)
+        return send("resource.mcp_scan", args, timeout: resourceTimeout)
     }
 
     public func archive(letterID: String, actKey: String) -> WriteOutcome {
@@ -201,9 +206,9 @@ public struct OfficeWrites: Sendable {
         return send("work.review", p)
     }
 
-    private func send(_ op: String, _ params: [String: Any]) -> WriteOutcome {
+    private func send(_ op: String, _ params: [String: Any], timeout: TimeInterval? = nil) -> WriteOutcome {
         var frame = params; frame["op"] = op
-        switch socket.exchange(frame, isolatedOnly: mode == .isolated) {
+        switch socket.exchange(frame, isolatedOnly: mode == .isolated, timeout: timeout) {
         case .notConnected(let d): return .notConnected(detail: d)
         case .unknown(let d): return .unknown(detail: d, retryRef: nil)
         case .refused(let c, let m):

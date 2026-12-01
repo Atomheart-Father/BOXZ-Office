@@ -137,11 +137,11 @@ export function usageEntryFromTurn({ entryId, usage, model, ref, at = Date.now()
 	};
 }
 
-export function injectOfficeMcp(mcpServers, { home, nodePath = process.execPath, mcpServerPath } = {}) {
+export function injectOfficeMcp(mcpServers, { home, nodePath = process.execPath, mcpServerPath, name = "office" } = {}) {
 	const list = Array.isArray(mcpServers) ? mcpServers.slice() : [];
 	if (!home || !mcpServerPath) return list;
-	if (list.some((item) => item && typeof item === "object" && item.name === "office")) return list;
-	list.push({ name: "office", command: nodePath, args: [mcpServerPath, "--agy-native", "--home", home], env: [] });
+	if (list.some((item) => item && typeof item === "object" && item.name === name)) return list;
+	list.push({ name, command: nodePath, args: [mcpServerPath, "--agy-native", "--home", home], env: [] });
 	return list;
 }
 
@@ -203,6 +203,7 @@ export function createAgyAdapter({
 	appDataDir = "antigravity-cli",
 	mcpServerPath = join(dirname(fileURLToPath(import.meta.url)), "office-mcp-server.mjs"),
 	nodePath = process.execPath,
+	officeServerName = "office",
 	diag = () => {},
 	diagFailure = (msg) => console.error("Office AGY:", msg),
 	tuning,
@@ -541,7 +542,8 @@ export function createAgyAdapter({
 		if (!msg || typeof msg !== "object" || typeof msg.method !== "string") return msg;
 		const { method, params } = msg;
 		if (method === "session/new" || method === "session/load" || method === "session/resume") {
-			const nextParams = { ...(params || {}), mcpServers: injectOfficeMcp(params?.mcpServers, { home: officeHome, nodePath, mcpServerPath }) };
+			const nextParams = { ...(params || {}), mcpServers: injectOfficeMcp(params?.mcpServers, {
+				home: officeHome, nodePath, mcpServerPath, name: officeServerName }) };
 			return { ...msg, params: nextParams };
 		}
 		if (method === "session/prompt" && typeof params?.sessionId === "string" && msg.id !== undefined) {

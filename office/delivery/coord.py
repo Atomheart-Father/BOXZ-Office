@@ -9,8 +9,8 @@
 调用点是 `work.update(action="wait")` 那个事务里、行写完之后的**同一事务**（正式接线在
 runtime 的写区，一句调用）。本模块收的是完整行为与判据：
 
-* **一处阻塞只通知一次。**「一处」= 一个等待段：从没在等到在等的那一次跃迁上发信；
-  段内再声明（改口、换理由）是同一处，不再发。`continue` 关段后再等是新的一处：
+* **一个等待段只通知新增的统筹责任人。** 从没在等到在等时发信，段内再声明不重发。
+  管理授权有变时，退役失效信，通知新接手的人。`continue` 关段后再等是新的一处：
   新版本 ⇒ 新 `fact_key` ⇒ 经理再收一封。
 * **声明者就是负责经理时不发。** 事实已经在该统筹的人手里；给他写一封信是自我通知。
 * **解环人从既有事实读。** 开着的 `waits_for` 前置的承办人是能解环的人；声明里的
@@ -59,8 +59,35 @@ def block_facts(conn, work_ref):
             "breakers": breakers}
 
 
-def manager_boxes(core, conn, project_ref, now_ts):
-    return sorted({row["subject_ref"] for row in core._project_grants(conn, project_ref, now_ts)})
+def supervision_route(core, conn, project_ref, now_ts, *, operator=None):
+    grants = core._project_grants_rows if isinstance(core, type) else core._project_grants
+    managers = sorted({row["subject_ref"] for row in grants(conn, project_ref, now_ts)})
+    if managers:
+        return managers, False
+    operator = core._delivery_alert_operator(operator)
+    if operator:
+        return [operator], True
+    owner = conn.execute("SELECT owner_ref FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
+    return ([owner[0]] if owner else []), True
+
+
+SUPERVISION_NEED = "恢复此项目的管理授权并安排阻塞统筹"
+
+
+def block_key(fact):
+    return ":".join(fact.split(":", 3)[:3]) if isinstance(fact, str) else None
+
+
+def wait_notices(core, conn, key):
+    # The exact fact and its descendants share the existing indexed system-letter key.
+    fact = "CASE WHEN json_valid(meta_json) THEN json_extract(meta_json,'$.fact_key') END"
+    sender = core.SYSTEM_MAIL_SENDER
+    return conn.execute(
+        "SELECT s.letter_id,s.box,l.need,json_extract(l.meta_json,'$.system') AS kind FROM ("
+        f" SELECT letter_id,need,meta_json FROM letters WHERE from_actor=? AND {fact}=?"
+        f" UNION ALL SELECT letter_id,need,meta_json FROM letters WHERE from_actor=? AND {fact}>=? AND {fact}<?"
+        " ) l JOIN letter_states s USING(letter_id) WHERE s.state_reason IS NOT 'obsolete'",
+        (sender, key, sender, key + ":", key + ";")).fetchall()
 
 
 def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
@@ -85,14 +112,22 @@ def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
     stamped["key"] = fact
     conn.execute("UPDATE work SET waiting_json=? WHERE work_ref=?",
                  (json.dumps(stamped, ensure_ascii=False), work_ref))
-    boxes = manager_boxes(core, conn, facts["project_ref"], now_ts)
+    boxes, fallback = supervision_route(core, conn, facts["project_ref"], now_ts, operator=core._request_user())
     if not boxes:
         return {"sent": None, "reason": "no_manager"}
-    assignee = facts["assignee"]
-    declarers = {assignee, *core._live_holders(conn, assignee)}
-    boxes = [box for box in boxes if declarers.isdisjoint({box, *core._live_holders(conn, box)})]
+    boxes = _other_supervisors(core, conn, facts["assignee"], boxes)
     if not boxes:
         return {"sent": None, "reason": "declarer_is_manager"}
+    return {"sent": _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts), "fact_key": fact}
+
+
+def _other_supervisors(core, conn, assignee, boxes):
+    declarers = {assignee, *core._live_holders(conn, assignee)}
+    return [box for box in boxes if declarers.isdisjoint({box, *core._live_holders(conn, box)})]
+
+
+def _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts):
+    work_ref = facts["work_ref"]
     waiting = facts["waiting"]
     reason = (waiting.get("reason") or "").strip()
     on = waiting.get("on")
@@ -113,14 +148,39 @@ def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
            "或取消（work.update cancel）。"
            % (work_ref, facts["objective"] or "目标见 Work 本身", facts["assignee"],
               reason or "（承办人未写）", on or "（未写）", who))
-    sent = core.system_letter(
+    if fallback:
+        body = "%s 有待统筹的阻塞，但没有有效的项目管理授权。请恢复授权并交给负责经理。" % facts["project_ref"]
+    return core.system_letter(
         letter_id="wait-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16],
         boxes=boxes,
         subject="阻塞待统筹：%s" % work_ref,
         body=body,
-        need="统筹解除这件 Work 的阻塞",
+        need=SUPERVISION_NEED if fallback else "统筹解除这件 Work 的阻塞",
         kind="work.blocked", fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now_ts)
-    return {"sent": sent, "fact_key": fact}
+
+
+def reroute_blocked(core, conn, project_ref, event, now_ts):
+    boxes, fallback = supervision_route(core, conn, project_ref, now_ts, operator=core._request_user())
+    for row in conn.execute(
+            "SELECT work_ref, assignee_ref, json_extract(waiting_json,'$.key') AS wait_key FROM work"
+            " WHERE project_ref=? AND state='Active' AND json_valid(waiting_json)"
+            " AND json_type(waiting_json,'$.key')='text'", (project_ref,)).fetchall():
+        key = row["wait_key"]
+        desired = set(_other_supervisors(core, conn, row["assignee_ref"], boxes))
+        notices = wait_notices(core, conn, key)
+        covered = set()
+        delegated = any(n["kind"] == "work.delegated" for n in notices)
+        for n in notices:
+            if n["kind"] != "work.blocked":
+                continue
+            if not delegated and n["box"] in desired and (n["need"] == SUPERVISION_NEED) == fallback:
+                covered.add(n["box"])
+            else:
+                conn.execute("UPDATE letter_states SET state='archived',state_reason='obsolete'"
+                             " WHERE letter_id=? AND box=?", (n["letter_id"], n["box"]))
+        if not delegated and (missing := sorted(desired - covered)):
+            facts = block_facts(conn, row["work_ref"])
+            _send_blocked(core, conn, facts, f"{key}:route:{event}", missing, fallback, now_ts)
 
 
 def notify_delegated(core, conn, actor, facts, *, now_ts=None, handover=None):
@@ -196,7 +256,7 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
     fact = meta.get("fact_key") if isinstance(meta, dict) else None
     if not isinstance(fact, str) or meta.get("system") != "work.blocked":
         return {"refused": "not_a_blocking_letter"}
-    fact = fact.removesuffix(":escalated")
+    fact = block_key(fact)
     parts = fact.split(":")
     if len(parts) != 3 or parts[0] != "work-wait":
         return {"refused": "not_a_blocking_letter"}

@@ -11,7 +11,7 @@ import json
 import re
 import time
 from pathlib import Path
-from delivery import due
+from delivery import coord, due
 
 with open(Path(__file__).with_name("grant_actions.json"), encoding="utf-8") as _f:
     ACTIONS = {k: v for k, v in json.load(_f).items() if not k.startswith("_")}
@@ -155,6 +155,7 @@ class GrantOperations:
         if deadline is not None:
             due.arm(conn, "grant_expiry", grant_ref, deadline, now_ts=now_ts)
         self._reroute_pending_approvals(conn, before, now_ts)
+        coord.reroute_blocked(self, conn, scope[0], f"{grant_ref}:create", now_ts)
         return {"ok": True, "grant_ref": grant_ref, "grant_version": 1, "subject_ref": subject_ref,
                 "scope": list(scope), "actions": sorted(set(actions)), "issued_at": now}
 
@@ -180,6 +181,7 @@ class GrantOperations:
             " VALUES(?,?,?,?,?)",
             (grant_ref, "revoke", self.canonical_json({"revoked_by": actor}), actor, now))
         self._reroute_pending_approvals(conn, before, now_ts)
+        coord.reroute_blocked(self, conn, row["project_ref"], f"{grant_ref}:revoke", now_ts)
         return {"ok": True, "grant_ref": grant_ref, "grant_version": version, "revoked_at": now, "revoked_by": actor}
 
     def _restore_grant_deadlines(self):

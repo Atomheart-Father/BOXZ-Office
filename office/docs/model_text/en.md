@@ -7,6 +7,8 @@ Position: app.lead.
 To do: nothing.
 Work: open a Work with office_work_get for its goal, material and feedback; do it with your own file and terminal tools; deliver the files you changed with office_work_publish; review with office_work_review; find people and material with office_lookup. Versions, grants and notices are handled by the system.
 Talk: send an ordinary letter with office_letter_send (recipient, subject, need, body; the sender is always you). Answer a letter in your inbox with office_letter_reply -- give the original id (that inbox file name minus .md, copied whole; a shortened id is refused) and your body; recipient and subject are pre-filled from it, and it moves to done. An **Office system letter** (sender is office or postoffice) names a Work step: act on it, do not reply. Use the postoffice send command only for batches or scripts (rules: postoffice --help).
+
+Create Work, submit a Request, or send a letter with a unique `operation_ref` chosen before the call. Reuse it with the same arguments if the response is lost.
 Position instructions: not configured or pending approval.
 ```
 
@@ -169,7 +171,7 @@ Position instructions: not configured or pending approval.
   "total": 7
 }
 ```
-### call 3: {"tool": "office_work_create", "args": {"project_ref": "{{1.items.0.project_ref}}", "objective": "修复导出文件名中的保留字符", "assignee": "app.dev", "reviewer": "qa", "acceptance": "Windows 保留字符要替换", "references": ["repo/app/export.py"]}}
+### call 3: {"tool": "office_work_create", "args": {"operation_ref": "export-reserved-filenames-01", "project_ref": "{{1.items.0.project_ref}}", "objective": "修复导出文件名中的保留字符", "assignee": "app.dev", "reviewer": "qa", "acceptance": "Windows 保留字符要替换", "references": ["repo/app/export.py"]}}
 ```
 {
   "work_ref": "prj-1/W1",

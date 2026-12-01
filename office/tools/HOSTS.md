@@ -1,0 +1,71 @@
+# BOXZ OFFICE 六宿主接入与行为差异
+
+[English](HOSTS.en.md) · [返回 README](../../README.md) · [使用指南](USER_GUIDE.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)
+
+BOXZ OFFICE 在六个 AI 宿主上暴露同一套 **39 个对外 `office_*` 工具**，但各宿主的原生接入通道、空闲唤醒、忙时插入、授权边界与资源投影存在差异。所有宿主均通过 `office_request_create({ "kind": "join", "reason": "..." })` 开通个人信箱，身份由受控端点注入。
+
+---
+
+## 总览对比
+
+| 宿主 | 安装与接入方式 | 空闲自动唤醒 | 忙时收到行动信 | 授权与信任模型 | 工具暴露与本地资源（Skills / MCP） |
+|---|---|---|---|---|---|
+| **Codex Desktop** | 安装器自动通过 `codex mcp add` 登记 `office` MCP（`--codex-native`），并在 `~/.codex/hooks.json` 安装只上报原生运行状态的观测钩子（替换旧 Office 钩子、保留用户钩子） | 支持（原生队列 `thread/queue/add`） | `thread/queue/add` 入队，后续行动信经 `thread/queue/update` 追加到同一待处理项 | 保留 Codex 原生授权与工作区信任；项目 MCP 依赖工作区信任 | MCP 暴露 39 工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${CODEX_HOME:-~/.codex}/skills`（用户级）；托管 MCP：全局 + 项目 |
+| **Claude Code** | 安装器自动写入 `office-plugin`（MCP `--claude-native`）与原生 hooks（`settings.json`） | 支持 | `PostToolBatch` 钩子在当前工具批次返回后并入执行 | 保留 Claude Code 原生权限与信任流程 | 插件 MCP 暴露 39 工具；Skills 共享链接投影与扫描：`${CLAUDE_CONFIG_DIR:-~/.claude}/skills` 与 `<ws>/.claude/skills`；托管 MCP：全局 + 项目 |
+| **Pi** | 安装器自动安装原生扩展 `extensions/office-tools.ts` 并更新 `settings.json` | 支持 | 扩展在工具返回后的下一个安全边界并入当前执行 | 保留 Pi 原生信任；项目 MCP 依赖工作区信任 | 扩展原生暴露 39 工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills`、`<ws>/.pi/skills` 及配置路径；托管 MCP：全局 + 项目 |
+| **OpenCode** | 安装器自动写入全局插件 `plugins/office-postoffice/index.ts`；首次可配 `--opencode-workspace` 关闭该工作区空闲回收 | 支持 | 插件在工具边界通过原生 `steer` 并入当前执行 | 保留 OpenCode 原生权限 | 插件原生暴露 39 工具；Skills 共享链接投影：`.agents/skills` 与 `.claude/skills`，原生同时扫描 `${XDG_CONFIG_HOME:-~/.config}/opencode/skills`、`<ws>/.opencode/skills` 及配置路径；托管 MCP：全局 + 项目 |
+| **DeepSeek Harness (DSH)** | **实验接入**：手动在 `~/.dsh/profiles/desktop/cordis.patch.yml` 追加 `office-dsh` 插件并重启 | 支持（空闲时 `agent.followup`） | 回合运行中通过 `agent.steer` 注入 | 保留 DSH 原生权限 | 插件原生暴露 39 工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${DSH_HOME:-~/.dsh}/skills` 与 `<ws>/.dsh/skills`；托管 MCP：**仅全局**（不支持项目级覆盖） |
+| **Antigravity (AGY)** | 安装器自动登记 `~/.gemini/config/mcp_config.json`（`--agy-native`），并安装 `~/.local/bin/office-agy` | **`office-agy` 支持**；普通 `agy` 终端**不支持** | `office-agy` 忙时自动排队，待当前回合结束后自动续办 | `office-agy` 可记住它自己接入的 Office MCP，其他工具沿用 AGY 原生审批；其会话配置覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留 | MCP 暴露 39 工具；托管 MCP：全局（`~/.gemini/config/mcp_config.json`）+ 项目（`.agents/mcp_config.json`）；托管 Skills 暂不扫描也不投影到 AGY |
+
+---
+
+## 各宿主实操与已知限制
+
+### Codex Desktop
+- **配置与升级**：安装器检测 `codex` 可执行文件后自动更新 MCP `office` 命令与参数，保留用户已有配置和工具开关，并在 `~/.codex/hooks.json` 安装只上报原生运行状态的 Office 观测钩子（替换旧 Office 钩子、保留用户其他钩子）。升级后重连或开启新会话，用 `office_whoami` 核对 `loaded.version`。
+- **已知限制**：
+  - 从未接收过用户输入的新线程可能可入队但缺少回合历史，该情形下的自动唤醒未经验证。
+  - 原生队列删除接口无法以“队列内容仍为原 Office 文本”为条件删项，已入队的过期续办仍可能运行一次；后续新信不受影响。
+
+### Claude Code
+- **配置与升级**：安装器检测 `claude` 后在 `$CLAUDE_CONFIG_DIR`（默认 `~/.claude`）写入 `office-plugin` 与 `settings.json` 钩子。升级后重启或重新加载会话并用 `office_whoami` 核对版本。
+- **行为说明**：空闲时自动唤醒原会话；忙时通过 `PostToolBatch` 钩子在当前工具批次返回后注入合批信件。
+
+### Pi
+- **配置与升级**：安装器检测 `pi` 后在 `$PI_CODING_AGENT_DIR`（默认 `~/.pi/agent`）安装 `extensions/office-tools.ts`。升级后可在**原会话直接执行 `/reload`** 加载新版扩展，再用 `office_whoami` 确认 `loaded.version`。
+
+### OpenCode
+- **配置与升级**：全局插件位于 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`。
+- **防空闲回收**：首次安装建议在目标工作区加上 `--opencode-workspace /absolute/path/to/workspace`，安装器会在该工作区的 OpenCode 原生配置中关闭空闲回收，后续升级自动沿用；其他工作区保持各自默认设置。
+
+### DeepSeek Harness (DSH)
+- **手动接入步骤（实验）**：先完成 Preview 3 安装，在 `~/.dsh/profiles/desktop/cordis.patch.yml` 中保留现有插件并追加（将路径替换为本机真实 Office home）：
+  ```yaml
+  - insert:
+      - id: office-dsh
+        name: /absolute/path/to/office11/runtime/office/ext/office_dsh.mjs
+        config:
+          home: /absolute/path/to/office11
+  ```
+  保存后完全退出并重新打开 DeepSeek Harness，在会话内调用 `office_request_create({ "kind": "join", "reason": "..." })` 即可使用。移除该条目并重启即可停用。
+- **已知限制**：当前为实验接入，未纳入安装器自动写入；托管 MCP 仅遵循全局开关，不支持在项目工作区单独覆盖。
+
+### Antigravity (AGY)
+- **两种入口的明确边界**：
+  - **推荐交互入口（`office-agy`，支持自动唤醒）**：安装器在 `~/.local/bin/office-agy` 生成短命令，在项目目录中直接执行 `office-agy`（默认沿用当前目录与已安装 Office home；支持 `--resume <session_id>` 恢复原会话、`/cancel` 中断当前轮、`/exit` 退出）。该入口基于官方 `agy acp`，支持空闲立即唤醒与忙时自动排队、回合结束后自动续办。也可在支持 ACP 的客户端中配置 `node <Office home>/runtime/office/ext/office_agy.mjs --home <Office home>`。
+  - **普通 `agy` 终端（仅按需工具，不支持自动唤醒）**：`agy` 1.5.19 普通终端没有受支持的本地入站推送通道。安装器仅通过官方 `agy mcp add` 在 `~/.gemini/config/mcp_config.json` 登记 `office` MCP（保留用户其他配置），供用户手动对话时调用工具，**不会**自动唤醒或自动收信。
+- **只暴露一份 Office MCP**：正常安装会把 `office` 登记到全局 `~/.gemini/config/mcp_config.json`，供普通 `agy` 手动调用。`office-agy` 启动时会为本次 `agy acp` 建立临时 Gemini 配置覆盖层，只移除其中由安装器写入的托管 `office` 条目，再注入会话唯一的 Office MCP；因此模型在同一会话里只会看到一套 Office 工具，其他全局 MCP 与普通 `agy` 的全局 Office 均保留。覆盖层只把 `mcp_config.json` 作为受控副本，其余路径（含首次运行时创建的 `antigravity-cli` 会话、登录与设置目录）直接链接到真实 Gemini 根，不复制用户原生状态。`office-agy` 启动时快照 `mcp_config.json`；修改全局 MCP 配置后需重启 `office-agy` 才生效。AGY 的项目配置（`.agents/mcp_config.json`）无法禁用继承自全局的 MCP。
+- **Office MCP 授权**。在 `office-agy` 第一次请求 Office 工具权限时选 **Allow**，再输入 `y` 记住该 Office home 的授权。第二问直接回车只允许这一次，第一问直接回车不会批准；在第二问输入 `c`、`/cancel` 或按 Ctrl+C 会取消本次授权，不写入授权也不执行该工具，下一条输入正常进入新回合。重开会话后，当行动信触发读信、查 Work 或交付时，`office-agy` 会沿用已记住的授权。其他 MCP、文件和命令继续遵守 AGY 原有的审批规则。
+- **撤销已记住的授权**。在终端运行 `office-agy --revoke-office-permissions`。若使用了自定义目录，加上启动时的 `--home DIR`。下次调用 Office 工具会重新询问。
+- **已知限制**：
+  - 持久授权适用于 `office-agy` 注入的 Office MCP。通过普通 `agy` 或外部 ACP 客户端调用时，沿用该客户端的授权流程。同名的其他 MCP 服务不会继承授权。
+  - 若投递仅留有排队证据但在核实原生受理前进程异常退出，该信件会保持待核（`delivery_unresolved`），Office 不会自动重发。
+  - `agy` 1.5.19 会将部分提供方错误（包括 HTTP 402）作为普通文本输出并返回 `end_turn`；Office 仅依据 ACP 结构化错误确认额度耗尽，此类错误可能仅在 AGY 原窗口可见。
+
+---
+
+## 升级后重载与版本核对
+
+安装器更新的是本机入口与后台服务；已经在运行中的宿主长连接可能仍停留在旧版。升级完成后：
+1. 按对应宿主原生方式重载（Pi 可在原会话用 `/reload`；其余宿主按原生方式重连或重启，DSH 需完全重启）。
+2. 在会话中调用 `office_whoami({})` 检查 `loaded.version`，或在 App「宿主」页 / `office_release_status` 核对各绑定是否已上报新版本。未上报即视为「未知」。
