@@ -18,7 +18,7 @@ python <新发布目录>/office/tools/install_release.py --home "${POSTOFFICE_HO
 
 一次发布按同一个固定包切换后端和全局宿主入口。先备份配置、确认当前回合结束，再切换服务、更新入口并用宿主原生方式重载。检查现有宿主已发现新入口、实际工具或版本回执正常后，将旧包和已确认的重复 Office 入口移出加载目录。未重连的原会话单独记下实际加载状态。
 
-OpenCode 2 全局入口在 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`。Pi 使用原生扩展，Claude Code 使用原生插件及钩子。Codex 的工具走 MCP，收信走原生队列。安装会移除旧的 Office Codex 钩子并保留用户其他钩子。升级后通过宿主原生方式重载，再用受控身份回读业务数据和 `release.status` 的加载版本。各宿主的收信时机见[投递验收](../TESTING.md#mail-delivery-by-host)。
+OpenCode 2 全局入口在 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`。Pi 使用原生扩展，Claude Code 使用原生插件及钩子（升级后须关闭窗口以新进程 `claude --resume` 重开，勿用同进程 `/restart`，否则不会重新触发 `SessionStart` 唤醒等待钩子）。Codex 的工具走 MCP，收信走原生队列。安装会移除旧的 Office Codex 钩子并保留用户其他钩子。升级后通过宿主原生方式重载，再用受控身份回读业务数据和 `release.status` 的加载版本。各宿主的收信时机见[投递验收](../TESTING.md#mail-delivery-by-host)。
 
 本机 App 复用同一个安装目录下 `sock/` 的受控描述符。双击安装目录中的 `BOXZ OFFICE.app` 便会连接旁边的服务。显式指定 `BOXZ_OFFICE_HOME` 或 `POSTOFFICE_HOME` 可接隔离实例。
 
