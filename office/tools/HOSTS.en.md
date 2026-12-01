@@ -28,7 +28,7 @@ BOXZ OFFICE exposes the exact same **39 public `office_*` tools** across all six
   - The native queue delete API cannot condition deletion on exact Office text, so an obsolete already-queued continuation can still run once; later eligible mail continues independently.
 
 ### Claude Code
-- **Setup & upgrades**: When `claude` is detected, `install_release.py` installs `office-plugin` and hooks under `$CLAUDE_CONFIG_DIR` (default `~/.claude`). Restart or reload sessions after upgrading and verify `loaded.version`.
+- **Setup & upgrades**: When `claude` is detected, `install_release.py` installs `office-plugin` and hooks under `$CLAUDE_CONFIG_DIR` (default `~/.claude`). After upgrading, **close the window and reopen a fresh process with `claude --resume`** (do not rely on in-process `/restart`, which does not re-trigger the `SessionStart` wake-wait hook), then verify `loaded.version`.
 - **Delivery**: Wakes idle sessions automatically; during active turns, `PostToolBatch` delivers the batch after the tool batch returns.
 
 ### Pi
@@ -67,5 +67,5 @@ BOXZ OFFICE exposes the exact same **39 public `office_*` tools** across all six
 ## Reloading & Verifying Versions After Upgrade
 
 Running `install_release.py` updates the daemon and installed entry points, but already-open long-lived host sessions can remain on an older loaded version until reloaded:
-1. Reload each host natively (`/reload` in Pi; reconnect/restart other hosts; full quit & relaunch for DSH).
+1. Reload each host natively (`/reload` in Pi; close the window and reopen a fresh process with `--resume` for Claude Code instead of `/restart`; full quit & relaunch for DSH; reconnect/restart other hosts).
 2. Run `office_whoami({})` to verify `loaded.version`, or inspect App **Hosts** / `office_release_status`. Unreported versions are shown as unknown.

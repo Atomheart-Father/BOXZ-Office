@@ -28,7 +28,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 **39 个对外 `office_*` 工�
   - 原生队列删除接口无法以“队列内容仍为原 Office 文本”为条件删项，已入队的过期续办仍可能运行一次；后续新信不受影响。
 
 ### Claude Code
-- **配置与升级**：安装器检测 `claude` 后在 `$CLAUDE_CONFIG_DIR`（默认 `~/.claude`）写入 `office-plugin` 与 `settings.json` 钩子。升级后重启或重新加载会话并用 `office_whoami` 核对版本。
+- **配置与升级**：安装器检测 `claude` 后在 `$CLAUDE_CONFIG_DIR`（默认 `~/.claude`）写入 `office-plugin` 与 `settings.json` 钩子。升级后请**关闭窗口并以新进程 `claude --resume` 重开会话**（不要使用同进程 `/restart`，它不会重新触发 `SessionStart` 唤醒等待钩子），再用 `office_whoami` 核对版本。
 - **行为说明**：空闲时自动唤醒原会话；忙时通过 `PostToolBatch` 钩子在当前工具批次返回后注入合批信件。
 
 ### Pi
@@ -67,5 +67,5 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 **39 个对外 `office_*` 工�
 ## 升级后重载与版本核对
 
 安装器更新的是本机入口与后台服务；已经在运行中的宿主长连接可能仍停留在旧版。升级完成后：
-1. 按对应宿主原生方式重载（Pi 可在原会话用 `/reload`；其余宿主按原生方式重连或重启，DSH 需完全重启）。
+1. 按对应宿主原生方式重载（Pi 可在原会话用 `/reload`；Claude Code 须关闭窗口以新进程 `--resume` 重开，勿用 `/restart`；DSH 需完全重启；其余宿主按原生方式重连或重启）。
 2. 在会话中调用 `office_whoami({})` 检查 `loaded.version`，或在 App「宿主」页 / `office_release_status` 核对各绑定是否已上报新版本。未上报即视为「未知」。
