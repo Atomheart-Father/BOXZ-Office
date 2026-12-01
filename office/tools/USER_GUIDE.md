@@ -138,7 +138,7 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 | App 位置 | 人类在 App 中的操作 | 对应的 Agent 工具 / CLI |
 |---|---|---|
 | **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；打开岗位抽屉查看职责、来信、关联 Work，或给席位发信 | `office_lookup`、`office_position_profile`、`office_position_duties_set`、`office_letter_list`、`office_letter_send` |
-| **宿主 / Hosts** | 查看全部已登记会话、宿主类型、承载岗位、加载版本、额度阻断与投递计数；执行会话下线（`unbind`） | `office_release_status`、`office_whoami`、`office_binding_revoke`、`office_request_create(kind="unbind")` |
+| **宿主 / Hosts** | 查看全部已登记会话、宿主类型、承载岗位、加载版本、额度阻断与投递计数；执行会话下线（`unbind`，**不可逆解绑**：原会话将从列表移除且无法再次 `join` 上线，额度耗尽时无需下线） | `office_release_status`、`office_whoami`、`office_binding_revoke`、`office_request_create(kind="unbind")` |
 | **工作 / Work** | 按项目查看待审 Work 与已完成 Work 关系图（`based_on` / `modifies`）、按模型筛选、并排比较审核轮次与用量；打开抽屉读提交并执行通过/退回审核 | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_runnable` |
 | **资源 / Resources** | 在全局或项目工作区查看/开关本机 Skills 与托管 MCP；在本页点右上角「刷新」按所选范围扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office-cli resources list`、`office-cli resources set`（资源切换以 App 与 CLI 为准，无单独 MCP 工具） |
 | **用量 / Usage** | 查看按会话绑定汇总的线程 token 用量（输入、输出、缓存读取、含估算标记与未绑定记录） | `office_usage_read`（`group_by: "binding"` 或按 `project_ref` 查询） |
@@ -161,6 +161,7 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 | **行动信发出后对方未自动唤醒** | ① 检查发送的是 `intent: "request"` 而非 `fyi` 或 `cc`；② 检查合批窗口是否尚未到期（默认 90 秒）；③ 在 App「宿主」页或 `office_release_status` 核对对方是否在线、是否处于额度阻断、岗位是否空缺，以及宿主是否属于支持自动唤醒的入口（普通 `agy` 终端不支持自动唤醒，须用 `office-agy`）；④ 读原信或 Work 现状，不要靠反复发信催促。 |
 | **交付或编辑被拒** | 看返回 `reason_code`：`stale` 请先 `office_work_get` 取最新 `version`；`submitted_contract_frozen` 说明 Work 正在待审，请先退回或撤回再改；`dependency_open` 说明 `waits_for` 前置未完成；`not_submitter` 说明待审提交属于前任，须由原提交人撤回或审核人退回；`out_of_scope` 请核对 `workspace-map.json` 与 Work `scope`。 |
 | **升级后旧会话仍是旧版本** | 刷新 App 不会重载宿主会话。请按各宿主原生方式重载/重连（详见[六宿主行为差异](HOSTS.md)），再用 `office_whoami` 核对 `loaded.version`。 |
+| **点「下线 / 全部下线」后会话消失且无法重新上线** | 「下线」执行的是永久解除绑定（`unbind`），原原生会话会被撤销并从「宿主」页移除，且不能再通过 `join` 重新签发；**但岗位、岗位信箱、历史信件与 Work 全部保留**。请新开宿主会话执行 `office_request_create({ "kind": "join", ... })` 并重新任命回原岗位即可接续。若是模型额度耗尽，**无需点下线**——邮局会自动暂停唤醒并将审批按顺位流转，额度恢复后在原会话完成一轮对话即自动解封并补送积压来信。 |
 
 ### 备份与停用 / 移除接入
 - **安装回滚备份**：每次安装自动在 `<Office home>/backups/install-*` 保留最近 3 份入口备份（含 `paths.json`）；如需长期保留某份，可在该目录放一个 `.keep` 文件。
