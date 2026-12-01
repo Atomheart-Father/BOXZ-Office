@@ -10,6 +10,7 @@
 import json
 import os
 import sqlite3
+from functools import cache
 from pathlib import Path
 
 from lib import host_discovery, local_mcp, managed_mcp, managed_skills, mcp_native, native_resources
@@ -62,10 +63,10 @@ class SharedNativeSkillControl:
     A host changed after inventory is therefore applied, not skipped from stale facts.
     """
 
-    def __init__(self, name, row, members):
+    def __init__(self, name, hosts, members):
         self.name = name
         self._hosts = tuple((host["enabled"], members[host["host"]])
-                            for host in row["hosts"])
+                            for host in hosts)
         self._snapshot = None
         self._target = None
 
@@ -145,33 +146,42 @@ class ResourceOperations:
 
     def _attach_shared_native_control(self, row, controls, writable):
         """Give one native Skill identity a single switch over its installed hosts."""
-        hosts = row["hosts"]
+        # DSH publishes discovery facts only. The native switch still controls the hosts
+        # whose settings Office knows how to write. Managed links retain their own switch.
+        hosts = [host for host in row["hosts"] if host["host"] != "dsh"]
         members = {host["host"]: controls[(row["id"], host["host"])][1]
                    for host in hosts
                    if host.get("enabled") is not None and (row["id"], host["host"]) in controls}
         enabled = all(host.get("enabled") is True for host in hosts)
-        can_toggle = bool(writable and hosts and len(members) == len(hosts))
+        can_toggle = bool(writable and hosts and not row.get("skill_conflict") and len(members) == len(hosts))
         row["managed_control"] = {"enabled": enabled, "can_toggle": can_toggle}
         if can_toggle:
             controls[(row["id"], "shared")] = (
-                enabled, SharedNativeSkillControl(row["name"], row, members))
+                enabled, SharedNativeSkillControl(row["name"], hosts, members))
 
-    def _resource_catalog(self, workspace, writable, *, mcp_only=False):
+    def _resource_catalog(self, workspace, writable, *, mcp_only=False, discover_sources=False):
         home = Path(self.home)
         installed = host_discovery.installed()
         mcp, mcp_controls = managed_mcp.inventory(home, workspace, writable, installed=installed)
         if mcp_only:
             return mcp, mcp_controls
-        rows, controls, facts = native_resources.inventory_facts(workspace, writable, installed=installed)
-        managed, skill_controls = managed_skills.inventory(home, workspace, writable, installed=installed)
+        read, paths = cache(native_resources._read), cache(native_resources._paths)
+        rows, controls, facts = native_resources.inventory_facts(
+            workspace, writable, read, installed=installed, paths=paths)
+        sources = (native_resources.workspace_skill_sources(read_workspace_map(home), installed, read, paths).items()
+                   if discover_sources else ())
+        managed, skill_controls = managed_skills.inventory(
+            home, workspace, writable, installed=installed, sources=sources, native_rows=rows)
         controls.update(skill_controls)
         for row in managed:
             # 链接状态（Office 管的开关）与宿主原生有效状态（宿主规则）分开呈现；
-            # 单宿主事实来自同一轮扫描，不要求四宿主清单里刚好有这一行。
+            # 单宿主有效状态来自同一轮扫描。
             per_host = facts.get(row["id"], {})
             for host in row["hosts"]:
                 host["linked"] = host["enabled"]
-                if host["host"] in per_host:
+                if row.get("skill_source_unavailable"):
+                    host["enabled"] = False
+                elif host["host"] in per_host:
                     host["enabled"] = per_host[host["host"]]
                 else:
                     host["enabled"] = False if not host["linked"] else None
@@ -195,7 +205,8 @@ class ResourceOperations:
             workspace, refs, selected, writable, mcp_only = self._inventory_scope(conn, actor, project_ref, workspace_ref)
         rows = []
         if workspace is not None or project_ref is None:
-            rows, _ = self._resource_catalog(workspace, writable, mcp_only=mcp_only)
+            rows, _ = self._resource_catalog(workspace, writable, mcp_only=mcp_only,
+                                             discover_sources=actor == self._request_user())
         return {"items": rows, "workspace_refs": refs, "workspace_ref": selected, "shared_workspace": bool(workspace and not writable)}
 
     def resource_mcp_scan(self, actor, *, project_ref=None, workspace_ref=None, act_key):
@@ -257,11 +268,13 @@ class ResourceOperations:
             workspace, _, _, writable, mcp_only = self._inventory_scope(conn, actor, project_ref, workspace_ref)
             if not writable:
                 raise self.CoreError("conflict", "需要该项目独有的工作区", en="This change requires a workspace exclusive to the project")
-        rows, controls = self._resource_catalog(workspace, writable, mcp_only=mcp_only)
+        rows, controls = self._resource_catalog(workspace, writable, mcp_only=mcp_only,
+                                               discover_sources=actor == self._request_user())
         is_mcp = any(row["id"] == resource_id and row["kind"] == "mcp" for row in rows)
         if mcp_only and not is_mcp:
             raise self.CoreError("forbidden", "管理员可管理全局 MCP", en="Administrators can manage global MCP")
         found = controls.get((resource_id, host))
+        recoverable_skill = found and isinstance(found[1], managed_skills.ManagedControl)
 
         with self._authority_lock():
             with self._txn(read_only=True) as conn:
@@ -270,9 +283,10 @@ class ResourceOperations:
                     raise unknown()
                 replay, _ = self.storage.action_replay(conn, actor, op, act_key, params)
                 if replay is not None and not replay.get("rolled_back"):
-                    if replay.get("outcome_unknown"):
+                    if not replay.get("outcome_unknown"):
+                        return replay
+                    if not recoverable_skill:
                         raise unknown()
-                    return replay
             # A non-shared native control has no lightweight current reader.
             # Re-discover it under the lock until its native CAS is available.
             if host != "shared" and not is_mcp:
@@ -290,12 +304,16 @@ class ResourceOperations:
             if current != enabled and current != expected_enabled:
                 raise self.CoreError("stale", "原生配置已变化，请刷新", en="Native settings changed; refresh")
             precheck = getattr(control, "precheck", None)
-            if precheck is not None:
-                try:
+            try:
+                if precheck is not None:
                     precheck(enabled)
-                except managed_skills.NameConflict as exc:
-                    raise self.CoreError("conflict", exc.message("zh"), en=exc.message("en"),
-                                         reason_code=exc.reason_code, paths=exc.paths) from exc
+                if enabled and project_ref is None and isinstance(control, managed_skills.ManagedControl):
+                    with self._txn(read_only=True) as conn:
+                        roots = {root for _, _, root in self._resource_workspaces(conn)}
+                    control.check_workspaces(sorted(roots), resource_id)
+            except managed_skills.NameConflict as exc:
+                raise self.CoreError("conflict", exc.message("zh"), en=exc.message("en"),
+                                     reason_code=exc.reason_code, paths=exc.paths) from exc
             must_apply = current != enabled or host == "shared"
             receipt = {"outcome_unknown": True} if must_apply else result
             workspaces = None
@@ -304,7 +322,8 @@ class ResourceOperations:
                 if checked != workspace or not still_writable or (checked_mcp_only and not is_mcp):
                     raise unknown()
                 replay, digest = self.storage.action_replay(conn, actor, op, act_key, params)
-                retry = bool(replay and replay.get("rolled_back"))
+                retry = replay and (replay.get("rolled_back") or
+                                    recoverable_skill and replay.get("outcome_unknown"))
                 if replay is not None and not retry:
                     if replay.get("outcome_unknown"):
                         raise unknown()

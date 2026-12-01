@@ -56,7 +56,7 @@ from delivery.round import MESSAGES
 from lib import host_discovery
 from lib.watchdog import shell_tool
 from r import endpoint as endpoint_mod
-from storage import StorageError, directory_lock, prune_backups
+from storage import StorageError, config_commit_lock, directory_lock, prune_backups
 
 
 # --------------------------------------------------------------------------- supply file
@@ -292,7 +292,8 @@ class Officed:
             actor = it["actor"]
             gen = int(it.get("generation") or 1)
             host = it.get("host_session_ref")
-            with self.core._authority_lock():
+            # Startup must wait for another process's commit, not fail a bounded authority lock.
+            with config_commit_lock(self.core.home):
                 with self.core._txn(read_only=True) as conn:
                     current = conn.execute("SELECT * FROM bindings WHERE binding_id=?", (bid,)).fetchone()
                 inst = it.get("instance") or (current["instance"] if current and gen == current["generation"]
@@ -763,7 +764,12 @@ class Officed:
         if upgrade is not None:
             return upgrade
         if req.get("op") == "identity.join":
-            return self._issue_personal_binding(req, b)
+            try:
+                return self._issue_personal_binding(req, b)
+            except core_mod.CoreError as exc:
+                if getattr(exc, "code", None) == "busy":
+                    return self.ep.refused(exc)
+                raise
         if req.get("op") in self._WAKE_OPS:
             frame = self._wake_op(req, b, disconnected)
             receipt = frame.get("result") or {}

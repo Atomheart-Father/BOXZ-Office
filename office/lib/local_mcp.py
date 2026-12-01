@@ -38,19 +38,21 @@ def _definition(name, entry):
     if isinstance(command, list) and command:
         command, *head = command
         args = [*head, *args]
-    args = [str(arg) for arg in args]
+    if not all(isinstance(arg, str) for arg in args):
+        return None, "invalid"
     text = " ".join([str(command or ""), *args])
     if OFFICE_ENTRY.search(text) or name.lower() in ("office", "office-mcp"):
         return None, "office"
     headers = entry.get("headers") or entry.get("http_headers") or {}
     env = entry.get("env") or entry.get("environment") or {}
     url = entry.get("url") or entry.get("serverUrl")
-    if (entry.get("bearer_token_env_var") or entry.get("env_vars") or managed_mcp.scan_has_credentials(
-            args=args, env=map(str, env) if isinstance(env, dict) else (), headers=headers,
-            url=url if isinstance(url, str) else "")):
+    stdio = isinstance(command, str) and command and "://" not in command
+    if (entry.get("bearer_token_env_var") or entry.get("env_vars") or not managed_mcp.scan_is_portable(
+            command=command if isinstance(command, str) else "", args=args, env=env, headers=headers,
+            url=url if not stdio and isinstance(url, str) else "")):
         return None, "credentials"
     enabled = entry.get("disabled") is not True and entry.get("enabled") is not False
-    if isinstance(command, str) and command and "://" not in command:
+    if stdio:
         raw = {"name": name, "transport": "stdio", "enabled": enabled, "command": command,
                "args": args,
                "env": {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}}
@@ -82,6 +84,9 @@ def _collect(workspace, cache):
             definition, reason = _definition(name, entry)
             if definition is None:
                 skipped.append({"name": name, "host": host, "reason": reason, "source": source})
+                continue
+            if workspace is None and managed_mcp._host_relative_launch(definition):
+                skipped.append({"name": name, "host": host, "reason": "host-relative-launch", "source": source})
                 continue
             found.append((name, definition, host, source))
     return found, skipped

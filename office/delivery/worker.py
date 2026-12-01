@@ -45,7 +45,7 @@ import json
 import os
 
 from delivery import due as due_mod
-from delivery.coord import manager_boxes
+from delivery import coord
 
 #: How many rows one pass takes. A backlog is worked oldest-first across passes rather than in one
 #: unbounded transaction: each row commits separately, and a long pass is a long period during which
@@ -369,20 +369,26 @@ class WaitDeadlineHandler(Handler):
         if not same:
             due_mod.clear(conn, "wait_deadline", work_ref, now_ts=at)
             return {"decision": "moot", "work_ref": work_ref}
-        boxes = manager_boxes(self.core, conn, w["project_ref"], at)
+        boxes, fallback = coord.supervision_route(self.core, conn, w["project_ref"], at,
+                                                   operator=self.core._request_user())
         if not boxes:
             due_mod.clear(conn, "wait_deadline", work_ref, now_ts=at)
             return {"decision": "moot", "work_ref": work_ref}
         fact = (row["payload"] or {}).get("fact")
+        if fallback and any(n["kind"] == "work.blocked" and n["need"] == coord.SUPERVISION_NEED
+                            and n["box"] in boxes for n in coord.wait_notices(self.core, conn, fact)):
+            due_mod.fire(conn, "wait_deadline", work_ref, expected_version=row["version"], now_ts=at)
+            return {"decision": "already_supervised", "work_ref": work_ref}
         escalate = "%s:escalated" % fact
+        action = ("当前没有有效的项目管理授权，请恢复授权并将此阻塞交给负责经理。" if fallback
+                  else "先读 office_work_get，再决定改派（work.update assign）、催办（给解环人写信）或取消（work.update cancel）。")
         sent = self.core.system_letter(
             letter_id="waitup-" + hashlib.sha256(escalate.encode("utf-8")).hexdigest()[:16],
             boxes=boxes,
             subject="阻塞仍未解除：%s" % work_ref,
             body=("%s 的等待已到截止时间，重读后它仍被阻塞（等待理由仍在 Work 上）。\n"
-                  "同一段只升级这一次。先读 office_work_get，再决定改派（work.update assign）、"
-                  "催办（给解环人写信）或取消（work.update cancel）。" % work_ref),
-            need="决定改派、催办或取消",
+                  "同一段只升级这一次。%s" % (work_ref, action)),
+            need=coord.SUPERVISION_NEED if fallback else "决定改派、催办或取消",
             kind="work.blocked", fact_key=escalate, work_ref=work_ref, conn=conn, now_ts=at)
         fired = due_mod.fire(conn, "wait_deadline", work_ref,
                              expected_version=row["version"], now_ts=at)
@@ -402,6 +408,7 @@ class GrantExpiryHandler(Handler):
         if grant and not grant["revoked_at"]:
             before = self.core._pending_approval_routes(conn, at, projects=(grant["project_ref"],), from_notices=True)
             self.core._reroute_pending_approvals(conn, before, at)
+            coord.reroute_blocked(self.core, conn, grant["project_ref"], f"{ref}:expiry", at)
         return {"decision": "expired"}
 
 

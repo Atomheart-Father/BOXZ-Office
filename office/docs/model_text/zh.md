@@ -7,6 +7,8 @@
 待办：没有。
 工作：用 office_work_get 打开 Work 看目标、材料和退回意见；用你自己的文件和终端工具完成；完成后用 office_work_publish 交付改过的文件；审核用 office_work_review；找人和资料用 office_lookup。版本、授权和通知都由系统处理。
 沟通：给某人/某岗位发普通信直接用 office_letter_send（收件人、事由、需要、正文四个字段，发信人自动是你）。回了你收件箱里的信，用 office_letter_reply 给原信编号和回复正文即可——收件人与事由按原信预填（编号＝收件箱里那个文件名去掉 .md，**抄全**，截短会被拒），发出后原信自动收进 done。**Office 系统信**（来源是 office 或 postoffice）按信里说的 Work 动作办，不回信。批量的、或要在脚本里发的，才用 postoffice send 子命令（规则见 postoffice --help）。
+
+创建 Work、提交申请和发信时，先为本次操作取定唯一的 `operation_ref`。回包丢失时用原编号和原参数重试。
 岗位指令：未配置或待确认。
 ```
 
@@ -169,7 +171,7 @@
   "total": 7
 }
 ```
-### call 3: {"tool": "office_work_create", "args": {"project_ref": "{{1.items.0.project_ref}}", "objective": "修复导出文件名中的保留字符", "assignee": "app.dev", "reviewer": "qa", "acceptance": "Windows 保留字符要替换", "references": ["repo/app/export.py"]}}
+### call 3: {"tool": "office_work_create", "args": {"operation_ref": "export-reserved-filenames-01", "project_ref": "{{1.items.0.project_ref}}", "objective": "修复导出文件名中的保留字符", "assignee": "app.dev", "reviewer": "qa", "acceptance": "Windows 保留字符要替换", "references": ["repo/app/export.py"]}}
 ```
 {
   "work_ref": "prj-1/W1",

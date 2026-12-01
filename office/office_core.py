@@ -406,10 +406,12 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         return {actor} | {row[0] for row in conn.execute(
             "SELECT position FROM position_holders WHERE holder=?", (actor,))}
 
+    _authority_lock_timeout = 3.0
+
     @contextlib.contextmanager
     def _authority_lock(self):
         """Hold the shared explicit-home config/routes commit lock for authority changes."""
-        with storage.config_commit_lock(self.home) as acquired:
+        with storage.config_commit_lock(self.home, timeout=self._authority_lock_timeout) as acquired:
             if not acquired:
                 raise CoreError("busy", "配置提交锁暂不可用，可重试",
                                 en="The shared config commit lock is unavailable; retry")
@@ -2708,6 +2710,8 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 conn.execute("UPDATE binding_state SET value_json=?, updated_at=? WHERE binding_id=? AND generation=? AND key='quota'",
                              (canonical_json(state), at, *binding))
             return out
+        before = (self._pending_approval_routes(conn, now_ts)
+                  if decision.blocked and not was_blocked else ())
         state = {"blocked": decision.blocked, "episode": episode,
                  "status": status, "limit_window": limit_window, "observed_at": float(ts),
                  "recovered_at": state.get("recovered_at")}
@@ -2716,12 +2720,15 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             " VALUES(?,?,'quota',?,?) ON CONFLICT(binding_id, generation, key)"
             " DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
             (binding[0], binding[1], canonical_json(state), at))
+        self._reroute_pending_approvals(conn, before, now_ts)
         return out
 
     def _quota_activity(self, conn, binding, *, ts, started_ts=None, closed=False):
         from delivery.worker import quota_bindings
-        changed = False
         peers = quota_bindings(conn, *binding)
+        # Only a real recovery transition needs the pending-approval refresh. Closed turns,
+        # stale/repeated events and still-blocked peers must not pre-scan every pending request.
+        recovering = []
         for peer in peers:
             row = conn.execute("SELECT value_json FROM binding_state WHERE binding_id=? AND generation=? AND key='quota'",
                                peer).fetchone()
@@ -2731,9 +2738,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 state = json.loads(row["value_json"] or "{}")
             except (TypeError, ValueError):
                 continue
-            if not isinstance(state, dict):
-                continue
-            if not state.get("blocked") or state.get("observed_at") is None:
+            if not isinstance(state, dict) or not state.get("blocked") or state.get("observed_at") is None:
                 continue
             if closed:
                 state["closed_at"] = max(float(ts), float(state.get("closed_at") or 0))
@@ -2743,19 +2748,23 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             last = max(float(state["observed_at"]), float(state.get("closed_at") or 0))
             if float(ts) <= last or (started_ts is not None and float(started_ts) <= last):
                 continue
+            recovering.append((peer, state))
+        if not recovering:
+            return False
+        at = time.time()
+        before = self._pending_approval_routes(conn, at)
+        for peer, state in recovering:
             state["blocked"] = False
             state["recovered_at"] = float(ts)
             conn.execute("UPDATE binding_state SET value_json=?, updated_at=? WHERE binding_id=? AND generation=? AND key='quota'",
                          (canonical_json(state), float(ts), *peer))
-            changed = True
-        if changed:
-            # Release the session's pending mail atomically with quota recovery.
-            units = set()
-            for peer in peers:
-                actor = conn.execute("SELECT actor FROM bindings WHERE binding_id=? AND generation=?", peer).fetchone()[0]
-                units.add(actor)
-                units.update(self._carried_position_units(conn, peer[0]))
-            due, at = delivery_due, time.time()
-            for unit in units:
-                due.push_back(conn, "batch", unit, at, now_ts=at)
-        return changed
+        self._reroute_pending_approvals(conn, before, at)
+        # Release the session's pending mail atomically with quota recovery.
+        units = set()
+        for peer in peers:
+            actor = conn.execute("SELECT actor FROM bindings WHERE binding_id=? AND generation=?", peer).fetchone()[0]
+            units.add(actor)
+            units.update(self._carried_position_units(conn, peer[0]))
+        for unit in units:
+            delivery_due.push_back(conn, "batch", unit, at, now_ts=at)
+        return True

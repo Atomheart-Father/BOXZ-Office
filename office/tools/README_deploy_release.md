@@ -18,7 +18,7 @@ python <新发布目录>/office/tools/install_release.py --home "${POSTOFFICE_HO
 
 一次发布按同一个固定包切换后端和全局宿主入口。先备份配置、确认当前回合结束，再切换服务、更新入口并用宿主原生方式重载。检查现有宿主已发现新入口、实际工具或版本回执正常后，将旧包和已确认的重复 Office 入口移出加载目录。未重连的原会话单独记下实际加载状态。
 
-OpenCode 2 全局入口在 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`。Pi 使用原生扩展，Claude Code 使用原生插件及钩子。Codex 的工具走 MCP，收信走原生队列。安装会移除旧的 Office Codex 钩子并保留用户其他钩子。升级后通过宿主原生方式重载，再用受控身份回读业务数据和 `release.status` 的加载版本。
+OpenCode 2 全局入口在 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`。Pi 使用原生扩展，Claude Code 使用原生插件及钩子。Codex 的工具走 MCP，收信走原生队列。安装会移除旧的 Office Codex 钩子并保留用户其他钩子。升级后通过宿主原生方式重载，再用受控身份回读业务数据和 `release.status` 的加载版本。各宿主的收信时机见[投递验收](../TESTING.md#mail-delivery-by-host)。
 
 本机 App 复用同一个安装目录下 `sock/` 的受控描述符。双击安装目录中的 `BOXZ OFFICE.app` 便会连接旁边的服务。显式指定 `BOXZ_OFFICE_HOME` 或 `POSTOFFICE_HOME` 可接隔离实例。
 
@@ -26,7 +26,7 @@ OpenCode 2 全局入口在 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/o
 
 ### DeepSeek Harness 桌面实验接入
 
-先安装 Preview 3。DeepSeek Harness 0.2.2-rc.5 需要在桌面 profile 的 `~/.dsh/profiles/desktop/cordis.patch.yml` 追加一项，保留文件里的其他插件。以下路径以默认 Office home 为例，请替换为本机的绝对路径。
+先安装包含 `office_dsh.mjs` 的 Preview 3 候选。DeepSeek Harness 0.2.2-rc.5 需要在桌面 profile 的 `~/.dsh/profiles/desktop/cordis.patch.yml` 追加一项，保留文件里的其他插件。以下路径以默认 Office home 为例，请替换为本机的绝对路径。
 
 ```yaml
 - insert:
@@ -46,10 +46,10 @@ OpenCode 2 全局入口在 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/o
 office-agy
 ```
 
-该入口直接复用 `office/ext/office_agy.mjs` 与官方 `agy acp`，无需第二套投递或恢复逻辑：支持在 Kitty / 终端中正常聊天、收发信、办 Work，保持宿主原生授权（空输入不批准、不自建授权记忆），并在收到 Office 行动信后自动唤醒（空闲立即开始、忙时优先原生 steer 或自动排队并在当前轮结束后继续，无需人工查信或按 Ctrl+Enter，原会话受理与结账各一次）。也可在支持 ACP 的外部客户端中配置 `node /Users/yourname/office11/runtime/office/ext/office_agy.mjs --home /Users/yourname/office11`。
+该入口使用官方 `agy acp`。在 Kitty 或终端中，Office 行动信可自动唤醒空闲会话，忙时排队并在当前回合结束后继续。首次 Office MCP 权限提示选 **Allow**，再答 `y`，就能在这个 Office home 的后续 `office-agy` 会话继续使用该授权。其他工具沿用原生审批。撤销方式见 [AGY 宿主说明](HOSTS.md#antigravity-agy)。外部 ACP 客户端也可使用 `node /Users/yourname/office11/runtime/office/ext/office_agy.mjs --home /Users/yourname/office11` 接入，授权由该客户端处理。
 
 - **普通 `agy` 终端窗口（仅原生工具，不支持自动唤醒）**：`agy` 1.5.19 普通终端没有受支持的本地入站通道。安装器通过官方 `agy mcp add` 将共享 Office 工具以 `--agy-native` 登记到 `~/.gemini/config/mcp_config.json`（保留用户已有配置；未安装 `agy` 时跳过且不触碰该文件），供普通终端按需调用 `office_request_create`（`kind: join`）、`office_whoami` 等工具，但普通 `agy` 终端**不支持**自动唤醒或自动投递，不应将普通终端工具可用等同于自动化收信。
 
-两种入口均使用 `office_request_create` 的 `kind: join` 登记并沿用既有 Office 权限。若 ACP 客户端已配置名为 `office` 的其他 MCP，请先为该服务改名。Preview 3 用 Antigravity CLI 1.5.20 做了隔离 ACP 验收。
+两种入口均使用 `office_request_create` 的 `kind: join` 登记并沿用既有 Office 权限。自动唤醒与 Office MCP 持久授权已在 Antigravity CLI 1.5.20 上隔离验收。
 
 只收到排队证据、崩溃前没能核实原生受理的信会保留为待核，Office 不会自动重发。AGY 1.5.19 会将部分真实提供方错误（包括 HTTP 402）作为普通聊天文本发送，并返回 `end_turn`。Office 只根据 ACP 的结构化错误确认额度耗尽，这类错误可能只显示在 AGY 原窗。

@@ -70,7 +70,9 @@ public struct OfficeSocket: Sendable {
     /// 发一帧、读一帧。返回已解析的 JSON 对象；失败分成未连接 / 未知两类。
     /// `isolatedOnly`：写入用——端点描述里的 socket 与令牌文件也必须在隔离目录下，
     /// 否则 /private/tmp 里放一个指向正式 officed 的描述文件就能绕过开关。
-    func exchange(_ request: [String: Any], isolatedOnly: Bool = false) -> Outcome<[String: Any]> {
+    func exchange(_ request: [String: Any], isolatedOnly: Bool = false,
+                  timeout override: TimeInterval? = nil) -> Outcome<[String: Any]> {
+        let timeout = override ?? self.timeout
         guard !offline else { return .notConnected(detail: tr("模拟数据，未连接", "Sample data: offline")) }
         let isolated = isolatedOnly || requiresIsolation
         if isolated && !WriteGate.isIsolated(path: home.path) { return .notConnected(detail: "test home is not isolated") }
@@ -104,7 +106,8 @@ public struct OfficeSocket: Sendable {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return .notConnected(detail: tr("无法创建 socket", "Cannot create socket")) }
         defer { close(fd) }
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        let whole = Int(timeout)
+        var tv = timeval(tv_sec: whole, tv_usec: Int32((timeout - Double(whole)) * 1_000_000))
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var nosigpipe: Int32 = 1

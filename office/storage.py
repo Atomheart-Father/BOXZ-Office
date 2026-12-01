@@ -7,6 +7,8 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
+import errno
 import os
 import random
 import re
@@ -58,14 +60,18 @@ def _config_lock_depth(home):
 
 
 @contextlib.contextmanager
-def config_commit_lock(home, *, blocking=True):
+def config_commit_lock(home, *, blocking=True, timeout=None):
     """Hold the cross-process config commit lock for an explicit home.
 
     ``<home>/.commit.lock``; same-home holds in one thread are reentrant, another home gets its own
-    descriptor, nonblocking contention yields ``False`` and writes nothing. No config policy here.
+    descriptor, nonblocking contention yields ``False`` and writes nothing. ``timeout`` (seconds)
+    only applies to blocking callers and keeps the existing infinite wait when omitted.
     """
     if type(blocking) is not bool:
         raise TypeError("blocking must be bool")
+    if timeout is not None:
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0:
+            raise TypeError("timeout must be a non-negative finite number")
     root = Path(home).resolve()
     root.mkdir(parents=True, exist_ok=True)
     key = str(root)
@@ -85,13 +91,30 @@ def config_commit_lock(home, *, blocking=True):
     lock_path = root / ".commit.lock"
     fh = open(lock_path, "a+")
     try:
-        op = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
-        try:
-            fcntl.flock(fh, op)
-        except OSError:
-            fh.close()
-            yield False
-            return
+        if blocking and timeout is not None:
+            deadline = time.monotonic() + float(timeout)
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                        fh.close()
+                        yield False
+                        return
+                    if time.monotonic() >= deadline:
+                        fh.close()
+                        yield False
+                        return
+                    time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+        else:
+            op = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            try:
+                fcntl.flock(fh, op)
+            except OSError:
+                fh.close()
+                yield False
+                return
         held[key] = {"depth": 1}
         try:
             yield True

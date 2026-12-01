@@ -306,7 +306,7 @@ def home_configs():
     pi = location("PI_CODING_AGENT_DIR", user / ".pi/agent")
     oc = location("XDG_CONFIG_HOME", user / ".config") / "opencode"
     return {
-        "codex": (codex, codex / "config.toml", [user / ".agents/skills"]),
+        "codex": (codex, codex / "config.toml", [user / ".agents/skills", codex / "skills"]),
         "claude": (claude, (claude if os.environ.get("CLAUDE_CONFIG_DIR") else user) / ".claude.json", [claude / "skills"]),
         "pi": (pi, pi / "mcp.json", [user / ".agents/skills", pi / "skills"]),
         "opencode": (oc, _oc_config(oc), [claude / "skills", user / ".agents/skills", oc / "skills"]),
@@ -363,6 +363,7 @@ def _project_configs(root):
         "claude": (root / ".mcp.json", [root / ".claude/skills"]),
         "pi": (root / ".pi/mcp.json", [root / ".agents/skills", root / ".pi/skills"]),
         "opencode": (_oc_project_config(root), [root / ".claude/skills", root / ".agents/skills", root / ".opencode/skills"]),
+        "dsh": (None, [root / ".dsh/skills", root / ".agents/skills"]),
     }
 
 
@@ -376,6 +377,41 @@ def _paths(folder):
                 found.add(Path(directory) / "SKILL.md")
         return found
     return {folder} if folder.name == "SKILL.md" and folder.is_file() else set()
+
+
+def workspace_skill_sources(workspace_map, installed, read, paths):
+    """Find originals in known local workspaces, separate from their use in Office."""
+    roots = {root for root in workspace_map.values() if isinstance(root, str)}
+    configs = home_configs()
+    if installed.get("claude"):
+        _, settings = read(configs["claude"][1])
+        roots.update(_object(settings.get("projects")))
+    if installed.get("codex"):
+        _, state = read(configs["codex"][0] / ".codex-global-state.json")
+        for project in _object(state.get("local-projects")).values():
+            roots.update(path for path in _array(_object(project).get("rootPaths")) if isinstance(path, str))
+    test_root = Path(os.environ["OFFICE_TEST_ROOT"]).resolve() if os.environ.get("OFFICE_TEST_ROOT") else None
+    home = user_home().resolve()
+    workspaces = set()
+    sources = {}
+    for value in sorted(roots):
+        root = Path(value).expanduser()
+        if not root.is_absolute():
+            continue
+        try:
+            root = root.resolve()
+            if (root in workspaces or root == home or not root.is_dir()
+                    or test_root and not root.is_relative_to(test_root)):
+                continue
+            workspaces.add(root)
+            folders = {folder for _, dirs in _project_configs(root).values() for folder in dirs}
+            for folder in sorted(folders):
+                for file in sorted(paths(folder)):
+                    if _in_scope(file, root):
+                        sources[file.parent] = root
+        except (OSError, RuntimeError):
+            continue
+    return sources
 
 
 def _configured_paths(data, root):
@@ -421,21 +457,27 @@ def _oc_skill_control(global_data, local_data, workspace, config, root, name, de
     return enabled, controller
 
 
-def inventory_facts(workspace, writable, read=None, *, installed=None):
-    """One scan for both the shared list and the per-host facts the managed layer reuses.
+def dsh_home():
+    user_dsh = user_home() / ".dsh"
+    root = Path(os.environ["DSH_HOME"]).expanduser() if os.environ.get("DSH_HOME") else user_dsh
+    isolated = os.environ.get("OFFICE_TEST_ROOT")
+    return user_dsh if isolated and not root.resolve().is_relative_to(Path(isolated).resolve()) else root
 
-    The all-host filter only shapes the native list; facts keep every single-host skill
-    state, so a partially linked managed Skill still reports a host's native rule.
-    """
+
+def inventory_facts(workspace, writable, read=None, *, installed=None, paths=None, skill_name=None):
+    """Group discovered Skills by original file with their actual host membership."""
     # One read per input for this request. Toggle writes still re-read live configuration.
     read = read or cache(_read)
     resolve = cache(Path.resolve)
-    paths = cache(_paths)
+    paths = paths or cache(_paths)
     listed_skill = cache(_listed_skill)
     installed = host_discovery.installed() if installed is None else installed
     global_configs = home_configs()
+    if installed.get("dsh"):
+        dsh = dsh_home()
+        global_configs["dsh"] = (dsh, None, [dsh / "skills", user_home() / ".agents/skills"])
     project_configs = _project_configs(workspace) if workspace else {}
-    global_index = global_config_index() if workspace else (frozenset(), frozenset())
+    global_index = global_config_index() if workspace and writable else (frozenset(), frozenset())
     target_ok = cache(lambda path, root: (not workspace or not is_global_config(path, global_index))
                       and _in_scope(path, root, resolve))
     groups = defaultdict(dict)
@@ -443,8 +485,8 @@ def inventory_facts(workspace, writable, read=None, *, installed=None):
         if not installed.get(host):
             continue
         local, local_dirs = project_configs.get(host, (config, []))
-        _, global_data = read(config)
-        _, local_data = read(local) if workspace else ("", {})
+        _, global_data = read(config) if config else ("", {})
+        _, local_data = read(local) if workspace and local else ("", {})
         oc_layers = False
         if workspace and host == "opencode":
             nested = _oc_config(workspace / ".opencode")
@@ -472,13 +514,15 @@ def inventory_facts(workspace, writable, read=None, *, installed=None):
 
         user_skills = set().union(*(paths(folder) for folder in skill_dirs))
         for path in sorted(user_skills.union(*(paths(folder) for folder in local_dirs))):
+            name = path.parent.name
+            if skill_name is not None and name != skill_name:
+                continue
             try:
                 real = resolve(path)
             except (OSError, RuntimeError):
                 continue
             if not listed_skill(real):
                 continue
-            name = path.parent.name
             enabled, control = True, None
             if host == "codex":
                 rules = _object(global_data.get("skills")).get("config", [])
@@ -503,6 +547,9 @@ def inventory_facts(workspace, writable, read=None, *, installed=None):
                             and isinstance(r.get("resource"), str) and fnmatchcase(name, r["resource"])]
                 allowed = not matching or matching[-1].get("effect") != "deny"
                 enabled, control = _oc_skill_control(global_data, local_data, workspace, local, config_root, name, allowed)
+            elif host == "dsh":
+                # The native roots prove discovery, but not the host's effective policy.
+                enabled = None
             else:
                 project_skill = path not in user_skills
                 profile = pi_project if project_skill else pi_settings
@@ -528,17 +575,13 @@ def inventory_facts(workspace, writable, read=None, *, installed=None):
         for host, (name, _, _, _) in hosts.items():
             counts[host, name] += 1
     output, controls, facts = [], {}, {}
-    expected = [host for host in HOSTS if installed.get(host)]
     for identity, hosts in groups.items():
         item_id = hashlib.sha256(f"skill\0{identity}".encode()).hexdigest()
         enabled_by_host = {host: (None if counts[host, hosts[host][0]] > 1 else hosts[host][2])
                            for host in hosts}
         facts[item_id] = enabled_by_host
-        if not expected or set(hosts) != set(expected):
-            continue
         rows = []
-        for host in expected:
-            name, source, enabled, control = hosts[host]
+        for host, (name, source, enabled, control) in hosts.items():
             if counts[host, name] > 1:
                 enabled, control = None, None
             available = bool(writable and control and enabled is not None
@@ -549,6 +592,8 @@ def inventory_facts(workspace, writable, read=None, *, installed=None):
             rows.append({"host": host, "enabled": enabled, "can_toggle": available,
                          "source": str(source)})
         output.append({"id": item_id, "kind": "skill", "name": next(iter(hosts.values()))[0], "hosts": rows})
+        if any(counts[host, members[0]] > 1 for host, members in hosts.items()):
+            output[-1]["skill_conflict"] = True
     return sorted(output, key=lambda row: (row["name"].lower(), row["id"])), controls, facts
 
 

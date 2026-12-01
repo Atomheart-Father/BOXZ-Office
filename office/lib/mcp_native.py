@@ -62,10 +62,7 @@ def path(host, workspace=None):
     """Return the native config path for a host and scope."""
     ws = _workspace(workspace)
     if host == "dsh":
-        root = Path(os.environ["DSH_HOME"]).expanduser() if os.environ.get("DSH_HOME") else native_resources.user_home() / ".dsh"
-        isolated = os.environ.get("OFFICE_TEST_ROOT")
-        if isolated and not root.resolve().is_relative_to(Path(isolated).resolve()):
-            root = native_resources.user_home() / ".dsh"
+        root = native_resources.dsh_home()
         profile = os.environ.get("DSH_PROFILE") or "desktop"
         return root / "profiles" / profile / "cordis.patch.yml"
     if host == "agy":
@@ -589,6 +586,9 @@ def scan_entries(host, workspace=None, cache=None):
 
 def read(host, definition, workspace=None, cache=None):
     """Read one registered name without changing native configuration."""
+    # Claude provides this name in its own per-project MCP menu.
+    if host == "claude" and definition["name"] == "computer-use":
+        return State(supported=False, can_toggle=False)
     source = _read_once(path, cache, host, workspace)
     try:
         if not _read_once(_supported, cache, host, workspace, source):
@@ -847,6 +847,77 @@ def _read_json_object(target, cache=None):
     return data
 
 
+def _config_without_server(host, raw, name):
+    """Parse the exact bytes to be journaled, removing only the affected entry."""
+    text = raw.decode("utf-8") if raw else ""
+    if host == "codex":
+        config = tomllib.loads(text)
+    else:
+        config = json.loads((_jsonc_mask(text) if host == "opencode" else text) or "{}")
+    if host == "opencode":
+        _, entry, malformed = _opencode_entry(config, name)
+        if malformed:
+            raise ValueError("ambiguous native MCP entry")
+        mcp = config.get("mcp", {})
+        servers = mcp.get("servers", {})
+        mcp.pop(name, None)
+        servers.pop(name, None)
+        if not servers:
+            mcp.pop("servers", None)
+        if not mcp:
+            config.pop("mcp", None)
+    else:
+        key = "mcp_servers" if host == "codex" else "mcpServers"
+        servers = config.get(key, {})
+        entry = servers.pop(name, None)
+        if not servers:
+            config.pop(key, None)
+    return config, entry
+
+
+def _run_config_command(host, args, definition, workspace, *, adding):
+    observer = native_resources._resource_write_observer.get()
+    if observer is not None:
+        target = path(host, workspace)
+        before = native_resources._config_bytes(target)
+    _run(host, args, workspace, redact=_literal_values(definition))
+    if observer is None:
+        return
+    after = native_resources._config_bytes(target)
+    if before == after:
+        return
+    try:
+        name = definition["name"]
+        initial, previous = _config_without_server(host, before, name)
+        current, entry = _config_without_server(host, after, name)
+        if host == "claude" and workspace is None:
+            # The CLI can initialize these defaults in a previously uninitialized profile.
+            for key in ("firstStartTime", "firstStartVersion", "machineID", "userID", "migrationVersion",
+                        "opusProMigrationComplete", "seenNotifications", "hasResetAutoModeOptInForDefaultOffer"):
+                if key not in initial:
+                    current.pop(key, None)
+        if initial != current:
+            return
+        if adding:
+            expected = projection(host, definition, True)
+            for key in ("env", "env_vars", "environment", "headers", "http_headers"):
+                expected.pop(key, None)  # These are patched after the command.
+            if host != "pi":
+                expected.pop("cwd", None)
+            if not expected.get("args"):
+                expected.pop("args", None)
+            if isinstance(entry, dict) and entry.get("args") == []:
+                entry.pop("args")
+            matches = _claude_matches if host == "claude" else _same
+            verified = previous is None and isinstance(entry, dict) and matches(entry, expected)
+        else:
+            verified = previous is not None and entry is None
+        if verified:
+            observer(target, before, after)
+    except (AttributeError, TypeError, ValueError):
+        return  # A failed proof leaves rollback conservative.
+
+
 def _claude_preserve(target, before, name, adding):
     """Keep unrelated Claude keys that its native CLI sanitizes away."""
     after = _read_json_object(target)
@@ -882,7 +953,7 @@ def add(host, definition, workspace=None, *, force=False):
         native_workspace = _workspace(workspace) / ".opencode"
         validate_path(native_workspace, workspace)
         native_workspace.mkdir(parents=True, exist_ok=True)
-    _run(host, _add_args(host, definition, workspace), native_workspace, redact=_literal_values(definition))
+    _run_config_command(host, _add_args(host, definition, workspace), definition, native_workspace, adding=True)
     if host == "claude":
         _claude_preserve(path(host, workspace), before, definition["name"], True)
     if host == "codex":
@@ -921,22 +992,9 @@ def remove(host, definition, workspace=None):
         raise HostError(f"{host} has no native MCP remove command")
     before = _read_json_object(path(host, workspace)) if host == "claude" else None
     target = path(host, workspace)
-    observer = native_resources._resource_write_observer.get()
-    before_bytes = target.read_bytes() if observer and host == "claude" and target.exists() else None
-    _run(host, args, workspace, redact=_literal_values(definition))
+    _run_config_command(host, args, definition, workspace, adding=False)
     if host == "claude":
-        if observer and workspace is None:
-            try:
-                after_bytes = target.read_bytes()
-                after = json.loads(after_bytes)
-            except (OSError, ValueError):
-                after = None
-            expected = dict(before)
-            expected["mcpServers"] = dict(expected.get("mcpServers") or {})
-            expected["mcpServers"].pop(name, None)
-            if after == expected:
-                observer(target, before_bytes, after_bytes)
-        _claude_preserve(path(host, workspace), before, name, False)
+        _claude_preserve(target, before, name, False)
 
 
 def _json_delete_entry(target, keys, name):

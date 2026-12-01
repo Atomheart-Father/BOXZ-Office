@@ -4,25 +4,17 @@
 			"en": "This session has no controlled Office connection yet (the host has not provided it). If you just registered, call this tool again shortly; if it still fails, reload the Office extension in this host (do not start another session or process).",
 			"zh": "本会话还没有受控 Office 连接（宿主还没交付）。刚完成登记的话，稍后再调用一次这条工具；仍不行就让当前宿主重载 Office 扩展（不要另开会话或另起进程）。"
 		},
-		"outcome_unknown_letter": {
-			"en": "The request was sent but no answer came back, so it may or may not have taken effect. Pass the retry_ref from this answer with every other field unchanged to continue that same letter (Core replays the original outcome); calling again WITHOUT it is a NEW letter, even with identical text.",
-			"zh": "请求已发出但没收到结果，不确定是否已生效。带上这次返回的 retry_ref、其它字段一字不改再调一次，就是同一封信（Core 按原动作事实回放）；**不带回执再调一次就是新的一封**，即使正文一样。"
-		},
 		"outcome_unknown_write": {
 			"en": "The request was sent but no answer came back, so it may or may not have taken effect. Calling again with the same arguments reuses the original key while this tools connection instance survives. After the connection is rebuilt or the process restarts, check existing results first: a retry may create a second action.",
 			"zh": "请求已发出但没收到结果，不确定是否已生效。当前工具连接实例未重建时，按原参数再调一次会复用原请求键。连接重建或进程重启后认不出；这时先核已有结果，避免重试变成第二笔。"
 		},
-		"outcome_unknown_create": {
-			"en": "The request was sent but no answer came back, so it may or may not have taken effect. To continue this same create, call again with the same operation_ref (or the retry_ref from this answer) and every other field unchanged. A new create needs a new operation_ref, even with identical fields.",
-			"zh": "请求已发出但没收到结果，不确定是否已生效。要继续这同一次创建，带同一个 operation_ref（或这次返回的 retry_ref）、其它字段不改再调一次。新的创建要换新的 operation_ref，即使字段一样。"
+		"outcome_unknown_operation": {
+			"en": "The request was sent but no answer came back, so it may or may not have taken effect. To continue this same operation, call again with the same operation_ref (or the retry_ref from this answer) and every other field unchanged. A new operation needs a new operation_ref, even with identical fields.",
+			"zh": "请求已发出但没收到结果，不确定是否已生效。要继续这同一次操作，带同一个 operation_ref（或这次返回的 retry_ref）、其它字段不改再调一次。新的操作要换新的 operation_ref，即使字段一样。"
 		},
-		"retry_hint": {
-			"en": "To continue this same letter: call this tool again with the same retry_ref and every other field unchanged - the adapter then treats it as the same action, Core replays the original outcome, and it will not become a second letter. Calling again without the receipt is a NEW letter, even with identical text.",
-			"zh": "要把这封信继续下去：带同一个 retry_ref、其它字段一字不改再调一次本工具 —— 适配器会把这次认成同一个操作，Core 按原动作事实回放，不会变成第二封。不带回执再调一次就是**新的一封**（正文一样也一样）。"
-		},
-		"retry_hint_create": {
-			"en": "To continue this same create: call this tool again with the same operation_ref (or retry_ref) and every other field unchanged. Core replays the original outcome; a new create needs a new operation_ref.",
-			"zh": "要继续这同一次创建：带同一个 operation_ref（或 retry_ref）、其它字段不改再调一次。Core 按原动作回放；新的创建要换新的 operation_ref。"
+		"operation_retry_hint": {
+			"en": "To continue this same operation: call this tool again with the same operation_ref (or retry_ref) and every other field unchanged. Core replays the original outcome; a new operation needs a new operation_ref.",
+			"zh": "要继续这同一次操作：带同一个 operation_ref（或 retry_ref）、其它字段不改再调一次。Core 按原动作回放；新的操作要换新的 operation_ref。"
 		},
 		"retry_ref_invalid": {
 			"en": "That retry_ref is not a usable continuation receipt (do not invent one). Leave it out to start a new action, or copy the value from the previous answer unchanged to continue that one.",

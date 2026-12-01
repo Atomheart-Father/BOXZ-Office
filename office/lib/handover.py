@@ -475,6 +475,9 @@ class HandoverOperations:
             for tier, candidates in enumerate((managers, gov, user)):
                 if tier < (escalated or {}).get(item[0], 0):
                     continue
+                # The final tier is the human Boss/operator, not a model session; quota
+                # exhaustion of model hosts must never hide Boss App's pending approval.
+                require_carrier = tier < 2
                 valid, holders = [], set()
                 for name in sorted(candidates):
                     holder = self._request_person(conn, name)
@@ -485,6 +488,8 @@ class HandoverOperations:
                         self._request_hard_refusal(conn, name, kind, target)
                     except self.CoreError:
                         continue
+                    if require_carrier and not self._approval_available(conn, name):
+                        continue
                     if self._item_power(conn, name, item, now_ts, authority):
                         valid.append(name)
                         holders.add(holder)
@@ -492,6 +497,16 @@ class HandoverOperations:
                     routes[item[0]] = (tier, valid)
                     break
         return routes
+
+    def _approval_available(self, conn, name):
+        """Approval availability uses the delivery layer's one carrier/quota predicate."""
+        if self._delivery_unit_quota_blocked(conn, name):
+            return False
+        if self._is_position_address(conn, name):
+            return True  # _request_person already verified the position's active carrier binding.
+        return conn.execute(
+            "SELECT 1 FROM bindings WHERE actor=? AND state='active' AND revoked_at IS NULL",
+            (name,)).fetchone() is not None
 
     @staticmethod
     def _request_notice_groups(routes, approved=()):

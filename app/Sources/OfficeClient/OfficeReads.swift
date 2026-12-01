@@ -23,6 +23,7 @@ public struct NativeResourceHost: Decodable, Sendable {
     public let enabled: Bool?
     public let canToggle: Bool
     public let source: String
+    public var linked: Bool? = nil
     /// 已安装的宿主的原生条目是否仍是 Office 登记的同一条连接。缺省 = 后端没报。
     public let managedMatch: Bool?
     /// 后端说这个宿主是否装了；缺省 = 没报，不拿它推断冲突。
@@ -44,6 +45,7 @@ public struct ManagedResourceControl: Decodable, Sendable {
     public let canToggle: Bool
     public let blockedByGlobal: Bool?
     public let needsReconcile: Bool?
+    public var hostRelativeLaunch: Bool? = nil
     /// 后端只在“这一行本来可操作、但项目开关被宿主边界限制”时给值；目前是 `agy_global_only`。
     public let projectControl: String?
 
@@ -86,6 +88,10 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     public let kind: String
     public let hosts: [NativeResourceHost]
     public let managedControl: ManagedResourceControl?
+    public var sourceWorkspace: String? = nil
+    public var skillConflict: Bool? = nil
+    public var skillInherited: Bool? = nil
+    public var skillSourceUnavailable: Bool? = nil
 
     /// 同名条目存在但不是 Office 登记的连接。absent host 的 managed_match 也是 false，
     /// 所以只在已安装且不可写的宿主上认冲突，避免把“还没写”误报成冲突。
