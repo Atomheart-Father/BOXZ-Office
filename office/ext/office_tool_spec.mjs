@@ -178,7 +178,8 @@ export const OFFICE_TOOLS = [
 		name: "office_lookup", op: "office.lookup", write: false,
 		label: textPair("office_lookup/label"), description: textPair("office_lookup/description"),
 		parameters: { type: "object", additionalProperties: false,
-			properties: { query: S("office_lookup/query"), project_ref: S("office_lookup/project_ref") } },
+			properties: { query: S("office_lookup/query"), project_ref: S("office_lookup/project_ref"),
+				roster: B("office_lookup/roster") } },
 	},
 	{
 		name: "office_work_create", op: "work.create", write: true,

@@ -77,7 +77,7 @@ struct ResourcesPage: View {
             FlowLayout(spacing: 8) {
                 BoxButton(title: tr("全局", "Global"), primary: project == nil) { select(nil) }
                 ForEach(desk.projects.value ?? []) { item in
-                    BoxButton(title: item.name.isEmpty ? item.ref : item.name, primary: project == item.ref) {
+                    BoxButton(title: item.displayName, primary: project == item.ref) {
                         select(item.ref)
                     }
                 }

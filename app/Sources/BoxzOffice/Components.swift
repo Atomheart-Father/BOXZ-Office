@@ -122,7 +122,7 @@ struct PanelBody<T: Sendable, Content: View>: View {
         switch panel {
         case .loading: Text(tr("读取中", "Loading")).font(Theme.Font.body).foregroundStyle(Theme.ink3)
         case .done(.ok(let v)): content(v)
-        case .done(.refused(let code, let message)): Text("\(code)  \(message)").font(Theme.Font.body).foregroundStyle(Theme.bad)
+        case .done(.refused(let code, let message, _)): Text("\(code)  \(message)").font(Theme.Font.body).foregroundStyle(Theme.bad)
         case .done(.unknown(let d)): Text(tr("未知  \(d)", "Unknown  \(d)")).font(Theme.Font.body).foregroundStyle(Theme.ink2)
         case .done(.notConnected(let d)): Text(tr("未连接  \(d)", "Not connected  \(d)")).font(Theme.Font.body).foregroundStyle(Theme.ink2)
         }

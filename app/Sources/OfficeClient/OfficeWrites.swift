@@ -236,7 +236,7 @@ public struct OfficeWrites: Sendable {
         switch socket.exchange(frame, isolatedOnly: mode == .isolated, timeout: timeout) {
         case .notConnected(let d): return .notConnected(detail: d)
         case .unknown(let d): return .unknown(detail: d, retryRef: nil)
-        case .refused(let c, let m):
+        case .refused(let c, let m, _):
             if ["unknown", "outcome_unknown", "internal"].contains(c) { return .unknown(detail: "\(c): \(m)", retryRef: nil) }
             return .refused(code: c, message: m, reasonCode: nil, currentVersion: nil)
         case .ok(let f):

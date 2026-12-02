@@ -314,34 +314,58 @@ class PositionOperations:
                 raise self.CoreError("invalid_request", f"{field} 须为非空字符串",
                                      en=f"{field} must be a non-empty string", field=field)
         project_ref = project_ref.strip() if project_ref else None
+        project_search = roster is True and query is not None
         query = (query or "").strip().lstrip("@").casefold()
+        if project_search and not query:
+            raise self.CoreError("invalid_request", "query 须包含项目名称或编号",
+                                 en="query must contain a project name or reference", field="query")
         roster = not query and (project_ref is not None or roster is True)
+        operator = self._request_user()
         with self._txn(read_only=True) as conn:
+            full_directory = (roster or project_search) and (actor == operator or self._is_governance(conn, actor))
             held = work_result._positions_held(conn, actor)
+            allowed_positions = held | {actor}
+            matching_positions = [name for name in allowed_positions if query and query == name.casefold()]
+            contact_projects = {row["project_ref"] for row in conn.execute(
+                "SELECT project_ref FROM position_holders WHERE position IN (SELECT value FROM json_each(?))",
+                (json.dumps(matching_positions),))} if matching_positions else set()
             managed = self._managed_project_refs(conn, actor, now_ts=now_ts)
             projects, matches = [], []
             for project in conn.execute(
                     "SELECT project_ref, name, visibility FROM projects WHERE (? IS NULL OR project_ref=?)"
                     " ORDER BY project_ref", (project_ref, project_ref)):
                 ref = project["project_ref"]
+                project_matches = not query or query == ref.casefold() or project["name"].casefold().startswith(query)
+                if project_search and not project_matches:
+                    continue
+                include_project = project_ref is not None or project_matches or query in {"manager", "经理"}
                 restricted = project["visibility"] == "private" and ref not in managed
+                if restricted and not include_project and ref not in contact_projects:
+                    continue
                 works = []
-                if roster or restricted:
+                if roster or (restricted and not full_directory):
                     works = list(conn.execute(
                         "SELECT project_ref, assignee_ref, reviewer_ref, state, COUNT(*) AS count FROM work"
                         " WHERE project_ref=? GROUP BY assignee_ref, reviewer_ref, state", (ref,)))
                 if restricted:
                     works = [w for w in works if work_result.may_read_work(conn, actor, w, project, holders=held)]
-                    if not works:
-                        continue
+                directory_only = restricted and not works
+                if directory_only and not full_directory:
+                    continue
+                summary = {"project_ref": ref, "name": project["name"]}
+                if full_directory:
+                    summary["visibility"] = project["visibility"]
+                if project_search:
+                    projects.append(summary)
+                    continue
                 if roster or query:
-                    positions = self._directory_positions(conn, ref, query, matches,
-                                                          allowed=held | {actor} if restricted else None)
-                if (project_ref or not query or query in {"manager", "经理", ref.casefold()}
-                        or project["name"].casefold().startswith(query)):
-                    managers = sorted({g["subject_ref"] for g in self._project_grants(conn, ref, now_ts)})
-                    summary = {"project_ref": ref, "name": project["name"],
-                               "managers": [c for name in managers if (c := self._directory_contact(conn, name, include_holder=roster))]}
+                    positions = [] if directory_only else self._directory_positions(
+                        conn, ref, query, matches, allowed=allowed_positions if restricted else None)
+                if include_project:
+                    managers = [] if directory_only else sorted({
+                        g["subject_ref"] for g in self._project_grants(conn, ref, now_ts)})
+                    summary["managers"] = [c for name in managers
+                                           if (c := self._directory_contact(conn, name, include_holder=roster))]
                     # 定向查项目时，只把该项目已经登记给 Work 使用的工作区引用给
                     # 对这个项目有管理权的人；与 work.create 选 scope 共用
                     # project_refs(kind='workspace') 这一份登记事实。这里只回逻辑
@@ -367,7 +391,9 @@ class PositionOperations:
                             name = contact["to"].removeprefix("@")
                             for state in ("Active", "Submitted"):
                                 contact[state.lower() + "_work_count"] = None if restricted else counts.get((name, state), 0)
-                        summary.update(active_work_count=totals["Active"], submitted_work_count=totals["Submitted"],
+                        summary.update(work_visibility="none" if directory_only else ("limited" if restricted else "full"),
+                                       active_work_count=None if directory_only else totals["Active"],
+                                       submitted_work_count=None if directory_only else totals["Submitted"],
                                        positions=positions, work_participants=[
                             dict(c, roles=sorted(people[name])) for name in sorted(people)
                             if (c := self._directory_contact(conn, name))])
@@ -377,7 +403,7 @@ class PositionOperations:
                 if not projects:
                     raise self.CoreError("not_found", "没有可见的项目", en="No visible project", project_ref=project_ref)
                 return result
-            if query:
+            if query and not project_search:
                 self._directory_positions(conn, None, query, matches)
                 available = conn.execute("SELECT DISTINCT actor FROM bindings WHERE state='active'"
                                          " AND revoked_at IS NULL AND lower(actor)=?", (query,))
@@ -385,7 +411,6 @@ class PositionOperations:
                     contact = self._directory_contact(conn, row["actor"])
                     if contact and contact["kind"] == "person":
                         matches.append(contact)
-            operator = self._request_user()
             if operator:
                 result["office_operator"] = self._directory_contact(conn, operator)
             return result

@@ -514,7 +514,8 @@
 			"description": { "zh": "查可见项目、经理及可发信的地址。指定项目查岗位和 Work 参与人；对该项目有管理权时，另给已登记的工作区引用。", "en": "Find visible projects, managers, and mail addresses. Select a project for positions and Work participants; if you manage it, also returns its registered workspace references." },
 			"parameters": {
 				"query": { "zh": "可选：信箱、岗位地址、项目名称或其开头（如 REV）、manager。", "en": "Optional mailbox, @position address, project name or its prefix (e.g. REV), or manager." },
-				"project_ref": { "zh": "可选：项目编号。", "en": "Optional project reference." }
+				"project_ref": { "zh": "可选：项目编号。", "en": "Optional project reference." },
+				"roster": { "zh": "可选：设为 true 读取项目名册。带 query 时按项目编号或名称开头查简要条目。老板和现任管理员可发现私密项目；Work 访问权限照旧。", "en": "Optional: set true to read project rosters. With query, returns brief project matches by reference or name prefix. The owner and current administrators can discover private projects. Work access rules still apply." }
 			}
 		},
 		"office_resource_list": {

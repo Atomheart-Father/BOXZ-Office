@@ -10,7 +10,7 @@ python <新发布目录>/office/tools/install_release.py --home "${POSTOFFICE_HO
 暂存从同一固定提交的 `office/` 和 `app/` 构建联合包，版本清单记录两份源码的提交。
 目录的父目录须已存在，发布目录必须不存在，路径中的任何部分不能是符号链接。命令导出该提交的 `office/`，写入 `DEPLOY_SOURCE.json`，检查 CLI、officed、MCP 和 Pi/OpenCode 原生入口，并用现有 `releaseVersion` 读取版本。失败时移除本次创建的目录；不会覆盖已有目录。
 
-安装备份受影响的入口，把 CLI、后台服务以及本机已发现的 Pi、OpenCode、Claude Code、Codex 和 Antigravity CLI（`agy`）指到所选 home 的 `runtime/office`（未安装的宿主跳过且不新建配置），把 App 放在同一个 home，启动服务并回读身份。首次安装保留宿主各自的原生信任流程。Codex 与 Antigravity MCP 已登记时只更新命令和参数，保留用户已有配置与工具开关。
+安装备份受影响的入口，把 CLI、后台服务以及本机已发现的 Pi、OpenCode、Claude Code、Codex、DeepSeek Harness（DSH）和 Antigravity CLI（`agy`）指到所选 home 的 `runtime/office`（未安装的宿主跳过且不新建配置），把 App 放在同一个 home，启动服务并回读身份。首次安装保留宿主各自的原生信任流程。Codex 与 Antigravity MCP 已登记时只更新命令和参数，保留用户已有配置与工具开关。
 
 首次指定邮局使用的 OpenCode 工作区时，安装命令加 `--opencode-workspace /工作区路径`。安装器在该目录的 OpenCode 原生配置中关闭空闲回收。后续升级沿用该目录，其他工作区继续使用各自的原生设置。
 
@@ -40,7 +40,7 @@ OpenCode 2 全局入口在 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/o
 office-agy
 ```
 
-该入口使用官方 `agy acp`。在 Kitty 或终端中，Office 行动信可自动唤醒空闲会话，忙时排队并在当前回合结束后继续。首次 Office MCP 权限提示选 **Allow**，再答 `y`，就能在这个 Office home 的后续 `office-agy` 会话继续使用该授权。其他工具沿用原生审批。撤销方式见 [AGY 宿主说明](HOSTS.md#antigravity-agy)。外部 ACP 客户端也可使用 `node /Users/yourname/office11/runtime/office/ext/office_agy.mjs --home /Users/yourname/office11` 接入，授权由该客户端处理。
+该入口使用官方 `agy acp`，支持 `--resume <id>` 恢复原会话、`--model <id>` 启动选模型以及会话空闲时用 `/model` 切换模型。在 Kitty 或终端中，Office 行动信可自动唤醒空闲会话，忙时排队并在当前回合结束后继续。首次 Office MCP 权限提示选 **Allow**，再答 `y`，就能在这个 Office home 的后续 `office-agy` 会话继续使用该授权。其他工具沿用原生审批。撤销方式见 [AGY 宿主说明](HOSTS.md#antigravity-agy)。外部 ACP 客户端也可使用 `node /Users/yourname/office11/runtime/office/ext/office_agy.mjs --home /Users/yourname/office11` 接入，授权由该客户端处理。
 
 - **普通 `agy` 终端窗口（仅原生工具，不支持自动唤醒）**：`agy` 1.5.19 普通终端没有受支持的本地入站通道。安装器通过官方 `agy mcp add` 将共享 Office 工具以 `--agy-native` 登记到 `~/.gemini/config/mcp_config.json`（保留用户已有配置；未安装 `agy` 时跳过且不触碰该文件），供普通终端按需调用 `office_request_create`（`kind: join`）、`office_whoami` 等工具，但普通 `agy` 终端**不支持**自动唤醒或自动投递，不应将普通终端工具可用等同于自动化收信。
 

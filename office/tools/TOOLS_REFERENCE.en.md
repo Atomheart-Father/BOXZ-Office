@@ -2,7 +2,7 @@
 
 [中文](TOOLS_REFERENCE.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
-This reference documents all **41 public Office MCP tools** (defined in `office/ext/office_tool_spec.mjs` and exposed identically across all six hosts) plus the `office-cli` and `office-agy` command-line interfaces. Internal daemon/adapter protocol operations are excluded.
+This reference documents all **41 public Office MCP tools** in BOXZ OFFICE Preview 3.2 (defined in `office/ext/office_tool_spec.mjs` and exposed identically across all six hosts) plus the `office-cli` and `office-agy` command-line interfaces. Internal daemon/adapter protocol operations are excluded.
 
 ---
 
@@ -25,7 +25,7 @@ This reference documents all **41 public Office MCP tools** (defined in `office/
 | Tool | R/W | Applicable Role | Key Parameters | Return & Refusal Semantics |
 |---|---|---|---|---|
 | `office_whoami` | R | Any bound session | Optional `include_todo` | Returns `actor`, personal mailbox paths, held `positions`, `managers`, `capabilities`, `loaded.version`, `quota`, and per-unit `delivery` counts (`unresolved` sends are never retried automatically). Set `include_todo: true` to include the exact actionable Work count and up to five items. |
-| `office_lookup` | R | Any bound session | `query`, `project_ref` | Lists visible projects, managers, and addresses. Selecting `project_ref` adds positions and Work participants; project managers also receive registered `workspace_refs`. |
+| `office_lookup` | R | Any bound session | `query`, `project_ref`, `roster` | Lists visible projects, managers, and addresses. Selecting `project_ref` adds visible positions and Work participants; project managers also receive registered `workspace_refs`. Boss and the active Office admin can use `roster: true` to discover private projects. With `query`, it returns matching project names and references. Work and artifact access continue to follow existing permissions. |
 | `office_handover_return` | W | Current holder | `*position` | Vacates a position you currently hold; mail, Work, and pending items stay with the position while your personal mailbox remains active. Non-holders receive `not_holder`. |
 | `office_identity_deactivate` | W | Personal mailbox owner | None | Archives **your own** personal mailbox (stops new mail, keeps history readable) without revoking session bindings or position authority. Archiving another person requires `office_request_create(kind="deactivate")`. |
 | `office_binding_revoke` | W | Binding owner | `target`, `expect_generation` | Revokes your own session binding (defaults to current session; pass `target` + `expect_generation` for another binding you own). Revoking another person's binding requires `kind="unbind"`. |
@@ -105,8 +105,8 @@ This reference documents all **41 public Office MCP tools** (defined in `office/
 
 | Tool | R/W | Applicable Role | Key Parameters | Return & Refusal Semantics |
 |---|---|---|---|---|
-| `office_resource_list` | R | Any bound session | `project_ref`, `workspace_ref` | Lists local Skills and managed MCP servers, optionally narrowed to a project or workspace; read-only. Returns each resource's hosts, enabled state, and workspace mapping. |
-| `office_resource_set` | W | Boss / active admin / project manager (by scope) | `*resource_id`, `*host` (`codex`/`claude`/`pi`/`opencode`/`dsh`/`agy`), `*enabled`, `*expected_enabled`, `project_ref`, `workspace_ref` | Toggles one local Skill or managed MCP server for a host; a mismatch with `expected_enabled` refuses `stale` so concurrent changes are not overwritten. |
+| `office_resource_list` | R | Boss or active admin for global scope, Boss or the project manager for project scope | `project_ref`, `workspace_ref` | Lists local Skills and managed MCP servers, optionally narrowed to a project or workspace; read-only. Returns each resource's hosts, enabled state, workspace mapping, same-name Skill grouping/version summary (`skill_scan`, `version_selection_required`), and per-host capability facts (`host_specific`, `unknown_hosts`). |
+| `office_resource_set` | W | Boss or active admin for global scope, Boss or the project manager for project scope | `*resource_id`, `*host` (`shared` for unified managed switch, or a single host: `codex`/`claude`/`pi`/`opencode`/`dsh`/`agy`), `*enabled`, `*expected_enabled`, `project_ref`, `workspace_ref` | Toggles one local Skill or managed MCP server; a mismatch with `expected_enabled` refuses `stale` so concurrent changes are not overwritten. For partial changes, check `partial` and any `hosts` or `warnings` details returned. |
 
 ---
 
@@ -206,8 +206,8 @@ Global flags: `office-cli [--home DIR] [--box BOX] [--descriptor FILE] [--json] 
 
 ### `office-agy` (Antigravity Interactive Auto-Wake Launcher)
 ```sh
-office-agy [--home DIR] [--cwd DIR] [--resume ID] [--agy BIN] [--app-data-dir DIR] [--gemini-dir DIR] [--debug] [-- <extra agy acp flags>]
+office-agy [--home DIR] [--cwd DIR] [--resume ID] [--model MODEL] [--agy BIN] [--app-data-dir DIR] [--gemini-dir DIR] [--debug] [-- <extra agy acp flags>]
 ```
-Interactive commands: `/cancel` (cancel active turn, same as `Ctrl+C`) and `/exit` or `/quit` (close session cleanly, same as `Ctrl+D`).
+Interactive commands: `/model` (list models, or `/model <number|modelId>` to switch while idle), `/cancel` (cancel active turn, same as `Ctrl+C`), and `/exit` or `/quit` (close session cleanly, same as `Ctrl+D`).
 
 Run `office-agy --revoke-office-permissions [--home DIR]` to revoke the remembered Office MCP grant for the selected Office home. See [Host Integration & Behavior](HOSTS.en.md#antigravity-agy) for setup.

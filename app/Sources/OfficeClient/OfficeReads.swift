@@ -247,7 +247,25 @@ public struct ProjectDetail: Sendable, Equatable, Identifiable {
     public let participants: [Party]
     public internal(set) var activeWorkCount: Int? = nil
     public internal(set) var submittedWorkCount: Int? = nil
+    public internal(set) var isPrivate = false
+    public internal(set) var workVisibility: WorkVisibility = .full
     public var id: String { ref }
+
+    public enum WorkVisibility: String, Sendable {
+        case full, limited, none
+        public var note: String? {
+            switch self {
+            case .full: nil
+            case .limited: tr("仅可见范围", "Visible Work only")
+            case .none: tr("无可见 Work", "No visible Work")
+            }
+        }
+    }
+
+    public var displayName: String {
+        let title = name.isEmpty ? ref : name
+        return isPrivate ? tr("\(title) · 私密", "\(title) · Private") : title
+    }
 }
 
 /// Work 的四态（后端 Active / Submitted / Done / Cancelled）；认不得的原样留在 `.other`。协议字面量只出现在这里。
@@ -463,11 +481,14 @@ public struct OfficeReads: Sendable {
             let projects = rows.compactMap { p -> ProjectDetail? in
                 guard let ref = p["project_ref"] as? String, let name = p["name"] as? String,
                       p["positions"] is [[String: Any]], p["work_participants"] is [[String: Any]] else { return nil }
+                let isPrivate = p["visibility"] as? String == "private"
+                let visibility = (p["work_visibility"] as? String).flatMap(ProjectDetail.WorkVisibility.init(rawValue:))
                 return ProjectDetail(ref: ref, name: name, managers: Self.parties(p["managers"]),
                                      positions: Self.parties(p["positions"]),
                                      participants: Self.parties(p["work_participants"]),
                                      activeWorkCount: p["active_work_count"] as? Int,
-                                     submittedWorkCount: p["submitted_work_count"] as? Int)
+                                     submittedWorkCount: p["submitted_work_count"] as? Int,
+                                     isPrivate: isPrivate, workVisibility: visibility ?? (isPrivate ? .limited : .full))
             }
             return projects.count == rows.count ? projects : nil
         }
@@ -514,6 +535,20 @@ public struct OfficeReads: Sendable {
             guard !more || (next != nil && next != cursor) else { return nil }
             return WorkList(total: r["total"] as? Int ?? items.count, hasMore: more, items: items, nextCursor: next)
         }
+    }
+
+    /// 一个游标失效时只重读一次首页，把实际读取的游标交还给调用方。
+    public func projectWorkPage(projectRef: String, cursor: String?, completedOnly: Bool = false)
+        -> (cursor: String?, result: Outcome<WorkList>) {
+        func read(_ cursor: String?) -> Outcome<WorkList> {
+            workList(projectRef: projectRef, state: completedOnly ? "Done" : nil,
+                     cursor: cursor, limit: completedOnly ? 30 : 200, summary: completedOnly)
+        }
+        let page = read(cursor)
+        if cursor != nil, case .refused("invalid_request", _, "cursor") = page {
+            return (nil, read(nil))
+        }
+        return (cursor, page)
     }
 
     /// 服务端筛选本人及现任岗位实际可审核的提交，再按候选页续读。
@@ -648,7 +683,7 @@ public struct OfficeReads: Sendable {
         switch socket.exchange(params.merging(["op": op.rawValue]) { _, op in op }) {
         case .notConnected(let d): return .notConnected(detail: d)
         case .unknown(let d): return .unknown(detail: d)
-        case .refused(let c, let m): return .refused(code: c, message: m)
+        case .refused(let c, let m, let field): return .refused(code: c, message: m, field: field)
         case .ok(let frame):
             if frame["ok"] as? Bool == true {
                 guard let result = frame["result"] as? [String: Any], let value = parse(result) else {
@@ -661,7 +696,8 @@ public struct OfficeReads: Sendable {
                 return .unknown(detail: officeMessage(frame) ?? tr("后端报告结果未知", "The office reports the result as unknown"))
             }
             guard !code.isEmpty else { return .unknown(detail: tr("答复既不是成功也不是拒绝", "Reply is neither success nor refusal")) }
-            return .refused(code: code, message: officeMessage(frame) ?? "")
+            let field = (frame["detail"] as? [String: Any])?["field"] as? String
+            return .refused(code: code, message: officeMessage(frame) ?? "", field: field)
         }
     }
 }

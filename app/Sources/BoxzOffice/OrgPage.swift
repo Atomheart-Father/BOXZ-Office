@@ -96,8 +96,9 @@ struct OrgPage: View {
             if let ps = desk.projects.value {
                 Stat(value: "\(ps.count)", label: tr("项目", "Projects"))
                 Stat(value: "\(ps.reduce(0) { $0 + $1.positions.count })", label: tr("岗位", "Positions"))
-                Stat(value: workCount(ps, \.activeWorkCount), label: tr("进行", "Active"))
-                Stat(value: workCount(ps, \.submittedWorkCount), label: tr("待审", "In review"))
+                let limited = ps.contains { $0.workVisibility != .full }
+                Stat(value: workCount(ps, \.activeWorkCount), label: limited ? tr("可见进行", "Visible active") : tr("进行", "Active"))
+                Stat(value: workCount(ps, \.submittedWorkCount), label: limited ? tr("可见待审", "Visible in review") : tr("待审", "In review"))
             } else {
                 Stat(value: tr("未知", "Unknown"), label: tr("项目", "Projects"))
                 Stat(value: tr("未知", "Unknown"), label: tr("工作", "Work"))
@@ -106,8 +107,10 @@ struct OrgPage: View {
     }
 
     private func workCount(_ projects: [ProjectDetail], _ key: KeyPath<ProjectDetail, Int?>) -> String {
-        let counts = projects.compactMap { $0[keyPath: key] }
-        return counts.count == projects.count ? String(counts.reduce(0, +)) : tr("未知", "Unknown")
+        let visible = projects.filter { $0.workVisibility != .none }
+        if !projects.isEmpty && visible.isEmpty { return tr("不可见", "Hidden") }
+        let counts = visible.compactMap { $0[keyPath: key] }
+        return counts.count == visible.count ? String(counts.reduce(0, +)) : tr("未知", "Unknown")
     }
 }
 
@@ -136,9 +139,12 @@ private struct ProjectColumn: View {
     private func head(hasRows: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(number).font(Theme.Font.sectionNum).tracking(Theme.Track.sectionNum).padding(.vertical, -9).padding(.top, 34)   // 横轨走在数字上方，不压字
-            Text(project.name.isEmpty ? project.ref : project.name).font(Theme.Font.blockTitle).tracking(-0.33)
+            Text(project.displayName).font(Theme.Font.blockTitle).tracking(-0.33)
                 .lineLimit(2).padding(.top, 12)
-            Text(tr("\(project.ref) · 经理 \(project.managers.count) · 岗位 \(project.positions.count)", "\(project.ref) · Managers \(project.managers.count) · Positions \(project.positions.count)"))
+            let detail = project.workVisibility == .none
+                ? [project.ref, project.workVisibility.note].compactMap { $0 }.joined(separator: " · ")
+                : tr("\(project.ref) · 经理 \(project.managers.count) · 岗位 \(project.positions.count)", "\(project.ref) · Managers \(project.managers.count) · Positions \(project.positions.count)")
+            Text(detail)
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 3)
         }
         .padding(.leading, 24).padding(.bottom, 14)
