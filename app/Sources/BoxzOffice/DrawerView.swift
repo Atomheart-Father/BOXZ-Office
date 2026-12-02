@@ -34,7 +34,7 @@ struct DrawerView: View {
     private var title: String {
         switch desk.drawer {
         case .inbox: tr("待办", "To do")
-        case .project(let ref): desk.projects.value?.first { $0.ref == ref }?.name ?? ref
+        case .project(let ref): desk.projects.value?.first { $0.ref == ref }?.displayName ?? ref
         case .work(let ref): ref
         case .seat(let addr): desk.seatName(addr)
         case nil: ""
@@ -412,10 +412,19 @@ private struct ProjectDetailView: View {
     var body: some View {
         Text(project.ref).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3)
         Text(project.name).font(Theme.Font.h3).tracking(-0.52).padding(.top, 4).padding(.bottom, 8).fixedSize(horizontal: false, vertical: true)
-        group(tr("经理", "Managers"), project.managers)
-        group(tr("岗位", "Positions"), project.positions)
-        group(tr("参与人", "Participants"), project.participants)
-        Sec(title: "Work", count: desk.projectWork.value.map { "\($0.items.count) / \($0.total)" } ?? tr("未知", "Unknown"))
+        if project.workVisibility == .none {
+            Sec(title: "Work", count: project.workVisibility.note)
+        } else {
+            group(tr("经理", "Managers"), project.managers)
+            group(tr("岗位", "Positions"), project.positions)
+            group(tr("参与人", "Participants"), project.participants)
+            projectWork
+        }
+    }
+
+    @ViewBuilder private var projectWork: some View {
+        let title = project.workVisibility.note.map { "Work · " + $0 } ?? "Work"
+        Sec(title: title, count: desk.projectWork.value.map { "\($0.items.count) / \($0.total)" } ?? tr("未知", "Unknown"))
         PanelBody(panel: desk.projectWork) { list in
           ForEach(list.items) { w in
             Button { desk.openWork(w.ref) } label: {

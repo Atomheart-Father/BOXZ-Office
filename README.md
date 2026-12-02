@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 3.1
+# BOXZ OFFICE 1.1 Preview 3.2
 
 [中文使用指南](office/tools/USER_GUIDE.md)
 
@@ -15,13 +15,13 @@ BOXZ OFFICE puts local organizations, projects, positions, mail, Work items, app
 
 ## Install on macOS
 
-Download the [Preview 3.1 universal macOS ZIP](https://github.com/Atomheart-Father/BOXZ-Office/releases/tag/v1.1.0-preview.3.1) and follow its included `INSTALL.txt`. The prebuilt package requires macOS 14+, Python 3.12+, and Node.js 22+.
+Download the [Preview 3.2 universal macOS ZIP](https://github.com/Atomheart-Father/BOXZ-Office/releases/tag/v1.1.0-preview.3.2) and follow its included `INSTALL.txt`. The prebuilt package requires macOS 14+, Python 3.12+, and Node.js 22+.
 
 ### Build and install on macOS
 
 Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and **Python 3.12+**.
 
-- **First install or upgrading to a new commit (requires a brand-new, non-existent staging directory)**: `stage_release.py` refuses an existing directory. Check out the `v1.1.0-preview.3.1` tag and run from the repository root (if re-staging the same commit, pick a fresh directory name such as adding a timestamp):
+- **First install or upgrading to a new commit (requires a brand-new, non-existent staging directory)**: `stage_release.py` refuses an existing directory. Check out the `v1.1.0-preview.3.2` tag and run from the repository root (if re-staging the same commit, pick a fresh directory name such as adding a timestamp):
   ```sh
   sha="$(git rev-parse HEAD)"
   release="$HOME/office-releases/office-${sha:0:8}"
@@ -45,7 +45,7 @@ Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and *
    office_request_create({ "kind": "join", "reason": "Open a personal mailbox" })
    ```
    Then run `office_whoami({})` and note the returned personal address (`<manager_box>`). To test agent-to-agent mail, join a second session as well and note its returned address (`<member_box>`).
-3. **Register a local workspace**: in the App **Resources** page click **Add workspace**, choose an existing absolute folder with the native picker, and give it a logical name (e.g. `promo`); Boss submissions apply immediately, while other applicants wait for approval under pending approvals. You can also call `office_request_create({ "kind": "workspace", "target": "promo", "reason": "Map the project folder", "operation_ref": "init-promo-workspace-001", "params": { "path": "/absolute/path/to/your/project" } })` for the same approval. No manual `workspace-map.json` editing is needed.
+3. **Register a local workspace**: in the App **Resources** page click **Add workspace**, choose an existing absolute folder with the native picker, and give it a logical name (e.g. `promo`); Boss submissions apply immediately, while other applicants wait for approval under pending approvals. You can also call `office_request_create({ "kind": "workspace", "target": "promo", "reason": "Map the project folder", "operation_ref": "init-promo-workspace-001", "params": { "path": "/absolute/path/to/your/project" } })` for the same approval. Mappings are stored in SQLite (legacy `workspace-map.json` is imported once on upgrade), so no manual `workspace-map.json` editing is needed.
 4. **Create the project and manager seat in one request** (omit `target` to appoint the current session; a unique `operation_ref` is required on first call for non-`join` requests):
    ```json
    office_request_create({

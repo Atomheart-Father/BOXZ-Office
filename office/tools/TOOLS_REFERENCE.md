@@ -2,7 +2,7 @@
 
 [English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.md) · [使用指南](USER_GUIDE.md) · [六宿主行为差异](HOSTS.md)
 
-本参考列出 BOXZ OFFICE Preview 3 全部 **41 个对外 Office MCP 工具**（经 `office/ext/office_tool_spec.mjs` 统一暴露给六个宿主）以及 `office-cli` / `office-agy` 命令行接口。不包含仅供宿主适配器与后台守护进程内部使用的协议操作。
+本参考列出 BOXZ OFFICE Preview 3.2 全部 **41 个对外 Office MCP 工具**（经 `office/ext/office_tool_spec.mjs` 统一暴露给六个宿主）以及 `office-cli` / `office-agy` 命令行接口。不包含仅供宿主适配器与后台守护进程内部使用的协议操作。
 
 ---
 
@@ -25,7 +25,7 @@
 | 工具 | 读/写 | 适用角色 | 关键参数 | 返回与失败要点 |
 |---|---|---|---|---|
 | `office_whoami` | 读 | 任意已绑定会话 | 可选 `include_todo` | 返回 `actor`、个人信箱路径、现任 `positions`、汇报线 `managers`、`capabilities`、`loaded.version`、`quota` 与各承载单元的 `delivery` 计数（`unresolved` 不会自动重发）。`include_todo: true` 附可执行 Work 的精确总数和最多五条预览。 |
-| `office_lookup` | 读 | 任意已绑定会话 | `query`、`project_ref` | 查找可见项目、经理与邮局地址；传入 `project_ref` 返回岗位与参与人，若具备该项目管理权则额外返回已登记的 `workspace_refs`。 |
+| `office_lookup` | 读 | 任意已绑定会话 | `query`、`project_ref`、`roster` | 查找可见项目、经理与邮局地址。传入 `project_ref` 返回可见的岗位与参与人，项目经理还可查看已登记的 `workspace_refs`。Boss 与现任 Office 管理员可用 `roster: true` 查找私密项目。与 `query` 同用时仅返回匹配的项目名和编号。Work 和成果仍按原有权限访问。 |
 | `office_handover_return` | 写 | 当前持岗人 | `*position` | 交还本人当前持有的岗位，岗位变为开放空缺；岗位信件、Work 与待办留在岗位，个人信箱不变。非现任拒 `not_holder`。 |
 | `office_identity_deactivate` | 写 | 任意已绑定个人 | 无 | 归档**本人**个人信箱（停收新信、历史可读），不撤会话绑定或岗位授权。归档他人请走 `office_request_create(kind="deactivate")`。 |
 | `office_binding_revoke` | 写 | 任意已绑定会话 | `target`、`expect_generation` | 撤销本人会话绑定（缺省撤当前会话；撤本人另一绑定时需填 `target` 与 `expect_generation`）。撤他人绑定请走 `kind="unbind"` 申请。 |
@@ -105,8 +105,8 @@
 
 | 工具 | 读/写 | 适用角色 | 关键参数 | 返回与失败要点 |
 |---|---|---|---|---|
-| `office_resource_list` | 读 | 任意已绑定会话 | `project_ref`、`workspace_ref` | 列出本机 Skills 与托管 MCP 清单，可按项目或工作区收窄；只读。返回资源的宿主、启用状态与工作区映射。 |
-| `office_resource_set` | 写 | Boss / 在任管理员 / 项目经理（按作用域） | `*resource_id`、`*host`（`codex`/`claude`/`pi`/`opencode`/`dsh`/`agy`）、`*enabled`、`*expected_enabled`、`project_ref`、`workspace_ref` | 切换一个本机 Skill 或托管 MCP 在指定宿主上的启用状态；`expected_enabled` 与当前状态不符时拒 `stale`，防止覆盖并发修改。 |
+| `office_resource_list` | 读 | 全局限老板或在任管理员，项目限老板或该项目经理 | `project_ref`、`workspace_ref` | 列出本机 Skills 与托管 MCP 清单，可按项目或工作区收窄；只读。返回资源的宿主、启用状态、工作区映射、同名 Skill 分组/版本摘要（`skill_scan`、`version_selection_required`）以及分宿主能力事实（`host_specific`、`unknown_hosts`）。 |
+| `office_resource_set` | 写 | 全局限老板或在任管理员，项目限老板或该项目经理 | `*resource_id`、`*host`（`shared` 统一托管开关，或单宿主 `codex`/`claude`/`pi`/`opencode`/`dsh`/`agy`）、`*enabled`、`*expected_enabled`、`project_ref`、`workspace_ref` | 切换一个本机 Skill 或托管 MCP 的启用状态；`expected_enabled` 与当前状态不符时拒 `stale`，防止覆盖并发修改。若操作部分完成，核对 `partial` 及返回的 `hosts` 或 `warnings` 明细。 |
 
 ---
 
@@ -206,8 +206,8 @@ office_letter_send({
 
 ### `office-agy`（Antigravity 自动唤醒交互入口）
 ```sh
-office-agy [--home DIR] [--cwd DIR] [--resume ID] [--agy BIN] [--app-data-dir DIR] [--gemini-dir DIR] [--debug] [-- <extra agy acp flags>]
+office-agy [--home DIR] [--cwd DIR] [--resume ID] [--model MODEL] [--agy BIN] [--app-data-dir DIR] [--gemini-dir DIR] [--debug] [-- <extra agy acp flags>]
 ```
-会话内支持 `/cancel`（中断当前回合，等同 `Ctrl+C`）与 `/exit` / `/quit`（正常退出，等同 `Ctrl+D`）。
+会话内支持 `/model`（列出模型或 `/model <序号|modelId>` 在空闲时切换模型）、`/cancel`（中断当前回合，等同 `Ctrl+C`）与 `/exit` / `/quit`（正常退出，等同 `Ctrl+D`）。
 
 运行 `office-agy --revoke-office-permissions [--home DIR]` 可撤销选定 Office home 的持久 Office MCP 授权。授权流程见[宿主接入与行为差异](HOSTS.md#antigravity-agy)。

@@ -244,7 +244,6 @@ final class DeskModel: ObservableObject {
         let identity = isFixture ? nil : socket.identity()
         async let w = Task.detached { reads.context() }.value
         async let p = Task.detached { reads.projectDetails() }.value
-        async let k: Outcome<WorkList>? = readReviews ? Task.detached { reads.workList() }.value : nil
         let cursor = reviewCursor
         async let q: Outcome<WorkList>? = readReviews ? Task.detached { reads.reviewPage(cursor: cursor) }.value : nil
         async let i = Task.detached { reads.inbox(withWaitingCount: true) }.value
@@ -253,10 +252,10 @@ final class DeskModel: ObservableObject {
         let context = await w
         let who = context.map(\.actor)
         async let h = Task.detached { contract.hosts(boss: who) }.value
-        let (projectResult, overview, reviewResult, inboxResult, requestResult, hostResult) = await (p, k, q, i, r, h)
+        let (projectResult, reviewResult, inboxResult, requestResult, hostResult) = await (p, q, i, r, h)
         let projectPanel = Panel.done(projectResult)
-        let workResult = readStudio && projectPanel.value == nil
-            ? await Task.detached { reads.workList() }.value : overview
+        let workResult = (readStudio || readReviews) && projectPanel.value == nil
+            ? await Task.detached { reads.workList() }.value : nil
         guard current("refresh", generation) else { return }
         if let identity, identity == socket.identity(), case .ok(let actor) = who {
             if journalIdentity != identity || journalActor != actor {
@@ -277,7 +276,7 @@ final class DeskModel: ObservableObject {
             journal = nil; journalIdentity = nil; journalActor = nil
         }
         whoami = .done(who)
-        projects = projectPanel
+        applyProjectRoster(projectPanel)
         if let workResult { work = .done(workResult) }
         if let reviewGeneration, let reviewResult, current("reviews", reviewGeneration), reviewCursor == cursor {
             reviews = .done(reviewResult)
@@ -307,6 +306,29 @@ final class DeskModel: ObservableObject {
         var n = needs(page)
         n.formUnion(needs(drawer))
         await read(n)
+    }
+
+    private func applyProjectRoster(_ panel: Panel<[ProjectDetail]>) {
+        let previous = projects.value
+        let tab = currentWorkTab
+        projects = panel
+
+        func scopeChanged(_ ref: String?) -> Bool {
+            let old = previous?.first { $0.ref == ref }?.workVisibility
+            return (old ?? .full) != workVisibility(in: ref)
+        }
+
+        if tab != currentWorkTab || scopeChanged(tab) {
+            _ = ticket("completed")
+            completedCursor = nil
+            completed = .loading
+            workPicked = []
+        }
+        if case .project(let ref) = drawer, scopeChanged(ref) {
+            _ = ticket("projectWork")
+            projectCursor = nil
+            projectWork = .loading
+        }
     }
 
     /// 切换本机界面语言，并在连上活服务时把同一语言写回后端面板。
@@ -360,13 +382,18 @@ final class DeskModel: ObservableObject {
 
     /// 可见项目都能切换，项目详情未读到时仍保留 Work 已给出的项目。
     var workTabs: [String] {
-        Set((projects.value ?? []).map(\.ref)).union((work.value?.items ?? []).map(\.projectRef)).sorted()
+        if let projects = projects.value { return projects.map(\.ref).sorted() }
+        return Set((work.value?.items ?? []).map(\.projectRef)).sorted()
     }
     private func effectiveWorkTab(_ tab: String?) -> String? {
         if let t = tab, workTabs.contains(t) { return t }
         return workTabs.first
     }
     var currentWorkTab: String? { effectiveWorkTab(workTab) }
+
+    func workVisibility(in project: String?) -> ProjectDetail.WorkVisibility {
+        projects.value?.first { $0.ref == project }?.workVisibility ?? .full
+    }
 
     /// 当前页签里画在图上的 Work：已完成的。进行中 / 待审核 / 已取消的不画，也不读详情。
     var doneInTab: [WorkRow] { completed.value?.items ?? [] }
@@ -392,13 +419,20 @@ final class DeskModel: ObservableObject {
 
     private func fetchCompleted(cursor: String?) async {
         guard let project = currentWorkTab else { completed = .loading; return }
-        completedCursor = cursor
         let generation = ticket("completed")
+        guard workVisibility(in: project) != .none else {
+            completedCursor = nil
+            completed = .loading
+            workPicked = []
+            return
+        }
+        completedCursor = cursor
         let reads = self.reads
-        let result = await Task.detached { reads.workList(projectRef: project, state: "Done", cursor: cursor, limit: 30, summary: true) }.value
+        let read = await Task.detached { reads.projectWorkPage(projectRef: project, cursor: cursor, completedOnly: true) }.value
         if current("completed", generation) && currentWorkTab == project && completedCursor == cursor {
-            completed = .done(result)
-            if case .ok(let page) = result { workPicked = workPicked.filter { ref in page.items.contains { $0.ref == ref } } }
+            completedCursor = read.cursor
+            completed = .done(read.result)
+            if case .ok(let page) = read.result { workPicked = workPicked.filter { ref in page.items.contains { $0.ref == ref } } }
         }
     }
 
@@ -410,11 +444,19 @@ final class DeskModel: ObservableObject {
 
     private func fetchProjectWork(cursor: String?) async {
         guard case .project(let project) = drawer else { return }
-        projectCursor = cursor
         let generation = ticket("projectWork")
+        guard workVisibility(in: project) != .none else {
+            projectCursor = nil
+            projectWork = .loading
+            return
+        }
+        projectCursor = cursor
         let reads = self.reads
-        let result = await Task.detached { reads.workList(projectRef: project, cursor: cursor) }.value
-        if current("projectWork", generation) && drawer == .project(project) && projectCursor == cursor { projectWork = .done(result) }
+        let read = await Task.detached { reads.projectWorkPage(projectRef: project, cursor: cursor) }.value
+        if current("projectWork", generation) && drawer == .project(project) && projectCursor == cursor {
+            projectCursor = read.cursor
+            projectWork = .done(read.result)
+        }
     }
 
     func loadProjectWork(cursor: String?) async {

@@ -8,6 +8,10 @@ struct WorkPage: View {
     @ObservedObject var desk: DeskModel
     @State private var reviewOpen = false
 
+    private var workVisibility: ProjectDetail.WorkVisibility {
+        desk.workVisibility(in: desk.currentWorkTab)
+    }
+
     var body: some View {
         let nodes = desk.doneInTab.map { NodeFacts(row: $0, desk: desk) }
         PageScaffold {
@@ -16,18 +20,26 @@ struct WorkPage: View {
             if reviewOpen { reviewList.padding(.top, 18) }
             if let tab = desk.currentWorkTab {
                 ProjectTabs(desk: desk, current: tab).padding(.top, 26)
-                PanelBody(panel: desk.completed) { list in
-                    Text(tr("本页 \(list.items.count) / 共 \(list.total)", "This page \(list.items.count) / \(list.total) total")).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 12)
-                    graph(nodes, rows: list.items)
-                    HStack {
-                        if desk.completedCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadCompleted(cursor: nil) } } }
-                        if list.hasMore, let next = list.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadCompleted(cursor: next) } } }
-                    }.padding(.top, 12)
-                }
-                if case .done = desk.completed, desk.completed.fact != nil {
-                    HStack {
-                        BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadCompleted(cursor: desk.completedCursor) } }
-                        if desk.completedCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadCompleted(cursor: nil) } } }
+                if workVisibility == .none {
+                    Text(workVisibility.note ?? "").font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
+                } else {
+                    PanelBody(panel: desk.completed) { list in
+                        let count = workVisibility == .limited
+                            ? tr("本页 \(list.items.count) / 可见 \(list.total)", "This page \(list.items.count) / \(list.total) visible")
+                            : tr("本页 \(list.items.count) / 共 \(list.total)", "This page \(list.items.count) / \(list.total) total")
+                        Text(count)
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 12)
+                        graph(nodes, rows: list.items)
+                        HStack {
+                            if desk.completedCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadCompleted(cursor: nil) } } }
+                            if list.hasMore, let next = list.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadCompleted(cursor: next) } } }
+                        }.padding(.top, 12)
+                    }
+                    if case .done = desk.completed, desk.completed.fact != nil {
+                        HStack {
+                            BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadCompleted(cursor: desk.completedCursor) } }
+                            if desk.completedCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadCompleted(cursor: nil) } } }
+                        }
                     }
                 }
             } else {
@@ -44,11 +56,9 @@ struct WorkPage: View {
 
     @ViewBuilder private var stats: some View {
         HStack(alignment: .bottom, spacing: Theme.statGap) {
-            if let w = desk.completed.value {
-                Stat(value: "\(w.total)", label: tr("本项目已完成", "Project completed"))
-            } else {
-                Stat(value: desk.completed.text { _ in "" }, label: tr("本项目已完成", "Project completed"))
-            }
+            let label = workVisibility == .full ? tr("本项目已完成", "Project completed") : tr("可见已完成", "Visible completed")
+            let count = workVisibility == .none ? tr("不可见", "Hidden") : desk.completed.text { "\($0.total)" }
+            Stat(value: count, label: label)
             Button { reviewOpen.toggle() } label: {
                 Stat(value: desk.reviews.text { "\($0.total)" }, label: tr("待你审核", "Awaiting your review"))
                     .overlay(alignment: .bottom) { Rectangle().fill(Theme.ink).frame(height: Theme.Line.outline).offset(y: 6) }
@@ -104,7 +114,9 @@ struct WorkPage: View {
         let layout = GraphLayout(graph: g)
         let names = Self.modelNames(all)
         if rows.isEmpty {
-            Text(tr("这个项目还没有已完成的 Work", "No completed Work in this project yet")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
+            Text(workVisibility == .limited
+                 ? tr("没有可见的已完成 Work", "No visible completed Work")
+                 : tr("这个项目还没有已完成的 Work", "No completed Work in this project yet")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
         } else {
             if !names.isEmpty { modelFilter(names).padding(.top, 18) }
             if !g.layers.isEmpty {
@@ -380,8 +392,8 @@ private struct ProjectTabs: View {
         // 窗口窄了就换行，不裁切
         FlowLayout(spacing: 8) {
             ForEach(desk.workTabs, id: \.self) { ref in
-                let name = desk.projects.value?.first { $0.ref == ref }?.name
-                BoxButton(title: name?.isEmpty == false ? name! : ref, primary: ref == current) { desk.workTab = ref }
+                let title = desk.projects.value?.first { $0.ref == ref }?.displayName ?? ref
+                BoxButton(title: title, primary: ref == current) { desk.workTab = ref }
             }
         }
     }
