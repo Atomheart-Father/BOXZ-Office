@@ -3,7 +3,7 @@
 import {randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
-import {nativeDescriptor, openControlledEndpoint, createOfficeSocket} from './office_socket.mjs';
+import {nativeDescriptor, openControlledEndpoint, createOfficeSocket, resolveLocale} from './office_socket.mjs';
 import {toolSpecs} from './office_tool_spec.mjs';
 import {createOfficeTools, validateArgs} from './office_tools.mjs';
 import {renderToolResult} from './office_result.mjs';
@@ -15,6 +15,8 @@ export const inject = ['agents', 'sessions', 'sessionPersistence', 'tools'];
 const workReceipts = new Map([['office_work_publish', 'sub_ref'], ['office_work_review', 'review_ref']]);
 const tokenCount = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 const recordType = 'plugin:office/receipt';
+const RECONNECT_REFUSALS = new Set(['forbidden', 'unauthorized_attempt', 'stale']);
+const reconnectRefusal = result => result?.ok === false && RECONNECT_REFUSALS.has(result.error ?? result.code);
 
 export function dshMissingReceiptCandidates(events) {
   const saved = new Set(), missing = new Map();
@@ -110,19 +112,22 @@ export async function apply(ctx, config) {
   if (!config?.home) throw new Error('Office home must be explicit');
   const modulePath = join(process.resourcesPath, 'app.asar/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js');
   const {appendPluginRecord} = await import(pathToFileURL(modulePath).href);
-  const active = new Map(), newcomers = new Map(), retiring = new Set();
+  const active = new Map(), newcomers = new Map(), retiring = new Set(), watchers = new Map();
   let unloading = false;
-  const specs = toolSpecs('en');
-  const joinTool = specs.find(spec => spec.name === 'office_request_create');
+  const locale = () => resolveLocale(config.home);
+  // 工具定义按当前语言取；每次挂载/接入都重读，长会话切换语言后新回合拿到新文案。
+  const specs = () => toolSpecs(locale());
+  const joinTool = toolSpecs('en').find(spec => spec.name === 'office_request_create');
+  const joinSpec = () => specs().find(spec => spec.name === 'office_request_create');
   const version = releaseVersion(import.meta.url)?.version ?? null;
 
   function register(agent, spec, call) {
     return agent.ctx.tools.register({
       name:spec.name, description:spec.description, parameters:spec.parameters,
-      output:{schema:{type:'object',additionalProperties:true}, render:(_args,value) => renderToolResult(value,'en').content},
+      output:{schema:{type:'object',additionalProperties:true}, render:(_args,value) => renderToolResult(value,locale()).content},
       execute:async args => {
         const result = await call(args);
-        const rendered = renderToolResult(result,'en');
+        const rendered = renderToolResult(result,locale());
         if (rendered.isError) throw new Error(rendered.content.map(c => c.text || '').join('\n'));
         return result;
       },
@@ -134,15 +139,19 @@ export async function apply(ctx, config) {
     const prior = newcomers.get(ref);
     if (unloading || prior?.agent === agent || !nativeDescriptor(config.home, 'dsh', ref)) return;
     prior?.remove();
-    const remove = register(agent, joinTool, async args => {
+    const remove = register(agent, joinSpec(), async args => {
       if (ctx.agents.get(agent.id) !== agent) throw new Error('session unavailable');
       attach(agent);
       const office = active.get(ref)?.office;
-      if (office) return office.callTool(joinTool.name, args);
+      if (office) {
+        const result = await office.callTool(joinTool.name, args);
+        if (!reconnectRefusal(result)) return result;
+        await detach(agent);
+      }
       const invalid = validateArgs(joinTool, args);
       if (invalid) return invalid;
       if (args.kind !== 'join' || Object.keys(args).some(key => key !== 'kind' && key !== 'reason'))
-        throw new Error('Join Office first with kind: join and a reason.');
+        throw new Error(locale() === 'zh' ? '请先提交 Office 接入申请：kind 填 join，并填写 reason。' : 'Join Office first with kind: join and a reason.');
       const socket = createOfficeSocket({socketPath:join(config.home, 'sock', 'officed.sock')});
       try {
         const result = await socket.handle({op:'request.create', kind:'join', reason:args.reason,
@@ -165,8 +174,8 @@ export async function apply(ctx, config) {
     if (!session) return;
     const client = createPiRoundClient({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
     const socket = createOfficeSocket({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
-    const office = createOfficeTools({endpoint:endpoint.endpoint, core:socket});
-    for (const spec of specs) if (spec !== joinTool) register(agent, spec, args => office.callTool(spec.name,args));
+    const office = createOfficeTools({endpoint:endpoint.endpoint, core:socket, locale});
+    for (const spec of specs()) if (spec.name !== joinTool.name) register(agent, spec, args => office.callTool(spec.name,args));
     let chain = Promise.resolve(), pendingId = '', completedTurn, turnActive = false;
     const officeTurns = new Map();
     let resumePending = agent.inbox.nextTurn.some(message => message.source?.kind === 'office-mail');
@@ -273,7 +282,7 @@ export async function apply(ctx, config) {
         {native_id:turn, process_pid:process.pid, act_key:`dsh:idle:${turn}`}]);
     }
     const observeUsage = createDshUsageObserver((entries, key) => enqueue(() => loop.reportUsage(entries, key)));
-    active.set(ref, {agent, session, loop, client, socket, office, enqueue, observe, observeUsage, idle, recoverSteers,
+    active.set(ref, {agent, session, endpoint:endpoint.endpoint, loop, client, socket, office, enqueue, observe, observeUsage, idle, recoverSteers,
       claimed: async (message, turn) => {
         if (message?.source?.kind !== 'office-mail' || officeTurns.has(message.id)) return;
         const claim = {id:message.id, turn};
@@ -290,6 +299,7 @@ export async function apply(ctx, config) {
           else await finish(claim, event);
         }
       }});
+    watchGeneration(agent, ref);
     enqueue(() => client.hostEvent('loaded', Date.now() / 1000, {version}));
     void loop.start({});
     setTimeout(recoverSteers, 0);
@@ -303,6 +313,25 @@ export async function apply(ctx, config) {
       agent.steer({id:randomUUID(), role:'user', content:[{type:'text',text:'Resume the queued Office delivery.'}],
         source:{kind:'office-resume'}});
     }
+  }
+
+  function watchGeneration(agent, ref) {
+    if (watchers.has(ref)) return;
+    const timer = setInterval(() => {
+      const item = active.get(ref);
+      if (!item || item.agent !== agent) {
+        clearInterval(timer);
+        watchers.delete(ref);
+        return;
+      }
+      const next = openControlledEndpoint({descriptor:nativeDescriptor(config.home, 'dsh', ref)});
+      if (!next.ok || next.endpoint.generation <= item.endpoint.generation) return;
+      clearInterval(timer);
+      watchers.delete(ref);
+      void detach(agent).then(() => attach(agent));
+    }, 500);
+    timer.unref?.();
+    watchers.set(ref, timer);
   }
 
   ctx.on('agent/created', ({agent}) => mount(agent));
@@ -328,10 +357,13 @@ export async function apply(ctx, config) {
   function detach(agent) {
     const ref = String(agent.id), item = active.get(ref);
     if (item?.agent !== agent) return;
+    const timer = watchers.get(ref);
+    if (timer) clearInterval(timer);
+    watchers.delete(ref);
     active.delete(ref);
     retiring.add(ref);
     const at = Date.now() / 1000;
-    item.enqueue(async () => {
+    return item.enqueue(async () => {
       try {
         await item.loop.reportMonitor(['session_end', at, {act_key:`dsh:session_end:${ref}:${at}`}]);
       } finally {

@@ -137,7 +137,7 @@ struct RequestList: View {
 /// 后端码 → 中文；认得的才译，不认得的原样显示。
 enum Labels {
     static func requestKind(_ k: String) -> String {
-        switch k { case "grant": tr("授权", "Grant"); case "holder": tr("岗位持有人", "Position holder"); case "project": tr("项目", "Project"); case "deactivate": tr("归档个人信箱", "Archive personal mailbox"); default: k }
+        switch k { case "grant": tr("授权", "Grant"); case "holder": tr("岗位持有人", "Position holder"); case "project": tr("项目", "Project"); case "workspace": tr("工作区映射", "Workspace mapping"); case "join": tr("恢复上线 / 会话加入", "Rejoin / Session join"); case "deactivate": tr("归档个人信箱", "Archive personal mailbox"); default: k }
     }
     /// 提交状态：认得的才译，不认得的原样显示。
     static func submissionState(_ s: String) -> String {

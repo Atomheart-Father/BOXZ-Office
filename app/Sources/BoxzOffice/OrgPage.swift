@@ -1,7 +1,7 @@
 import SwiftUI
 import OfficeClient
 
-/// Studio：老板 → 项目（01 02 03）→ 经理 / 岗位。事实全部来自 office.lookup（项目明细）与 work.list，不自己推。
+/// Studio：老板 → 项目（01 02 03）→ 经理 / 岗位。项目、席位和 Work 统计来自 office.lookup。
 /// 版式取自设计稿 A-组织：68 标题、76 窄体编号、直角连线。
 struct OrgPage: View {
     @ObservedObject var desk: DeskModel
@@ -96,16 +96,18 @@ struct OrgPage: View {
             if let ps = desk.projects.value {
                 Stat(value: "\(ps.count)", label: tr("项目", "Projects"))
                 Stat(value: "\(ps.reduce(0) { $0 + $1.positions.count })", label: tr("岗位", "Positions"))
+                Stat(value: workCount(ps, \.activeWorkCount), label: tr("进行", "Active"))
+                Stat(value: workCount(ps, \.submittedWorkCount), label: tr("待审", "In review"))
             } else {
                 Stat(value: tr("未知", "Unknown"), label: tr("项目", "Projects"))
-            }
-            if let w = desk.work.value {
-                Stat(value: bounded(w.items.filter { $0.state == .active }.count, atLeast: w.hasMore), label: tr("进行", "Active"))
-                Stat(value: bounded(w.items.filter { $0.state == .submitted }.count, atLeast: w.hasMore), label: tr("待审", "In review"))
-            } else {
                 Stat(value: tr("未知", "Unknown"), label: tr("工作", "Work"))
             }
         }
+    }
+
+    private func workCount(_ projects: [ProjectDetail], _ key: KeyPath<ProjectDetail, Int?>) -> String {
+        let counts = projects.compactMap { $0[keyPath: key] }
+        return counts.count == projects.count ? String(counts.reduce(0, +)) : tr("未知", "Unknown")
     }
 }
 

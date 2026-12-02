@@ -12,12 +12,13 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
+from time import monotonic
 
 from lib import host_discovery
 from storage import _atomic_config_write
 
 # Scoped to the current resource action; ordinary native controls pay no cost.
-_resource_write_observer = contextvars.ContextVar("resource_write_observer", default=None)
+_resource_write = contextvars.ContextVar("resource_write", default=None)
 
 
 class ConfigConflict(ValueError):
@@ -38,6 +39,15 @@ class ConfigSnapshot(dict):
         super().__init__((path, (path.resolve(), _config_bytes(path))) for path in dict.fromkeys(paths))
         self.written = {}
         self.ambiguous = set()
+        self.deadline = None
+
+    def remaining(self):
+        if self.deadline is None:
+            return 60
+        seconds = self.deadline - monotonic()
+        if seconds <= 0:
+            raise TimeoutError("native resource write timed out")
+        return min(seconds, 60)
 
     def observe(self, path, before, after):
         path = Path(path)
@@ -50,8 +60,9 @@ class ConfigSnapshot(dict):
         self.written[path] = after
 
     @contextmanager
-    def writing(self, name):
-        token = _resource_write_observer.set(self.observe)
+    def writing(self, name, *, deadline=None):
+        self.deadline = deadline
+        token = _resource_write.set(self)
         try:
             yield
         except Exception as exc:
@@ -61,7 +72,7 @@ class ConfigSnapshot(dict):
                 detail += f"; rollback failed: {failures}"
             raise ConfigWriteError(detail, rollback_verified=not failures) from exc
         finally:
-            _resource_write_observer.reset(token)
+            _resource_write.reset(token)
 
 
 def _config_bytes(path):
@@ -97,7 +108,7 @@ def _restore_action(snapshot):
 
 
 def _recorded_write(path, content):
-    observer = _resource_write_observer.get()
+    observer = _resource_write.get()
     if observer is None:
         return _atomic_config_write(path, content)
     path = Path(path)
@@ -106,11 +117,11 @@ def _recorded_write(path, content):
     except FileNotFoundError:
         before = None
     _atomic_config_write(path, content)
-    observer(path, before, content)
+    observer.observe(path, before, content)
 
 
 def _recorded_unlink(path):
-    observer = _resource_write_observer.get()
+    observer = _resource_write.get()
     path = Path(path)
     if observer is None:
         return path.unlink(missing_ok=True)
@@ -119,7 +130,7 @@ def _recorded_unlink(path):
     except FileNotFoundError:
         before = None
     path.unlink(missing_ok=True)
-    observer(path, before, None)
+    observer.observe(path, before, None)
 
 
 # Adapter capability subset for native Skills (MCP adapters live in host_discovery.HOSTS).

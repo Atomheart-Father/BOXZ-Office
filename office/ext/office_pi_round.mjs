@@ -151,7 +151,7 @@ export function createPiRoundClient({ socketPath, tokenFile } = {}) {
       return out;
     },
 
-    context: () => call("context"),
+    context: () => call("context", { summary: true }),
 
     /**
      * Core `round.begin`：这一拍这个单元有没有货。入参是**投递单元**（个人箱时它等于本箱）与

@@ -58,6 +58,9 @@ CODES = (
     "insufficient_evidence",  # 有资格但材料不够（不得折算成 accept/return）
     "not_found",           # 引用不存在
     "capability_missing",  # 读取合同 §2.5：当前来源无法提供该一致性读取
+    "workspace_map_invalid",  # 旧 workspace-map.json 读不懂：原样保留，不导入
+    "workspace_map_unavailable",  # SQLite 工作区映射库不可读/未迁移
+    "workspace_map_missing",  # 旧快照没有配套映射
     "busy",                # 数据库锁竞争未完成事务，可沿幂等协议重发
     "outcome_unknown",     # 原生文件可能已写入，完成回执尚未确认
     # 存储打开阶段的三种拒绝：现役库不是当前 schema / 读不了 / 初始化后校验失败。
@@ -123,6 +126,7 @@ def read_only_request(request, ctx):
 #: 唯一分派表。未列即 invalid_request —— 闭集，不暴露 `_` 前缀。
 _HANDLE_OPS = {
     "office.context": "office_context",
+    "office.locale.set": "office_locale_set",
     "office.lookup": "office_lookup",
     "binding.revoke": "binding_revoke_op",
     "handover.return": "handover_return",
@@ -502,6 +506,33 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             actor = self._verify_trusted_ctx(conn, tc)
         return self._with_pending(tc, lambda: getattr(self, method)(actor, **payload))
 
+    def office_locale_set(self, actor, *, locale, act_key):
+        """Boss-only backend locale truth: atomically persist `panel.locale`. Idempotent per act_key."""
+        self._check_actor(actor)
+        if actor != self._request_user():
+            raise CoreError("unauthorized_attempt", "只有用户能设置后端语言",
+                            en="Only the Boss can set the backend locale", reason_code="user_required")
+        if locale not in LOCALES:
+            raise CoreError("invalid_request", "locale 只能是 zh / en",
+                            en="locale must be zh or en", field="locale")
+        if not isinstance(act_key, str) or not act_key:
+            raise CoreError("invalid_request", "act_key 必填", en="act_key is required")
+        params = {"locale": locale}
+        with self._authority_lock():
+            with self._txn() as conn:
+                replay, digest = self.storage.action_replay(conn, actor, "office.locale.set", act_key, params)
+                if replay is not None:
+                    return replay
+                cfg = self._config()
+                panel = cfg.get("panel") if isinstance(cfg.get("panel"), dict) else {}
+                cfg["panel"] = {**panel, "locale": locale}
+                storage._atomic_config_write(
+                    self.home / "config.json",
+                    (json.dumps(cfg, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+                result = {"ok": True, "locale": locale}
+                self.storage.record_action(conn, actor, "office.locale.set", act_key, digest, result, None)
+                return result
+
     def organization_config_set(self, actor, *, patch, expected_version, act_key,
                                 phase="applied", new_version=None, scope=None, now_ts=None,
                                 reason=""):
@@ -643,7 +674,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         return project_ref
 
     # ================================================================ 申请（request.*，A2）
-    _REQUEST_KINDS = ("holder", "grant", "revoke", "project", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join")
+    _REQUEST_KINDS = ("holder", "grant", "revoke", "project", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join", "workspace")
 
     def request_create(self, actor, *, kind, reason, target=None, position=None, params=None,
                        quotes=None, create=None, act_key, now_ts=None):
@@ -687,7 +718,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 raise CoreError("invalid_request", "负责人由 target 指定", en="Specify the owner as target")
         else:
             fields = {"grant": {"scope", "actions", "project_ref", "expires_at", "grant_ref"},
-                      "holder": {"target_session_ref"}, "unbind": {"target_generation"}, "join": {"session_ref"}, "retire": {"cancel_work"}, "broadcast": {"body"}, "read_mail": {"letter_ids"}}
+                      "holder": {"target_session_ref"}, "unbind": {"target_generation"}, "join": {"session_ref"}, "retire": {"cancel_work"}, "broadcast": {"body"}, "read_mail": {"letter_ids"}, "workspace": {"path", "project_ref", "expected_path"}}
             unknown = sorted(rparams.keys() - fields.get(kind, set()))
             if unknown:
                 raise CoreError("invalid_request", "申请参数含未知字段", en="Unknown request parameters",
@@ -740,15 +771,15 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                     tgt = self._holder_bind_target(conn, target, rparams, now_ts=now_ts)
                     rparams.update(target_session_ref=tgt["session_ref"], target_binding_id=tgt["binding_id"], target_generation=tgt["generation"],
                                    target_instance=tgt["instance"])
-                if kind in ("unbind", "broadcast", "read_mail", "join"):
+                if kind in ("unbind", "broadcast", "read_mail", "join", "workspace"):
                     self._request_prepare(conn, actor, kind, target, rparams)
+                personal_join = kind == "join" and not rparams.get("rejoin_actor")
                 params_json = self.canonical_json(rparams)
                 dup = conn.execute(
                     "SELECT request_ref, state, version FROM handover_requests WHERE applicant=? AND kind=? AND position=?"
                     " AND to_ref=? AND params_json=? AND (state='pending' OR (state='done' AND ?))",
-                    (actor, kind, pos or target, target, params_json, 1 if create or kind == "join" else 0)).fetchone()
+                    (actor, kind, pos or target, target, params_json, 1 if create or personal_join else 0)).fetchone()
                 # The native entry already validated the candidate; joining issues only a new personal mailbox.
-                personal_join = kind == "join"
                 completing = personal_join and dup is not None and dup["state"] == "pending"
                 if dup is not None and not completing:    # 同一个申请重复提交，只算一次
                     result = {"ok": True, "request_ref": dup["request_ref"], "state": dup["state"],
@@ -975,15 +1006,15 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             raise CoreError("invalid_request", "workspace_refs 至少一个真实工作空间引用",
                             en="workspace_refs needs at least one real workspace reference",
                             field="workspace_refs")
-        # 受信登记来自启动供给；workspace 还可取本次 workspace-map 的键。库内 project_refs 不参与。
+        # 受信登记来自启动供给；workspace 还可取 SQLite 映射的键。库内 project_refs 不参与。
         ref_rows, seen = [], set()
         workspace_keys = None
         for kind, refs in (("workspace", workspace_refs), ("group", group_refs),
                           ("skill", skill_refs)):
             for ref in refs:
                 if kind == "workspace" and isinstance(ref, str) and ref.startswith("/"):
-                    raise CoreError("invalid_request", "请先在 workspace-map.json 登记该目录，再填写映射名称",
-                                    en="Register this directory in workspace-map.json and use the mapped workspace name",
+                    raise CoreError("invalid_request", "请先在 Office 工作区映射中登记该目录，再填写映射名称",
+                                    en="Register this directory in the Office workspace mapping and use the mapped name",
                                     kind=kind, ref=ref, reason_code="unverifiable_ref")
                 self.check_ref(ref, "%s_ref" % kind)
                 registered = ref in self.registered_refs.get(kind, ())
@@ -1546,11 +1577,11 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         return self.storage.restore(snap, refs=refs)
 
     # ================================================================ 上下文（只读）
-    def office_context(self, actor, *, summary=False, now_ts=None):
+    def office_context(self, actor, *, summary=False, include_todo=True, now_ts=None):
         """`office.context` —— whoami 就是它，没有第二种形状。
 
         只读一次事务，字段全部来自受控身份 + 同源配置 + Core 事实：`actor`、`locale`、
-        `company`、`mailbox`、`positions`、`managers`、`capabilities`、`todo`、`loaded`。
+        `company`、`mailbox`、`positions`、`managers`、`capabilities`、`loaded`，按需附 `todo`。
         """
         self._check_actor(actor)
         with self._txn(read_only=True) as conn:
@@ -1563,6 +1594,9 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 except CoreError:
                     ctx["batch_window_seconds"] = None
             if summary:
+                if actor == self._request_user():
+                    ctx["locale"] = self._locale_of(cfg, actor)
+                    ctx["workspaces"] = storage.read_workspace_map(self.home, conn)
                 return ctx
             positions = self.position_summaries(conn, self._positions_of(conn, actor))
             managers = self._managers_of(conn, actor, positions)
@@ -1572,10 +1606,10 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             # W3：本窗口此刻加载的发布版本（暗 = 没上报过，不是旧版本）。读口只有 `loaded_version`：
             # 拿不到就 `known=false`（明确未知），不退化成"和发布记录不一致"。
             loaded = self.loaded_version(conn, (self._pending_ctx_ctx() or {}).get("binding_id"))
-            runnable = work_runnable.runnable_work(conn, actor, person=self._request_person(conn, actor))
-            todo = {"count": runnable["count"], "items": [
-                {"work_ref": item["work_ref"], "action": item["action"]}
-                for item in runnable["items"][:5]]}
+            if include_todo is True:
+                runnable = work_runnable.runnable_work(conn, actor, person=self._request_person(conn, actor),
+                                                       preview_limit=5)
+                ctx["todo"] = {"count": runnable["count"], "items": runnable["items"]}
             from delivery.worker import quota_state
             trusted = self._pending_ctx_ctx() or {}
             quota = (quota_state(conn, trusted["binding_id"], trusted["generation"])
@@ -1594,7 +1628,6 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             "capabilities": {"governance": bool(caps.get("governance")),
                              "management": bool(caps.get("management")),
                              "actions": dict(caps.get("actions") or {})},
-            "todo": todo,
             "loaded": loaded,
             "quota": quota,
             "delivery": delivery,

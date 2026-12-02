@@ -480,9 +480,12 @@ def _relations_many(conn, work_refs, *, include_reverse=False, may_read=None):
         mine = ch["mine"]
         parents = [row["work"] for row in mine if row["relation"] == "belongs_to"]
         children = [{"work": row["work"], "relation": row["relation"]}
-                    for row in ch["toward_me"] if row["relation"] in ("belongs_to", "waits_for", "modifies")]
+                    for row in ch["toward_me"] if row["relation"] in (
+                        "belongs_to", "waits_for", "modifies", "references", "based_on")]
         result[ref] = {"relations": mine, "belongs_to": parents[0] if parents else None,
-                       "belongs_to_all": parents, "reversed": children}
+                       "belongs_to_all": parents, "reversed": children,
+                       "relations_complete": ch["mine_complete"],
+                       "reversed_complete": ch["toward_me_complete"]}
     return result
 
 
@@ -943,7 +946,8 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
     if summary:
         refs = [item["work_ref"] for item in items]
         summaries = _summary_many(conn, refs)
-        relations = _relations_many(conn, refs, may_read=_other_readable(conn, actor, manage))
+        relations = _relations_many(conn, refs, include_reverse=True,
+                                    may_read=_other_readable(conn, actor, manage))
         for item in items:
             item["summary"] = summaries[item["work_ref"]]
             item["relations"] = relations[item["work_ref"]]

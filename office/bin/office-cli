@@ -23,7 +23,6 @@
 //   0 ok            2 refused            3 unavailable (nothing was sent)            4 unknown (no auto-retry)
 
 import { readFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { OFFICE_TOOLS } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
 import { outcomeOf, exitCodeOf, renderToolResult, OUTCOMES } from "../ext/office_result.mjs";
@@ -73,14 +72,8 @@ const VERBS = {
 	"grant list": { tool: "office_grant_list", positional: [] },
 	"project create": { tool: "office_project_create", positional: [] },
 	"grant show": { tool: "office_grant_show", positional: ["grant_ref"] },
-	"resources list": { name: "resources list", op: "resource.inventory", positional: [],
-		parameters: { properties: { project_ref: {type: "string"}, workspace_ref: {type: "string"} },
-			additionalProperties: false } },
-	"resources set": { name: "resources set", op: "resource.visibility", positional: ["resource_id", "host"],
-		parameters: { properties: { resource_id: {type: "string"}, host: {type: "string"},
-			enabled: {type: "boolean"}, expected_enabled: {type: "boolean"},
-			project_ref: {type: "string"}, workspace_ref: {type: "string"} },
-			required: ["resource_id", "host", "enabled", "expected_enabled"], additionalProperties: false } },
+	"resources list": { tool: "office_resource_list", positional: [] },
+	"resources set": { tool: "office_resource_set", positional: ["resource_id", "host"] },
 };
 
 //: Verbs this program answers itself: no tool, no wire, no session.
@@ -307,7 +300,7 @@ function main(argv) {
 		locale: () => locale });
 
 	const result = spec.op
-		? session.core.handle({ op: spec.op, ...args, ...(spec.op === "resource.visibility" && {act_key: randomUUID()}) })
+		? session.core.handle({ op: spec.op, ...args })
 		: office.callTool(spec.tool, args);
 	result.then((res) => {
 		report(res, locale, opts.json);

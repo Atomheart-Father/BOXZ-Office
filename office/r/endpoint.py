@@ -23,7 +23,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
-from storage import read_workspace_map
+from storage import StorageError, read_workspace_map
 
 
 def _load_sibling_module(path, name):
@@ -162,9 +162,23 @@ class Endpoints:
 
         def prepare(check_paths, *, verify_only):
             # Replays still verify the source digest without staging another copy.
+            groups = self._groups_for(work_ref, files)
+            roots = [(root, prefix) for root, prefix, _ in groups]
             artifact_root = None if verify_only else str(self.core._artifact_root())
-            return self._publisher.prepare_change_sets(self._groups_for(work_ref, files),
-                artifact_root=artifact_root, check_paths=check_paths)
+            change_set, skipped, commit, close = self._publisher.prepare_change_sets(
+                groups, artifact_root=artifact_root, check_paths=check_paths)
+
+            def guarded_commit():
+                # A repoint between the snapshot and the Core transaction must not publish
+                # bytes read under the old root: resolve the same scopes again before commit.
+                now = [(root, prefix) for root, prefix, _ in self._groups_for(work_ref, files)]
+                if now != roots:
+                    raise self._publisher.PublishRefused(
+                        "工作区映射在读取成果后已变化，请重新提交交付",
+                        en="The workspace mapping changed after the files were read; submit the publication again")
+                return commit()
+
+            return change_set, skipped, guarded_commit, close
 
         out["prepare"] = prepare
         return out
@@ -333,6 +347,9 @@ class Endpoints:
             result = self.core.handle(req, trusted_ctx)
         except self.mod.CoreError as exc:
             return self.refused(exc)
+        except StorageError as exc:
+            code = exc.code if exc.code in getattr(self.mod, "CODES", ()) else "busy"
+            return self.refused(self.mod.CoreError(code, exc.message, en=exc.message_en, **exc.detail))
         except Exception as exc:                                   # noqa: BLE001
             # 投递/成果/发布三层的拒绝同样是业务拒绝：它们带 `code`、`message`、`en`/`detail`，
             # 折成"内部错误"会把一个可复核的拒绝变成不可复核的故障。

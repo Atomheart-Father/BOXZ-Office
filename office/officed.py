@@ -378,7 +378,8 @@ class Officed:
                     finally:
                         pointer.unlink(missing_ok=True)
 
-    def _issue_personal_binding(self, req, authorizer=None, expected_binding=None):
+    def _issue_personal_binding(self, req, authorizer=None, expected_binding=None, *,
+                                rejoin_actor=None, rejoin_generation=None):
         """Issue a new personal mailbox after native registration or explicit boss provisioning."""
         surface, session_ref = req.get("surface", "pi"), req.get("session_ref")
         if (set(req) - {"op", "session_ref", "surface", "req_id"}
@@ -418,6 +419,103 @@ class Officed:
 
             if expected_binding and surface != "pi" and expected_binding != surface + "-" + session_ref:
                 return {"ok": False, "code": "conflict", "message": "申请与原生会话不符"}
+            if rejoin_actor is not None or rejoin_generation is not None:
+                actor, generation = rejoin_actor, rejoin_generation
+                if (not re.fullmatch(r"employee-[0-9a-f]{32}", actor or "")
+                        or type(generation) is not int or generation < 2):
+                    return {"ok": False, "code": "invalid_request", "message": "rejoin 参数不完整"}
+                items, supply = read_bindings(self.bindings_path, with_document=True)
+                matches = [it for it in items if it.get("binding_id") == expected_binding
+                           and it.get("actor") == actor and same_session(it.get("host_session_ref") or "")]
+                with self.core._txn(read_only=True) as conn:
+                    current = conn.execute("SELECT state, generation, actor, instance, host_session_ref"
+                                           " FROM bindings WHERE binding_id=?", (expected_binding,)).fetchone()
+                # Same-act-key retry after descriptor failure: DB/json already advanced.
+                if (current and current["state"] == "active"
+                        and (current["actor"], current["generation"]) == (actor, generation)
+                        and len(matches) == 1 and int(matches[0].get("generation") or 0) == generation
+                        and same_session(matches[0].get("host_session_ref") or "")):
+                    instance = matches[0].get("instance") or current["instance"]
+                    existing = next((b for b in self._bindings if b.binding_id == expected_binding
+                                     and b.generation == generation and b.instance == instance), None)
+                    if existing is not None:
+                        binding = existing
+                    else:
+                        self._bindings[:] = [b for b in self._bindings if b.binding_id != expected_binding]
+                        for key, b in list(self._by_digest.items()):
+                            if b.binding_id == expected_binding:
+                                del self._by_digest[key]
+                        binding = Binding(binding_id=expected_binding, actor=actor, generation=generation,
+                                          instance=instance, ctx={"binding_id": expected_binding, "actor": actor,
+                                                                  "generation": generation, "instance": instance,
+                                                                  "channel_lifetime_ref": "ch-" + expected_binding,
+                                                                  "host_session_ref": session_ref, "surface": surface},
+                                          token=self._fresh_token(), host_session_ref=session_ref)
+                        self._bindings.append(binding)
+                        self._by_digest[_digest(binding.token)] = binding
+                    self._write_descriptor([binding])
+                    return {"ok": True, "result": {"actor": actor, "binding_id": expected_binding,
+                                                   "generation": generation, "host_session_ref": session_ref,
+                                                   "descriptor": str(self.descriptor_path_for(binding))}}
+                # Same-key retry after the supply advanced but before bind_and_open:
+                # reuse the already written instance and finish exactly once.
+                if (current and current["state"] == "revoked" and current["actor"] == actor
+                        and len(matches) == 1
+                        and int(matches[0].get("generation") or 0) == generation
+                        and same_session(matches[0].get("host_session_ref") or "")):
+                    instance = matches[0].get("instance") or current["instance"]
+                    self._bindings[:] = [b for b in self._bindings if b.binding_id != expected_binding]
+                    for key, b in list(self._by_digest.items()):
+                        if b.binding_id == expected_binding:
+                            del self._by_digest[key]
+                    ctx = self.ep.bind_and_open(expected_binding, actor, generation, instance,
+                                                host_session_ref=session_ref, surface=surface)
+                    binding = Binding(binding_id=expected_binding, actor=actor, generation=generation,
+                                      instance=instance, ctx=ctx, token=self._fresh_token(),
+                                      host_session_ref=session_ref)
+                    self._write_descriptor([binding])
+                    self._bindings.append(binding)
+                    self._by_digest[_digest(binding.token)] = binding
+                    return {"ok": True, "result": {"actor": actor, "binding_id": expected_binding,
+                                                   "generation": generation, "host_session_ref": session_ref,
+                                                   "descriptor": str(self.descriptor_path_for(binding))}}
+                if len(matches) != 1 or int(matches[0].get("generation") or 0) >= generation:
+                    return {"ok": False, "code": "conflict", "message": "原绑定不能再上线"}
+                if not current or current["state"] != "revoked" or current["actor"] != actor:
+                    return {"ok": False, "code": "conflict", "message": "原绑定不是已下线状态"}
+                instance = surface + "-" + secrets.token_hex(16)
+                updated = []
+                for it in items:
+                    if it is matches[0]:
+                        it = {k: v for k, v in it.items() if k != "token"}
+                        it.update({"actor": actor, "generation": generation,
+                                   "instance": instance, "host_session_ref": session_ref})
+                        if surface != "pi":
+                            it["binding_id"] = surface + "-" + session_ref
+                    updated.append(it)
+                temp = self.bindings_path.with_name(self.bindings_path.name + "." + secrets.token_hex(16))
+                try:
+                    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as out:
+                        json.dump({**supply, "bindings": updated} if isinstance(supply, dict) else updated,
+                                  out, ensure_ascii=False)
+                    os.replace(temp, self.bindings_path)
+                finally:
+                    temp.unlink(missing_ok=True)
+                self._bindings[:] = [b for b in self._bindings if b.binding_id != expected_binding]
+                for key, b in list(self._by_digest.items()):
+                    if b.binding_id == expected_binding:
+                        del self._by_digest[key]
+                ctx = self.ep.bind_and_open(expected_binding, actor, generation, instance,
+                                            host_session_ref=session_ref, surface=surface)
+                binding = Binding(binding_id=expected_binding, actor=actor, generation=generation,
+                                  instance=instance, ctx=ctx, token=self._fresh_token(), host_session_ref=session_ref)
+                self._write_descriptor([binding])
+                self._bindings.append(binding)
+                self._by_digest[_digest(binding.token)] = binding
+                return {"ok": True, "result": {"actor": actor, "binding_id": expected_binding,
+                                               "generation": generation, "host_session_ref": session_ref,
+                                               "descriptor": str(self.descriptor_path_for(binding))}}
             with self.core._txn(read_only=True) as conn:
                 query = "SELECT binding_id,actor,op,generation,instance,host_session_ref FROM binding_events WHERE "
                 if surface == "pi":
@@ -796,7 +894,9 @@ class Officed:
         done = (frame.get("result") or {}).get("executed") or {}
         if req.get("op") == "request.decide" and done.get("op") == "identity.join":
             try:
-                frame["result"]["issuance"] = self._issue_join(done["surface"], done["session_ref"], done["binding_id"])
+                frame["result"]["issuance"] = self._issue_join(
+                    done["surface"], done["session_ref"], done["binding_id"],
+                    rejoin=done.get("rejoin"), actor=done.get("actor"), generation=done.get("generation"))
             except Exception:  # The request decision has already committed.
                 return {"ok": False, "code": "outcome_unknown", "message": "审批已提交，身份签发结果未知；请用原操作键重试"}
         return frame
@@ -819,8 +919,11 @@ class Officed:
                 return {"ok": False, "code": "outcome_unknown", "message": "登记已提交，身份签发结果未知；请用原操作键重试"}
         return {"ok": True, "result": result}
 
-    def _issue_join(self, surface, session_ref, binding_id):
-        out = self._issue_personal_binding({"surface": surface, "session_ref": session_ref}, expected_binding=binding_id)
+    def _issue_join(self, surface, session_ref, binding_id, *, rejoin=None, actor=None, generation=None):
+        out = self._issue_personal_binding({"surface": surface, "session_ref": session_ref},
+                                           expected_binding=binding_id,
+                                           rejoin_actor=actor if rejoin else None,
+                                           rejoin_generation=generation if rejoin else None)
         if not out.get("ok"):
             raise ValueError(out.get("message", "身份签发失败"))
         return "issued"

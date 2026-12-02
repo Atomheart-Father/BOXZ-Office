@@ -323,6 +323,15 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 		}
 	}
 
+	async function read(body) {
+		let res = await send(body);
+		for (let i = 0; res?.ok === false && res.error === "busy" && i < BUSY_RETRIES; i++) {
+			await sleep(BUSY_BACKOFF_MS * (i + 1));
+			res = await send(body);
+		}
+		return res;
+	}
+
 	async function callTool(name, args) {
 		const tool = BY_NAME[name];
 		if (!tool) return { ok: false, error: "unknown_tool", message: say("unknown_tool", name), sent: false };
@@ -342,6 +351,7 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 		let body = buildBody(tool, args);
 		if (name === "office_letter_list" || name === "office_usage_read") body.limit ??= 50;
 		if (name === "office_letter_read") body.accept_on_read = true;
+		if (name === "office_whoami") body.include_todo ??= false;
 		if (tool.write) {
 			// ★ W229 R3：回执只在适配器里解释，绝不作为业务字段上线路。
 			const retryArg = typeof body.retry_ref === "string" ? body.retry_ref.trim() : "";
@@ -419,10 +429,16 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 			}
 			return res;
 		}
-		let res = await send(body);
-		for (let i = 0; res && res.ok === false && res.error === "busy" && i < BUSY_RETRIES; i++) {
-			await sleep(BUSY_BACKOFF_MS * (i + 1));
-			res = await send(body);
+		let res = await read(body);
+		if (name === "office_whoami" && res?.error === "invalid_request"
+			&& res.detail?.unknown?.length === 1 && res.detail.unknown[0] === "include_todo") {
+			// A daemon from before include_todo returns the exact queue in its original context.
+			const { include_todo, ...legacy } = body;
+			res = await read(legacy);
+			if (!include_todo && res?.ok !== false && res?.todo) {
+				const { todo, ...identity } = res;
+				res = identity;
+			}
 		}
 		if (tool.op === "work.get" && res && res.ok !== false) observe(res);
 		if (tool.op === "work.list" && res?.ok !== false && Array.isArray(res?.items)) {

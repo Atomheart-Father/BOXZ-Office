@@ -97,7 +97,10 @@ struct WorkPage: View {
 
     @ViewBuilder private func graph(_ all: [NodeFacts], rows: [WorkRow]) -> some View {
         let byRef = Dictionary(uniqueKeysWithValues: all.map { ($0.row.ref, $0) })
-        let g = WorkGraph(refs: rows.map(\.ref), relations: Dictionary(uniqueKeysWithValues: all.compactMap { f in f.relations.map { (f.row.ref, $0) } }))
+        let outgoing = Dictionary(uniqueKeysWithValues: all.compactMap { f in f.relations.map { (f.row.ref, $0) } })
+        let incoming = Dictionary(uniqueKeysWithValues: all.compactMap { f in f.reversed.map { (f.row.ref, $0) } })
+        let complete = Set(all.filter(\.relationsKnown).map(\.row.ref))
+        let g = WorkGraph(refs: rows.map(\.ref), relations: outgoing, reversed: incoming, complete: complete)
         let layout = GraphLayout(graph: g)
         let names = Self.modelNames(all)
         if rows.isEmpty {
@@ -120,6 +123,7 @@ struct WorkPage: View {
                 .padding(.top, 12)
                 legend.padding(.top, 18)
             }
+            relationPanel(all, rows: rows)
             if !g.isolated.isEmpty {
                 Text(tr("无关联 Work", "Unlinked Work")).font(Theme.Font.sub).foregroundStyle(Theme.ink3).padding(.top, 20)
                 FlowLayout(spacing: GraphLayout.rowGap) {
@@ -130,6 +134,43 @@ struct WorkPage: View {
                 .padding(.top, 8)
             }
         }
+    }
+
+    /// 当前页每件 Work 的两向关系入口：等待/参考/属于/跨页端点都可点开详情。
+    @ViewBuilder private func relationPanel(_ all: [NodeFacts], rows: [WorkRow]) -> some View {
+        let byRef = Dictionary(uniqueKeysWithValues: all.map { ($0.row.ref, $0) })
+        let shown = rows.compactMap { byRef[$0.ref] }.filter { !$0.relationsKnown || $0.hasAnyRelation }
+        if !shown.isEmpty {
+            Text(tr("接续关系", "Relations")).font(Theme.Font.sub).foregroundStyle(Theme.ink3).padding(.top, 20)
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(shown, id: \.row.ref) { f in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Button { desk.openWork(f.row.ref) } label: {
+                            Text(f.row.ref + " · " + f.row.objective).font(Theme.Font.small.weight(.semibold)).lineLimit(1)
+                        }.buttonStyle(.plain).focusRing()
+                        if !f.relationsKnown {
+                            Text(tr("关系数据缺失或部分不可读", "Relation data is missing or partly unreadable"))
+                                .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        }
+                        ForEach(f.relations ?? [], id: \.self) { r in
+                            relationButton(r.forwardLabel, r.target)
+                        }
+                        ForEach(f.reversed ?? [], id: \.self) { r in
+                            relationButton(r.reverseLabel, r.target)
+                        }
+                    }
+                }
+            }.padding(.top, 8)
+        }
+    }
+
+    private func relationButton(_ label: String, _ target: String) -> some View {
+        Button { desk.openWork(target) } label: {
+            HStack(spacing: 8) {
+                Text(label).font(Theme.Font.small).foregroundStyle(Theme.ink3).frame(width: 66, alignment: .leading)
+                Text(target).font(Theme.Font.mono).foregroundStyle(Theme.ink2)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).focusRing()
     }
 
     private func node(_ f: NodeFacts) -> some View {
@@ -184,6 +225,13 @@ struct WorkPage: View {
     }
     /// 我指向谁；没读到 = nil。
     var relations: [WorkRelation]? { row.summary?.relations }
+    /// 谁指向我；没读到 = nil。
+    var reversed: [WorkRelation]? { row.summary?.reversed }
+    var relationsKnown: Bool {
+        guard let s = row.summary, s.relations != nil, s.reversed != nil else { return false }
+        return s.relationsComplete && s.reversedComplete
+    }
+    var hasAnyRelation: Bool { !(relations ?? []).isEmpty || !(reversed ?? []).isEmpty }
     var rounds: Int? { row.summary?.reviewRounds }
     var spent: UsageCell? { usage.card.flatMap { $0.covered ? $0.assignee?.cell : nil } }
     /// 承办用的模型（没拆 / 没读到 = 空 = "未知"）。

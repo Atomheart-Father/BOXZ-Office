@@ -23,14 +23,22 @@ public struct WriteDone: Sendable, Equatable {
     public let facts: [String: String]
     /// `resource.mcp_scan` 的结构化明细；只有四个计数都在时才有值。
     public let scanReport: MCPScanReport?
+    /// 部分成功与逐宿主结果；后端未给出时保持空，不猜成功。
+    public let partial: Bool
+    public let warnings: [String: String]
+    public let hostResults: [String: String]
 
     public init(op: String, state: String?, version: Int?, facts: [String: String],
-                scanReport: MCPScanReport? = nil) {
+                scanReport: MCPScanReport? = nil, partial: Bool = false,
+                warnings: [String: String] = [:], hostResults: [String: String] = [:]) {
         self.op = op
         self.state = state
         self.version = version
         self.facts = facts
         self.scanReport = scanReport
+        self.partial = partial
+        self.warnings = warnings
+        self.hostResults = hostResults
     }
 
     /// 本机 MCP 扫描的四个计数。缺一个就不猜：扫描可能成功，但界面不把缺失当 0。
@@ -153,6 +161,23 @@ public struct OfficeWrites: Sendable {
         return send("resource.visibility", args, timeout: resourceTimeout)
     }
 
+    /// 写后端面板语言，供所有宿主和工具文案动态读取。
+    public func setLocale(_ locale: String, actKey: String) -> WriteOutcome {
+        send("office.locale.set", ["locale": locale, "act_key": actKey])
+    }
+
+    /// 映射一个逻辑工作区到本机目录；nil 的字段不发，避免把“未给”写成空值。
+    public func setWorkspace(ref: String, path: String?, projectRef: String?, reason: String,
+                             expectedPath: String? = nil, actKey: String) -> WriteOutcome {
+        var p: [String: Any] = ["kind": "workspace", "target": ref, "reason": reason, "act_key": actKey]
+        var fields: [String: Any] = [:]
+        if let path, !path.isEmpty { fields["path"] = path }
+        if let projectRef, !projectRef.isEmpty { fields["project_ref"] = projectRef }
+        if let expectedPath, !expectedPath.isEmpty { fields["expected_path"] = expectedPath }
+        if !fields.isEmpty { p["params"] = fields }
+        return send("request.create", p)
+    }
+
     public func scanLocalMCP(project: String?, workspace: String?, actKey: String) -> WriteOutcome {
         var args: [String: Any] = ["act_key": actKey]
         args["project_ref"] = project
@@ -238,8 +263,13 @@ public struct OfficeWrites: Sendable {
             else if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { facts[k] = n.stringValue }
             else if let b = v as? Bool { facts[k] = b ? "true" : "false" }
         }
+        func strings(_ value: Any?) -> [String: String] {
+            (value as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
+        }
         return WriteDone(op: op, state: r["state"] as? String ?? r["decision"] as? String,
                          version: r["version"] as? Int, facts: facts,
-                         scanReport: op == "resource.mcp_scan" ? MCPScanReport(result: r) : nil)
+                         scanReport: op == "resource.mcp_scan" ? MCPScanReport(result: r) : nil,
+                         partial: r["partial"] as? Bool ?? false,
+                         warnings: strings(r["warnings"]), hostResults: strings(r["hosts"]))
     }
 }

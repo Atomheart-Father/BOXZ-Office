@@ -219,7 +219,10 @@ export function createAgyAdapter({
 	let closed = false;
 
 	function syncSockWatcher() {
-		const need = !closed && [...sessions.values()].some((s) => !s.attached && !s.closing && !s.closed);
+		// Attached sessions are watched too: their endpoint descriptor can be replaced by a
+		// higher generation after the native window re-joins. Closing the watcher on attach
+		// would leave that session stuck on the old binding forever.
+		const need = !closed && [...sessions.values()].some((s) => !s.closing && !s.closed);
 		if (!need) { sockWatcher?.close(); sockWatcher = null; return; }
 		if (sockWatcher) return;
 		const sockDir = join(officeHome, "sock");
@@ -227,7 +230,11 @@ export function createAgyAdapter({
 		try {
 			sockWatcher = watch(sockDir, { persistent: false }, (_event, filename) => {
 				if (typeof filename === "string" && !filename.endsWith(".endpoint.json")) return;
-				for (const session of sessions.values()) if (!session.attached && !session.closed) attach(session.id);
+				for (const session of sessions.values()) {
+					if (session.closing || session.closed) continue;
+					if (!session.attached) attach(session.id);
+					else maybeReattach(session.id);
+				}
 				syncSockWatcher();
 			});
 			sockWatcher.on("error", () => { sockWatcher?.close(); sockWatcher = null; });
@@ -253,6 +260,7 @@ export function createAgyAdapter({
 				officePrompts: [],
 				completedTurn: "",
 				transcriptWatcher: null,
+				reattachQueued: false,
 				chain: Promise.resolve(),
 			};
 			sessions.set(sessionId, session);
@@ -514,6 +522,42 @@ export function createAgyAdapter({
 		return true;
 	}
 
+	/**
+	 * A native window that re-joins writes a descriptor with the same `agy-<sessionId>`
+	 * binding and a higher generation. Rebind only at a safe point: no Office prompt and no
+	 * client prompt is in flight. The old loop is stopped and detached; the new attach builds
+	 * a fresh monitor store for the new generation. Old receipts/events are never relabelled.
+	 */
+	function maybeReattach(sessionId) {
+		const session = sessions.get(sessionId);
+		if (!session || session.reattachQueued || session.closing || session.closed || !session.attached)
+			return Promise.resolve(false);
+		session.reattachQueued = true;
+		return enqueue(session, async () => {
+			try {
+				if (session.closing || session.closed || !session.attached) return false;
+				if (session.clientPrompts.size > 0 || session.officePrompts.length > 0) return false;
+				const file = nativeDescriptor(officeHome, "agy", sessionId);
+				const next = openControlledEndpoint({ descriptor: file, envDescriptor: "" });
+				if (!next.ok || next.endpoint.hostSessionRef !== sessionId
+					|| next.endpoint.bindingId !== `agy-${sessionId}`) return false;
+				const old = session.attached.endpoint;
+				const candidate = next.endpoint;
+				// bindingId/hostSessionRef were validated above; a higher generation or a new
+				// instance under the same binding is the native window's new endpoint.
+				const newer = candidate.generation > old.generation
+					|| (candidate.generation === old.generation && candidate.instance !== old.instance);
+				if (!newer) return false;
+				const att = session.attached;
+				att.loop.stop();
+				session.attached = null;
+				return attach(sessionId);
+			} finally {
+				session.reattachQueued = false;
+			}
+		});
+	}
+
 	function detach(sessionId) {
 		const session = sessions.get(sessionId);
 		if (!session || session.closing || session.closed) return session?.chain || Promise.resolve();
@@ -549,6 +593,9 @@ export function createAgyAdapter({
 		if (method === "session/prompt" && typeof params?.sessionId === "string" && msg.id !== undefined) {
 			const session = registerSession(params.sessionId);
 			if (session) {
+				// Queue the safe-point check now; if this prompt is already starting, the check
+				// sees a busy session and does nothing. `completePrompt` checks again afterwards.
+				maybeReattach(session.id);
 				const turnId = `${session.id}:client:${randomUUID()}`;
 				const piece = params.prompt?.length === 1 ? params.prompt[0] : null;
 				const textSha256 = typeof piece?.text === "string" && piece.type === "text" && sha256Text(piece.text);
@@ -590,6 +637,9 @@ export function createAgyAdapter({
 		ensureTranscriptWatch(session);
 		await reportIdleIfReady(session);
 		queueTranscriptCheck(session);
+		// The turn is over and the session is idle: this is the safe point for a re-join
+		// descriptor that arrived while the old generation was still working.
+		maybeReattach(session.id);
 	}
 
 	function handleAcpMessage(msg, pendingClientRequests) {

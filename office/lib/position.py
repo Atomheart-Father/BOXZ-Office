@@ -353,9 +353,13 @@ class PositionOperations:
 
                     if roster:
                         people, counts = {}, {}
+                        totals = dict.fromkeys(work_runnable.WORK_OPEN, 0)
                         for work in works:
-                            key = work["assignee_ref"], work["state"]
-                            counts[key] = counts.get(key, 0) + work["count"]
+                            state = work["state"]
+                            if state in totals:
+                                totals[state] += work["count"]
+                                key = work["assignee_ref"], state
+                                counts[key] = counts.get(key, 0) + work["count"]
                             for role in ("assignee", "reviewer"):
                                 if name := work[f"{role}_ref"]:
                                     people.setdefault(name, set()).add(role)
@@ -363,7 +367,8 @@ class PositionOperations:
                             name = contact["to"].removeprefix("@")
                             for state in ("Active", "Submitted"):
                                 contact[state.lower() + "_work_count"] = None if restricted else counts.get((name, state), 0)
-                        summary.update(positions=positions, work_participants=[
+                        summary.update(active_work_count=totals["Active"], submitted_work_count=totals["Submitted"],
+                                       positions=positions, work_participants=[
                             dict(c, roles=sorted(people[name])) for name in sorted(people)
                             if (c := self._directory_contact(conn, name))])
                     projects.append(summary)

@@ -90,10 +90,10 @@
 			"label": { "zh": "提交申请", "en": "Submit request" },
 			"description": { "zh": "申请本人上岗：用 office_lookup 查项目，再提交 kind=holder。经理批准后，邮局把岗位绑定到本会话。新会话用 join 自助开个人信箱。", "en": "To join a project, find it with office_lookup and submit kind=holder. Manager approval binds the position to this session. Use join to open a personal mailbox." },
 			"parameters": {
-				"kind": { "zh": "holder 任职，grant/revoke 授权/收回，project 建项目，deactivate 归档个人信箱（不撤销会话绑定或岗位权限），retire 撤岗，unbind 撤绑定，broadcast 广播，read_mail 读指定信件，join 自助开箱（只填 reason）。", "en": "holder: appoint; grant/revoke: change authority; project: create; deactivate: archive a personal mailbox (bindings and position authority remain); retire: close a position; unbind: revoke a binding; broadcast: announce; read_mail: read specific letters; join: open a personal mailbox (reason only)." },
-				"target": { "zh": "holder 申请自己上岗时省略，替他人申请填个人信箱。unbind 填绑定号，broadcast 填标题，retire 填 position，read_mail 填信箱名。", "en": "For holder, omit to appoint this session or give the successor's mailbox. For unbind use a binding ID, broadcast a title, retire a position, read_mail a mailbox." },
+				"kind": { "zh": "holder 任职，grant/revoke 授权/收回，project 建项目，deactivate 归档个人信箱（不撤销会话绑定或岗位权限），retire 撤岗，unbind 撤绑定，broadcast 广播，read_mail 读指定信件，join 自助开箱（只填 reason），workspace 映射工作区目录。", "en": "holder: appoint; grant/revoke: change authority; project: create; deactivate: archive a personal mailbox (bindings and position authority remain); retire: close a position; unbind: revoke a binding; broadcast: announce; read_mail: read specific letters; join: open a personal mailbox (reason only); workspace: map a workspace directory." },
+				"target": { "zh": "holder 申请自己上岗时省略，替他人申请填个人信箱。unbind 填绑定号，broadcast 填标题，retire 填 position，read_mail 填信箱名，workspace 填工作区逻辑名。", "en": "For holder, omit to appoint this session or give the successor's mailbox. For unbind use a binding ID, broadcast a title, retire a position, read_mail a mailbox, workspace a logical workspace name." },
 				"reason": { "zh": "申请理由。", "en": "Reason for the request." },
-				"params": { "zh": "授权填 scope、actions。单独建项目时 target 必须是已登记的经理岗位，params 填 name 和 workspace_refs（workspace-map.json 中的名称）。广播填 body，读信填 letter_ids。", "en": "For grants, use scope and actions. A stand-alone project request needs a registered manager position as target and name and workspace_refs (keys in workspace-map.json) in params. For broadcasts use body; for read_mail use letter_ids." },
+				"params": { "zh": "授权填 scope、actions。单独建项目时 target 必须是已登记的经理岗位，params 填 name 和 workspace_refs（workspace-map.json 中的名称）。广播填 body，读信填 letter_ids；workspace 填 path 与可选 project_ref。新增工作区留空 expected_path（撞名会被拒绝，不会静默覆盖其他项目）；确认改指已有映射时传原路径 expected_path，若等待期间被他人改过会以 workspace_changed 拒绝。", "en": "For grants, use scope and actions. A stand-alone project request needs a registered manager position as target and name and workspace_refs (keys in workspace-map.json) in params. For broadcasts use body; for read_mail use letter_ids; for workspace use path and optional project_ref. Leave expected_path empty when adding a new workspace (a name collision is refused, never silently overwritten); to repoint an existing mapping, pass its current path as expected_path, so a concurrent change is refused with workspace_changed." },
 				"create": { "zh": "新经理岗和新项目用一份 holder 申请，例如 create={position:{},project:{name:\"推广\",owner_ref:\"promo.lead\",workspace_refs:[\"promo\"]}}，position 填 promo.lead。为已有项目新建岗位时填 create.position.project_ref；组织岗位填 null。接任已有岗位时省略 create。", "en": "Submit one holder request to create a manager position and its first project: position=promo.lead, create={position:{},project:{name:\"Promotion\",owner_ref:\"promo.lead\",workspace_refs:[\"promo\"]}}. For a new role in an existing project set create.position.project_ref; use null for an organization role. Omit create when taking over an existing role." }
 			}
 		},
@@ -517,14 +517,40 @@
 				"project_ref": { "zh": "可选：项目编号。", "en": "Optional project reference." }
 			}
 		},
+		"office_resource_list": {
+			"label": { "zh": "查看本机资源", "en": "List local resources" },
+			"description": { "zh": "查看本机 Skills 与托管 MCP 清单；可按项目或工作区收窄。只读。", "en": "List local Skills and managed MCP servers, optionally narrowed to a project or workspace. Read-only." },
+			"parameters": {
+				"project_ref": { "zh": "可选：只看该项目。", "en": "Optional: limit to this project." },
+				"workspace_ref": { "zh": "可选：只看该工作区。", "en": "Optional: limit to this workspace." }
+			}
+		},
+		"office_resource_set": {
+			"label": { "zh": "切换本机资源", "en": "Set local resource" },
+			"description": { "zh": "切换一个本机 Skill 或托管 MCP 在指定宿主上的启用状态；带预期值防止覆盖并发修改。", "en": "Toggle one local Skill or managed MCP server for a host; expected_enabled guards against concurrent changes." },
+			"parameters": {
+				"resource_id": { "zh": "资源编号。", "en": "Resource identifier." },
+				"host": { "zh": "shared（统一托管开关）或单个宿主名，如 codex、claude、pi、opencode、dsh、agy。", "en": "shared (unified managed switch) or a single host name, e.g. codex, claude, pi, opencode, dsh, agy." },
+				"enabled": { "zh": "目标状态。", "en": "Target state." },
+				"expected_enabled": { "zh": "调用前看到的状态。", "en": "State observed before this call." },
+				"project_ref": { "zh": "可选：项目范围。", "en": "Optional: project scope." },
+				"workspace_ref": { "zh": "可选：工作区范围。", "en": "Optional: workspace scope." }
+			}
+		},
 		"office_whoami": {
 			"description": {
-				"en": "Check your identity, positions, reporting line, permissions, to-dos, session quota, and delivery and unresolved counts for carried mailboxes. Unresolved sends are not retried automatically.",
-				"zh": "查自己的身份、岗位、直属上级、权限、待办、会话额度与各承载信箱的待投和未决投递；未决不自动重发。"
+				"en": "Check your identity, positions, reporting line, permissions, session quota, and delivery and unresolved counts for carried mailboxes. Unresolved sends are not retried automatically. Use office_work_runnable for actionable Work.",
+				"zh": "查自己的身份、岗位、直属上级、权限、会话额度与各承载信箱的待投和未决投递。未决不自动重发。可执行的 Work 用 office_work_runnable 查询。"
 			},
 			"label": {
 				"en": "Who am I",
 				"zh": "我是谁"
+			},
+			"parameters": {
+				"include_todo": {
+					"en": "Include the exact actionable Work count and up to five items (default: false).",
+					"zh": "附带可执行 Work 的精确总数与最多五条预览，默认关闭。"
+				}
 			}
 		},
 		"office_work_create": {
@@ -554,8 +580,8 @@
 					"zh": "项目编号，如 prj-1。"
 				},
 				"relations": {
-					"en": "Optional: relations to existing Work",
-					"zh": "可选：与已有 Work 的关系"
+					"en": "Required: relations to existing Work; pass [] when there are none",
+					"zh": "必填：与已有 Work 的关系；没有关系传 []"
 				},
 				"scope": {
 					"en": "Optional: delivery scope (choose when the project has several workspaces). A workspace reference name such as repo/app — a name, not a directory",

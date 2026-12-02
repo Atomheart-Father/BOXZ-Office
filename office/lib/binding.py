@@ -220,7 +220,7 @@ class BindingOperations:
             with self._txn() as conn:
                 return self._binding_revoke_apply(conn, binding_id, now_ms=now_ms, now=now)
 
-    def _binding_revoke_apply(self, conn, binding_id, *, now_ms, now, vacate=False):
+    def _binding_revoke_apply(self, conn, binding_id, *, now_ms, now, vacate=False, reroute=True):
         """在**调用方事务**里撤销一条 Binding（W432 P2 抽出，行为与 binding_revoke 逐字一致）。"""
         row = conn.execute("SELECT * FROM bindings WHERE binding_id=?", (binding_id,)).fetchone()
         if row is None:
@@ -242,7 +242,8 @@ class BindingOperations:
              row["channel_lifetime_ref"] or "", now, now_ms,
              row["generation"], row["instance"], row["channel_lifetime_ref"] or "",
              (row["host_session_ref"] or "") if "host_session_ref" in row.keys() else ""))
-        self._reroute_pending_approvals(conn, before, now_ts)
+        if reroute:
+            self._reroute_pending_approvals(conn, before, now_ts)
         return {"ok": True, "binding_id": binding_id, "state": "revoked", "changed": True}
 
     @staticmethod

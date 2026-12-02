@@ -59,6 +59,10 @@ final class DeskModel: ObservableObject {
     @Published var lang: Lang {
         didSet { Lang.current = lang; UserDefaults.standard.set(lang.rawValue, forKey: Prefs.languageKey) }
     }
+    /// 后端 `office.context` 可见的工作区；旧服务不返回 = 空。
+    @Published var contextWorkspaces: [String] = []
+    /// 语言写回失败时的内联错误；本机选择已同步回退。
+    @Published var localeError: String?
     @Published var drawer: Drawer? {
         didSet {
             guard drawer != oldValue else { return }
@@ -129,6 +133,7 @@ final class DeskModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var subscribers = 0
     private var serial = 0
+    private var localeAttempt = 0
     private var generations: [String: Int] = [:]
     private func ticket(_ key: String) -> Int { serial += 1; generations[key] = serial; return serial }
     private func current(_ key: String, _ value: Int) -> Bool { generations[key] == value }
@@ -232,14 +237,14 @@ final class DeskModel: ObservableObject {
         let generation = ticket("refresh")
         let requestGeneration = ticket("requests")
         let readReviews = page == .work
-        let readOverview = page == .org || readReviews
+        let readStudio = page == .org
         let reviewGeneration = readReviews ? ticket("reviews") : nil
         let reads = self.reads
         let contract = self.contract
         let identity = isFixture ? nil : socket.identity()
         async let w = Task.detached { reads.context() }.value
         async let p = Task.detached { reads.projectDetails() }.value
-        async let k: Outcome<WorkList>? = readOverview ? Task.detached { reads.workList() }.value : nil
+        async let k: Outcome<WorkList>? = readReviews ? Task.detached { reads.workList() }.value : nil
         let cursor = reviewCursor
         async let q: Outcome<WorkList>? = readReviews ? Task.detached { reads.reviewPage(cursor: cursor) }.value : nil
         async let i = Task.detached { reads.inbox(withWaitingCount: true) }.value
@@ -248,7 +253,10 @@ final class DeskModel: ObservableObject {
         let context = await w
         let who = context.map(\.actor)
         async let h = Task.detached { contract.hosts(boss: who) }.value
-        let (projectResult, workResult, reviewResult, inboxResult, requestResult, hostResult) = await (p, k, q, i, r, h)
+        let (projectResult, overview, reviewResult, inboxResult, requestResult, hostResult) = await (p, k, q, i, r, h)
+        let projectPanel = Panel.done(projectResult)
+        let workResult = readStudio && projectPanel.value == nil
+            ? await Task.detached { reads.workList() }.value : overview
         guard current("refresh", generation) else { return }
         if let identity, identity == socket.identity(), case .ok(let actor) = who {
             if journalIdentity != identity || journalActor != actor {
@@ -269,7 +277,7 @@ final class DeskModel: ObservableObject {
             journal = nil; journalIdentity = nil; journalActor = nil
         }
         whoami = .done(who)
-        projects = .done(projectResult)
+        projects = projectPanel
         if let workResult { work = .done(workResult) }
         if let reviewGeneration, let reviewResult, current("reviews", reviewGeneration), reviewCursor == cursor {
             reviews = .done(reviewResult)
@@ -281,8 +289,14 @@ final class DeskModel: ObservableObject {
         if case .project = drawer { await fetchProjectWork(cursor: projectCursor) }
         guard current("refresh", generation) else { return }
         adminApproval = .done(contract.adminApproval(context: context))
-        if !isFixture, case .ok(let office) = context { batchWindowSeconds = office.batchWindowSeconds }
-        else { batchWindowSeconds = nil }
+        if !isFixture, case .ok(let office) = context {
+            batchWindowSeconds = office.batchWindowSeconds
+            contextWorkspaces = office.workspaces ?? []
+            if let raw = office.locale, let remote = Lang(rawValue: raw), remote != lang { lang = remote }
+        } else {
+            batchWindowSeconds = nil
+            contextWorkspaces = []
+        }
         if !inboxTabChosen, let rs = requests.value {         // 待办抽屉默认落在有事要做的那一页
             inboxTabChosen = true
             if rs.items.contains(where: { $0.bossCanApprove == true }) { inboxTab = .requests }
@@ -293,6 +307,33 @@ final class DeskModel: ObservableObject {
         var n = needs(page)
         n.formUnion(needs(drawer))
         await read(n)
+    }
+
+    /// 切换本机界面语言，并在连上活服务时把同一语言写回后端面板。
+    /// 写回失败或被拒时立刻回退本机选择并显示内联错误，不把错误留到下一次刷新才弹回。
+    func setLocale(_ value: Lang) {
+        guard value != lang else { return }
+        let previous = lang
+        lang = value
+        localeError = nil
+        guard !isFixture, whoami.value != nil else { return }
+        localeAttempt += 1
+        let attempt = localeAttempt
+        let writes = self.writes, key = "boxz-" + UUID().uuidString.lowercased()
+        Task {
+            let result = await Task.detached { writes.setLocale(value.rawValue, actKey: key) }.value
+            guard attempt == self.localeAttempt else { return }
+            switch result {
+            case .done:
+                localeError = nil
+                await refresh()
+            case .refused(_, let message, _, _), .notConnected(let message), .unknown(let message, _):
+                lang = previous
+                localeError = message.isEmpty
+                    ? tr("语言未写入，已恢复本机选择。", "Could not save the language; restored the local choice.")
+                    : message
+            }
+        }
     }
 
     private func deriveFacts() {

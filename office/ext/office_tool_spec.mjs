@@ -66,7 +66,7 @@ const QUOTES = { type: "array", items: { type: "object" }, ...textFields("_share
 const REQUEST_TOOLS = [
 	["request.admin_set", { enabled: B("office_request_admin_set/enabled") }, ["enabled"]],
 	["request.create", {
-		kind: S("office_request_create/kind", { enum: ["grant", "holder", "revoke", "project", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join"] }),
+		kind: S("office_request_create/kind", { enum: ["grant", "holder", "revoke", "project", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join", "workspace"] }),
 		target: S("office_request_create/target"), reason: S("office_request_create/reason"),
 		position: S("_shared/APPOINTMENT_POSITION"), quotes: QUOTES,
 		params: { type: "object", ...textFields("office_request_create/params") },
@@ -144,10 +144,35 @@ export const OFFICE_TOOLS = [
 				} : {}) } },
 		})),
 	{
+		name: "office_resource_list", op: "resource.inventory", write: false,
+		label: textPair("office_resource_list/label"),
+		description: textPair("office_resource_list/description"),
+		parameters: { type: "object", additionalProperties: false, properties: {
+			project_ref: S("office_resource_list/project_ref"),
+			workspace_ref: S("office_resource_list/workspace_ref"),
+		} },
+	},
+	{
+		name: "office_resource_set", op: "resource.visibility", write: true,
+		label: textPair("office_resource_set/label"),
+		description: textPair("office_resource_set/description"),
+		parameters: { type: "object", additionalProperties: false,
+			required: ["resource_id", "host", "enabled", "expected_enabled"],
+			properties: {
+				resource_id: S("office_resource_set/resource_id"),
+				host: S("office_resource_set/host"),
+				enabled: B("office_resource_set/enabled"),
+				expected_enabled: B("office_resource_set/expected_enabled"),
+				project_ref: S("office_resource_set/project_ref"),
+				workspace_ref: S("office_resource_set/workspace_ref"),
+			} },
+	},
+	{
 		name: "office_whoami", op: "office.context", write: false,
 		label: textPair("office_whoami/label"),
 		description: textPair("office_whoami/description"),
-		parameters: { type: "object", properties: {}, additionalProperties: false },
+		parameters: { type: "object", additionalProperties: false,
+			properties: { include_todo: B("office_whoami/include_todo") } },
 	},
 	{
 		name: "office_lookup", op: "office.lookup", write: false,
@@ -172,7 +197,7 @@ export const OFFICE_TOOLS = [
 				scope: S("office_work_create/scope"),
 				...OPERATION_ID,
 			},
-			required: ["project_ref", "objective", "assignee", "reviewer"],
+			required: ["project_ref", "objective", "assignee", "reviewer", "relations"],
 			additionalProperties: false,
 		},
 	},

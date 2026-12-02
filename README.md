@@ -1,6 +1,6 @@
-# BOXZ OFFICE 1.1 Preview 3
+# BOXZ OFFICE 1.1 Preview 3.1
 
-[中文](README.md)
+[中文使用指南](office/tools/USER_GUIDE.md)
 
 BOXZ OFFICE puts local organizations, projects, positions, mail, Work items, approvals, and local resources behind one controlled local post-office service. The macOS native App (Boss Duty Desk) and six AI hosts (Codex Desktop, Claude Code, Pi, OpenCode, DeepSeek Harness, and Antigravity) share the same local store and controlled endpoints.
 
@@ -9,15 +9,19 @@ BOXZ OFFICE puts local organizations, projects, positions, mail, Work items, app
 | Topic | English | 中文 | What You Will Find |
 |---|---|---|---|
 | Features & Workflows | [User Guide](office/tools/USER_GUIDE.en.md) | [使用指南](office/tools/USER_GUIDE.md) | Organizations/projects/positions/sessions, duties & knowledge, mail & wake, Work lifecycle, approvals, Resources, usage, App ↔ Agent mapping, backup & troubleshooting |
-| Tools & CLI Reference | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | All 39 public Office MCP tools grouped by task (roles, parameters, return/failure/retry semantics), copy-paste workflows, and `office-cli` / `office-agy` commands |
+| Tools & CLI Reference | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | All 41 public Office MCP tools grouped by task (roles, parameters, return/failure/retry semantics), copy-paste workflows, and `office-cli` / `office-agy` commands |
 | Six-Host Matrix | [Host Integration & Behavior](office/tools/HOSTS.en.md) | [宿主接入与行为差异](office/tools/HOSTS.md) | Codex, Claude Code, Pi, OpenCode, DSH, and Antigravity integration, auto-wake, busy-turn handling, authorization, resource support, and known limits |
 | Packaging & Install | — | [统一发布与安装说明](office/tools/README_deploy_release.md) | Immutable-commit staging, installation, upgrades, rollback, and OpenCode workspace setup |
 
-## Install & Upgrade
+## Install on macOS
+
+Download the [Preview 3.1 universal macOS ZIP](https://github.com/Atomheart-Father/BOXZ-Office/releases/tag/v1.1.0-preview.3.1) and follow its included `INSTALL.txt`. The prebuilt package requires macOS 14+, Python 3.12+, and Node.js 22+.
+
+### Build and install on macOS
 
 Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and **Python 3.12+**.
 
-- **First install or upgrading to a new commit (requires a brand-new, non-existent staging directory)**: `stage_release.py` refuses an existing directory. Check out the Preview 3 release commit (or `v1.1.0-preview.3` once tagged) and run from the repository root (if re-staging the same commit, pick a fresh directory name such as adding a timestamp):
+- **First install or upgrading to a new commit (requires a brand-new, non-existent staging directory)**: `stage_release.py` refuses an existing directory. Check out the `v1.1.0-preview.3.1` tag and run from the repository root (if re-staging the same commit, pick a fresh directory name such as adding a timestamp):
   ```sh
   sha="$(git rev-parse HEAD)"
   release="$HOME/office-releases/office-${sha:0:8}"
@@ -31,7 +35,7 @@ Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and *
   ```
 - **First-time OpenCode workspace**: append `--opencode-workspace /absolute/path/to/workspace`; subsequent upgrades retain it automatically.
 - **Upgrade behavior**: running the installer against the same `--home` backs up modified entries first, skips hosts that are not installed, and preserves existing Codex / Antigravity MCP user settings. After upgrading, reload each host natively and verify `loaded.version` via `office_whoami`.
-- **Experimental & interactive hosts**: DeepSeek Harness requires adding the `office-dsh` entry to `cordis.patch.yml` (see [Host Integration & Behavior](office/tools/HOSTS.en.md#deepseek-harness-dsh)); for Antigravity automatic wake, launch `office-agy` installed in `~/.local/bin/office-agy` (plain `agy` terminals expose tools on demand without automatic wake).
+- **All six hosts install automatically**: when DeepSeek Harness is detected, the installer writes the `office-dsh` plugin and preserves other plugins on upgrade; for Antigravity automatic wake, launch `office-agy` installed in `~/.local/bin/office-agy` (plain `agy` terminals expose tools on demand without automatic wake).
 
 ## First-Time Onboarding (First Mail & First Work Delivery)
 
@@ -41,10 +45,7 @@ Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and *
    office_request_create({ "kind": "join", "reason": "Open a personal mailbox" })
    ```
    Then run `office_whoami({})` and note the returned personal address (`<manager_box>`). To test agent-to-agent mail, join a second session as well and note its returned address (`<member_box>`).
-3. **Register a local workspace**: edit `<Office home>/workspace-map.json` with an existing absolute directory path:
-   ```json
-   { "promo": "/absolute/path/to/your/project" }
-   ```
+3. **Register a local workspace**: in the App **Resources** page click **Add workspace**, choose an existing absolute folder with the native picker, and give it a logical name (e.g. `promo`); Boss submissions apply immediately, while other applicants wait for approval under pending approvals. You can also call `office_request_create({ "kind": "workspace", "target": "promo", "reason": "Map the project folder", "operation_ref": "init-promo-workspace-001", "params": { "path": "/absolute/path/to/your/project" } })` for the same approval. No manual `workspace-map.json` editing is needed.
 4. **Create the project and manager seat in one request** (omit `target` to appoint the current session; a unique `operation_ref` is required on first call for non-`join` requests):
    ```json
    office_request_create({
@@ -85,7 +86,7 @@ Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and *
      })
      ```
 7. **Create, read, and deliver your first Work**:
-   - Create the Work using the actual returned `<project_ref>` (set `reviewer` to another member or single-holder `@position` when review is required) and note the returned `<work_ref>` (e.g. `prj-1/W1`):
+   - Create the Work using the actual returned `<project_ref>` (set `reviewer` to another member or single-holder `@position` when review is required) and note the returned `<work_ref>` (e.g. `prj-1/W1`). Pass `relations: []` when the Work has no related items:
      ```json
      office_work_create({
        "project_ref": "<project_ref>",
@@ -93,6 +94,7 @@ Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and *
        "assignee": "@promo.lead",
        "reviewer": "none",
        "scope": "promo",
+       "relations": [],
        "operation_ref": "promo-w1-001"
      })
      ```
@@ -111,4 +113,4 @@ Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and *
      ```
    - Refresh the **Work** page in the App to inspect the completed delivery and its immutable snapshot.
 
-Continue to the [User Guide](office/tools/USER_GUIDE.en.md) for daily operations, approvals, Resources, App-to-Agent mapping, and troubleshooting; see [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) for all 39 public tools and copyable workflows; see [Host Integration & Behavior](office/tools/HOSTS.en.md) for the six-host matrix.
+Continue to the [User Guide](office/tools/USER_GUIDE.en.md) for daily operations, approvals, Resources, App-to-Agent mapping, and troubleshooting; see [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) for all 41 public tools and copyable workflows; see [Host Integration & Behavior](office/tools/HOSTS.en.md) for the six-host matrix.

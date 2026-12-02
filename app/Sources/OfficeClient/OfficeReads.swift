@@ -18,8 +18,9 @@ enum ReadOp: String {
     case resourceInventory = "resource.inventory"
 }
 
-public struct NativeResourceHost: Decodable, Sendable {
+public struct NativeResourceHost: Decodable, Sendable, Identifiable {
     public let host: String
+    public var id: String { host }
     public let enabled: Bool?
     public let canToggle: Bool
     public let source: String
@@ -28,15 +29,45 @@ public struct NativeResourceHost: Decodable, Sendable {
     public let managedMatch: Bool?
     /// 后端说这个宿主是否装了；缺省 = 没报，不拿它推断冲突。
     public let installed: Bool?
+    public let configured: Bool?
+    public let pendingReload: Bool?
+    public let reason: String?
 
     public init(host: String, enabled: Bool?, canToggle: Bool, source: String,
-                managedMatch: Bool? = nil, installed: Bool? = nil) {
+                managedMatch: Bool? = nil, installed: Bool? = nil,
+                configured: Bool? = nil, pendingReload: Bool? = nil, reason: String? = nil) {
         self.host = host
         self.enabled = enabled
         self.canToggle = canToggle
         self.source = source
         self.managedMatch = managedMatch
         self.installed = installed
+        self.configured = configured
+        self.pendingReload = pendingReload
+        self.reason = reason
+    }
+}
+
+public struct NativeResourceUnknownHost: Decodable, Sendable, Identifiable {
+    public let host: String
+    public let reason: String?
+    public var id: String { host }
+}
+
+public struct NativeResourceVersion: Decodable, Sendable, Identifiable {
+    public let id: String
+    public let contentSha: String?
+    public let contentBytes: Int?
+    public let sources: [String]?
+    public let sourceWorkspace: String?
+
+    public init(id: String, contentSha: String? = nil, contentBytes: Int? = nil,
+                sources: [String]? = nil, sourceWorkspace: String? = nil) {
+        self.id = id
+        self.contentSha = contentSha
+        self.contentBytes = contentBytes
+        self.sources = sources
+        self.sourceWorkspace = sourceWorkspace
     }
 }
 
@@ -92,6 +123,20 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     public var skillConflict: Bool? = nil
     public var skillInherited: Bool? = nil
     public var skillSourceUnavailable: Bool? = nil
+    public var groupId: String? = nil
+    public var versions: [NativeResourceVersion]? = nil
+    public var versionSelectionRequired: Bool? = nil
+    public var sources: [String]? = nil
+    public var contentSha: String? = nil
+    public var applicableHosts: [String]? = nil
+    public var hostSpecific: Bool? = nil
+    public var unknownHosts: [NativeResourceUnknownHost]? = nil
+    public var capability: String? = nil
+
+    public var groupKey: String { groupId ?? id }
+
+    /// 同名异内容时必须显式选版本；默认沿用当前这一项，不静默改已有分配。
+    public var requiresVersionChoice: Bool { versionSelectionRequired == true }
 
     /// 同名条目存在但不是 Office 登记的连接。absent host 的 managed_match 也是 false，
     /// 所以只在已安装且不可写的宿主上认冲突，避免把“还没写”误报成冲突。
@@ -110,11 +155,21 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     }
 }
 
+public struct NativeSkillScan: Decodable, Sendable {
+    public let candidates: Int?
+    public let compared: Int?
+    public let bytes: Int?
+    public let elapsedMs: Int?
+}
+
 public struct NativeResourceInventory: Decodable, Sendable {
     public let items: [NativeResource]
     public let workspaceRefs: [String]
     public let workspaceRef: String?
     public let sharedWorkspace: Bool
+    /// 逻辑工作区名 → 本机绝对路径；旧服务不返回 = nil。
+    public var workspacePaths: [String: String]? = nil
+    public var skillScan: NativeSkillScan? = nil
 
     public func items(ofKind kind: String) -> [NativeResource] {
         items.filter { $0.kind == kind }
@@ -190,6 +245,8 @@ public struct ProjectDetail: Sendable, Equatable, Identifiable {
     public let managers: [Party]
     public let positions: [Party]
     public let participants: [Party]
+    public internal(set) var activeWorkCount: Int? = nil
+    public internal(set) var submittedWorkCount: Int? = nil
     public var id: String { ref }
 }
 
@@ -231,6 +288,9 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
 
 public struct WorkSummary: Sendable, Equatable {
     public let relations: [WorkRelation]?
+    public let reversed: [WorkRelation]?
+    public let relationsComplete: Bool
+    public let reversedComplete: Bool
     public let reviewRounds: Int?
     public let usage: WorkUsageCard?
 }
@@ -277,6 +337,8 @@ public struct WorkDetail: Sendable, Equatable {
     public let relations: [WorkRelation]?
     /// 谁指向我（work.get 的 relations.reversed：归属父 / 下游 / 修正者）。target = 对端那件 Work。nil = 没给（未知）。
     public let reversed: [WorkRelation]?
+    public let relationsComplete: Bool
+    public let reversedComplete: Bool
     /// 已作出的审核轮次数。nil = 没给（未知），不是 0 轮。
     public let reviewRounds: Int?
     /// 用量卡。nil = 后端没给（未知）。
@@ -292,6 +354,28 @@ public struct WorkDetail: Sendable, Equatable {
 public struct WorkRelation: Sendable, Equatable, Hashable {
     public let target: String
     public let kind: String
+
+    public var forwardLabel: String {
+        switch kind {
+        case "waits_for": tr("等待", "Waits for")
+        case "belongs_to": tr("属于", "Belongs to")
+        case "based_on": tr("依据", "Based on")
+        case "modifies": tr("修改", "Modifies")
+        case "references": tr("参考", "References")
+        default: kind
+        }
+    }
+
+    public var reverseLabel: String {
+        switch kind {
+        case "waits_for": tr("被等待", "Awaited by")
+        case "belongs_to": tr("下属", "Has child")
+        case "modifies": tr("被修改", "Modified by")
+        case "based_on": tr("被依据", "Basis of")
+        case "references": tr("被参考", "Referenced by")
+        default: kind
+        }
+    }
 }
 
 /// 计数的显示：没读全时真数只会更大，前面加 ≥（全站只在这里拼）。
@@ -347,8 +431,18 @@ public struct OfficeReads: Sendable {
                 AdminApproval(switchOn: $0["enabled"] as? Bool, hasApprover: $0["available"] as? Bool,
                               position: $0["position"] as? String)
             }
+            let workspaces: [String]? = {
+                guard let raw = r["workspaces"] else { return nil }
+                if let list = raw as? [String] { return list }
+                if let list = raw as? [[String: Any]] {
+                    return list.compactMap { $0["ref"] as? String ?? $0["workspace_ref"] as? String }
+                }
+                if let map = raw as? [String: Any] { return map.keys.sorted() }
+                return nil
+            }()
             return OfficeContext(actor: actor, adminApproval: approval,
-                                 batchWindowSeconds: r["batch_window_seconds"] as? Int)
+                                 batchWindowSeconds: r["batch_window_seconds"] as? Int,
+                                 locale: r["locale"] as? String, workspaces: workspaces)
         }
     }
 
@@ -371,7 +465,9 @@ public struct OfficeReads: Sendable {
                       p["positions"] is [[String: Any]], p["work_participants"] is [[String: Any]] else { return nil }
                 return ProjectDetail(ref: ref, name: name, managers: Self.parties(p["managers"]),
                                      positions: Self.parties(p["positions"]),
-                                     participants: Self.parties(p["work_participants"]))
+                                     participants: Self.parties(p["work_participants"]),
+                                     activeWorkCount: p["active_work_count"] as? Int,
+                                     submittedWorkCount: p["submitted_work_count"] as? Int)
             }
             return projects.count == rows.count ? projects : nil
         }
@@ -400,9 +496,15 @@ public struct OfficeReads: Sendable {
             let items = rows.compactMap { fields -> WorkRow? in
                 guard var row = Self.workRow(fields) else { return nil }
                 if let summary = fields["summary"] as? [String: Any] {
-                    row.summary = WorkSummary(relations: Self.relations(fields["relations"]),
-                                              reviewRounds: summary["review_count"] as? Int,
-                                              usage: (summary["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse))
+                    let rel = fields["relations"] as? [String: Any]
+                    let outgoing = rel.flatMap { Self.relations($0) }
+                    let incoming = rel.flatMap { Self.relations($0, "reversed") }
+                    row.summary = WorkSummary(
+                        relations: outgoing, reversed: incoming,
+                        relationsComplete: (rel?["relations_complete"] as? Bool) ?? (outgoing != nil),
+                        reversedComplete: (rel?["reversed_complete"] as? Bool) ?? (incoming != nil),
+                        reviewRounds: summary["review_count"] as? Int,
+                        usage: (summary["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse))
                 }
                 return row
             }
@@ -435,6 +537,10 @@ public struct OfficeReads: Sendable {
                               current: Self.submission(r["current_submission"]), final: Self.submission(r["final_submission"]),
                               availableActions: r["available_actions"] as? [String],
                               relations: Self.relations(r["relations"]), reversed: Self.relations(r["relations"], "reversed"),
+                              relationsComplete: ((r["relations"] as? [String: Any])?["relations_complete"] as? Bool)
+                                  ?? (Self.relations(r["relations"]) != nil),
+                              reversedComplete: ((r["relations"] as? [String: Any])?["reversed_complete"] as? Bool)
+                                  ?? (Self.relations(r["relations"], "reversed") != nil),
                               reviewRounds: summary?["review_count"] as? Int ?? (history?["reviews"] as? [String: Any])?["count"] as? Int,
                               usage: ((summary ?? history)?["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse))
         }

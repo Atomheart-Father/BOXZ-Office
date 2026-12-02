@@ -19,11 +19,20 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { normLocale } from "./office_tool_spec.mjs";
 
 const REPLY_TIMEOUT_MS = 15000;
+// Resource operations really can take 16–20s on a cold scan/apply. Give only those two
+// operations a longer wire budget; every ordinary request still fails fast at 15s.
+const SLOW_REPLY_TIMEOUT_MS = 65000;
+const SLOW_REPLY_OPS = new Set(["resource.visibility", "resource.mcp_scan"]);
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 const replyDecoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const positiveMs = (value) => {
+	const n = Number(value);
+	return Number.isFinite(n) && n > 0 ? n : undefined;
+};
 
 // ★ W74-credential（T0 合批裁定 `20261026-062805`，owner=I，Lab 先在候选树验证）：
 // descriptor 出现后首个 whoami 被 R 的 token 门拒（`unauthorized_attempt — 线路持有凭据缺失或不符`），
@@ -32,7 +41,11 @@ const isRecord = (value) => value !== null && typeof value === "object" && !Arra
 //   · 每帧现读一次（不缓存）：轮换后下一帧即生效，不把旧凭据留在内存里
 //   · 只补自己的凭据字段，**不写身份**（identity 仍由 listener 的 trusted_ctx 定）、不削弱 R 的 token 门、
 //     不做第二客户端（仍走同一条受控 socket）
-export function createOfficeSocket({ socketPath, tokenFile } = {}) {
+export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
+	const replyTimeoutMs = positiveMs(timeouts?.replyMs)
+		?? positiveMs(process.env.OFFICE_SOCKET_REPLY_TIMEOUT_MS) ?? REPLY_TIMEOUT_MS;
+	const slowReplyTimeoutMs = positiveMs(timeouts?.slowReplyMs)
+		?? positiveMs(process.env.OFFICE_SOCKET_SLOW_TIMEOUT_MS) ?? SLOW_REPLY_TIMEOUT_MS;
 	let tokenPath = typeof tokenFile === "string" && tokenFile ? tokenFile : "";
 	// One pooled connection for sequential calls.
 	let pooled = null;
@@ -178,8 +191,8 @@ export function createOfficeSocket({ socketPath, tokenFile } = {}) {
 			//   只有明确是长等待时才延长，普通请求仍是 15s（不把整条线路都放宽成慢失败）。
 			const asked = Number(request && request.wait_ms);
 			const budget = Number.isFinite(asked) && asked > 0
-				? Math.max(REPLY_TIMEOUT_MS, asked + 5000)
-				: REPLY_TIMEOUT_MS;
+				? Math.max(replyTimeoutMs, asked + 5000) // round.await keeps its own bounded-wait rule
+				: SLOW_REPLY_OPS.has(request?.op) ? slowReplyTimeoutMs : replyTimeoutMs;
 			const timer = setTimeout(() => onErr(new Error("endpoint reply timeout")), budget);
 			let frame = request;
 			if (tokenPath) {
@@ -345,9 +358,20 @@ export function nativeDescriptor(home, surface, ref) {
  *
  * @param {{home?: string, box?: string, descriptor?: string, locale?: string, nativeSession?: {surface: string, ref?: string}}} input
  */
+export function resolveLocale(home, explicit = "") {
+	const root = home || process.env.POSTOFFICE_HOME || join(homedir(), "agent-postoffice");
+	if (explicit) return normLocale(explicit);
+	if (process.env.OFFICE_LOCALE) return normLocale(process.env.OFFICE_LOCALE);
+	try {
+		const config = JSON.parse(readFileSync(join(root, "config.json"), "utf8"));
+		if (config?.panel?.locale) return normLocale(config.panel.locale);
+	} catch { /* a missing or unreadable config keeps the default */ }
+	return "en";
+}
+
 export function openSession({ home, box, descriptor, locale, nativeSession } = {}) {
 	const root = home || process.env.POSTOFFICE_HOME || join(homedir(), "agent-postoffice");
-	const lang = locale || process.env.OFFICE_LOCALE || "en";
+	const lang = resolveLocale(root, locale);
 	// A named home and an inherited descriptor must agree: measured before this rule, `--home /other`
 	// on a session carrying OFFICE_ENDPOINT_FILE answered from the *inherited* home with no word. A
 	// descriptor outside the named home is not used — that home's own, or "no endpoint", never another.

@@ -86,18 +86,22 @@ def _epoch(value):
     return None
 
 
-def _item(row, origins):
+def _item(row, origins, *, formal_only=False):
     from lib.mail import letter_fields
 
     ref = row["letter_id"]
     meta = _meta(row["meta_json"])
     fields = letter_fields(row, row, ("subject", "need"))
-    return {"ref": ref, "kind": _kind_of(row, meta, fields["need"]), "created_at": _epoch(row["created_at"]),
+    kind = _kind_of(row, meta, fields["need"])
+    if formal_only and kind not in FORMAL_KINDS:
+        return None
+    return {"ref": ref, "kind": kind, "created_at": _epoch(row["created_at"]),
             "subject": fields["subject"], "logical_address": row["logical_address"],
             "meta": meta, "alert_origin": origins.get(ref)}
 
 
-def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_reserved=False, now=None, _seen_alerts=()):
+def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_reserved=False, now=None,
+               formal_only=False, _seen_alerts=()):
     """This box's deliverable letters, oldest first, as plain dicts.
 
     Deliverable means: the state row is `delivered` (not archived/read-legacy), the copy has not been
@@ -128,6 +132,10 @@ def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_re
     if not include_reserved:
         drop.update(_reserved_refs(conn, box, own_round))
     rows = [row for row in rows if row["letter_id"] not in drop]
+    if formal_only:
+        prepared = {item["ref"]: item for row in rows
+                    if (item := _item(row, {}, formal_only=True)) is not None}
+        rows = [row for row in rows if row["letter_id"] in prepared]
     if not rows:
         return []
     from office_core import Core
@@ -138,11 +146,18 @@ def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_re
         if life["terminal"] and (life["letter_class"] == "work_notice"
                 or life["terminal_reason"] in ("alert_obsolete", "request_handled")):
             continue
-        out.append(_item(row, facts["_alert_origins"]))
-    # Unparseable rows last, then oldest first, then by ref so the answer is stable across passes.
-    out.sort(key=lambda item: (item["created_at"] is None,
-                               item["created_at"] if item["created_at"] is not None else 0.0,
-                               item["ref"]))
+        origins = facts["_alert_origins"]
+        if formal_only:
+            item = prepared[row["letter_id"]]
+            item["alert_origin"] = origins.get(item["ref"])
+        else:
+            item = _item(row, origins)
+        out.append(item)
+    if not formal_only:
+        # Unparseable rows last, then oldest first, then by ref.
+        out.sort(key=lambda item: (item["created_at"] is None,
+                                   item["created_at"] if item["created_at"] is not None else 0.0,
+                                   item["ref"]))
     return out
 
 
@@ -174,7 +189,7 @@ def automatic_pending_count(conn, box):
     batch = due.get(conn, due.due_key("batch", box))
     if not batch or batch["state"] != "armed":
         return 0
-    formal, _ = _formal_and_passive(conn, box, candidates(conn, box))
+    formal, _ = _formal_and_passive(conn, box, candidates(conn, box, formal_only=True))
     return sum(item["created_at"] is not None for item in formal)
 
 

@@ -12,6 +12,7 @@ import json
 import re
 from contextlib import nullcontext
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 
 from lib import host_discovery, mcp_native, native_resources
@@ -345,8 +346,11 @@ def _failed(result):
 
 def _sync_scopes(office_home, workspace, names, workspaces=()):
     results = sync(office_home, workspace=workspace, names=names)
-    if workspace is not None or any(_failed(value) for hosts in results.values() for value in hosts.values()):
+    if workspace is not None:
         return results
+    # A global DSH foreign-manager conflict is not a reason to skip the
+    # project scopes: both the other native hosts and project overrides must
+    # be reconciled and read back independently.
     for project in workspaces:
         scoped = sync(office_home, workspace=project, names=names, existing_only=True)
         for name, hosts in scoped.items():
@@ -414,19 +418,30 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
             definition = _effective(office_home, registered, ws)
             identity = f"mcp\0shared\0{name}"
         item_id = hashlib.sha256(identity.encode()).hexdigest()
-        host_relative = not scoped_only and registered.get("discovered") and _host_relative_launch(registered)
+        host_relative = _host_relative_launch(registered)
         project_inherits = ws is not None and not scoped_only
         blocked_by_global = project_inherits and not registered["enabled"]
-        hosts, can_toggle, applied = [], bool(writable and not blocked_by_global and not host_relative), []
+        base = bool(writable and not blocked_by_global and not host_relative)
+        hosts, applied = [], []
+        writable_native = False
+        writable_dsh = False
+        all_native_writable = True
+        unknown_hosts = []
         agy_project_global_only = False
         for host in HOSTS:
             if installed.get(host) is None:
                 hosts.append({"host": host, "enabled": None, "can_toggle": False,
-                              "source": "", "installed": False})
+                              "source": "", "installed": False, "configured": False,
+                              "pending_reload": False, "reason": "not_installed"})
                 continue
             state = mcp_native.read(host, definition, ws, cache=cache)
             if not state.supported:
-                hosts.append({"host": host, "enabled": None, "can_toggle": False, "source": ""})
+                unknown_hosts.append({"host": host, "reason": state.conflict or "unsupported"})
+                hosts.append({"host": host, "enabled": None, "can_toggle": False, "source": "",
+                              "installed": True, "configured": False, "pending_reload": False,
+                              "reason": state.conflict or "unsupported"})
+                if host != "dsh":
+                    all_native_writable = False
                 continue
             global_state = mcp_native.read(host, registered, None, cache=cache) if project_inherits else state
             inherited = (project_inherits and not state.exists and not state.conflict
@@ -438,28 +453,55 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
                                         and global_state.exists and global_state.enabled is True
                                         and global_state.matches and not global_state.conflict)
             agy_project_global_only |= agy_global_effective
-            available = bool(can_toggle and state.can_toggle
+            available = bool(base and state.can_toggle
                              and (not state.exists or state.matches)
                              and (not global_state.exists or global_state.matches)
                              and not state.conflict and not global_state.conflict
                              and mcp_native._read_once(mcp_native.writable, cache, state.source))
-            can_toggle = can_toggle and available
+            if host == "dsh":
+                writable_dsh = writable_dsh or available
+            else:
+                all_native_writable = all_native_writable and available
+                writable_native = writable_native or available
             host_enabled = (global_state.enabled if inherited or agy_global_effective else
                             False if not state.exists and not state.conflict else state.enabled)
             source_state = global_state if project_inherits and (not state.exists or agy_global_effective) else state
-            applied.append(host_enabled)
+            applied.append((host, host_enabled))
+            configured = bool(source_state.exists and source_state.matches and not source_state.conflict)
+            # A config write is not runtime evidence. Never turn a definition
+            # mismatch into "pending reload" without a host readback.
+            pending_reload = None
+            reason = source_state.conflict or ("config_mismatch" if source_state.exists
+                                               and not source_state.matches else "")
+            if host == "dsh" and source_state.conflict:
+                host_enabled = None
+                configured = None
+                reason = "external manager state unverified"
+            # DSH can be blocked by an external manager; that is a per-host fact
+            # and must not hide the controls for the other independent hosts.
             hosts.append({"host": host, "enabled": host_enabled, "can_toggle": available,
                           "source": source_state.source, "managed_match": source_state.matches,
-                          "installed": True})
-        can_toggle = can_toggle and bool(applied)
+                          "installed": True, "configured": configured,
+                          "pending_reload": pending_reload, "reason": reason})
+        can_toggle = bool(base and all_native_writable and (writable_native or writable_dsh) and applied)
         # AGY 的原生 MCP 控制面只有全局作用域：项目配置即使写了 disabled，继承的全局条目仍可调用。
         agy_project_global_only = can_toggle and agy_project_global_only
         if agy_project_global_only:
             can_toggle = False
         desired = definition["enabled"]
-        mismatch = any(value is not desired for value in applied)
+        mismatch = any(value is not desired for host, value in applied if host != "dsh")
+        applicable = [host["host"] for host in hosts
+                      if host.get("installed") and host.get("enabled") is not None]
+        host_specific = bool(host_relative)
+        if host_specific:
+            can_toggle = False
         row = {"id": item_id, "kind": "mcp", "name": name, "hosts": hosts,
-               "managed_control": {"enabled": desired, "can_toggle": can_toggle}}
+               "managed_control": {"enabled": desired, "can_toggle": can_toggle},
+               "applicable_hosts": applicable,
+               "host_specific": host_specific,
+               "unknown_hosts": unknown_hosts,
+               "capability": ("host_specific" if host_specific else
+                              "unknown" if unknown_hosts and not applicable else "assignable")}
         if agy_project_global_only:
             row["managed_control"]["project_control"] = "agy_global_only"
         if registered.get("discovered"):
@@ -484,6 +526,7 @@ class _Control:
         self.workspace = None if workspace is None else Path(workspace).resolve()
         self.name = name
         self.scoped = scoped
+        self.warnings = {}
 
     def _local_definition(self):
         definition = _load_scoped(self.office_home, self.workspace).get(self.name)
@@ -502,6 +545,9 @@ class _Control:
     def write(self, enabled, *, workspaces=()):
         if type(enabled) is not bool:
             raise TypeError("enabled must be a bool")
+        self.warnings = {}
+        # Leave room for readback and rollback before either client stops waiting.
+        deadline = monotonic() + 45
         if self.scoped:
             definition = self._local_definition()
             workspaces = ()
@@ -520,7 +566,7 @@ class _Control:
             if self.scoped:
                 raise
             raise ConflictError(f"{self.name}: cannot snapshot native configuration: {exc}") from exc
-        with snapshot.writing(self.name):
+        with snapshot.writing(self.name, deadline=deadline):
             if self.scoped:
                 _save_scoped(self.office_home, self.workspace, {**definition, "enabled": enabled})
                 results = sync(self.office_home, workspace=self.workspace, names=[self.name], scoped=True)
@@ -530,7 +576,15 @@ class _Control:
                 elif definition["enabled"] != enabled:
                     _save_definition(self.office_home, {**definition, "enabled": enabled})
                 results = _sync_scopes(self.office_home, self.workspace, [self.name], workspaces)
-            failures = {host: result for host, result in results.get(self.name, {}).items() if _failed(result)}
+            self.results = dict(results.get(self.name, {}))
+            failures = {host: result for host, result in self.results.items() if _failed(result)}
+            # A foreign DSH mcp-manager is a known per-host boundary: keep the
+            # other native hosts writable and report DSH in the receipt. Other
+            # DSH failures still use the normal rollback path.
+            self.warnings = {host: result for host, result in failures.items()
+                             if host == "dsh" and "foreign mcp-manager" in result}
+            failures = {host: result for host, result in failures.items()
+                        if host not in self.warnings}
             if failures:
                 raise ConflictError(f"{self.name}: {failures}")
 
@@ -604,19 +658,24 @@ def sync(office_home, *, workspace=None, names=None, existing_only=False, scoped
                        if not (definition.get("discovered") and _host_relative_launch(definition))}
     selected = [name for name in sorted(definitions) if names is None or name in names]
     results = {}
+    action = native_resources._resource_write.get()
+    if action is not None:
+        action.remaining()
     dsh_result = None
     if ws is None and selected:
         try:
             dsh_result = mcp_native.sync_dsh(list(definitions.values()), names=selected)
         except (OSError, mcp_native.HostError) as exc:
             dsh_result = f"conflict: {exc}"
-        if _failed(dsh_result) and native_resources._resource_write_observer.get() is not None:
-            return {name: {"dsh": dsh_result} for name in selected}
+        # A DSH external-manager conflict is a per-host readback fact, not a reason
+        # to skip native hosts that are independently writable.
     for name in selected:
         definition = _effective(office_home, definitions[name], ws)
         keep_inherited = existing_only and _load_scope(office_home, ws, name) is not False
         result = {}
         for host in HOSTS:
+            if action is not None:
+                action.remaining()
             if host == "dsh":
                 result[host] = "unsupported" if ws is not None else dsh_result
                 continue
@@ -627,7 +686,7 @@ def sync(office_home, *, workspace=None, names=None, existing_only=False, scoped
                 result[host] = f"conflict: {exc}" if "conflict" in str(exc).lower() else f"error: {exc}"
             except (OSError, ValueError, TypeError) as exc:
                 result[host] = f"error: {exc}"
-            if _failed(result[host]) and native_resources._resource_write_observer.get() is not None:
+            if _failed(result[host]) and action is not None:
                 break
         results[name] = result
     return results

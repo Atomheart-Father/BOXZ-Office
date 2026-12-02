@@ -1,8 +1,8 @@
 # BOXZ OFFICE Preview 3 User Guide
 
-[中文](USER_GUIDE.md) · [Back to README](../../README.en.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
+[中文](USER_GUIDE.md) · [Back to README](../../README.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
-This guide covers daily usage of BOXZ OFFICE for the local Boss (human user), administrators, project managers, and AI agent sessions: core concepts, mail and Work workflows, approvals, local Resources, App-to-Agent mapping, backup, and troubleshooting. For installation and upgrade steps see [README](../../README.en.md#install--upgrade); for all 39 tool schemas see [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md).
+This guide covers daily usage of BOXZ OFFICE for the local Boss (human user), administrators, project managers, and AI agent sessions: core concepts, mail and Work workflows, approvals, local Resources, App-to-Agent mapping, backup, and troubleshooting. For installation and upgrade steps see [README](../../README.md#build-and-install-on-macos); for all 41 tool schemas see [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md).
 
 ---
 
@@ -16,7 +16,7 @@ All collaboration state lives in one local Office home directory (default `~/off
 | **Personal mailbox** | Issued to a host session via `office_request_create({ "kind": "join", "reason": "..." })`. | No project or approval required; each session gets its own identity. Deactivating a personal mailbox stops new mail without automatically revoking bindings or position authority. |
 | **Position (`@role`)** | Stable responsibility seat inside a project or organization (e.g. `@promo.lead`, `@office.admin`). | Mail, Work assignee/reviewer duties, `project.manage` grants, and position knowledge follow the **position** across handovers. |
 | **Controlled session (Binding)** | Authenticated link between a host session and the post office. | Identity always comes from the controlled endpoint; tool or CLI arguments can never assert or spoof `actor`. |
-| **Project & workspaces** | Registers name, manager position, visibility (`shared` readable by all staff / `private` restricted to participants and managers), and `workspace_refs`. | Local absolute directories live only in `<Office home>/workspace-map.json`; projects and Work use logical names (e.g. `promo`), never host paths. |
+| **Project & workspaces** | Registers name, manager position, visibility (`shared` readable by all staff / `private` restricted to participants and managers), and `workspace_refs`. | Local absolute directories are registered from the App **Resources** page (stored in `<Office home>/workspace-map.json`; no manual editing); projects and Work use logical names (e.g. `promo`), never host paths. |
 
 ---
 
@@ -109,6 +109,7 @@ All governed actions go through `office_request_create` (or the convenience wrap
 
 The App **Resources** page manages local **Skills** and **Managed MCP** servers across **Global** and per-project mapped workspaces:
 
+- **Workspace folders (local path mapping)**: after selecting a project, the page shows the selected workspace's local folder (or **Not mapped**). **Change folder** / **Add workspace** opens the native macOS directory picker; choose an existing absolute folder, confirm the logical name, and the App submits `office_request_create(kind="workspace")`. Boss submissions apply immediately; other applicants wait for approval under pending approvals, after which the inventory refreshes automatically. No manual `workspace-map.json` editing is needed. **Add** sends no `expected_path`, so a logical-name collision is refused instead of silently overwriting another project; **Change folder** sends the current path as `params.expected_path`, so a concurrent change while the request is pending is refused with `workspace_changed`. Shared or multi-project workspaces stay read-only at the project level, and changing a shared folder asks for confirmation first.
 - **Skills (originals, symlink sharing & directory boundaries)**:
   - **Originals & symlinks**: Skill originals come from `<Office home>/shared-resources/skills` or known local host/workspace directories (registered in `workspace-map.json` plus known Claude/Codex local project roots). Office shares enabled Skills via **symbolic links** rather than copying files by default, tracking symlink ownership (device + inode) in `<Office home>/shared-resources/managed-links.json`. Disabling removes only Office-owned symlinks; pre-existing non-Office entries with the same name are preserved untouched and reported as conflicts.
   - **Shared projection targets (where Office creates symlinks for the 5 Skill-managed hosts)**:
@@ -121,12 +122,12 @@ The App **Resources** page manages local **Skills** and **Managed MCP** servers 
   - **Read-only background refresh**: The App's 30-second foreground polling, page switches, and project switches perform read-only refreshes only and never trigger a scan.
   - **Inheritance & opt-out**: Boss or an active admin controls global toggles. Enabled global servers are inherited by projects, where project managers can opt out per workspace; disabling globally overrides projects; re-enabling globally preserves prior project opt-outs.
   - **Host nuances**: DeepSeek Harness follows global MCP settings only; Antigravity writes global MCP to `~/.gemini/config/mcp_config.json` and project MCP to `<workspace>/.agents/mcp_config.json`; the `office-agy` session overlay hides only the installer-managed global Office entry, plain `agy` keeps it, and AGY project config cannot disable MCP servers inherited from global; only `mcp_config.json` is a controlled copy, while sessions, login, and settings (the `antigravity-cli` tree created on first run) stay in the real Gemini root; Codex and Pi project configs still require each host's native workspace trust.
-- **CLI access**: Authorized managers can inspect or toggle project workspace resources from a bound session:
+- **CLI & MCP access**: Authorized managers can inspect or toggle resources with `office_resource_list` / `office_resource_set` from a bound session; `office-cli resources list/set` reuses the same tool definitions:
   ```sh
   office-cli --json resources list --project-ref prj-1
   office-cli resources set <resource_id> shared --project-ref prj-1 --enabled=false --expected-enabled=true
   ```
-  Add `--workspace-ref <workspace_ref>` when a project maps multiple workspaces.
+  Add `--workspace-ref <workspace_ref>` when a project maps multiple workspaces. `office_resource_set` requires `expected_enabled` so concurrent changes are never overwritten silently.
 - **When changes take effect**: *Applied* means the host config files were written; changes take effect on the host's next launch or native reload.
 
 ---
@@ -138,11 +139,11 @@ The macOS App performs read-only foreground polling every 30 seconds (pausing wh
 | App Surface | Human Actions in App | Corresponding Agent Tools / CLI |
 |---|---|---|
 | **Studio** (`组织`) | View projects, managers, seats, vacancies, and personal boxes; open a seat drawer for duties, mail, related Work, or to send mail | `office_lookup`, `office_position_profile`, `office_position_duties_set`, `office_letter_list`, `office_letter_send` |
-| **Hosts** (`宿主`) | Inspect registered sessions, host type, carried seats, loaded version, quota block status, and delivery counts; take a session offline (`unbind`, **irreversible revocation**: removes the session from the list and prevents re-joining it—do not use for quota exhaustion) | `office_release_status`, `office_whoami`, `office_binding_revoke`, `office_request_create(kind="unbind")` |
+| **Hosts** (`宿主`) | Inspect registered sessions, host type, carried seats, loaded version, quota block status, and delivery counts; take a session offline (`unbind`, which immediately revokes the current binding and removes it from the list; positions, seat mail, history, and Work remain; the same native session may `join` again, but needs administrator/Boss approval and a separate appointment to regain its former position—do not use for quota exhaustion) | `office_release_status`, `office_whoami`, `office_binding_revoke`, `office_request_create(kind="unbind")` |
 | **Work** (`工作`) | View reviewable Work and completed-Work graphs (`based_on` / `modifies`) per project, filter by model, compare rounds & usage side by side; open drawer to read submissions and accept/return reviews | `office_work_list`, `office_work_get`, `office_work_read`, `office_work_review`, `office_work_runnable` |
-| **Resources** (`资源`) | Toggle local Skills & Managed MCP globally or per project workspace; click top-right **Refresh** on this page to scan local MCP for the selected scope (no standalone scan button) | `office-cli resources list`, `office-cli resources set` (App & CLI only; no MCP tool) |
+| **Resources** (`资源`) | Toggle local Skills & Managed MCP globally or per project workspace; see the current workspace folder and use **Change folder / Add workspace** to pick a directory and submit a mapping request; click top-right **Refresh** on this page to scan local MCP for the selected scope (no standalone scan button) | `office_resource_list`, `office_resource_set`, `office_request_create(kind="workspace")`, `office-cli resources list/set` |
 | **Usage** (`用量`) | Review recorded thread token usage grouped by binding (in, out, cache read, estimates, unbound records) | `office_usage_read` (`group_by: "binding"` or filtered by `project_ref`) |
-| **Settings** (`设置`) | Toggle Admin approval (**On duty / Off**), adjust batch window seconds (default 90, 0 skips delay), switch UI language & light/dark appearance | `office_request_admin_set` (batch window & UI preferences are App-only) |
+| **Settings** (`设置`) | Toggle Admin approval (**On duty / Off**), adjust batch window seconds (default 90, 0 skips delay), switch UI language & light/dark appearance; a language switch also writes backend `panel.locale`, and hosts use the new language at their next safe point or reload | `office_request_admin_set`, `office.locale.set` (App writes backend language; batch window & UI preferences are App-only) |
 | **Top-right To-Do Drawer** | Read Boss inbox, send/reply/archive mail; approve/refuse/escalate pending requests; take over fallback delivery supervision alerts | `office_letter_list`, `office_letter_read`, `office_letter_send`, `office_letter_archive`, `office_request_list`, `office_request_decide` |
 
 ---
@@ -160,8 +161,8 @@ The macOS App performs read-only foreground polling every 30 seconds (pausing wh
 | **Tool reports unbound / unregistered** | Call `office_request_create({ "kind": "join", "reason": "..." })` in that session, then confirm identity with `office_whoami({})`. |
 | **Action mail did not wake recipient** | (1) Confirm `intent: "request"` (not `fyi` or `cc`); (2) check whether the batch window (default 90s) is still counting; (3) inspect App **Hosts** or `office_release_status` for offline session, quota block, vacant seat, or host entry (plain `agy` terminals do not auto-wake—use `office-agy`); (4) inspect actual mail/Work state instead of sending duplicate nudges. |
 | **Work edit or publish refused** | Check `reason_code`: `stale` → re-read via `office_work_get`; `submitted_contract_frozen` → return or withdraw before editing; `dependency_open` → wait for `waits_for` prerequisites; `not_submitter` → predecessor owns the pending submission; `out_of_scope` → check `workspace-map.json` and Work `scope`. |
-| **Session still on old version after upgrade** | Refreshing the App does not reload host sessions. Reload/reconnect each host natively (see [Host Integration & Behavior](HOSTS.en.md)), then verify `loaded.version` via `office_whoami`. |
-| **Session disappeared after "Take offline / Take all offline" and cannot reconnect** | Taking a session offline runs permanent revocation (`unbind`): the old native session is removed from **Hosts** and cannot re-register via `join`, **while its positions, seat mail, history, and Work remain intact**. Open a fresh host session, call `office_request_create({ "kind": "join", ... })`, and re-appoint it to the original position. When a host simply runs out of quota, **do not take it offline**—Office automatically pauses wake attempts, routes pending approvals down the chain, and resumes queued mail once the original session completes a normal turn after quota recovers. |
+| **Session still on old version after upgrade** | Refreshing the App does not reload host sessions. Reload/reconnect each host natively (see [Host Integration & Behavior](HOSTS.en.md)), then verify `loaded.version` via `office_whoami`. Running MCP clients use `listChanged=false`, so new tool descriptions are **not** pushed automatically; **description text updates after reconnect or reload, while tool results and system mail take effect immediately**. |
+| **Session disappeared after "Take offline / Take all offline"—how to rejoin** | Taking a session offline runs `unbind`, immediately revoking the current binding and removing it from **Hosts**; **positions, seat mail, history, and Work remain intact**. If the same native session calls `office_request_create({ "kind": "join", "reason": "..." })` again, it no longer auto-approves: the request goes to administrator/Boss approval, and approval restores the original personal mailbox under a new generation (positions still require a separate appointment). When a host simply runs out of quota, **do not take it offline**—Office automatically pauses wake attempts, routes pending approvals down the chain, and resumes queued mail once the original session completes a normal turn after quota recovers. |
 
 ### Backup & Disabling / Removing Integrations
 - **Install rollback backups**: The installer keeps the latest 3 entry backups under `<Office home>/backups/install-*` (each with `paths.json`). Place a `.keep` file inside any backup directory you want to retain permanently.
@@ -171,6 +172,6 @@ The macOS App performs read-only foreground polling every 30 seconds (pausing wh
   python3 "$office_home/runtime/office/officed.py" --home "$office_home" --routine-backup
   python3 "$office_home/runtime/office/officed.py" --home "$office_home" --backup "$HOME/office-manual-backup"
   ```
-  `--routine-backup` keeps the latest 3 snapshots in `backups/routine`; restore into a fresh empty `--home` with `--restore <snapshot_dir>`.
+  `--routine-backup` keeps the latest 3 snapshots in `backups/routine`. A data snapshot contains the database, artifacts, and workspace map. To restore the original agent sessions, stop the source service, preserve the matching `config.json`, `bindings.json`, and local data directories, then follow the [runtime recovery instructions](README_deploy_release.md).
 - **Pause daemon only**: Quit the App and run `launchctl bootout "gui/$(id -u)/com.agent-postoffice.officed"` (keeps all business data). Remove `~/Library/LaunchAgents/com.agent-postoffice.officed.plist` if you also want to stop auto-start at login.
 - **Remove host entries**: Inspect `backups/install-*/paths.json` and remove only BOXZ OFFICE's own entries from each host config so later user edits are preserved. Stopping the daemon or removing host entries never deletes your Office home data or project workspaces.
