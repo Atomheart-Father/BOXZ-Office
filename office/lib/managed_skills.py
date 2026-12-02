@@ -218,9 +218,9 @@ def _native_names(rows):
     return names
 
 
-def _name_conflicts(names, hosts, name, skill_id):
+def _name_conflicts(names, hosts, name, skill_id, ignore_ids=()):
     return {path for host in hosts for identity, path in names.get((host, name), ())
-            if identity != skill_id}
+            if identity != skill_id and identity not in ignore_ids}
 
 
 def inventory(office_home, workspace, writable, *, installed=None, sources=(), native_rows=()):
@@ -237,8 +237,15 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
     global_targets = [(directory, hosts) for directory, hosts in _targets(None)[1]
                       if any(installed.get(host) for host in hosts)] if base is not None else []
     native_names = _native_names(native_rows)
+    host_roots = [Path(path) for path in native_resources.managed_global_dirs()]
+    def _host_link(directory):
+        if not directory.is_symlink():
+            return False
+        target = directory.resolve()
+        return any(target == root or root in target.parents for root in host_roots)
     originals = {directory.resolve(): (directory, None) for directory in root.iterdir()
-                 if not directory.name.startswith(".") and directory.is_dir()} if root.is_dir() else {}
+                 if (not directory.name.startswith(".") and directory.is_dir()
+                     and not _host_link(directory))} if root.is_dir() else {}
     for directory, origin in sources:
         if origin != base:
             originals.setdefault(directory, (directory, origin))
@@ -269,6 +276,7 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
         if not available and not local_link:
             continue
         row, target_conflicts = _row(source, name, active_targets, states, active_hosts)
+        row["source_path"] = str(directory / "SKILL.md")
         conflicts = sorted(set(target_conflicts) |
                            _name_conflicts(native_names, active_hosts, name, row["id"]))
         global_states = _link_states(source, name, global_targets, ownership.get("global", {}).get(name, {}))
@@ -296,16 +304,54 @@ class ManagedControl:
     """一个共享原件在某个范围（项目工作区或全局用户根）的链接开关；重复执行幂等。"""
 
     def __init__(self, office_home, scope, base, name, source, targets, cleanup_targets=None,
-                 *, conflicts=(), inherited=False):
+                 *, conflicts=(), inherited=False, stable=None, ignore_ids=()):
         self.office_home = Path(office_home)
         self.scope = scope
         self.base = base
         self.name = name
         self.source = source.resolve()
+        self.stable = None if stable is None else Path(stable)
+        self.ignore_ids = frozenset(ignore_ids)
         self.targets = targets                    # applicable (installed hosts) dirs
         self.cleanup_targets = tuple(cleanup_targets or targets)
         self.conflicts = tuple(conflicts)
         self.inherited = inherited
+        self.cleanup_only = False
+        self.warnings = {}
+
+    def _stable_ready(self):
+        """The Office-owned stable entry, created on first assignment."""
+        if self.stable is None:
+            return None
+        if not os.path.lexists(self.stable):
+            return "absent"
+        try:
+            if self.stable.is_symlink() and (self.stable / "SKILL.md").is_file():
+                # A readable symlink is not enough: it must still point at the
+                # selected original.  A user-replaced link to another version
+                # is a conflict, never an Office-owned entry to overwrite.
+                return "ours" if self.stable.resolve() == self.source else "conflict"
+        except OSError:
+            pass
+        return "conflict"
+
+    def _ensure_stable(self):
+        state = self._stable_ready()
+        if state == "conflict":
+            raise NameConflict(self.name, [self.stable])
+        if state == "ours":
+            return
+        self.stable.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            # Never replace an entry that appeared after the precheck.  The
+            # directory creation is the atomic claim; a race is a conflict.
+            os.symlink(self.source, self.stable, target_is_directory=True)
+        except FileExistsError:
+            if self._stable_ready() != "ours":
+                raise NameConflict(self.name, [self.stable])
+            return
+        if self._stable_ready() != "ours":
+            raise NameConflict(self.name, [self.stable])
 
     def _owned(self, links):
         return dict(links.get(self.scope, {}).get(self.name, {}))
@@ -314,7 +360,7 @@ class ManagedControl:
         owned = self._owned(_owned_map(self.office_home))
         states = _link_states(self.source, self.name, self.cleanup_targets, owned, self.base)
         return _switch_state(self.targets, states, available=_skill_name(self.source / "SKILL.md") == self.name,
-                             inherited=self.inherited, conflict=bool(self.conflicts))[0]
+                             inherited=self.inherited, conflict=self.cleanup_only or bool(self.conflicts))[0]
 
     def _target(self, directory):
         return Path(directory) / self.name
@@ -327,7 +373,8 @@ class ManagedControl:
         for workspace in workspaces:
             rows, _, _ = native_resources.inventory_facts(
                 workspace, False, read, installed=installed, paths=paths, skill_name=self.name)
-            conflicts.update(_name_conflicts(_native_names(rows), installed, self.name, skill_id))
+            conflicts.update(_name_conflicts(_native_names(rows), installed, self.name, skill_id,
+                                             getattr(self, "ignore_ids", ())))
         if conflicts:
             raise NameConflict(self.name, sorted(conflicts))
 
@@ -343,6 +390,8 @@ class ManagedControl:
             return
         if self.inherited or _skill_name(self.source / "SKILL.md") != self.name:
             raise NameConflict(self.name, [self.source])
+        if self.stable is not None and self._stable_ready() == "conflict":
+            raise NameConflict(self.name, [self.stable])
         conflicts = set(self.conflicts)
         for directory, _ in self.targets:
             state = states[directory]
@@ -379,6 +428,9 @@ class ManagedControl:
                 save(owned)
             return
 
+        if self.stable is not None:
+            self._ensure_stable()
+        link_source = self.stable or self.source
         with ExitStack() as stack:
             pending, published = [], []
             for directory, _ in self.targets:
@@ -391,7 +443,7 @@ class ManagedControl:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 temp = stack.enter_context(TemporaryDirectory(prefix=".office-skill-", dir=target.parent))
                 staged = Path(temp) / "link"
-                os.symlink(self.source, staged, target_is_directory=True)
+                os.symlink(link_source, staged, target_is_directory=True)
                 owned[str(target)] = _identity(staged)
                 pending.append((staged, target))
             if not pending:

@@ -290,13 +290,66 @@ def _schema_lock(db_path):
 
 
 
-def read_workspace_map(home):
-    """Return the local workspace mapping; an unavailable map never implies a default root."""
+WORKSPACE_TABLE = """CREATE TABLE IF NOT EXISTS workspaces(
+  ref TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)"""
+
+
+def _workspace_file(home):
+    return Path(home) / "workspace-map.json"
+
+
+def _workspace_rows(conn):
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspaces'").fetchone() is None:
+        return None
+    return conn.execute("SELECT ref, path FROM workspaces ORDER BY ref").fetchall()
+
+
+def read_workspace_map(home, conn=None):
+    """The one runtime resolver: SQLite only. The legacy file is read by the import transaction."""
+    own = conn is None
+    if own:
+        db = Path(home) / "office_core.db"
+        if not db.is_file():
+            raise StorageError("workspace_map_unavailable",
+                               "还没有 SQLite 工作区映射库", en="The SQLite workspace store is missing")
+        try:
+            conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        except sqlite3.Error as exc:
+            raise StorageError("workspace_map_unavailable",
+                               "工作区映射库不可读", en="The SQLite workspace store is unreadable") from exc
     try:
-        data = json.loads((Path(home) / "workspace-map.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        try:
+            rows = _workspace_rows(conn)
+        except sqlite3.Error as exc:
+            raise StorageError("workspace_map_unavailable",
+                               "工作区映射库不可读", en="The SQLite workspace store is unreadable") from exc
+        if rows is None:
+            raise StorageError("workspace_map_unavailable",
+                               "工作区映射尚未迁移完成", en="The workspace store migration is incomplete")
+        return {row[0]: row[1] for row in rows}
+    finally:
+        if own:
+            conn.close()
+
+
+def workspace_set(conn, ref, path, now_ts=None):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S") if now_ts is None else time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts))
+    conn.execute("INSERT INTO workspaces(ref, path, updated_at) VALUES(?,?,?)"
+                 " ON CONFLICT(ref) DO UPDATE SET path=excluded.path, updated_at=excluded.updated_at",
+                 (ref, path, stamp))
+
+
+def workspace_map_bytes(db_path):
+    """Compatibility projection for old runtimes and snapshot/restore."""
+    with contextlib.closing(sqlite3.connect(str(db_path), timeout=10)) as conn:
+        rows = _workspace_rows(conn)
+        if rows is None:
+            return None
+        return (json.dumps({row[0]: row[1] for row in rows}, ensure_ascii=False, indent=2,
+                           sort_keys=True) + "\n").encode("utf-8")
 
 
 def _schema_is_current_readonly(db_path, *, verify_definitions=False):
@@ -791,6 +844,44 @@ class Storage:
                 en="The current Core schema definition is missing required columns: " + ", ".join(missing),
                 missing=missing)
 
+    def _import_workspace_map(self):
+        """Import the legacy map once, in one transaction; a bad file is preserved and reported."""
+        path = _workspace_file(self.db_path.parent)
+        with contextlib.closing(sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(WORKSPACE_TABLE)
+                done = conn.execute("SELECT 1 FROM meta WHERE k='workspace_map_imported'").fetchone()
+                if done is None:
+                    mapping = {}
+                    if path.exists():
+                        try:
+                            raw = json.loads(path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError) as exc:
+                            raise StorageError(
+                                "workspace_map_invalid",
+                                "workspace-map.json 读不懂；已原样保留，未导入任何映射",
+                                en="workspace-map.json cannot be read; it was preserved and no mapping was imported",
+                                path=str(path)) from exc
+                        if not isinstance(raw, dict) or any(
+                                not isinstance(k, str) or not k or not isinstance(v, str) or not v
+                                for k, v in raw.items()):
+                            raise StorageError(
+                                "workspace_map_invalid",
+                                "workspace-map.json 必须是 逻辑名→绝对路径 的对象；已原样保留",
+                                en="workspace-map.json must map names to absolute paths; it was preserved",
+                                path=str(path))
+                        mapping = raw
+                    conn.execute("DELETE FROM workspaces")
+                    conn.executemany("INSERT INTO workspaces(ref, path, updated_at) VALUES(?,?,?)",
+                                     [(k, v, time.strftime("%Y-%m-%d %H:%M:%S")) for k, v in mapping.items()])
+                    conn.execute("INSERT INTO meta(k, v) VALUES('workspace_map_imported','1')")
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
     def ensure_schema(self):
         if self._ready:
             return
@@ -802,6 +893,7 @@ class Storage:
             return
         if _schema_is_current_readonly(self.db_path):
             self._ensure_derived_indexes()
+            self._import_workspace_map()
             self._ready = True
             return
 
@@ -870,6 +962,7 @@ class Storage:
             raise StorageError("schema_initialization_failed", "当前 Core schema 初始化后校验失败",
                                en="Current Core schema failed verification after initialization")
         self._ensure_derived_indexes()
+        self._import_workspace_map()
         self._ready = True
 
     def _ensure_derived_indexes(self):
@@ -913,6 +1006,9 @@ class Storage:
                         return set(names) - entries if Path(directory) == self.artifacts else ()
                     shutil.copytree(self.artifacts, staging / "artifacts", ignore=ignore_new)
             facts = snapshot_facts(staging, refs)
+            projected = workspace_map_bytes(staging / self.db_path.name)
+            if projected is not None:
+                (staging / "workspace-map.json").write_bytes(projected)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)      # 拒绝不留半成品
             raise
@@ -967,6 +1063,21 @@ class Storage:
                             raise StorageError("conflict", "目标成果库与快照不一致", en="target artifacts do not match the snapshot")
                     else:
                         os.replace(staged_artifacts, self.artifacts)
+                projected = workspace_map_bytes(staging / self.db_path.name)
+                if projected is None and (snap / "workspace-map.json").is_file():
+                    projected = (snap / "workspace-map.json").read_bytes()
+                if projected is None:
+                    raise StorageError("workspace_map_missing",
+                                       "备份库没有工作区映射表；请提供该快照配套的 workspace-map.json",
+                                       en="The snapshot has no workspace table; provide its matching workspace-map.json")
+                target_map = home / "workspace-map.json"
+                if target_map.exists():
+                    current = target_map.read_bytes()
+                    if current != projected:
+                        raise StorageError("conflict",
+                                           "目标已有不同的工作区映射；拒绝用快照覆盖",
+                                           en="the target already has a different workspace map; refusing to overwrite it")
+                _atomic_config_write(target_map, projected)
                 fd = os.open(home, os.O_RDONLY)
                 try:
                     os.fsync(fd)

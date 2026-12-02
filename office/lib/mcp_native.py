@@ -151,8 +151,13 @@ def _run(host, args, workspace=None, redact=()):
     ws = _workspace(workspace)
     validate_path(path(host, ws), ws)
     cwd = str(ws or native_resources.user_home())
-    result = subprocess.run(command, cwd=cwd, env={**_native_env(host, ws), "PWD": cwd},
-                            capture_output=True, text=True, timeout=60)
+    action = native_resources._resource_write.get()
+    timeout = action.remaining() if action is not None else 60
+    try:
+        result = subprocess.run(command, cwd=cwd, env={**_native_env(host, ws), "PWD": cwd},
+                                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise HostError(f"{host} native command timed out") from exc
     if result.returncode:
         detail = _redact(result.stderr.strip() or result.stdout.strip(), redact)
         raise HostError(f"{host} native command failed: {detail}")
@@ -876,7 +881,7 @@ def _config_without_server(host, raw, name):
 
 
 def _run_config_command(host, args, definition, workspace, *, adding):
-    observer = native_resources._resource_write_observer.get()
+    observer = native_resources._resource_write.get()
     if observer is not None:
         target = path(host, workspace)
         before = native_resources._config_bytes(target)
@@ -913,7 +918,7 @@ def _run_config_command(host, args, definition, workspace, *, adding):
         else:
             verified = previous is not None and entry is None
         if verified:
-            observer(target, before, after)
+            observer.observe(target, before, after)
     except (AttributeError, TypeError, ValueError):
         return  # A failed proof leaves rollback conservative.
 

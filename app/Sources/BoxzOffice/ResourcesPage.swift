@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import OfficeClient
 
@@ -29,6 +30,15 @@ struct ResourceToggle: Sendable, Equatable {
     }
 }
 
+/// Reuse an act key only after the previous result was unknown; every other
+/// submit gets a fresh key so a refused or finished request can be submitted again.
+func workspaceActKey(reusing prior: (ref: String, path: String, expectedPath: String?, project: String?, key: String)?,
+                     ref: String, path: String, expectedPath: String?, project: String?) -> String {
+    if let prior, prior.ref == ref, prior.path == path, prior.expectedPath == expectedPath,
+       prior.project == project { return prior.key }
+    return UUID().uuidString
+}
+
 struct ResourcesPage: View {
     @ObservedObject var desk: DeskModel
     @State private var project: String?
@@ -46,6 +56,15 @@ struct ResourcesPage: View {
     @State private var scanNotice: String?
     /// 写入成功后给当前作用域一次重载说明；不把“是否重载”伪装成可观测状态。
     @State private var reloadNotice: String?
+    @State private var pendingWorkspacePath: String?
+    @State private var newWorkspaceName = ""
+    @State private var addingWorkspace = false
+    @State private var pendingSharedRef: String?
+    @State private var pendingSharedPath: String?
+    @State private var pendingSharedExpected: String?
+    @State private var confirmingSharedChange = false
+    @State private var unknownWorkspace: (ref: String, path: String, expectedPath: String?, project: String?, key: String)?
+    @State private var selectedVersions: [String: String] = [:]
 
     init(desk: DeskModel) {
         self.desk = desk
@@ -80,6 +99,7 @@ struct ResourcesPage: View {
                 .padding(.bottom, 12)
             }
             scanScope
+            workspaceScope
             Text(tr("已应用表示宿主配置已写入。",
                     "Applied means the host configuration has been written."))
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3)
@@ -108,6 +128,12 @@ struct ResourcesPage: View {
                         Text(tr("这个项目没有已映射的本机工作区。", "This project has no mapped local workspace."))
                             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
                     }
+                    if let scan = result.skillScan, (scan.compared ?? 0) > 0 {
+                        Text(tr("同名 Skill 已比对 \(scan.compared ?? 0) 份，读取 \(scan.bytes ?? 0) 字节，用时 \(scan.elapsedMs ?? 0) ms。",
+                                "Compared \(scan.compared ?? 0) same-name Skill copies, read \(scan.bytes ?? 0) bytes in \(scan.elapsedMs ?? 0) ms."))
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                            .padding(.bottom, 8)
+                    }
                     let readOnly = result.sharedWorkspace || (project != nil && result.workspaceRef == nil)
                     resourceList("Skills", items: result.items(ofKind: "skill"),
                                  workspace: result.workspaceRef, expanded: $skillsOpen, readOnly: readOnly)
@@ -119,15 +145,47 @@ struct ResourcesPage: View {
         .task(id: inventoryRefresh) {
             let reads = desk.reads, project = project, workspace = workspace
             let result = await Task.detached { reads.nativeResources(project: project, workspace: workspace) }.value
-            if !Task.isCancelled { inventory = .done(result) }
+            if !Task.isCancelled {
+                inventory = .done(result)
+            }
         }
+        // Header refresh is a pure re-read: no host config write and no extra
+        // scan button. Explicit MCP registration stays a separate explicit action.
         .onChange(of: desk.resourceRefresh) { _, _ in scanMCP() }
         .onChange(of: desk.resourcesProject) { ref in
             guard ref != project else { return }
             project = ref
             workspace = nil
             unfinished.removeAll()
+            unknownWorkspace = nil
             reload()
+        }
+        .alert(tr("新增工作区", "Add workspace"), isPresented: $addingWorkspace) {
+            TextField(tr("工作区逻辑名", "Workspace name"), text: $newWorkspaceName)
+            Button(tr("取消", "Cancel"), role: .cancel) { pendingWorkspacePath = nil }
+            Button(tr("添加", "Add")) {
+                // Never send expected_path for a new name: a collision is refused by Core
+                // instead of silently overwriting another project's mapping.
+                if let path = pendingWorkspacePath {
+                    submitWorkspace(ref: newWorkspaceName, path: path, expectedPath: nil)
+                }
+                pendingWorkspacePath = nil
+            }
+        } message: {
+            Text(pendingWorkspacePath ?? "")
+        }
+        .confirmationDialog(tr("修改共享目录？", "Change the shared folder?"),
+                            isPresented: $confirmingSharedChange, titleVisibility: .visible) {
+            Button(tr("取消", "Cancel"), role: .cancel) { clearPendingSharedChange() }
+            Button(tr("继续修改", "Change anyway"), role: .destructive) {
+                if let ref = pendingSharedRef, let path = pendingSharedPath {
+                    submitWorkspace(ref: ref, path: path, expectedPath: pendingSharedExpected)
+                }
+                clearPendingSharedChange()
+            }
+        } message: {
+            Text(tr("修改该共享目录会同时影响共用它的项目。",
+                    "Changing this shared folder also affects every project using it."))
         }
     }
 
@@ -220,6 +278,39 @@ struct ResourcesPage: View {
         workspace ?? inventory.value?.workspaceRef
     }
 
+    @ViewBuilder private var workspaceScope: some View {
+        let mappedPath = selectedWorkspace.flatMap { inventory.value?.workspacePaths?[$0] }
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(tr("本机目录", "Local folder")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+            if let project {
+                Text(mappedPath ?? tr("未映射", "Not mapped"))
+                    .font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    .help(project)
+            } else if desk.contextWorkspaces.isEmpty {
+                Text(tr("全局：新增工作区后可被项目引用", "Global: add a workspace, then reference it from a project"))
+                    .font(Theme.Font.small).foregroundStyle(Theme.ink2)
+            } else {
+                Text(tr("已登记工作区：\(desk.contextWorkspaces.joined(separator: "、"))",
+                        "Registered workspaces: \(desk.contextWorkspaces.joined(separator: ", "))"))
+                    .font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            if !desk.isFixture {
+                if let workspace = selectedWorkspace {
+                    BoxButton(title: tr("修改目录", "Change folder"), disabled: editing) {
+                        chooseWorkspaceFolder(change: workspace, expectedPath: mappedPath)
+                    }
+                }
+                BoxButton(title: tr("新增工作区", "Add workspace"), disabled: editing) {
+                    chooseWorkspaceFolder(change: nil, expectedPath: nil)
+                }
+            }
+        }
+        .padding(.bottom, 8)
+    }
+
     private var scanScopeText: String {
         guard let projectName else {
             return tr("扫描范围：全局配置与所有已登记工作区",
@@ -261,6 +352,71 @@ struct ResourcesPage: View {
             ? tr("尚未发现本机 MCP。点击右上角「刷新」检查宿主配置。",
                  "No local MCP servers discovered yet. Choose Refresh in the top bar to check host settings.")
             : tr("没有可共享的本机 MCP。", "No shareable local MCP servers.")
+    }
+
+    private func clearPendingSharedChange() {
+        pendingSharedRef = nil
+        pendingSharedPath = nil
+        pendingSharedExpected = nil
+    }
+
+    private func chooseWorkspaceFolder(change: String?, expectedPath: String?) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = change == nil ? tr("新增", "Add") : tr("选择", "Choose")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if let change {
+            if inventory.value?.sharedWorkspace == true {
+                pendingSharedRef = change
+                pendingSharedPath = url.path
+                pendingSharedExpected = expectedPath
+                confirmingSharedChange = true
+            } else {
+                submitWorkspace(ref: change, path: url.path, expectedPath: expectedPath)
+            }
+        } else {
+            pendingWorkspacePath = url.path
+            // 逻辑名不能含空白（Core 的 check_ref 规则）；默认把目录名里的空白换成连字符，仍可在弹窗里改。
+            newWorkspaceName = url.lastPathComponent.replacingOccurrences(of: " ", with: "-")
+            addingWorkspace = true
+        }
+    }
+
+    private func submitWorkspace(ref: String, path: String, expectedPath: String?) {
+        let ref = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ref.isEmpty else {
+            error = tr("请填写工作区逻辑名", "Enter a workspace name")
+            return
+        }
+        editing = true
+        error = nil
+        let writes = desk.writes, project = project
+        let actKey = workspaceActKey(reusing: unknownWorkspace, ref: ref, path: path,
+                                     expectedPath: expectedPath, project: project)
+        Task {
+            let result = await Task.detached {
+                writes.setWorkspace(ref: ref, path: path, projectRef: project,
+                                    reason: tr("从 App 选择工作区目录", "Choose workspace directory from the App"),
+                                    expectedPath: expectedPath, actKey: actKey)
+            }.value
+            switch result {
+            case .done(let done):
+                unknownWorkspace = nil
+                reload()
+                reloadNotice = done.state == "pending"
+                    ? tr("工作区申请已提交，等待批准。", "Workspace request submitted; waiting for approval.")
+                    : tr("工作区映射已更新。", "Workspace mapping updated.")
+            case .refused(_, let message, _, _), .notConnected(let message):
+                unknownWorkspace = nil
+                error = message
+            case .unknown(let message, _):
+                unknownWorkspace = (ref, path, expectedPath, project, actKey)
+                error = message + tr("；请用相同名称和目录重试。", "; retry with the same name and folder.")
+            }
+            editing = false
+        }
     }
 
     private func scanMCP() {
@@ -346,31 +502,99 @@ struct ResourcesPage: View {
     }
 
     private func resourceRows(_ items: [NativeResource], workspace: String?, readOnly: Bool) -> some View {
-        LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(items) { item in
-                Rule(color: Theme.ink)
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.name).font(Theme.Font.body.weight(.semibold)).textSelection(.enabled)
-                        Text(resourceStatus(item, readOnly: readOnly)).font(Theme.Font.sub).foregroundStyle(Theme.ink3)
-                    }
-                    Spacer(minLength: 8)
-                    let retry = unfinished[item.id].flatMap {
-                        $0.retry(for: item, project: project, workspace: workspace)
-                    }
-                    if let action = retry?.action ?? item.action, !desk.isFixture {
-                        BoxButton(title: actionTitle(action, item: item), primary: action.enabled) {
-                            set(item.id, intent: retry ?? ResourceToggle(action: action, project: project, workspace: workspace))
+        // Backend may keep different-content versions as separate safe identities;
+        // the page still presents one row per name and an explicit version picker.
+        var order: [String] = []
+        var groups: [String: [NativeResource]] = [:]
+        for item in items {
+            if groups[item.groupKey] == nil { order.append(item.groupKey) }
+            groups[item.groupKey, default: []].append(item)
+        }
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(order, id: \.self) { key in
+                let candidates = groups[key] ?? []
+                if let item = chosen(candidates, key: key) {
+                    Rule(color: Theme.ink)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text(item.name).font(Theme.Font.body.weight(.semibold)).textSelection(.enabled)
+                                if candidates.count > 1 || (item.versions?.count ?? 0) > 1 {
+                                    versionPicker(candidates, key: key)
+                                }
+                            }
+                            Text(resourceStatus(item, readOnly: readOnly)).font(Theme.Font.sub).foregroundStyle(Theme.ink3)
+                            ResourceDetails(item: item)
                         }
-                        .disabled(editing)
-                    } else if item.managedControl?.blockedByGlobal == true {
-                        Text(tr("全局已禁用", "Disabled globally")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                    } else {
-                        Text(tr("只读", "Read-only")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                    }
-                }.frame(minHeight: 44)
+                        Spacer(minLength: 8)
+                        let retry = unfinished[item.id].flatMap {
+                            $0.retry(for: item, project: project, workspace: workspace)
+                        }
+                        if candidates.count > 1 && !validSelection(candidates, key: key) {
+                            Text(tr("先选择版本", "Choose a version first"))
+                                .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        } else if let action = retry?.action ?? item.action, !desk.isFixture {
+                            BoxButton(title: actionTitle(action, item: item), primary: action.enabled) {
+                                set(item.id, intent: retry ?? ResourceToggle(action: action, project: project, workspace: workspace))
+                            }
+                            .disabled(editing)
+                        } else if item.managedControl?.blockedByGlobal == true {
+                            Text(tr("全局已禁用", "Disabled globally")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        } else if item.hostSpecific == true || item.capability == "host_specific" {
+                            Text(tr("宿主专用", "Host-specific")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        } else {
+                            Text(tr("只读", "Read-only")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        }
+                    }.frame(minHeight: 44)
+                }
             }
         }
+    }
+
+    static func validSelection(_ id: String?, in ids: [String]) -> Bool {
+        guard let id else { return false }
+        return ids.contains(id)
+    }
+
+    private func validSelection(_ candidates: [NativeResource], key: String) -> Bool {
+        Self.validSelection(selectedVersions[key], in: candidates.map(\.id))
+    }
+
+    private func chosen(_ candidates: [NativeResource], key: String) -> NativeResource? {
+        guard let first = candidates.first else { return nil }
+        guard let selected = selectedVersions[key] else { return first }
+        return candidates.first { $0.id == selected } ?? first
+    }
+
+    @ViewBuilder private func versionPicker(_ candidates: [NativeResource], key: String) -> some View {
+        let versions = candidates.first?.versions ?? candidates.map {
+            NativeResourceVersion(id: $0.id, contentSha: $0.contentSha,
+                                  contentBytes: nil, sources: $0.sources,
+                                  sourceWorkspace: $0.sourceWorkspace)
+        }
+        if versions.count > 1 {
+            Picker(tr("版本", "Version"), selection: Binding(get: {
+                ResourcesPage.validSelection(selectedVersions[key], in: candidates.map(\.id))
+                    ? selectedVersions[key]! : ""
+            }, set: { selectedVersions[key] = $0.isEmpty ? nil : $0 })) {
+                Text(tr("选择版本", "Choose version")).tag("")
+                ForEach(versions) { version in
+                    Text(versionLabel(version)).tag(version.id)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .controlSize(.small)
+        }
+    }
+
+    private func versionLabel(_ version: NativeResourceVersion) -> String {
+        let folder = version.sourceWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent }
+            ?? version.sources?.first.map { URL(fileURLWithPath: $0).lastPathComponent }
+        let digest = version.contentSha.map { String($0.prefix(8)) } ?? String(version.id.prefix(8))
+        // Same-name different content often uses the same folder name; the
+        // content digest keeps the choices distinguishable.
+        return folder.map { "\($0) · \(digest)" } ?? digest
     }
 
     private func actionTitle(_ action: NativeResourceAction, item: NativeResource) -> String {
@@ -405,10 +629,16 @@ struct ResourcesPage: View {
             }
             return parts.joined(separator: " · ")
         }
-        if item.managedControl?.hostRelativeLaunch == true {
-            return tr("启动路径依赖原宿主 · 在宿主中管理", "Launch path depends on the original host · Manage there")
+        if item.managedControl?.hostRelativeLaunch == true || item.hostSpecific == true || item.capability == "host_specific" {
+            return tr("启动路径或能力依赖原宿主 · 宿主专用", "Launch path or capability depends on the original host · Host-specific")
         }
         var parts = [tr("已登记", "Registered")]
+        if let applicable = item.applicableHosts, !applicable.isEmpty {
+            parts.append(tr("适用 \(applicable.joined(separator: ", "))", "Applicable \(applicable.joined(separator: ", "))"))
+        }
+        if let unknown = item.unknownHosts, !unknown.isEmpty {
+            parts.append(tr("待验证 \(unknown.count) 个宿主", "\(unknown.count) host(s) unverified"))
+        }
         if !readOnly, item.hasHostConflict {
             parts.append(tr("冲突", "Conflict"))
         } else if item.managedControl?.needsReconcile == true {
@@ -439,16 +669,18 @@ struct ResourcesPage: View {
         let notice = tr("已写入 \(scope) 配置；运行中的宿主需在下次启动或重载后生效。",
                         "Wrote the \(scope) configuration; a running host takes effect on its next launch or reload.")
         Task {
-            let (message, unknown) = await Task.detached { () -> (String?, Bool) in
+            let (message, unknown, partial) = await Task.detached { () -> (String?, Bool, String?) in
                 switch writes.setNativeResource(id, host: "shared", enabled: intent.action.enabled,
                                                 expected: intent.action.expected,
                                                 project: project, workspace: workspace, actKey: intent.key) {
-                case .done:
-                    return (nil, false)
+                case .done(let done):
+                    let detail = done.warnings.sorted { $0.key < $1.key }
+                        .map { "\($0.key): \($0.value)" }.joined(separator: "\n")
+                    return (nil, false, done.partial ? (detail.isEmpty ? tr("部分宿主未完成", "Some hosts were not updated") : detail) : nil)
                 case .refused(_, let message, _, _), .notConnected(let message):
-                    return (message, false)
+                    return (message, false, nil)
                 case .unknown(let message, _):
-                    return (message, true)
+                    return (message, true, nil)
                 }
             }.value
             // 默认工作区也有请求 ref，切换只看界面实际选项是否改变。
@@ -470,7 +702,8 @@ struct ResourcesPage: View {
                 intent.retry(for: $0, project: project, workspace: workspace) != nil
             } == true
             unfinished[id] = retry ? intent : nil
-            if !unknown && complete { reloadNotice = notice }
+            if let partial { reloadNotice = partial }
+            else if !unknown && complete { reloadNotice = notice }
             error = message
             inventory = panel
             editing = false
@@ -482,5 +715,54 @@ struct ResourcesPage: View {
         let name = (desk.projects.value ?? []).first { $0.ref == project }?.name ?? project
         return workspace.map { tr("\(name) · \($0) 项目", "\(name) · \($0) project") }
             ?? tr("\(name) 项目", "\(name) project")
+    }
+}
+
+/// Read-only detail under one resource: source expansion, versions and the
+/// actual per-host result. It never adds a second switch.
+private struct ResourceDetails: View {
+    let item: NativeResource
+    @State private var open = false
+
+    private var sources: [String] {
+        let versionSources = (item.versions ?? []).flatMap { $0.sources ?? [] }
+        return Array(Set((item.sources ?? []) + versionSources)).sorted()
+    }
+
+    var body: some View {
+        if !sources.isEmpty || (item.versions?.count ?? 0) > 1 || item.kind == "mcp" {
+            DisclosureGroup(isExpanded: $open) {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(sources, id: \.self) { source in
+                        Text(source).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    }
+                    if let versions = item.versions, versions.count > 1 {
+                        Text(tr("同名内容不同，先选择版本再切换。", "Same name, different content; choose a version before switching."))
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                    }
+                    ForEach(item.hosts) { host in
+                        Text(hostLine(host)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                    }
+                    if let unknown = item.unknownHosts, !unknown.isEmpty {
+                        Text(tr("待验证：", "Unverified: ") + unknown.map { "\($0.host) \($0.reason ?? "")" }.joined(separator: ", "))
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                    }
+                }.padding(.top, 4)
+            } label: {
+                Text(tr("来源与宿主结果", "Sources and host results"))
+                    .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private func hostLine(_ host: NativeResourceHost) -> String {
+        var parts = [host.host]
+        if let enabled = host.enabled { parts.append(enabled ? tr("已配置", "configured") : tr("未启用", "off")) }
+        if host.configured == true { parts.append(tr("回读一致", "read back")) }
+        if host.pendingReload == true { parts.append(tr("待重载", "reload pending")) }
+        if let reason = host.reason, !reason.isEmpty { parts.append(reason) }
+        return parts.joined(separator: " · ")
     }
 }

@@ -65,7 +65,12 @@ struct SettingsPage: View {
                 section(tr("界面", "Interface")) {
                     row(tr("语言", "Language"), sub: nil) {
                         Segmented(options: [("zh", "中文"), ("en", "English")],
-                                  selection: Binding(get: { desk.lang.rawValue }, set: { desk.lang = Lang(rawValue: $0) ?? .zh }))
+                                  selection: Binding(get: { desk.lang.rawValue }, set: { desk.setLocale(Lang(rawValue: $0) ?? .zh) }))
+                    }
+                    if let localeError = desk.localeError {
+                        Text(localeError)
+                            .font(Theme.Font.small).foregroundStyle(Theme.bad)
+                            .textSelection(.enabled).padding(.bottom, 8)
                     }
                     row(tr("主题", "Theme"), sub: nil) {
                         Segmented(options: [("system", tr("跟随系统", "System")), ("light", tr("浅色", "Light")), ("dark", tr("深色", "Dark"))], selection: $appearance)

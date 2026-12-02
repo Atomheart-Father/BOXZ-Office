@@ -524,7 +524,8 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     try {
       const via = recordingPi();
       // 共享工具面：一张表（spec）+ 一条调用路径（office_tools），本宿主只负责登记与渲染。
-      officePiTools(via, {scope: 'full', home, session: (current: any) => ({ref: '', session_ref: sessionRefOf(current)})});
+      officePiTools(via, {scope: 'full', home, session: (current: any) => ({
+        ref: String(current?.sessionManager?.getSessionId?.() || ''), session_ref: sessionRefOf(current)})});
       wireBoundFeatures(via, ctx);
       dbg("load_ok");
     } catch (e) {

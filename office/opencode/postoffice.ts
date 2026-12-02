@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
-import { openControlledEndpoint, createOfficeSocket, nativeDescriptor } from '../ext/office_socket.mjs';
+import { openControlledEndpoint, createOfficeSocket, nativeDescriptor, resolveLocale } from '../ext/office_socket.mjs';
 import { createOfficeTools, validateArgs } from '../ext/office_tools.mjs';
 import { toolSpecs } from '../ext/office_tool_spec.mjs';
 import { renderToolResult } from '../ext/office_result.mjs';
@@ -13,6 +13,9 @@ import TOOL_TEXT from '../ext/office_tool_text.json' with { type: 'json' };
 
 const hintPath = (home: string, name: any) => typeof name === 'string' && /^(?:[A-Za-z0-9_.-]+|~[a-f0-9]{64})\.endpoint\.json$/.test(name)
   ? join(home, 'sock', name) : '';
+const RECONNECT_REFUSALS = new Set(['forbidden', 'unauthorized_attempt', 'stale']);
+const reconnectRefusal = (result: any) => result?.ok === false
+  && RECONNECT_REFUSALS.has(result.error ?? result.code);
 export async function receiptPages(storage: any, prefix: string) {
   const entries: any[] = []; let after: string | undefined;
   do { const page = await storage.scan({prefix, ...(after ? {after} : {})}); entries.push(...page.entries); after = page.next; } while (after);
@@ -403,19 +406,27 @@ export function createOfficePlugin(configuredHome?: string) { return {
     const prompt = await ctx.session.hook('prompt', async ({sessionID}: any) => {
       if (await owns(sessionID)) await attached(sessionID).catch(() => undefined);
     });
-    const locale = process.env.OFFICE_LOCALE === 'zh' ? 'zh' : 'en';
+    const locale = () => resolveLocale(home);
     const registration = await ctx.tool.transform((tools: any) => {
-      for (const spec of toolSpecs(locale)) tools.add({
+      for (const spec of toolSpecs(locale())) tools.add({
         name: spec.name, description: spec.description,
         input: spec.parameters, options: {codemode: false},
         execute: async (args: any, {sessionID}: any) => {
           if (!await owns(sessionID)) throw new Error(TOOL_TEXT._opencode_connect.wrong_session);
-          const linked = await attached(sessionID).catch(() => undefined);
+          let linked = await attached(sessionID).catch(() => undefined);
           let result;
-          if (linked) result = await linked.office.callTool(spec.name, args);
-          else if (spec.name !== 'office_request_create' || args?.kind !== 'join') {
-            return {content: TOOL_TEXT._office_join.required[locale]};
-          } else {
+          if (linked) {
+            result = await linked.office.callTool(spec.name, args);
+            if (spec.name === 'office_request_create' && args?.kind === 'join' && reconnectRefusal(result)) {
+              sessions.delete(sessionID);
+              await linked.close().catch(() => {});
+              linked = undefined;
+            }
+          }
+          if (!linked) {
+            if (spec.name !== 'office_request_create' || args?.kind !== 'join') {
+              return {content: TOOL_TEXT._office_join.required[locale()]};
+            }
             result = validateArgs(spec, args);
             if (!result) {
               const socket = createOfficeSocket({socketPath: join(home, 'sock', 'officed.sock')});
@@ -424,7 +435,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
               finally { socket.close(); }
             }
           }
-          return {content: renderToolResult(result, locale).content.map((part: any) => part.text || '').join('\n')};
+          return {content: renderToolResult(result, locale()).content.map((part: any) => part.text || '').join('\n')};
         },
       });
     });

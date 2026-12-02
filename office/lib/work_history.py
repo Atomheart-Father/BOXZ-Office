@@ -193,7 +193,8 @@ def relation_changes(conn, work_ref, *, live_only=False, reverse=True, may_read=
 def relation_changes_many(conn, work_refs, *, live_only=False, reverse=True, may_read=None):
     """按当前页批量取关系；两个方向仍共用调用方给出的同一读权判据。"""
     refs = list(dict.fromkeys(work_refs))
-    result = {ref: {"mine": [], "toward_me": []} for ref in refs}
+    result = {ref: {"mine": [], "toward_me": [], "mine_complete": True,
+                     "toward_me_complete": True} for ref in refs}
     if not refs:
         return result
     readable = {}
@@ -213,12 +214,16 @@ def relation_changes_many(conn, work_refs, *, live_only=False, reverse=True, may
                 chunk).fetchall():
             if allowed(row["target_work_ref"]):
                 result[row["work_ref"]]["mine"].append(_relation_item(row))
+            else:
+                result[row["work_ref"]]["mine_complete"] = False
         if reverse:
             for row in conn.execute(
                     "SELECT * FROM work_relations WHERE target_work_ref IN (" + marks + ")" + cond
                     + " ORDER BY id", chunk).fetchall():
                 if allowed(row["work_ref"]):
                     result[row["target_work_ref"]]["toward_me"].append(_relation_item(row, toward=True))
+                else:
+                    result[row["target_work_ref"]]["toward_me_complete"] = False
     return result
 
 

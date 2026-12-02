@@ -162,7 +162,51 @@ def install_codex(codex, node, runtime, home, env=None):
                 _terminate_process(process, kill_group=True, timed_out=timed_out)
 
 
-MANAGED_HOSTS = ("codex", "claude", "pi", "opencode", "agy")
+MANAGED_HOSTS = ("codex", "claude", "pi", "opencode", "agy", "dsh")
+DSH_PLUGIN_MARKER = "# office:managed-plugin"
+
+
+def _dsh_managed_plugin(text, runtime, home):
+    """Insert or update exactly one marked `office-dsh` entry; keep every other plugin."""
+    lines = [line for line in text.splitlines() if line.strip() != DSH_PLUGIN_MARKER]
+    if [line for line in lines if line.strip() and not line.strip().startswith("#")] == ["[]"]:
+        lines = []
+    entry = re.compile(r'^(\s*)-\s*id:\s*["\']?office-dsh["\']?\s*(?:#.*)?$')
+    kept, first, i = [], None, 0
+    while i < len(lines):
+        match = entry.match(lines[i])
+        if not match:
+            kept.append(lines[i])
+            i += 1
+            continue
+        if first is None:
+            first = (len(kept), len(match.group(1)))
+        indent = len(match.group(1))
+        i += 1
+        while i < len(lines) and (not lines[i].strip()
+                                  or len(lines[i]) - len(lines[i].lstrip()) > indent):
+            i += 1
+
+    def block(pad, *, insert):
+        head = []
+        if insert:
+            head.append(pad + "- insert:")
+            pad += "    "
+        head.append(pad + DSH_PLUGIN_MARKER)
+        return [*head, pad + "- id: office-dsh",
+                pad + '  name: ' + json.dumps(str(runtime / "ext/office_dsh.mjs")),
+                pad + "  config:", pad + "    home: " + json.dumps(str(home))]
+    if first is None:
+        if kept and kept[-1].strip():
+            kept.append("")
+        kept.extend(block("", insert=True))
+    else:
+        at, indent = first
+        kept[at:at] = block(" " * indent, insert=False)
+    updated = "\n".join(kept).rstrip() + "\n"
+    if sum(1 for line in updated.splitlines() if entry.match(line)) != 1:
+        raise RuntimeError("cordis.patch.yml must end with exactly one office-dsh entry")
+    return updated
 
 
 def install_agy(agy, node, runtime, home, agy_mcp, env=None):
@@ -421,7 +465,7 @@ def _install(package, home, journal, opencode_workspace=None):
         hosts[host] = binary
         if override:
             host_env[f"OFFICE_{host.upper()}_BIN"] = str(Path(binary).absolute())
-    codex, claude, pi, opencode, agy = (hosts[h] for h in MANAGED_HOSTS)
+    codex, claude, pi, opencode, agy, dsh = (hosts[h] for h in MANAGED_HOSTS)
     workspace = opencode_workspace or previous_env.get("OFFICE_OPENCODE_WORKSPACE")
     opencode_config = None
     if workspace:
@@ -436,12 +480,20 @@ def _install(package, home, journal, opencode_workspace=None):
         value = os.environ.get(key) or previous_env.get(key)
         if isinstance(value, str) and value:
             host_env[key] = str(Path(value).expanduser().resolve())
-    # DSH is installed manually. Preserve an existing service's explicit
-    # context without claiming or creating a new DSH installation.
+    # DSH is a managed host now. Preserve an existing service's explicit
+    # context; a detected DSH also keeps the caller's explicit profile.
     for key in ("DSH_HOME", "DSH_PROFILE"):
-        if isinstance(previous_env.get(key), str) and previous_env[key]:
-            value = os.environ.get(key) or previous_env[key]
+        value = (os.environ.get(key) if dsh else None) or previous_env.get(key)
+        if isinstance(value, str) and value:
             host_env[key] = str(Path(value).expanduser().resolve()) if key == "DSH_HOME" else value
+    dsh_patch = None
+    if dsh:
+        dsh_patch = mcp_native.path("dsh")
+        dsh_home = host_env.get("DSH_HOME")
+        dsh_profile = host_env.get("DSH_PROFILE")
+        if dsh_home or dsh_profile:
+            root = Path(dsh_home) if dsh_home else mcp_native.native_resources.dsh_home()
+            dsh_patch = root / "profiles" / (dsh_profile or "desktop") / "cordis.patch.yml"
     install_env = {**os.environ, **host_env}
     codex_dir = Path(host_env.get("CODEX_HOME") or user / ".codex")
     claude_dir = Path(host_env.get("CLAUDE_CONFIG_DIR") or user / ".claude")
@@ -460,11 +512,17 @@ def _install(package, home, journal, opencode_workspace=None):
                     *([pi_dir / "settings.json", pi_dir / "extensions/office-tools.ts"] if pi else []),
                     *([oc_dir / "plugins/office-postoffice/index.ts"] if opencode else []),
                     *([opencode_config] if opencode_config else []),
-                    *([agy_mcp] if agy else [])]
+                    *([agy_mcp] if agy else []), *([dsh_patch] if dsh_patch else [])]
     if opencode and (oc_dir / "plugins/office-postoffice/index.ts").is_symlink():
         raise RuntimeError("Cannot replace a symlinked OpenCode Office plugin")
     shared = {str(path): {"target": str(path.resolve()), "after": None} for path in shared_files}
     items = [home / "runtime", home / app, cli, *([agy_cli] if agy else []), *map(Path, shared)]
+    test_root = os.environ.get("OFFICE_TEST_ROOT")
+    if test_root:
+        guard = Path(test_root).resolve()
+        for target in items:
+            if not target.resolve().is_relative_to(guard):
+                raise RuntimeError(f"Refusing to modify path outside OFFICE_TEST_ROOT: {target}")
     backups = home / "backups"
     if backups.is_symlink():
         raise RuntimeError("Office backup directory must not be a symbolic link")
@@ -499,6 +557,11 @@ def _install(package, home, journal, opencode_workspace=None):
             original = backup / str(i)
             if str(path) in shared and original.exists():
                 copy(original, staged(path))
+        if dsh_patch:
+            patch = staged(dsh_patch)
+            patch.parent.mkdir(parents=True, exist_ok=True)
+            raw = patch.read_text(encoding="utf-8") if patch.exists() else ""
+            patch.write_text(_dsh_managed_plugin(raw, runtime, home), encoding="utf-8")
         loaded = subprocess.run(
             ["launchctl", "print", f"{domain}/{label}"],
             capture_output=True, timeout=STOP_TIMEOUT, **_lock_inheritance(),
@@ -591,8 +654,23 @@ def _install(package, home, journal, opencode_workspace=None):
 
 def install(package, home, opencode_workspace=None):
     global _INSTALL_LOCK_FD
+    home = Path(home)
+    # A test install must not create the lock directory or recover an old journal from
+    # the real user's HOME. Do this before the first mkdir/open/recovery side effect.
+    user_home = Path.home()
+    lock_dir = user_home / ".local/share/boxz-office"
+    test_root = os.environ.get("OFFICE_TEST_ROOT")
+    if test_root:
+        guard = Path(test_root).resolve()
+        for label, target in (
+            ("HOME", user_home),
+            ("install lock directory", lock_dir),
+            ("install journal", lock_dir / "install.pending.json"),
+            ("Office home", home),
+        ):
+            if not target.resolve().is_relative_to(guard):
+                raise RuntimeError(f"Refusing {label} outside OFFICE_TEST_ROOT: {target}")
     # One user has one set of host configuration and launchd entries, even with multiple Office homes.
-    lock_dir = Path.home() / ".local/share/boxz-office"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(lock_dir / "install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:

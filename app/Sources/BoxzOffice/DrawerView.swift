@@ -485,12 +485,16 @@ private struct WorkDetailView: View {
     @ViewBuilder private var relationsSection: some View {
         Sec(title: tr("接续", "Relations"))
         if detail.relations == nil && detail.reversed == nil { Text(tr("未知", "Unknown")).font(Theme.Font.f14).foregroundStyle(Theme.ink2) }
-        else if (detail.relations ?? []).isEmpty && (detail.reversed ?? []).isEmpty && detail.relations != nil && detail.reversed != nil {
+        else if (detail.relations ?? []).isEmpty && (detail.reversed ?? []).isEmpty
+                    && detail.relationsComplete && detail.reversedComplete {
             Text(tr("无", "None")).font(Theme.Font.f14).foregroundStyle(Theme.ink3)
         }
-        ForEach(detail.relations ?? [], id: \.self) { r in relationRow(Self.forwardLabel(r.kind), r.target) }
-        ForEach(detail.reversed ?? [], id: \.self) { r in relationRow(Self.reverseLabel(r.kind), r.target) }
-        if detail.reversed == nil { Text(tr("谁指向这件：未知", "Who points here: unknown")).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 4) }
+        ForEach(detail.relations ?? [], id: \.self) { r in relationRow(r.forwardLabel, r.target) }
+        ForEach(detail.reversed ?? [], id: \.self) { r in relationRow(r.reverseLabel, r.target) }
+        if !detail.relationsComplete || !detail.reversedComplete {
+            Text(tr("关系数据不完整：部分端点无权读取", "Relation data is incomplete: some endpoints are not readable"))
+                .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 4)
+        }
     }
     private func relationRow(_ label: String, _ target: String) -> some View {
         Button { desk.openWork(target) } label: {
@@ -502,26 +506,6 @@ private struct WorkDetailView: View {
             .padding(.vertical, 3).contentShape(Rectangle())
         }
         .buttonStyle(.plain).focusRing()
-    }
-    static func forwardLabel(_ kind: String) -> String {
-        switch kind {
-        case "waits_for": tr("等待", "Waits for")
-        case "belongs_to": tr("属于", "Belongs to")
-        case "based_on": tr("依据", "Based on")
-        case "modifies": tr("修改", "Modifies")
-        case "references": tr("参考", "References")
-        default: kind
-        }
-    }
-    /// 反向：别的 Work 指向这件。
-    static func reverseLabel(_ kind: String) -> String {
-        switch kind {
-        case "waits_for": tr("被等待", "Awaited by")
-        case "belongs_to": tr("下属", "Has child")
-        case "modifies": tr("被修改", "Modified by")
-        case "based_on": tr("被依据", "Basis of")
-        default: kind
-        }
     }
 
     /// 这件活的用量：work.get 的用量卡（承办 / 审核各一行，下面按模型拆）。没给卡 = 未知；covered=false = 无记录。

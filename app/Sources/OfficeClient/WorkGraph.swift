@@ -15,16 +15,24 @@ public struct WorkEdge: Sendable, Equatable {
 public struct WorkGraph: Sendable, Equatable {
     public let layers: [[String]]
     public let isolated: [String]
+    public let incomplete: [String]
     public let edges: [WorkEdge]
 
     /// `relations`：每件 Work 指向谁（work.get 的 relations）；某件没读到 = 缺项，当作没有出边（它仍可能作为别人的来源出现）。
-    public init(refs: [String], relations: [String: [WorkRelation]]) {
+    public init(refs: [String], relations: [String: [WorkRelation]],
+                reversed: [String: [WorkRelation]] = [:],
+                complete: Set<String>? = nil) {
         let here = Set(refs)
         var edges: [WorkEdge] = []
         for w in refs.sorted(by: Self.order) {
             for r in relations[w] ?? [] where here.contains(r.target) && r.target != w {
                 guard let k = WorkEdge.Kind(rawValue: r.kind) else { continue }
                 let e = WorkEdge(from: r.target, to: w, kind: k)
+                if !edges.contains(e) { edges.append(e) }
+            }
+            for r in reversed[w] ?? [] where here.contains(r.target) && r.target != w {
+                guard let k = WorkEdge.Kind(rawValue: r.kind) else { continue }
+                let e = WorkEdge(from: w, to: r.target, kind: k)
                 if !edges.contains(e) { edges.append(e) }
             }
         }
@@ -56,7 +64,14 @@ public struct WorkGraph: Sendable, Equatable {
             cols[i] = c
         }
         self.layers = cols
-        self.isolated = refs.filter { !connected.contains($0) }.sorted(by: Self.order)
+        let known = complete ?? here
+        let related = Set(refs.filter { w in
+            !(relations[w] ?? []).isEmpty || !(reversed[w] ?? []).isEmpty
+        } + refs.flatMap { w in
+            (relations[w] ?? []).map(\.target) + (reversed[w] ?? []).map(\.target)
+        })
+        self.isolated = refs.filter { known.contains($0) && !related.contains($0) }.sorted(by: Self.order)
+        self.incomplete = refs.filter { !known.contains($0) }.sorted(by: Self.order)
         self.edges = edges
     }
 

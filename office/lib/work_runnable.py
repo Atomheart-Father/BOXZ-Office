@@ -45,13 +45,13 @@ def _holders(conn, actor):
     return {actor} | _positions_held(conn, actor)
 
 
-def _open_rows(conn, holders):
+def _open_rows(conn, holders, *, preview=False):
     """现在仍是开口状态、且承办或审核落在这几个地址上的 Work。"""
     marks = ",".join("?" * len(holders))
     args = tuple(sorted(holders))
+    detail = "" if preview else "project_ref, objective, version,"
     return conn.execute(
-        "SELECT work_ref, project_ref, objective, state, version, epoch, assignee_ref,"
-        "       reviewer_ref, review_mode, waiting_json, created_at"
+        f"SELECT work_ref, {detail} state, assignee_ref, reviewer_ref, waiting_json"
         "  FROM work"
         " WHERE state IN (?, ?)"
         "   AND (assignee_ref IN (%s) OR reviewer_ref IN (%s))"
@@ -174,7 +174,7 @@ def submitter_state(fact, submitted_by, person):
     return submitted_by == person
 
 
-def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None):
+def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_limit=None):
     """现在就能动手的 Work（看门狗与续办入口的唯一判据）。
 
     `conn` 必须是调用方**已有的**读事务/连接；`actor` 是受控入口给出的身份，不从正文自报；
@@ -191,7 +191,7 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None):
             return {"actor": actor, "unit": unit, "count": 0, "items": [],
                     "skipped": {SKIP_UNIT: 1}, "at": now_ts}
     holders = {unit} if unit is not None else _holders(conn, actor)
-    rows = _open_rows(conn, holders)
+    rows = _open_rows(conn, holders, preview=preview_limit is not None)
     deps = _open_dependencies(conn, [r["work_ref"] for r in rows])
 
     skipped = {}
@@ -233,6 +233,7 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None):
         person or actor)
 
     items = []
+    count = 0
     for row in runnable_rows:
         ref = row["work_ref"]
         mine = row["assignee_ref"] in holders
@@ -260,6 +261,11 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None):
                 continue
             action = "publish"
 
+        count += 1
+        if preview_limit is not None:
+            if len(items) < preview_limit:
+                items.append({"work_ref": ref, "action": action})
+            continue
         item = {"work_ref": ref, "action": action, "state": row["state"],
                 "project_ref": row["project_ref"], "objective": row["objective"],
                 "version": row["version"], "assignee": row["assignee_ref"],
@@ -268,5 +274,5 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None):
             item["sub_ref"] = sub["sub_ref"]
         items.append(item)
 
-    return {"actor": actor, "unit": unit, "count": len(items), "items": items,
+    return {"actor": actor, "unit": unit, "count": count, "items": items,
             "skipped": skipped, "at": now_ts}

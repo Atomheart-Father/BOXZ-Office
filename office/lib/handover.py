@@ -3,9 +3,11 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 from pathlib import Path
 
+import storage
 from delivery import due
 
 with open(__file__[:-3] + "_text.json", encoding="utf-8") as _f:      # 系统信的文字在文字文件里
@@ -271,7 +273,8 @@ class HandoverOperations:
                     "target": row["to_ref"],
                     "params": {k: v for k, v in params.items() if k not in (
                         "quotes", "session_ref", "target_session_ref", "target_instance", "target_generation",
-                        "target_binding_event", "target_binding_id")},
+                        "target_binding_event", "target_binding_id",
+                        "rejoin_actor", "rejoin_prev_generation")},
                     "actionable_items": actionable if pending else [],
                 })
                 last_rowid = row["rowid"]
@@ -305,6 +308,8 @@ class HandoverOperations:
 
     def _request_execute(self, conn, actor, kind, position, target, rparams, now, now_ts, act_key):
         """六种申请的执行（`request.create` 当场执行与 `request.decide` 批准共用，同一事务）。"""
+        if kind == "workspace":
+            return self._workspace_apply(conn, target, rparams)
         if kind == "grant":
             made = self._grant_insert(conn, actor, {"subject_ref": target, **{
                 k: v for k, v in rparams.items() if k != "quotes"}}, now_ts)
@@ -323,7 +328,24 @@ class HandoverOperations:
             return {"op": "mail.read", "box": target, "letter_ids": rparams["letter_ids"]}
         if kind == "join":                                   # 记录个人登记；提交后由 officed 签发，失败可重试
             surface, ref = self._join_check(conn, target, target, rparams)
-            return {"op": "identity.join", "binding_id": target, "surface": surface, "session_ref": ref}
+            execution = {"op": "identity.join", "binding_id": target, "surface": surface, "session_ref": ref}
+            if rparams.get("rejoin_actor"):
+                actor, session = rparams["rejoin_actor"], ref
+                positions = [row[0] for row in conn.execute(
+                    "SELECT position FROM position_holders WHERE holder=? ORDER BY position", (actor,))]
+                stale = [row[0] for row in conn.execute(
+                    "SELECT b.binding_id FROM bindings b WHERE b.host_session_ref=? AND b.state='active'"
+                    " AND b.revoked_at IS NULL AND b.binding_id IN (SELECT position FROM position_holders)"
+                    " ORDER BY b.binding_id", (session,))]
+                before = self._pending_position_approval_routes(conn, now_ts, set(positions) | set(stale))
+                for position in stale:
+                    self._binding_revoke_apply(conn, position, now_ms=self._now_ms(now_ts), now=now,
+                                               vacate=True, reroute=False)
+                conn.execute("UPDATE position_holders SET holder=NULL, updated_at=? WHERE holder=?", (now, actor))
+                self._reroute_pending_approvals(conn, before, now_ts)
+                execution.update(rejoin=True, actor=actor,
+                                 generation=self._binding_high_water(conn, target) + 1)
+            return execution
         if kind == "unbind":
             return {"op": "binding.revoke", **self._unbind_apply(conn, target, rparams, now, now_ts)}
         if kind == "broadcast":
@@ -333,6 +355,9 @@ class HandoverOperations:
     def _request_prepare(self, conn, actor, kind, target, rparams):
         """提交时的核对与锁定。unbind：目标是别人的、仍有效的绑定，锁定它的代次（批准时再核）；自己的绑定本人直接撤（第 0 档）。
         broadcast：正文必填（`target` 是标题）；需要具体行动的部分不放进广播，另外发给责任人。"""
+        if kind == "workspace":
+            self._workspace_check(conn, target, rparams)
+            return
         if kind == "join":
             self._join_check(conn, target, actor, rparams)
             return
@@ -365,6 +390,84 @@ class HandoverOperations:
                                  en="revoke your own binding directly (binding.revoke); no request needed", reason_code="own_binding")
         rparams["target_generation"] = row["generation"]
         rparams["target_binding_event"] = self._last_binding_event(conn, target)
+
+    def _workspace_check(self, conn, target, rparams):
+        """工作区申请提交与批准执行各核一次：命名、真实目录、项目与显式改指都只能是已存在的事实。"""
+        from lib import native_resources
+        self.check_ref(target, "workspace_ref")
+        path, project_ref = rparams.get("path"), rparams.get("project_ref")
+        expected = rparams.get("expected_path")
+        if path is None and project_ref is None:
+            raise self.CoreError("invalid_request", "工作区申请至少要填 path 或 project_ref",
+                                 en="A workspace request needs path or project_ref", field="params")
+        mapping = storage.read_workspace_map(self.home, conn)
+        old_raw = mapping.get(target)
+        old = str(Path(old_raw).expanduser().resolve()) if isinstance(old_raw, str) and old_raw else None
+        if expected is not None:
+            if not isinstance(expected, str) or not expected.strip():
+                raise self.CoreError("invalid_request", "expected_path 必须是非空绝对目录",
+                                     en="expected_path must be a non-empty absolute directory",
+                                     field="expected_path")
+            expected = str(Path(expected).expanduser().resolve())
+            rparams["expected_path"] = expected
+            if old != expected:
+                raise self.CoreError("conflict", "工作区映射在待批期间已变化",
+                                     en="The workspace mapping changed while this request was pending",
+                                     reason_code="workspace_changed", current_path=old_raw)
+        if path is not None:
+            if not isinstance(path, str) or not path.strip() or not Path(path).is_absolute():
+                raise self.CoreError("invalid_request", "path 必须是绝对目录",
+                                     en="path must be an absolute directory", field="path")
+            resolved = Path(path).expanduser().resolve()
+            if not resolved.is_dir():
+                raise self.CoreError("invalid_request", "工作区目录不存在: %s" % resolved,
+                                     en="The workspace directory does not exist: %s" % resolved,
+                                     field="path")
+            blocked = {Path("/").resolve(), native_resources.user_home().resolve(), self.home.resolve()}
+            if resolved in blocked:
+                raise self.CoreError("invalid_request", "不能用 /、用户家目录或 Office home 作为工作区",
+                                     en="The root, your home directory and the Office home cannot be workspaces",
+                                     field="path")
+            test_root = os.environ.get("OFFICE_TEST_ROOT")
+            if test_root and not resolved.is_relative_to(Path(test_root).resolve()):
+                raise self.CoreError("invalid_request", "测试工作区必须位于 OFFICE_TEST_ROOT 内",
+                                     en="A test workspace must live under OFFICE_TEST_ROOT", field="path")
+            rparams["path"] = str(resolved)
+            if old is not None and old != rparams["path"] and expected is None:
+                affected = [row[0] for row in conn.execute(
+                    "SELECT project_ref FROM project_refs WHERE kind='workspace' AND ref=?"
+                    " ORDER BY project_ref", (target,))]
+                raise self.CoreError("conflict", "工作区名已被其他项目映射；改指请先读取并填写 expected_path",
+                                     en="This workspace name is already mapped; read it and send expected_path to repoint",
+                                     reason_code="workspace_exists", current_path=old_raw,
+                                     affected_projects=affected)
+        elif old is None:
+            raise self.CoreError("not_found", "工作区映射里没有工作区 %r" % target,
+                                 en="The workspace mapping has no workspace %r" % target, field="target")
+        if project_ref is not None:
+            if not isinstance(project_ref, str) or not project_ref.strip():
+                raise self.CoreError("invalid_request", "project_ref 必须是项目编号",
+                                     en="project_ref must be a project reference", field="project_ref")
+            if not conn.execute("SELECT 1 FROM projects WHERE project_ref=?", (project_ref,)).fetchone():
+                raise self.CoreError("not_found", "没有项目 %r" % project_ref,
+                                     en="There is no project %r" % project_ref, field="project_ref")
+        return old, rparams.get("path")
+
+    def _workspace_apply(self, conn, target, rparams):
+        """Same authority lock and SQL transaction: validate, mount, publish the map last."""
+        old, resolved = self._workspace_check(conn, target, rparams)
+        project_ref = rparams.get("project_ref")
+        if project_ref:
+            conn.execute("INSERT OR IGNORE INTO project_refs(project_ref, kind, ref) VALUES(?, 'workspace', ?)",
+                         (project_ref, target))
+        if resolved is not None and old != resolved:
+            try:
+                storage.workspace_set(conn, target, resolved)
+            except sqlite3.Error as exc:
+                raise self.CoreError("busy", "工作区映射写入失败，请重试",
+                                     en="The workspace map write failed; retry") from exc
+        return {"op": "workspace.set", "workspace_ref": target,
+                "path": resolved or old, "project_ref": project_ref}
 
     @staticmethod
     def _last_binding_event(conn, binding_id):
@@ -411,8 +514,36 @@ class HandoverOperations:
                 rparams["session_ref"] = ref
             except (KeyError, OSError, ValueError, TypeError, AttributeError):
                 raise self.CoreError("invalid_request", "Pi 会话文件与申请身份不符", reason_code="join_session_mismatch")
-        if conn.execute("SELECT 1 FROM binding_events WHERE host_session_ref=?", (ref,)).fetchone():
-            raise self.CoreError("conflict", "这个会话已经签发过身份", en="this session has already been issued an identity", reason_code="already_issued")
+        locked_actor, locked_generation = rparams.get("rejoin_actor"), rparams.get("rejoin_prev_generation")
+        if locked_actor is not None or locked_generation is not None:
+            current = conn.execute(
+                "SELECT actor, generation FROM bindings WHERE binding_id=? AND host_session_ref=?"
+                " AND state='revoked' AND revoked_at IS NOT NULL", (binding_id, ref)).fetchone()
+            if (not current or current["actor"] != locked_actor
+                    or current["generation"] != locked_generation):
+                raise self.CoreError("conflict", "原绑定已变化，请重新提交重连申请",
+                                     en="The original binding changed; submit the rejoin request again",
+                                     reason_code="binding_changed")
+        history = conn.execute("SELECT 1 FROM binding_events WHERE host_session_ref=?", (ref,)).fetchone()
+        if history:
+            revoked = conn.execute(
+                "SELECT actor, generation FROM bindings WHERE binding_id=? AND host_session_ref=?"
+                " AND state='revoked' AND revoked_at IS NOT NULL", (binding_id, ref)).fetchone()
+            actor = revoked["actor"] if revoked else None
+            archived = actor and conn.execute("SELECT 1 FROM box_archive WHERE box=?", (actor,)).fetchone()
+            is_position = actor and conn.execute(
+                "SELECT 1 FROM position_holders WHERE position=?", (actor,)).fetchone()
+            occupied = conn.execute(
+                "SELECT 1 FROM bindings WHERE host_session_ref=? AND binding_id<>? AND state='active'"
+                " AND revoked_at IS NULL AND binding_id NOT IN (SELECT position FROM position_holders)",
+                (ref, binding_id)).fetchone()
+            if (revoked and actor and re.fullmatch(r"employee-[0-9a-f]{32}", actor)
+                    and not archived and not is_position and not occupied):
+                rparams["rejoin_actor"] = actor
+                rparams["rejoin_prev_generation"] = revoked["generation"]
+                return surface, ref
+            raise self.CoreError("conflict", "这个会话已经签发过身份", en="this session has already been issued an identity",
+                                 reason_code="already_issued")
         return surface, ref
 
     def _unbind_apply(self, conn, binding_id, rparams, now, now_ts):
@@ -425,7 +556,9 @@ class HandoverOperations:
             raise self.CoreError("conflict", f"绑定 {binding_id!r} 已变（申请时代次 {rparams.get('target_generation')}，现在 {now_gen}）：这条申请不再执行，请核实后重新提",
                                  en=f"binding {binding_id!r} changed since the request (generation {rparams.get('target_generation')} then, {now_gen} now); not executed",
                                  reason_code="binding_changed", expected=rparams.get("target_generation"), current=now_gen)
-        return self._binding_revoke_apply(conn, binding_id, now_ms=self._now_ms(now_ts), now=now)
+        vacate = conn.execute("SELECT 1 FROM position_holders WHERE position=?", (binding_id,)).fetchone() is not None
+        return self._binding_revoke_apply(conn, binding_id, now_ms=self._now_ms(now_ts), now=now,
+                                          vacate=vacate)
 
     def _broadcast_apply(self, conn, subject, rparams, act_key, now_ts):
         """全员广播：同一事务里经受控的系统信发给每个有绑定的人和每个岗位。用 FYI 标明无需行动（产品 §7）。"""

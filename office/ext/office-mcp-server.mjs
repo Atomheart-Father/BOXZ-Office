@@ -17,10 +17,10 @@
 // descriptor the endpoint host wrote and the listener fixed to the socket; a tool argument that
 // claimed one would be an unknown field and would be refused.
 
-import { OFFICE_TOOLS, TOOL_NAMES, normLocale, toolSpecs } from "../ext/office_tool_spec.mjs";
+import { OFFICE_TOOLS, TOOL_NAMES, toolSpecs } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
 import { renderToolResult } from "../ext/office_result.mjs";
-import { createOfficeSocket, openSession, splitFlags } from "../ext/office_socket.mjs";
+import { createOfficeSocket, openSession, resolveLocale, splitFlags } from "../ext/office_socket.mjs";
 import { releaseVersion } from "../ext/office_pi_round.mjs";
 import { randomUUID } from "node:crypto";
 
@@ -34,14 +34,16 @@ try { CFG = splitFlags(argv.filter((arg) => !nativeModes.has(arg))).values; }
 catch (e) { process.stderr.write(`office-mcp-server: ${e.message}\n`); process.exit(2); }
 
 const sessions = new Map();
-const LOCALE = CFG.locale || process.env.OFFICE_LOCALE || "en";
+const locale = () => resolveLocale(CFG.home, CFG.locale);
 const loadedVersion = releaseVersion(import.meta.url)?.version ?? null;
 const joinTool = OFFICE_TOOLS.find(({ op }) => op === "request.create");
 const IDENTITY_FIELDS = ["actor", "bindingId", "generation", "instance", "hostSessionRef", "authorityRef", "socketPath", "tokenFile"];
 const CODEX_READ_RETRY_DELAYS_MS = [100, 200, 300, 400, 500, 500];
 const UNSENT_CONNECT_ERRORS = new Set(["ENOENT", "ECONNREFUSED"]);
+const RECONNECT_REFUSALS = new Set(["forbidden", "unauthorized_attempt", "stale"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sameIdentity = (a, b) => Boolean(a && b && IDENTITY_FIELDS.every((k) => a[k] === b[k]));
+const isReconnectRefusal = (res) => res?.ok === false && RECONNECT_REFUSALS.has(res.error ?? res.code);
 const isUnsentConnectError = (res) => Boolean(
 	res && res.ok === false && res.sent === false && res.error === "socket_error"
 	&& UNSENT_CONNECT_ERRORS.has(res.message)
@@ -50,7 +52,7 @@ const isUnsentConnectError = (res) => Boolean(
 function connect(ref) {
 	const key = surface ? ref : "";
 	const s = openSession({ home: CFG.home, box: CFG.box, descriptor: CFG.descriptor,
-		locale: LOCALE, nativeSession: surface ? { surface, ref } : undefined });
+		locale: locale(), nativeSession: surface ? { surface, ref } : undefined });
 	const previous = sessions.get(key);
 	if (s.ok && previous && sameIdentity(previous.endpoint, s.endpoint)) {
 		void s.core.close();
@@ -62,14 +64,14 @@ function connect(ref) {
 	}
 	if (!s.ok) return { office: null, problem: s.problem, home: s.home };
 	const session = { office: createOfficeTools({ endpoint: s.endpoint, core: s.core,
-		locale: () => LOCALE }), core: s.core, endpoint: s.endpoint };
+		locale }), core: s.core, endpoint: s.endpoint, home: s.home };
 	sessions.set(key, session);
 	return session;
 }
 
 async function joinEntry(args, home, ref) {
 	const invalid = validateArgs(joinTool, args);
-	if (invalid) return { ...invalid, message: normLocale(LOCALE) === "en" ? invalid.message_en : invalid.message_zh, sent: false };
+	if (invalid) return { ...invalid, message: locale() === "en" ? invalid.message_en : invalid.message_zh, sent: false };
 	const core = createOfficeSocket({ socketPath: `${home}/sock/officed.sock` });
 	try {
 		return await core.handle({ op: "request.create", kind: args.kind, reason: args.reason, native_session: { surface, ref },
@@ -79,7 +81,7 @@ async function joinEntry(args, home, ref) {
 
 /** MCP protocol mapping (backend spec §3.1): business refusal is `isError`, malformed input is not. */
 function toolResult(res) {
-	const rendered = renderToolResult(res, LOCALE);
+	const rendered = renderToolResult(res, locale());
 	const out = { content: rendered.content, isError: rendered.isError === true };
 	// Hosts can consume either representation without bringing back the discarded internal fields.
 	if (rendered.details && typeof rendered.details === "object" && !Array.isArray(rendered.details))
@@ -104,7 +106,7 @@ async function handle(msg) {
 			// Capabilities are unknown before the first whoami, so the table is the honest full set:
 			// hiding a management entry would hide it forever (no listChanged), and authorization is
 			// decided per call by Core anyway.
-			return { tools: toolSpecs(LOCALE).map(mcpTool) };
+			return { tools: toolSpecs(locale()).map(mcpTool) };
 		}
 		case "tools/call": {
 			const name = params?.name;
@@ -122,6 +124,12 @@ async function handle(msg) {
 			if (!o) return toolResult(p);
 			let activeSession = session;
 			let res = await activeSession.office.callTool(name, params?.arguments ?? {});
+			let joinFallback = false;
+			if (surface && name === "office_request_create" && params?.arguments?.kind === "join"
+				&& isReconnectRefusal(res)) {
+				res = await joinEntry(params.arguments, home || CFG.home, ref);
+				joinFallback = true;
+			}
 			if (surface === "codex" && name === "office_letter_read" && isUnsentConnectError(res)) {
 				const initial = activeSession.endpoint;
 				for (const delayMs of CODEX_READ_RETRY_DELAYS_MS) {
@@ -133,7 +141,7 @@ async function handle(msg) {
 					if (!isUnsentConnectError(res)) break;
 				}
 			}
-			if (surface && res?.ok !== false && !activeSession.loaded) {
+			if (surface && !joinFallback && res?.ok !== false && !activeSession.loaded) {
 				try {
 					activeSession.loading ??= activeSession.core.handle({op: "host.event", kind: "loaded",
 						ts: Date.now() / 1000, version: loadedVersion, act_key: `mcp:loaded:${randomUUID()}`})

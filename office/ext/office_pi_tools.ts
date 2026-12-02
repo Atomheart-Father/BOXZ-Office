@@ -15,18 +15,22 @@
 // that is a real answer, not an empty tool list.
 //
 import { createOfficeTools, validateArgs } from "./office_tools.mjs";
-import { createOfficeSocket, openControlledEndpoint } from "./office_socket.mjs";
+import { createOfficeSocket, openControlledEndpoint, resolveLocale } from "./office_socket.mjs";
 import { renderToolResult } from "./office_result.mjs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { piEndpointIdentity } from "./office_pi_session.mjs";
-import { toolSpecs, TOOL_NAMES, DEFAULT_LOCALE, normLocale } from "./office_tool_spec.mjs";
+import { toolSpecs, TOOL_NAMES } from "./office_tool_spec.mjs";
 import TOOL_TEXT from "./office_tool_text.json" with { type: "json" };
+
+const RECONNECT_REFUSALS = new Set(["forbidden", "unauthorized_attempt", "stale"]);
+const reconnectRefusal = (result: any) => result?.ok === false
+	&& RECONNECT_REFUSALS.has(result.error ?? result.code);
 
 export default function officePiTools(pi: any, options: { scope?: "join" | "full"; home?: string; session?: (ctx: any) => {ref: string; session_ref: string} } = {}) {
 	const full = options.scope !== "join";
 	const home = options.home || process.env.POSTOFFICE_HOME || "";
-	const locale = () => normLocale(process.env.OFFICE_LOCALE || DEFAULT_LOCALE);
+	const locale = () => resolveLocale(home);
 	const mine = new Set<string>(TOOL_NAMES);
 
 	let live: { key: string; office: any; socket: any } | undefined;
@@ -72,45 +76,60 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 		return l.office.callTool(name, args ?? {});
 	}
 
-	const list = toolSpecs(locale()).filter(s => full || s.name === "office_request_create");
-	for (const spec of list) {
-		pi.registerTool({
-			name: spec.name,
-			label: spec.label,
-			description: full ? spec.description : TOOL_TEXT._office_join.description[locale()],
-			parameters: spec.parameters as never,
-			async execute(_id: string, params: Record<string, unknown>, _signal: any, _update: any, ctx: any) {
-				if (!full) {
-					const invalid = validateArgs(spec, params ?? {});
-					if (invalid) return renderToolResult(invalid, locale()) as never;
-					if (params?.kind !== "join") return renderToolResult({ok: false, error: "no_controlled_endpoint", sent: false}, locale()) as never;
-					const session = options.session?.(ctx);
-					if (!session?.ref || !session.session_ref) return renderToolResult({ok: false, error: "no_controlled_endpoint", sent: false}, locale()) as never;
-					const socket = createOfficeSocket({socketPath: join(home, "sock", "officed.sock")});
-					try {
-						const result = await socket.handle({op: "request.create", kind: "join", reason: params.reason,
-							native_session: {surface: "pi", ...session}, act_key: "join:" + randomUUID()});
-						return renderToolResult(result, locale()) as never;
-					} finally { socket.close(); }
-				}
-				return renderToolResult(await call(spec.name, params ?? {}, ctx), locale()) as never;
-			},
-		});
+	async function nativeJoin(params: Record<string, unknown>, ctx: any) {
+		const session = options.session?.(ctx);
+		if (!session?.ref || !session.session_ref)
+			return { ok: false, error: "no_controlled_endpoint", sent: false };
+		const socket = createOfficeSocket({socketPath: join(home, "sock", "officed.sock")});
+		try {
+			return await socket.handle({op: "request.create", kind: "join", reason: params.reason,
+				native_session: {surface: "pi", ...session}, act_key: "join:" + randomUUID()});
+		} finally { socket.close(); }
 	}
-	const names = list.map(s => s.name);
-	//: 注册/激活的结论只有一个读者（bootstrap 的 `dbg()` 诊断行）：注册了几个、激活集写成什么、
-	//  设激活集失败时的原话。没有它，"load_ok 却 office=[]" 只能靠猜。
+
+	//: 工具面按当前语言注册。语言可在长会话中改变（App 写 `panel.locale`，`resolveLocale` 每轮重读），
+	//  所以 `before_agent_start` 用同名 `registerTool` 再注册一遍：定义换了，员工手动关掉的工具不会被重新激活。
 	const status: { registered: number; active: string[] | null; error: string } =
-		{ registered: names.length, active: null, error: "" };
-	let prev: string[] = [];
-	try { prev = pi.getActiveTools() ?? []; } catch { /* Pi is still loading. */ }
-	try {
-		const next = [...new Set([...prev.filter(n => !mine.has(n)), ...names])];
-		pi.setActiveTools(next);
-		status.active = next;
-	} catch (e) {
-		// Registration can succeed before the host is ready to activate tools.
-		status.error = String((e && (e as Error).message) || e);
+		{ registered: 0, active: null, error: "" };
+	function register(activate: boolean) {
+		const list = toolSpecs(locale()).filter(s => full || s.name === "office_request_create");
+		for (const spec of list) {
+			pi.registerTool({
+				name: spec.name,
+				label: spec.label,
+				description: full ? spec.description : TOOL_TEXT._office_join.description[locale()],
+				parameters: spec.parameters as never,
+				async execute(_id: string, params: Record<string, unknown>, _signal: any, _update: any, ctx: any) {
+					if (!full) {
+						const invalid = validateArgs(spec, params ?? {});
+						if (invalid) return renderToolResult(invalid, locale()) as never;
+						if (params?.kind !== "join") return renderToolResult({ok: false, error: "no_controlled_endpoint", sent: false}, locale()) as never;
+						return renderToolResult(await nativeJoin(params, ctx), locale()) as never;
+					}
+					const result = await call(spec.name, params ?? {}, ctx);
+					if (spec.name === "office_request_create" && params?.kind === "join" && reconnectRefusal(result))
+						return renderToolResult(await nativeJoin(params, ctx), locale()) as never;
+					return renderToolResult(result, locale()) as never;
+				},
+			});
+		}
+		const names = list.map(s => s.name);
+		status.registered = names.length;
+		if (!activate) return;
+		//: 注册/激活的结论只有一个读者（bootstrap 的 `dbg()` 诊断行）：注册了几个、激活集写成什么、
+		//  设激活集失败时的原话。没有它，"load_ok 却 office=[]" 只能靠猜。
+		let prev: string[] = [];
+		try { prev = pi.getActiveTools() ?? []; } catch { /* Pi is still loading. */ }
+		try {
+			const next = [...new Set([...prev.filter(n => !mine.has(n)), ...names])];
+			pi.setActiveTools(next);
+			status.active = next;
+		} catch (e) {
+			// Registration can succeed before the host is ready to activate tools.
+			status.error = String((e && (e as Error).message) || e);
+		}
 	}
+	register(true);
+	try { pi.on?.("before_agent_start", () => register(false)); } catch { /* 宿主没有该事件：语言在下次注册时生效 */ }
 	(pi as any).__officeToolStatus = status;
 }

@@ -2,7 +2,7 @@
 
 [English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.md) · [使用指南](USER_GUIDE.md) · [六宿主行为差异](HOSTS.md)
 
-本参考列出 BOXZ OFFICE Preview 3 全部 **39 个对外 Office MCP 工具**（经 `office/ext/office_tool_spec.mjs` 统一暴露给六个宿主）以及 `office-cli` / `office-agy` 命令行接口。不包含仅供宿主适配器与后台守护进程内部使用的协议操作。
+本参考列出 BOXZ OFFICE Preview 3 全部 **41 个对外 Office MCP 工具**（经 `office/ext/office_tool_spec.mjs` 统一暴露给六个宿主）以及 `office-cli` / `office-agy` 命令行接口。不包含仅供宿主适配器与后台守护进程内部使用的协议操作。
 
 ---
 
@@ -14,6 +14,7 @@
   2. **明确拒绝**：参数形态错误在发送前拒绝（`sent: false`）；业务拒绝（如 `unauthorized_attempt`、`conflict`、`not_found`、`out_of_scope`、`forbidden`）在 MCP 中以 `isError: true` 返回，并带 `reason_code` 与可读说明。常见 `reason_code`：`stale`（版本过期，先重读）、`not_assignee` / `not_reviewer` / `not_project_manager`（权限不足）、`not_submitter`（非原提交人）、`self_review`（禁止自审）、`submitted_contract_frozen`（待审期间目标/验收/范围冻结）、`dependency_open`（前置 `waits_for` 未完成）、`pending_submission`（桌上已有提交，需传 `replaces` 或先撤回）、`pending_review_required`（待审期间不能改为免审）。
   3. **结果未知（`outcome_unknown`）**：请求已发出但回包丢失或连接中断。先读回当前状态；**以下 6 个新建/发信类 MCP 工具首次调用必填唯一 `operation_ref`**（由 `office/ext/office_tools.mjs` 的 `validateArgs` 强制校验；仅 `office_request_create(kind="join")` 及携带有效 `retry_ref` 的重试例外）：`office_request_create`、`office_project_create`、`office_grant_create`、`office_grant_revoke`、`office_letter_send`、`office_work_create`。重试时**必须原样复用同一 `operation_ref`（或返回的 `retry_ref`）与全部业务字段**，切勿带不同参数复用旧编号。
 - **版本缓存**：适配器会记住当前会话最近完整读取（`office_work_get`）或刚创建的 Work `version`；`office_work_update` 与 `office_work_publish` 要求本会话已读过该 Work 或显式提供 `expected_version`。`office_work_list` 的预览不作为并发基准。
+- **工具说明刷新**：MCP 客户端使用 `listChanged=false`，运行中的会话不会自动收到新工具说明；**说明文字在重连或重载后更新，工具返回与系统信即时生效**。
 
 > 下表中带 `*` 的字段为必填参数（其中 `*operation_ref` 为首次 MCP 调用必填，带有效 `retry_ref` 重试或 `office_request_create(kind="join")` 例外）。
 
@@ -23,7 +24,7 @@
 
 | 工具 | 读/写 | 适用角色 | 关键参数 | 返回与失败要点 |
 |---|---|---|---|---|
-| `office_whoami` | 读 | 任意已绑定会话 | 无 | 返回 `actor`、个人信箱路径、现任 `positions`、汇报线 `managers`、`capabilities`、`todo`、`loaded.version`、`quota` 与各承载单元的 `delivery` 计数（`unresolved` 不会自动重发）。 |
+| `office_whoami` | 读 | 任意已绑定会话 | 可选 `include_todo` | 返回 `actor`、个人信箱路径、现任 `positions`、汇报线 `managers`、`capabilities`、`loaded.version`、`quota` 与各承载单元的 `delivery` 计数（`unresolved` 不会自动重发）。`include_todo: true` 附可执行 Work 的精确总数和最多五条预览。 |
 | `office_lookup` | 读 | 任意已绑定会话 | `query`、`project_ref` | 查找可见项目、经理与邮局地址；传入 `project_ref` 返回岗位与参与人，若具备该项目管理权则额外返回已登记的 `workspace_refs`。 |
 | `office_handover_return` | 写 | 当前持岗人 | `*position` | 交还本人当前持有的岗位，岗位变为开放空缺；岗位信件、Work 与待办留在岗位，个人信箱不变。非现任拒 `not_holder`。 |
 | `office_identity_deactivate` | 写 | 任意已绑定个人 | 无 | 归档**本人**个人信箱（停收新信、历史可读），不撤会话绑定或岗位授权。归档他人请走 `office_request_create(kind="deactivate")`。 |
@@ -47,7 +48,7 @@
 
 | 工具 | 读/写 | 适用角色 | 关键参数 | 返回与失败要点 |
 |---|---|---|---|---|
-| `office_request_create` | 写 | 任意会话（`join` 允许未登记会话） | `*kind`（`grant`/`holder`/`revoke`/`project`/`deactivate`/`retire`/`unbind`/`broadcast`/`read_mail`/`join`）、`*reason`、`*operation_ref`（首次必填，`kind="join"` 或带有效 `retry_ref` 例外）、`target`、`position`、`params`、`create`、`retry_ref`、`quotes` | 发起审批或自助 `join`（`join` 仅需 `reason`）。一步建经理岗与首个项目时用 `kind="holder"` + `position` + `create: {position:{}, project:{name, owner_ref, workspace_refs}}`。 |
+| `office_request_create` | 写 | 任意会话（`join` 允许未登记会话） | `*kind`（`grant`/`holder`/`revoke`/`project`/`deactivate`/`retire`/`unbind`/`broadcast`/`read_mail`/`join`/`workspace`）、`*reason`、`*operation_ref`（首次必填，`kind="join"` 或带有效 `retry_ref` 例外）、`target`、`position`、`params`、`create`、`retry_ref`、`quotes` | 发起审批或自助 `join`（`join` 仅需 `reason`）。一步建经理岗与首个项目时用 `kind="holder"` + `position` + `create: {position:{}, project:{name, owner_ref, workspace_refs}}`。映射本机目录用 `kind="workspace"`：`target` 为逻辑名，`params.path` 为已存在的绝对路径，可选 `params.project_ref`。新增留空 `params.expected_path`（撞名拒绝为 `workspace_exists`）；确认改指已有映射时传原路径 `params.expected_path`，等待期间被改过则拒绝为 `workspace_changed`。 |
 | `office_request_list` | 读 | 申请人 / 审批人 | `state`（`all`/`pending`/`done`/`refused`/`withdrawn`/`revoked`，默认 `pending`）、`limit`、`cursor` | 列出本人发起与分派给本人决定的申请，含 `request_ref` 与当前 `version`。 |
 | `office_request_decide` | 写 | 指定审批人 / 管理员 / Boss | `*request_ref`、`*decision`（`approve`/`refuse`/`escalate`/`to_user`）、`*expected_version`、`reason`、`quotes` | 决定待批项或逐级转办（`to_user` 直转 Boss）。版本不符拒 `stale`；已结清申请重复决定直接返回既有结论；不能决定自己的申请。 |
 | `office_request_withdraw` | 写 | 原申请人 | `*request_ref` | 撤回本人尚未结清的待批申请。 |
@@ -81,7 +82,7 @@
 | `office_work_list` | 读 | 任意已绑定会话 | `role`（`assigned`/`review`/`managed`/`all`）、`project_ref`、`state`（`Active`/`Submitted`/`Done`/`Cancelled`）、`top_level`、`cursor`、`limit`（1–200，默认 20） | 列出相关或可见 Work 预览；`role="managed"` + `project_ref` 首页可带出 `plan` 岗位经验；`role="all", top_level=true` 用于项目顶层概览。 |
 | `office_work_get` | 读 | 可读该 Work 的成员 | `*work_ref`、`history`、`todo` | 读取完整目标、验收、责任、当前/终版提交、退回意见、参考、关系、当前版本与 `available_actions`；按责任人匹配 `execute`/`review` 岗位经验。 |
 | `office_work_runnable` | 读 | 任意已绑定会话 | `unit`（个人箱或承载岗位） | 列出当前立刻可执行的 Work（最多 20 条，含总数、跳过原因计数与省略数），与 `available_actions` 及实际执行资格共用同一判据。 |
-| `office_work_create` | 写 | 项目经理 | `*project_ref`、`*objective`、`*assignee`、`*reviewer`（免审填 `"none"`）、`*operation_ref`（首次必填，带有效 `retry_ref` 例外）、`acceptance`、`references`、`relations`（`belongs_to`/`modifies`/`waits_for`/`based_on`/`references`）、`scope`、`retry_ref` | 创建并派发 Work，自动通知无前置阻塞的承办人；禁止自审（`self_review`）。 |
+| `office_work_create` | 写 | 项目经理 | `*project_ref`、`*objective`、`*assignee`、`*reviewer`（免审填 `"none"`）、`*operation_ref`（首次必填，带有效 `retry_ref` 例外）、`acceptance`、`references`、`*relations`（没有关联时填 `[]`；`belongs_to`/`modifies`/`waits_for`/`based_on`/`references`）、`scope`、`retry_ref` | 创建并派发 Work，自动通知无前置阻塞的承办人；禁止自审（`self_review`）。 |
 | `office_work_update` | 写 | 项目经理 / 承办人（按动作） | `*work_ref`、`*action`（`assign`/`reviewer`/`edit`/`references`/`wait`/`continue`/`cancel`）、`expected_version`、及对应动作字段（`assignee`/`scope`/`reviewer`/`objective`/`acceptance`/`add`/`remove`/`reason`/`on`/`note`） | `assign`/`reviewer`/`edit`/`cancel` 限项目经理；`wait`/`continue` 限当前承办人；`references` 两者皆可且终态仍允许。`Submitted` 下 `edit` 与实质变更 `scope` 拒 `submitted_contract_frozen`（等值 no-op 与同范围改派/换审放行）；`Submitted` 下禁止新增 `waits_for` 或改 `reviewer="none"`。 |
 | `office_work_publish` | 写 | 当前承办人 / 持岗人 | `*work_ref`、`*files`（相对 `scope` 路径或 `{"path","op":"delete"}`）、`expected_version`、`note`、`replaces`、`final` | 提交真实工作区快照。`final: true` 在免审时直接 `Done`，需审时停在 `Submitted`。桌上已有提交时须传 `replaces`：免审 `Active` 非终版阶段提交允许合法新任用 `replaces` 续交并保留前任历史与字节；`Submitted` 待审提交仅允许原提交人替换。 |
 | `office_work_withdraw` | 写 | 原提交人 | `*work_ref`、`*sub_ref` | 撤回本人仍在桌上的提交（已判定则失败）。若 `Submitted` 期间已改派/换任，前任撤回会在同事务内使旧审核失效并为无阻塞的现任触发一次续办通知。 |
@@ -100,7 +101,16 @@
 
 ---
 
-## 7. 可直接复用的典型流程
+## 7. 本机资源（2）
+
+| 工具 | 读/写 | 适用角色 | 关键参数 | 返回与失败要点 |
+|---|---|---|---|---|
+| `office_resource_list` | 读 | 任意已绑定会话 | `project_ref`、`workspace_ref` | 列出本机 Skills 与托管 MCP 清单，可按项目或工作区收窄；只读。返回资源的宿主、启用状态与工作区映射。 |
+| `office_resource_set` | 写 | Boss / 在任管理员 / 项目经理（按作用域） | `*resource_id`、`*host`（`codex`/`claude`/`pi`/`opencode`/`dsh`/`agy`）、`*enabled`、`*expected_enabled`、`project_ref`、`workspace_ref` | 切换一个本机 Skill 或托管 MCP 在指定宿主上的启用状态；`expected_enabled` 与当前状态不符时拒 `stale`，防止覆盖并发修改。 |
+
+---
+
+## 8. 可直接复用的典型流程
 
 ### 流程 A：带独立审核的 Work 完整往返（含退回修改重交）
 ```json
@@ -108,7 +118,7 @@
 office_work_create({
   "project_ref": "prj-1", "objective": "导出 TXT 报告", "acceptance": "仅支持 TXT",
   "assignee": "@dev.seat", "reviewer": "@qa.seat", "scope": "promo",
-  "operation_ref": "w-export-001"
+  "relations": [], "operation_ref": "w-export-001"
 })
 
 // 2. 承办人读现状并终版提交
@@ -174,7 +184,7 @@ office_letter_send({
 
 ---
 
-## 8. 命令行参考（`office-cli` 与 `office-agy`）
+## 9. 命令行参考（`office-cli` 与 `office-agy`）
 
 安装器将 `office-cli` 放入 `~/.local/bin/office-cli`（若本机已安装 `agy`，同时安装 `~/.local/bin/office-agy`）。
 
@@ -182,16 +192,16 @@ office_letter_send({
 全局选项：`office-cli [--home DIR] [--box BOX] [--descriptor FILE] [--json] [--locale zh|en] <command>`
 
 - **与 MCP 同口径的常用命令**：
-  - `whoami`、`lookup [--query] [--project-ref]`
+  - `whoami [--include-todo]`、`lookup [--query] [--project-ref]`
   - `send <to> [--subject] [--intent] [--need] [--body] [--body-file F] [--reply-to] [--keep-open] [--cc] [--operation-ref] [--retry-ref]`
   - `list [--target] [--include-archived] [--cursor] [--limit]`、`read <letter_id> ...`、`archive <letter_id> [--unit]`、`revise`、`retract`
   - `work list|get|runnable|read|create|update|withdraw|publish|review`
   - `coord respond <item> <choice> [--reason] [--deadline]`
   - `request create|list|decide|withdraw|revoke|admin-set`、`handover return <position>`、`position retire <position> [--cancel-work]`、`identity deactivate`、`binding revoke`
   - `project create`、`grant create|revoke|list|show`、`usage read`、`release status`
-- **本机资源管理命令（CLI 专属）**：
-  - `office-cli --json resources list [--project-ref REF] [--workspace-ref REF]`
-  - `office-cli resources set <resource_id> <host> [--enabled=true|false] [--expected-enabled=true|false] [--project-ref REF] [--workspace-ref REF]`
+- **本机资源管理命令（与 MCP 工具同一套定义）**：
+  - `office-cli --json resources list [--project-ref REF] [--workspace-ref REF]`（等价 `office_resource_list`）
+  - `office-cli resources set <resource_id> <host> [--enabled=true|false] [--expected-enabled=true|false] [--project-ref REF] [--workspace-ref REF]`（等价 `office_resource_set`）
 - **对象与布尔参数规则**：对象字段传 JSON 字符串（如 `--create '{"position":{}}'`）；布尔字段用 `--final` 或 `--enabled=false`。注意：需要本人无 `target` 申请任职时，请优先使用宿主 MCP 工具 `office_request_create`。
 
 ### `office-agy`（Antigravity 自动唤醒交互入口）

@@ -49,8 +49,11 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
         let summaryParams = params.filter { $0.key != "body" }
         let proposed = (params["create"] as? [String: Any])?["position"] as? [String: Any]
         let scope = params["scope"] as? [String] ?? (params["scope"] as? String).map { [$0] } ?? []
+        let workspaceFields = kind == "workspace"
+            ? [params["path"] as? String, params["project_ref"] as? String].compactMap { $0 }
+            : []
         let details = [params["name"], params["action"], params["grant_ref"], proposed?["name"], proposed?["project_ref"]]
-            .compactMap { $0 as? String } + scope + (params["letter_ids"] as? [String] ?? [])
+            .compactMap { $0 as? String } + workspaceFields + scope + (params["letter_ids"] as? [String] ?? [])
         let paramsText = summaryParams.isEmpty ? "" : ((try? JSONSerialization.data(withJSONObject: summaryParams, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])).flatMap { String(data: $0, encoding: .utf8) } ?? "")
         return PendingRequest(ref: ref, version: version, state: state, kind: kind, applicant: applicant,
                               target: r["target"] as? String, position: r["position"] as? String, reason: r["reason"] as? String ?? "",
@@ -200,6 +203,10 @@ public struct OfficeContext: Sendable {
     public let actor: String
     public let adminApproval: AdminApproval?
     public let batchWindowSeconds: Int?
+    /// 后端当前语言；旧服务不返回 = nil（保持本机选择）。
+    public let locale: String?
+    /// 后端可见的工作区逻辑名；旧服务不返回 = nil。
+    public let workspaces: [String]?
 }
 
 /// 运行时读受控端点。演示和截图显式注入夹具。
