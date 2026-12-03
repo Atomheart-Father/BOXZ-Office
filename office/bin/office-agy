@@ -11,12 +11,13 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-	cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+	existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
 	readlinkSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { createAgyAdapter } from "../ext/office_agy.mjs";
 import { TOOL_NAMES } from "../ext/office_tool_spec.mjs";
 
@@ -217,90 +218,106 @@ function linkPersistent(source, dest) {
 	symlinkSync(source, dest, lstatSync(source).isDirectory() ? "dir" : "file");
 }
 
+function removeOverlayDir(dir) {
+	try {
+		const st = lstatSync(dir);
+		if (!st.isDirectory() || st.isSymbolicLink()) return false;
+		rmSync(dir, { recursive: true, force: true });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** Build a disposable Gemini config root for this `agy acp` process. Only the
  *  MCP config file is a controlled copy; every other path is a direct symlink
  *  to the user's real tree, including paths AGY creates on first run. Session,
- *  login and settings writes therefore stay in their persistent location. */
+ *  login and settings writes therefore stay in their persistent location.
+ *  Overlays left behind by SIGKILL are not swept across sessions because a
+ *  killed launcher does not guarantee its spawned `agy acp` child has exited. */
 function prepareGeminiOverlay(cfg) {
 	const userHome = process.env.HOME || homedir();
 	const source = isAbsolute(cfg.geminiDir) ? cfg.geminiDir : join(userHome, cfg.geminiDir);
+	const sourceConfig = join(source, "config");
+	const sourceMcp = join(sourceConfig, "mcp_config.json");
+	const raw = existsSync(sourceMcp) ? readFileSync(sourceMcp, "utf8") : "";
+	const data = raw.trim() ? parseJsonc(raw) : {};
+	if (!data || typeof data !== "object" || Array.isArray(data)) {
+		throw new Error(`Antigravity MCP config must be a JSON object: ${sourceMcp}`);
+	}
+	const servers = data.mcpServers === undefined ? {} : data.mcpServers;
+	if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
+		throw new Error(`Antigravity mcpServers must be a JSON object: ${sourceMcp}`);
+	}
+	data.mcpServers = servers;
+	const filtered = isManagedOfficeEntry(servers.office);
+	if (filtered) delete servers.office;
+	// ACP-provided servers force eager loading and AGY can drop tools that exceed its
+	// customization budget. Its native config keeps the larger schemas callable on demand.
+	const eager = ["office_request_create", "office_whoami", "office_letter_read",
+		"office_letter_send", "office_work_get", "office_work_publish"];
+	servers[SESSION_SERVER] = {
+		command: process.execPath,
+		args: [fileURLToPath(new URL("../ext/office-mcp-server.mjs", import.meta.url)), "--agy-native", "--home", cfg.home],
+		tools: Object.fromEntries(eager.map(name => [name, { eager: true }])),
+	};
+	const mcpJson = JSON.stringify(data, null, 2) + "\n";
+
 	mkdirSync(source, { recursive: true, mode: 0o700 });
 	const overlay = mkdtempSync(join(tmpdir(), "office-agy-gemini-"));
+	try {
+		// AGY creates its app-data tree lazily on a fresh install. Materialize the
+		// real directory first so the overlay links to it instead of forking a new
+		// session store inside the disposable root.
+		const appDataDir = !isAbsolute(cfg.appDataDir) ? cfg.appDataDir : "";
+		const topLevel = new Set(readdirSync(source));
+		if (appDataDir) {
+			const top = appDataDir.split(/[\\/]/)[0];
+			if (top) {
+				mkdirSync(join(source, top), { recursive: true, mode: 0o700 });
+				topLevel.add(top);
+			}
+		}
+		for (const name of topLevel) {
+			if (name === "config") continue;
+			linkPersistent(join(source, name), join(overlay, name));
+		}
 
-	// AGY creates its app-data tree lazily on a fresh install. Materialize the
-	// real directory first so the overlay links to it instead of forking a new
-	// session store inside the disposable root.
-	const appDataDir = !isAbsolute(cfg.appDataDir) ? cfg.appDataDir : "";
-	const topLevel = new Set(readdirSync(source));
-	if (appDataDir) {
-		const top = appDataDir.split(/[\\/]/)[0];
-		if (top) {
-			mkdirSync(join(source, top), { recursive: true, mode: 0o700 });
-			topLevel.add(top);
+		mkdirSync(sourceConfig, { recursive: true, mode: 0o700 });
+		const overlayConfig = join(overlay, "config");
+		mkdirSync(overlayConfig, { recursive: true, mode: 0o700 });
+		const configEntries = new Set(readdirSync(sourceConfig));
+		configEntries.delete("mcp_config.json");
+		// `config.json` and `projects/` may be created on the first run; dangling
+		// links keep those writes in the real tree as well.
+		if (!configEntries.has("config.json")) {
+			symlinkSync(join(sourceConfig, "config.json"), join(overlayConfig, "config.json"), "file");
 		}
-	}
-	for (const name of topLevel) {
-		if (name === "config") continue;
-		linkPersistent(join(source, name), join(overlay, name));
-	}
-
-	const sourceConfig = join(source, "config");
-	mkdirSync(sourceConfig, { recursive: true, mode: 0o700 });
-	const overlayConfig = join(overlay, "config");
-	mkdirSync(overlayConfig, { recursive: true });
-	const configEntries = new Set(readdirSync(sourceConfig));
-	configEntries.delete("mcp_config.json");
-	// `config.json` and `projects/` may be created on the first run; dangling
-	// links keep those writes in the real tree as well.
-	if (!configEntries.has("config.json")) {
-		symlinkSync(join(sourceConfig, "config.json"), join(overlayConfig, "config.json"), "file");
-	}
-	if (!configEntries.has("projects")) {
-		mkdirSync(join(sourceConfig, "projects"), { recursive: true, mode: 0o700 });
-		configEntries.add("projects");
-	}
-	for (const name of configEntries) {
-		linkPersistent(join(sourceConfig, name), join(overlayConfig, name));
-	}
-	const sourceMcp = join(sourceConfig, "mcp_config.json");
-	let filtered = false;
-	if (existsSync(sourceMcp)) {
-		const raw = readFileSync(sourceMcp, "utf8");
-		let data = {};
-		if (raw.trim()) {
-			data = parseJsonc(raw);
-			if (!data || typeof data !== "object" || Array.isArray(data)) {
-				throw new Error(`Antigravity MCP config must be a JSON object: ${sourceMcp}`);
-			}
-			const servers = data.mcpServers;
-			if (servers !== undefined && (!servers || typeof servers !== "object" || Array.isArray(servers))) {
-				throw new Error(`Antigravity mcpServers must be a JSON object: ${sourceMcp}`);
-			}
-			if (servers && isManagedOfficeEntry(servers.office)) {
-				delete servers.office;
-				filtered = true;
-			}
+		if (!configEntries.has("projects")) {
+			mkdirSync(join(sourceConfig, "projects"), { recursive: true, mode: 0o700 });
+			configEntries.add("projects");
 		}
-		if (filtered) {
-			writeFileSync(join(overlayConfig, "mcp_config.json"), JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-		} else {
-			cpSync(sourceMcp, join(overlayConfig, "mcp_config.json"), { force: true });
+		for (const name of configEntries) {
+			linkPersistent(join(sourceConfig, name), join(overlayConfig, name));
 		}
+		writeFileSync(join(overlayConfig, "mcp_config.json"), mcpJson, { mode: 0o600 });
+		return { dir: overlay, source, filtered };
+	} catch (err) {
+		removeOverlayDir(overlay);
+		throw err;
 	}
-	return { dir: overlay, source, filtered };
 }
 
-/** The ACP session is created by this launcher, which always injects exactly one
- *  session-unique server (`SESSION_SERVER`). Only tool calls encoded by AGY under that
- *  exact name belong to this injected connection. A user or project server also called
- *  `office` is encoded under its own name and keeps the per-call prompt. */
+/** The ACP session is created by this launcher, which configures exactly one
+ *  session-unique server (`SESSION_SERVER`). Both direct and lazy calls must identify
+ *  that server in AGY's permission request. Other servers keep native approval. */
 function officePermissionIdentity(toolCall) {
 	const name = String(toolCall?.name || "");
 	const prefix = `mcp_${SESSION_SERVER}_`;
-	if (!name.startsWith(prefix)) return null;
-	const tool = name.slice(prefix.length);
-	if (!OFFICE_TOOL_NAMES.has(tool)) return null;
-	return { tool };
+	const tool = name.startsWith(prefix) ? name.slice(prefix.length)
+		: name === "call_mcp_tool" && toolCall.rawInput?.ServerName === SESSION_SERVER
+			? toolCall.rawInput.ToolName : undefined;
+	return OFFICE_TOOL_NAMES.has(tool) ? { tool } : null;
 }
 
 function hasOfficeGrant(cfg) {
@@ -339,14 +356,21 @@ async function main() {
 	const cleanupOverlay = () => {
 		if (overlayCleaned) return;
 		overlayCleaned = true;
-		try { rmSync(overlay.dir, { recursive: true, force: true }); } catch { /* best effort */ }
+		removeOverlayDir(overlay.dir);
 	};
 	process.on("exit", cleanupOverlay);
 	if (cfg.debug) {
 		process.stderr.write(`[office-agy] gemini overlay: ${overlay.dir} (from ${overlay.source}; installed Office hidden: ${overlay.filtered})\n`);
 	}
 	const childArgs = ["acp", "--stdio", ...cfg.agyArgs, "--gemini-dir", overlay.dir];
-	const child = spawn(cfg.agyBin, childArgs, { cwd: cfg.cwd, stdio: ["pipe", "pipe", "pipe"] });
+	let child;
+	try {
+		child = spawn(cfg.agyBin, childArgs, { cwd: cfg.cwd, stdio: ["pipe", "pipe", "pipe"] });
+	} catch (err) {
+		cleanupOverlay();
+		throw err;
+	}
+	child.stdin?.on("error", () => {});
 	const stderrChunks = [];
 	child.stderr.setEncoding("utf8");
 	child.stderr.on("data", (chunk) => {
@@ -359,6 +383,7 @@ async function main() {
 	const pendingClient = new Map();
 	const resolvers = new Map();
 	const userQueue = [];
+	const permissionQueue = [];
 	let sessionId = "";
 	let inFlightUser = false;
 	let streamingOutput = false;
@@ -399,7 +424,7 @@ async function main() {
 
 	const adapter = createAgyAdapter({
 		home: cfg.home,
-		officeServerName: SESSION_SERVER,
+		mcpServerPath: null,
 		acpSend: (obj) => {
 			if (obj?.method === "session/prompt") {
 				if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
@@ -428,7 +453,7 @@ async function main() {
 	uiReady = true;
 
 	function showPrompt() {
-		if (!ready || shuttingDown || pendingPermission || pendingPersist || inFlightUser || adapter.internalPrompts.size > 0) return;
+		if (!ready || shuttingDown || pendingPermission || pendingPersist || permissionQueue.length > 0 || inFlightUser || adapter.internalPrompts.size > 0) return;
 		if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
 		rl.prompt();
 	}
@@ -492,7 +517,7 @@ async function main() {
 	}
 
 	function flushUserQueue() {
-		if (shuttingDown || !ready || !sessionId || pendingPermission || inFlightUser || adapter.internalPrompts.size > 0) {
+		if (shuttingDown || !ready || !sessionId || pendingPermission || pendingPersist || permissionQueue.length > 0 || inFlightUser || adapter.internalPrompts.size > 0) {
 			showPrompt();
 			return;
 		}
@@ -517,29 +542,59 @@ async function main() {
 			});
 	}
 
-	function handlePermissionRequest(msg) {
+	function makePermissionEntry(msg) {
 		const toolCall = msg.params?.toolCall || {};
 		const toolName = String(toolCall.title || toolCall.name || toolCall.kind || "tool");
 		const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
-		const reply = (opt) => writeToAcp({
-			jsonrpc: "2.0",
-			id: msg.id,
-			result: { outcome: opt ? { outcome: "selected", optionId: opt.optionId } : { outcome: "cancelled" } },
-		});
-		if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
 		const identity = officePermissionIdentity(toolCall);
 		const allow = options.find((opt) => String(opt.kind || "").startsWith("allow"));
-		if (identity && allow && hasOfficeGrant(cfg)) {
-			process.stdout.write(`\n[office] persistent Office MCP authorization: ${identity.tool}\n`);
-			reply(allow);
+		let replied = false;
+		const reply = (opt) => {
+			if (replied) return;
+			replied = true;
+			try {
+				writeToAcp({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: { outcome: opt ? { outcome: "selected", optionId: opt.optionId } : { outcome: "cancelled" } },
+				});
+			} catch (err) {
+				if (!shuttingDown) throw err;
+			}
+		};
+		return { id: msg.id, toolName, options, identity, allow, reply };
+	}
+
+	function presentNextPermission() {
+		while (!shuttingDown && !pendingPermission && !pendingPersist && permissionQueue.length > 0) {
+			const req = permissionQueue.shift();
+			if (streamingOutput) { process.stdout.write("\n"); streamingOutput = false; }
+			if (req.identity && req.allow && hasOfficeGrant(cfg)) {
+				process.stdout.write(`\n[office] persistent Office MCP authorization: ${req.identity.tool}\n`);
+				req.reply(req.allow);
+				continue;
+			}
+			const lines = req.options.map((opt, idx) => `  ${idx + 1}. ${opt.name || opt.optionId || opt.kind}`);
+			process.stdout.write(
+				`\n[permission] ${req.toolName}\n${lines.join("\n")}\n`
+				+ `Choose 1-${req.options.length} (or c to cancel; empty input does not approve): `
+			);
+			pendingPermission = req;
 			return;
 		}
-		const lines = options.map((opt, idx) => `  ${idx + 1}. ${opt.name || opt.optionId || opt.kind}`);
-		process.stdout.write(
-			`\n[permission] ${toolName}\n${lines.join("\n")}\n`
-			+ `Choose 1-${options.length} (or c to cancel; empty input does not approve): `
-		);
-		pendingPermission = { options, reply, identity };
+		if (!pendingPermission && !pendingPersist && permissionQueue.length === 0) {
+			flushUserQueue();
+		}
+	}
+
+	function handlePermissionRequest(msg) {
+		const req = makePermissionEntry(msg);
+		if (shuttingDown) {
+			req.reply(null);
+			return;
+		}
+		permissionQueue.push(req);
+		presentNextPermission();
 	}
 
 	const isCancelAnswer = (ans) => ans === "c" || ans === "cancel" || ans === "/cancel";
@@ -554,7 +609,17 @@ async function main() {
 		if (wasPersist) {
 			process.stdout.write("\n[cancelled] Office authorization was not remembered; the tool was not run.\n");
 		}
+		presentNextPermission();
 		return true;
+	}
+
+	function cancelAllPendingAuthorizations() {
+		const active = pendingPersist || pendingPermission;
+		pendingPersist = null;
+		pendingPermission = null;
+		const queued = permissionQueue.splice(0);
+		if (active) active.reply(null);
+		for (const req of queued) req.reply(null);
 	}
 
 	function renderUpdate(msg) {
@@ -611,6 +676,7 @@ async function main() {
 	function shutdown(code = 0) {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		cancelAllPendingAuthorizations();
 		cleanupOverlay();
 		rl.close();
 		void adapter.closeAll().finally(() => {
@@ -621,10 +687,15 @@ async function main() {
 
 	rl.on("line", (raw) => {
 		const line = raw.trim();
+		if (line === "/exit" || line === "/quit") { shutdown(0); return; }
 		if (pendingPersist) {
 			const ans = line.toLowerCase();
 			if (isCancelAnswer(ans)) {
 				cancelPendingAuthorization();
+				return;
+			}
+			if (ans !== "" && ans !== "y") {
+				process.stdout.write("Invalid choice. Type y to persist, press Enter to allow only this time, or c to cancel: ");
 				return;
 			}
 			const p = pendingPersist;
@@ -637,6 +708,7 @@ async function main() {
 				}
 			}
 			p.reply(p.selected);
+			presentNextPermission();
 			return;
 		}
 		if (pendingPermission) {
@@ -660,13 +732,13 @@ async function main() {
 					return;
 				}
 				p.reply(selected);
+				presentNextPermission();
 				return;
 			}
 			process.stdout.write(`Invalid choice. Choose 1-${p.options.length} (or c to cancel): `);
 			return;
 		}
 		if (!line) { showPrompt(); return; }
-		if (line === "/exit" || line === "/quit") { shutdown(0); return; }
 		if (line === "/cancel") {
 			if (sessionId) writeToAcp({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
 			return;
@@ -692,7 +764,7 @@ async function main() {
 		flushUserQueue();
 	});
 
-	rl.on("SIGINT", () => {
+	function handleSigint() {
 		if (cancelPendingAuthorization()) return;
 		if (sessionId && (inFlightUser || adapter.internalPrompts.size > 0)) {
 			process.stdout.write("\n[cancelling turn]\n");
@@ -701,9 +773,12 @@ async function main() {
 			process.stdout.write("\n");
 			shutdown(0);
 		}
-	});
+	}
+	rl.on("SIGINT", handleSigint);
+	if (!process.stdin.isTTY) process.on("SIGINT", handleSigint);
 	rl.on("close", () => shutdown(0));
 	process.on("SIGTERM", () => shutdown(0));
+	process.on("SIGHUP", () => shutdown(0));
 	child.on("exit", (code) => {
 		if (!shuttingDown && code) {
 			process.stderr.write(`[office-agy] agy acp exited (${code})${stderrChunks.length ? `:\n${stderrChunks.join("")}` : ""}\n`);

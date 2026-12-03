@@ -91,7 +91,7 @@ Active ──(publish, review="none", final=true)──▶ Done
 
 ### 幂等、版本与断线重试
 - **新建与发信类操作**（`office_letter_send`、`office_work_create`、`office_request_create`、`office_project_create`、`office_grant_create`、`office_grant_revoke`）：当前 MCP 工具在**首次调用时必填**本次操作唯一的 `operation_ref`（由工具层参数校验强制要求；仅 `office_request_create(kind="join")` 及携带有效 `retry_ref` 的重试可省略）。若回包丢失或宿主重启，原样复用相同的 `operation_ref` 与全部参数即可安全取回首次结果；换新参数复用旧 `operation_ref` 会报冲突，主动发起新操作时请换新编号。
-- **更新与交付类操作**（`office_work_update`、`office_work_publish`）：需先在当前会话读取该 Work，或显式传入此前读到的 `expected_version` 做乐观并发检查。
+- **更新与交付类操作**（`office_work_update`、`office_work_publish`）：需先在当前会话读取该 Work，或显式传入此前读到的有效正整数 `expected_version` 做乐观并发检查。缺失、`null`、非整数或非正数会由公共 Endpoints 边界统一拒绝，发布在成果取样前就失败；工具层只做正常版本自动填充与本地提示。审核不强制 Work 版本；已有读取版本的会话撤回时仍附带该版本（过期会被拒绝），冷启动无版本撤回按提交身份允许且不建立发布基准。未知结果的同进程原样重试仍按原参数回放。
 - **结果未知（`outcome_unknown`）**：断线后不要盲目重发不同参数的新请求；先读回现状，若返回了 `retry_ref`，仅用于原样重试那一次动作。
 
 ---

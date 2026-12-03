@@ -22,6 +22,7 @@ import json
 
 WORK_OPEN = ("Active", "Submitted")
 WORK_DONE = "Done"
+TODO_PREVIEW_LIMIT = 20
 
 #: 被滤掉的原因码。值就是返回值里 `skipped` 的键，外部（看门狗、页面）不要另起词。
 SKIP_CLOSED = "closed"                    # 已经 Done/Cancelled：不再有责任
@@ -49,7 +50,10 @@ def _open_rows(conn, holders, *, preview=False):
     """现在仍是开口状态、且承办或审核落在这几个地址上的 Work。"""
     marks = ",".join("?" * len(holders))
     args = tuple(sorted(holders))
-    detail = "" if preview else "project_ref, objective, version,"
+    # The preview is still a recognizable queue: keep the project and a short
+    # objective, but never materialize the full objective for every candidate.
+    detail = ("project_ref, substr(objective, 1, 200) AS objective, version,"
+              if preview else "project_ref, objective, version,")
     return conn.execute(
         f"SELECT work_ref, {detail} state, assignee_ref, reviewer_ref, waiting_json"
         "  FROM work"
@@ -211,7 +215,7 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
             continue
         # 明确写了等待（`waiting_json` 有内容）就照它办。读不懂的 json 也仍然算等待：
         # 宁可少报一次有活，也不误唤醒一个正在等的人。
-        if row["waiting_json"]:
+        if row["state"] == WORK_OPEN[0] and row["waiting_json"]:
             skip(SKIP_WAITING)
             continue
         runnable_rows.append(row)
@@ -264,7 +268,12 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
         count += 1
         if preview_limit is not None:
             if len(items) < preview_limit:
-                items.append({"work_ref": ref, "action": action})
+                item = {"work_ref": ref, "action": action, "state": row["state"],
+                        "project_ref": row["project_ref"], "objective": row["objective"],
+                        "version": row["version"]}
+                if action == "review":
+                    item["sub_ref"] = sub["sub_ref"]
+                items.append(item)
             continue
         item = {"work_ref": ref, "action": action, "state": row["state"],
                 "project_ref": row["project_ref"], "objective": row["objective"],

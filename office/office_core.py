@@ -55,6 +55,7 @@ CODES = (
     "forbidden",           # 有权但被明确禁止（如授权已撤销）
     "stale",               # 目标/授权版本已变（并发基线不符）
     "conflict",            # 同键异参 / 重复动作异参 / 目标已被他人推进
+    "work_version_required",  # 公开 Work 写口缺少有效 CAS 版本
     "insufficient_evidence",  # 有资格但材料不够（不得折算成 accept/return）
     "not_found",           # 引用不存在
     "capability_missing",  # 读取合同 §2.5：当前来源无法提供该一致性读取
@@ -1134,7 +1135,14 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             from delivery import coord
             coord.notify_blocked(self, conn, work_ref, was_waiting=result["was_waiting"], now_ts=now_ts)
         self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=work_ref, now_ts=now_ts)
+        self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
         return result
+
+    def _clear_wait_due_if_ended(self, conn, work_ref, now_ts=None):
+        """End the manager deadline in the same transaction when no Active wait remains."""
+        row = conn.execute("SELECT waiting_json FROM work WHERE work_ref=?", (work_ref,)).fetchone()
+        if row is not None and not row["waiting_json"]:
+            delivery_due.clear(conn, "wait_deadline", work_ref, now_ts=now_ts)
 
     def work_withdraw(self, actor, *, work_ref, sub_ref, expected_version=None, act_key,
                       now_ts=None):
@@ -1155,6 +1163,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                         conn, work_ref, *work_runnable.ASSIGNEE_NOTICE_KINDS,
                         box=assignee, unaccepted_only=True)
                     self._notify_work(conn, result, "assigned", None, now_ts)
+            self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
             return result
 
     def release_record(self, actor, *, version, source_commit=None, work_refs, act_key,
@@ -1354,7 +1363,9 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         """
         self._check_actor(actor)
         with self._txn(read_only=True) as conn:
-            return work_runnable.runnable_work(conn, actor, unit, now_ts=now_ts, person=self._request_person(conn, actor))
+            return work_runnable.runnable_work(
+                conn, actor, unit, now_ts=now_ts,
+                person=self._request_person(conn, actor), preview_limit=work_runnable.TODO_PREVIEW_LIMIT)
 
     def work_scope_roots(self, work_ref):
         """Return authorized scope mappings and this project’s explicit workspace prefixes."""
@@ -1484,6 +1495,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                                locale=lambda: self._locale_of(self._config(), actor))
             if changed:
                 self._notify_submission_result(conn, result, now_ts)
+                self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
             return result
 
     def work_review(self, actor, *, work_ref, sub_ref, decision, act_key, reason=None,
@@ -1497,6 +1509,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                                 locale=lambda: self._locale_of(self._config(), actor))
             if changed:
                 self._notify_submission_result(conn, result, now_ts, reason=reason)
+                self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
             return result
 
     def _notify_submission_result(self, conn, result, now_ts, *, reason=None):

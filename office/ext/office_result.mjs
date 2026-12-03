@@ -81,7 +81,7 @@ export function compact(v) {
 }
 const isPlain = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 
-export function renderToolResult(result, locale = DEFAULT_LOCALE) {
+export function renderToolResult(result, locale = DEFAULT_LOCALE, options = {}) {
 	const idx = normLocale(locale) === "en" ? 1 : 0;
 	if (result && result.ok === false) {
 		const code = result.error ?? "error";
@@ -109,6 +109,10 @@ export function renderToolResult(result, locale = DEFAULT_LOCALE) {
 		return { content: [{ type: "text", text: lines.join("\n") }], details, isError: true };
 	}
 	const shown = compact(result ?? null);
+	// The CLI can carry a Work CAS token between processes.  Only that top-level
+	// integer is restored; compact() still removes internal and nested bookkeeping.
+	if (options.keepWorkVersion && isPlain(shown) && isPlain(result)
+		&& Number.isInteger(result.version)) shown.version = result.version;
 	// No indentation: the layout carries no information for the model and is paid on every call.
 	// Field set and order are unchanged -- this is the one place the text shape is decided, and both
 	// entries (CLI and MCP) print exactly this.

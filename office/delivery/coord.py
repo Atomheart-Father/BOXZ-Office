@@ -53,7 +53,7 @@ def block_facts(conn, work_ref):
         breakers.append({"work_ref": t["tref"], "assignee": t["tassignee"],
                          "objective": t["tobj"], "state": t["tstate"]})
     return {"work_ref": work_ref, "project_ref": w["project_ref"], "assignee": w["assignee_ref"],
-            "objective": (w["objective"] or "").strip(),
+            "state": w["state"], "objective": (w["objective"] or "").strip(),
             "version": int(w["version"] or 0),
             "waiting": waiting if isinstance(waiting, dict) else None,
             "breakers": breakers}
@@ -267,7 +267,7 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
     if not core._can_manage_project(conn, actor, facts["project_ref"], now_ts):
         return {"refused": "not_project_manager"}
     waiting = facts["waiting"] or {}
-    if waiting.get("key") != fact:
+    if facts["state"] != "Active" or waiting.get("key") != fact:
         return {"refused": "stale_block"}
     if choice not in ("handle", "delegate", "wait"):
         return {"refused": "bad_choice"}

@@ -29,7 +29,8 @@ from work_result import (ResultRefused, WRITE, change_set_of, may_read_work,
 from work_flow import (WORK_ACTIVE, WORK_SUBMITTED, WORK_DONE, WORK_CANCELLED,
                        _require_current_sub,
                        _require_open, _bump, _is_holder, _scopes)
-from work_runnable import (_open_dependencies, _positions_held, assignee_ready, can_replace_submission, can_review_submission,
+from work_runnable import (TODO_PREVIEW_LIMIT, _open_dependencies, _positions_held,
+                           assignee_ready, can_replace_submission, can_review_submission,
                            runnable_work, same_submitter, same_submitter_many)
 
 #: 关系词表：`belongs_to` / `modifies` / `waits_for` / `based_on` / `references`（后端规格 §4.2）。
@@ -357,7 +358,7 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
     `history=True`：多给一份完整履历（事件流、已决定的审核轮次、材料与关系的全部变化）。
     默认不给 —— 履历随历史线性增长，而日常处理靠的是现状、准确提交和最近一次退回。
     `summary=True`：图和抽屉使用现状、审核数和用量，省去材料引用和完整履历。`history` 优先。
-    `todo=True`：多给"我现在还能动手的"那一段（判据就是 `runnable_work`，不另判一遍）。
+    `todo=True`：附带 `runnable_work` 的完整计数和有界预览。
     """
     row = _work_row(conn, work_ref)
     if not _may_read(conn, actor, work_ref, can_manage):
@@ -402,12 +403,15 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
     elif summary:
         out["summary"] = _summary_many(conn, [work_ref])[work_ref]
     if todo:
-        out["todo"] = runnable_work(conn, actor, now_ts=now_ts, person=person)
+        out["todo"] = runnable_work(
+            conn, actor, now_ts=now_ts, person=person, preview_limit=TODO_PREVIEW_LIMIT)
     return out
 
 
 def _waiting(row):
-    """等待说明：有内容就是那段说明本身；读不懂的 json 也照实给原文（不猜、不吞）。"""
+    """等待说明：终态残留字段不再冒充有效等待；读不懂的 json 也照实给原文。"""
+    if row["state"] in (WORK_DONE, WORK_CANCELLED):
+        return None
     raw = row["waiting_json"]
     if not raw:
         return None
@@ -492,26 +496,34 @@ def _relations_many(conn, work_refs, *, include_reverse=False, may_read=None):
 def _available_actions(conn, row, roles, current, person):
     acts = []
     open_ = row["state"] in (WORK_ACTIVE, WORK_SUBMITTED)
+    terminal = row["state"] in (WORK_DONE, WORK_CANCELLED)
     submitter = None
     if current is not None and (("assignee" in roles and open_)
                                 or ("reviewer" in roles and row["state"] == WORK_SUBMITTED)):
         submitter = same_submitter(conn, row["work_ref"], current["sub_ref"], current["submitted_by"], person)
-    if "assignee" in roles and open_:
-        if current is not None and submitter is True:
-            acts.append("withdraw")
-        if ((current is None or can_replace_submission(row["state"], current["final"], submitter))
-                and row["work_ref"] not in _open_dependencies(conn, [row["work_ref"]])):
-            acts.append("publish")
-        acts += ["update:wait", "update:references"]
-        if row["waiting_json"]:
-            acts.append("update:continue")
+    if "assignee" in roles and (open_ or terminal):
+        if open_:
+            if current is not None and submitter is True:
+                acts.append("withdraw")
+            if ((current is None or can_replace_submission(row["state"], current["final"], submitter))
+                    and row["work_ref"] not in _open_dependencies(conn, [row["work_ref"]])):
+                acts.append("publish")
+        # `references` is the documented terminal exception; it is still the
+        # same permission and CAS path as any other Work update.
+        acts.append("update:references")
+        if row["state"] == WORK_ACTIVE:
+            acts.append("update:wait")
+            if row["waiting_json"]:
+                acts.append("update:continue")
     if "reviewer" in roles and can_review_submission(row["state"], current, submitter):
         acts.append("review")
-    if "manager" in roles and open_:
+    if "manager" in roles and (open_ or terminal):
         mgr_acts = ("update:assign", "update:reviewer", "update:cancel", "update:references")
         if row["state"] == WORK_ACTIVE:
             mgr_acts = ("update:assign", "update:reviewer", "update:edit", "update:cancel",
                         "update:references")
+        elif terminal:
+            mgr_acts = ("update:references",)
         acts += [a for a in mgr_acts if a not in acts]
     return acts
 
@@ -626,6 +638,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                                 en="A submission awaits review. Assign a reviewer or have the submitter withdraw it first.",
                                 reason_code="pending_review_required", work_ref=work_ref)
         _require_independent_review(conn, row['assignee_ref'], reviewer, current_submission(conn, row["work_ref"]))
+        changed = mode != row["review_mode"] or reviewer != row["reviewer_ref"]
         sets = {"review_mode": mode, "reviewer_ref": reviewer}
         payload.update(mode=mode, to=reviewer)
     elif action == "edit":
@@ -729,6 +742,10 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
     elif action in ("wait", "continue"):
         # 与"能不能补记资料"同一个集合（本人 + 当前持岗），这句话也只说一次。
         _require_holder(conn, actor, row, "等待说明" if action == "wait" else "解除等待", work_ref)
+        if action in ("wait", "continue") and row["state"] != WORK_ACTIVE:
+            raise ResultRefused("conflict", "等待说明只约束 Active 的承办执行；待审请先退回或撤回",
+                                en="a wait note constrains Active execution only; return or withdraw first",
+                                work_ref=work_ref, reason_code="wait_requires_active")
         for field, value in (("reason", reason), ("on", on)):
             if value is not None and not isinstance(value, str):
                 raise ResultRefused("invalid_request", "%s 必须为字符串" % field,
@@ -752,20 +769,23 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             # 这里把事实随结果带出（纯数据，不在这里发信 —— 统筹信在 Core 的同一事务里发）。
             payload.update(was_waiting=bool(row["waiting_json"]))
         else:
+            changed = True
             sets = {"waiting_json": None}
             payload.update(waiting=None, note=note or "")
     elif action == "cancel":
         _require_manage(manage, row["project_ref"], "取消", "cancel", work_ref)
-        sets = {"state": WORK_CANCELLED}
+        sets = {"state": WORK_CANCELLED, "waiting_json": None}
         payload.update(reason=reason or "")
 
     if not sets and action != "references":
         raise ResultRefused("invalid_request", "action=%s 没有可应用的变化" % action,
                             en="action=%s has nothing to apply" % action, field="action")
-    if row["state"] == WORK_SUBMITTED and action in ("assign", "edit") and not changed:
+    if changed is False:
         result = {"ok": True, "work_ref": work_ref, "action": action, "version": row["version"],
                   "state": row["state"], "assignee": row["assignee_ref"],
                   "reviewer": row["reviewer_ref"], "waiting": _waiting(row)}
+        if action == "wait":
+            result["was_waiting"] = bool(row["waiting_json"])
         storage.record_action(conn, actor, "work.update", act_key, digest, result, now_ts)
         return result, None
     # `references` 的变化落在 `inputs`/`work_relations` 行上，不是 `work` 的某一列 —— 版本照样
@@ -938,7 +958,8 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
     items = [{"work_ref": row["work_ref"], "project_ref": row["project_ref"],
               "objective": objectives[row["work_ref"]], "state": row["state"],
               "assignee": row["assignee_ref"], "reviewer": row["reviewer_ref"],
-              "waiting": bool(row["waiting_json"]), "your_roles": roles,
+              "waiting": row["state"] not in (WORK_DONE, WORK_CANCELLED)
+                         and bool(row["waiting_json"]), "your_roles": roles,
               "pending_submission": (current_of[row["work_ref"]]["sub_ref"]
                                      if row["work_ref"] in current_of else None),
               "version": row["version"]}
@@ -976,6 +997,8 @@ def withdraw(storage, conn, actor, *, work_ref, sub_ref, expected_version=None, 
     now = now_text(now_ts)
     conn.execute("UPDATE subs SET state=? WHERE sub_ref=?", ("withdrawn", sub_ref))
     sets = {"state": WORK_ACTIVE}
+    if row["state"] == WORK_SUBMITTED:
+        sets["waiting_json"] = None
     version = _bump(conn, row, "work.withdraw", {"sub_ref": sub_ref}, actor, now, act_key, sets)
     result = {"ok": True, "work_ref": work_ref, "sub_ref": sub_ref, "version": version,
               "state": WORK_ACTIVE}

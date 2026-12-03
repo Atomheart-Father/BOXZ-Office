@@ -283,7 +283,8 @@ function previewWork(item) {
 
 function publicTodo(todo) {
 	const items = todo.items.slice(0, 20).map(previewWork);
-	return { ...todo, ...(todo.items.length > items.length ? { omitted: todo.items.length - items.length } : {}), items };
+	const total = Number.isInteger(todo.count) ? todo.count : todo.items.length;
+	return { ...todo, ...(total > items.length ? { omitted: total - items.length } : {}), items };
 }
 
 export function createOfficeTools({ endpoint, core, now = () => Date.now(), locale = () => DEFAULT_LOCALE } = {}) {
@@ -291,7 +292,8 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 	const say = (key, ...a) => MSG[key](...a)[normLocale(locale()) === "en" ? 1 : 0];
 	let seq = 0;
 	// work_ref -> last full-detail/create version, or the result of a write that carried an
-	// expected_version. A list preview or a versionless withdraw/review never becomes a write baseline.
+	// expected_version. A list preview or a versionless cold withdraw/review never becomes a
+	// write baseline.
 	const versions = new Map();
 	// Other writes retain their original payload for same-process retry after an unknown result.
 	// Creation and sending use the caller's operation reference across restarts.
@@ -307,8 +309,10 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 	function observe(result) {
 		const ref = result?.work_ref;
 		if (!ref || !Number.isInteger(result.version) || result.version < (versions.get(ref) ?? -Infinity)) return;
-		if (result.state === "Done" || result.state === "Cancelled") versions.delete(ref);
-		else versions.set(ref, result.version);
+		// Done/Cancelled still accept `references`; the version read here is the CAS
+		// token that update needs. Refuse the action itself in Core, not by forgetting
+		// the token the user just received.
+		versions.set(ref, result.version);
 	}
 
 	async function send(body) {
@@ -366,9 +370,15 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 			const rememberUnknown = !identified && !retryArg;
 			const pending = rememberUnknown && unresolved.get(k);
 			if (pending) body = pending;
-			else if (body.expected_version === undefined && tool.op !== "work.review" && versions.has(body.work_ref))
+			else if (body.expected_version === undefined
+				&& (tool.op === "work.update" || tool.op === "work.publish" || tool.op === "work.withdraw")
+				&& versions.has(body.work_ref))
 				body.expected_version = versions.get(body.work_ref);
-			else if (trusted && body.expected_version === undefined && (tool.op === "work.update" || tool.op === "work.publish"))
+			// Update and publish are the two public writes that require a real CAS baseline.
+			// A warm withdraw still attaches the version this session already read, matching
+			// the baseline; a cold withdraw remains versionless and acts by submission identity.
+			if (!pending && (tool.op === "work.update" || tool.op === "work.publish")
+				&& (!Number.isSafeInteger(body.expected_version) || body.expected_version < 1))
 				return {ok:false, error:"work_version_required", sent:false, message:normLocale(locale()) === "en"
 					? "Read the Work with office_work_get, or supply expected_version from a prior read."
 					: "请先用 office_work_get 读这件 Work，或提供此前读到的 expected_version。"};
