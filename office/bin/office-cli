@@ -303,7 +303,13 @@ function main(argv) {
 		? session.core.handle({ op: spec.op, ...args })
 		: office.callTool(spec.tool, args);
 	result.then((res) => {
-		report(res, locale, opts.json);
+		if (res?.error === "work_version_required" && typeof args.work_ref === "string") {
+			const command = `office-cli work get ${args.work_ref}`;
+			res.message = locale === "en"
+				? `${res.message} Run \`${command}\` to read version, then add \`--expected-version <version>\` to this command and retry.`
+				: `${res.message} 先运行 \`${command}\` 读取 version，再在本命令末尾加 \`--expected-version <version>\` 重试。`;
+		}
+		report(res, locale, opts.json, verb === "work get" || verb === "work create");
 		process.exitCode = exitCodeOf(res);
 	}).catch((e) => {
 		// An exception here is our own defect, not a business answer: say unknown, never "ok".
@@ -312,12 +318,14 @@ function main(argv) {
 	}).finally(() => session.core.close?.());
 }
 
-function report(res, locale, asJson) {
+function report(res, locale, asJson, fullWork = false) {
 	if (asJson) {
 		process.stdout.write(JSON.stringify(res ?? null) + "\n");
 		return;
 	}
-	const rendered = renderToolResult(res, locale);
+	// The shared renderer still applies the compact field filter; fullWork only
+	// restores the top-level CAS token for the stateless CLI.
+	const rendered = renderToolResult(res, locale, { keepWorkVersion: fullWork });
 	const text = rendered.content?.[0]?.text ?? "";
 	// A refusal goes to stderr so a shell pipeline never mistakes it for a result; the retry_ref and
 	// the next-step sentence are part of it and stay in one block.

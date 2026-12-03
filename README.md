@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 3.2
+# BOXZ OFFICE 1.1 Preview 3.3
 
 [中文使用指南](office/tools/USER_GUIDE.md)
 
@@ -15,13 +15,13 @@ BOXZ OFFICE puts local organizations, projects, positions, mail, Work items, app
 
 ## Install on macOS
 
-Download the [Preview 3.2 universal macOS ZIP](https://github.com/Atomheart-Father/BOXZ-Office/releases/tag/v1.1.0-preview.3.2) and follow its included `INSTALL.txt`. The prebuilt package requires macOS 14+, Python 3.12+, and Node.js 22+.
+Download the [Preview 3.3 universal macOS ZIP](https://github.com/Atomheart-Father/BOXZ-Office/releases/tag/v1.1.0-preview.3.3) and follow its included `INSTALL.txt`. The prebuilt package requires macOS 14+, Python 3.12+, and Node.js 22+.
 
 ### Build and install on macOS
 
 Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and **Python 3.12+**.
 
-- **First install or upgrading to a new commit (requires a brand-new, non-existent staging directory)**: `stage_release.py` refuses an existing directory. Check out the `v1.1.0-preview.3.2` tag and run from the repository root (if re-staging the same commit, pick a fresh directory name such as adding a timestamp):
+- **First install or upgrading to a new commit (requires a brand-new, non-existent staging directory)**: `stage_release.py` refuses an existing directory. Check out the `v1.1.0-preview.3.3` tag and run from the repository root (if re-staging the same commit, pick a fresh directory name such as adding a timestamp):
   ```sh
   sha="$(git rev-parse HEAD)"
   release="$HOME/office-releases/office-${sha:0:8}"

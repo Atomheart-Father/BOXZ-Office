@@ -206,8 +206,13 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
 
     # 免审的终交直接完成（规格 §1.2）；需审的停在 Submitted 等判定。阶段交付两样都不做。
     completed = bool(final) and (row["review_mode"] or "none") == "none"
-    sets = {"state": WORK_DONE, "completion_basis": "final_unaudited"} if completed \
-        else {"state": WORK_SUBMITTED if row["review_mode"] not in (None, "", "none") else row["state"]}
+    if completed:
+        sets = {"state": WORK_DONE, "completion_basis": "final_unaudited",
+                "waiting_json": None}
+    elif row["review_mode"] not in (None, "", "none"):
+        sets = {"state": WORK_SUBMITTED, "waiting_json": None}
+    else:
+        sets = {"state": row["state"]}
     payload = {"sub_ref": recorded["sub_ref"], "submitted_person": person, "change_set": recorded["change_set"],
                "note": note, "final": bool(final), "replaces": replaces}
     version = _bump(conn, row, "work.publish", payload, actor, now, act_key, sets)
@@ -318,8 +323,9 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
          actor, now, act_key, reason or ""))
     conn.execute("UPDATE subs SET state=? WHERE sub_ref=?",
                  (SUB_ACCEPTED if accepted else SUB_RETURNED, sub_ref))
-    sets = {"state": WORK_DONE, "completion_basis": "review_accept"} if closes \
-        else {"state": WORK_ACTIVE}
+    sets = {"state": WORK_DONE, "completion_basis": "review_accept",
+            "waiting_json": None} if closes \
+        else {"state": WORK_ACTIVE, "waiting_json": None}
     payload = {"sub_ref": sub_ref, "decision": decision, "reason": reason or "",
                "evidence": evidence or []}
     version = _bump(conn, row, "work.review", payload, actor, now, act_key, sets)

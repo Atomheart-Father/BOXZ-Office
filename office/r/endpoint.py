@@ -305,6 +305,24 @@ class Endpoints:
             groups.append((root, root_key, listing))
         return groups
 
+    def _require_work_version(self, req):
+        """The public Work write contract: an effective, explicit CAS baseline.
+
+        This is the Endpoints boundary shared by App, CLI, MCP and native hosts.
+        `work.update`/`work.publish` must never fall through to Core with an
+        omitted or null version; publication also has to fail before files are
+        read or staged.
+        """
+        op = req.get("op")
+        version = req.get("expected_version")
+        if type(version) is int and version > 0:
+            return
+        raise self.mod.CoreError(
+            "work_version_required",
+            "%s 需要有效的 expected_version（当前 Work 版本）" % op,
+            en="%s requires a valid expected_version (the current Work version)" % op,
+            field="expected_version")
+
     def dispatch(self, req, trusted_ctx):
         """One request → one frame. Never raises for a business refusal."""
         try:
@@ -335,6 +353,8 @@ class Endpoints:
                     req.pop("retry_ref", None)
                     req["recipients"] = recipients
                     req["letter_id"] = letter_id
+            if op in ("work.update", "work.publish"):
+                self._require_work_version(req)
             if op in self._ROUND_OPS:
                 req = self.translate_round(req, trusted_ctx)
             if op == "work.publish":

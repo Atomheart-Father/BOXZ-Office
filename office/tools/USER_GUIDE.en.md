@@ -91,7 +91,7 @@ Active ──(publish, review="none", final=true)──▶ Done
 
 ### Idempotency, Concurrency & Retries
 - **Create & send operations** (`office_letter_send`, `office_work_create`, `office_request_create`, `office_project_create`, `office_grant_create`, `office_grant_revoke`): A unique `operation_ref` is **required on the first MCP call** (enforced by tool-layer validation; only `office_request_create(kind="join")` and retries carrying a valid `retry_ref` are exempt). After a dropped reply or host restart, retry with the exact same `operation_ref` and fields to recover the original result; reusing an `operation_ref` with different parameters fails with a conflict.
-- **Mutations & publishing** (`office_work_update`, `office_work_publish`): Read the Work in the current session or pass `expected_version` from a prior full read.
+- **Mutations & publishing** (`office_work_update`, `office_work_publish`): Read the Work in the current session or pass a valid positive-integer `expected_version` from a prior full read. Missing, `null`, non-integer, or non-positive values are refused at the shared Endpoints boundary, and publication fails before artifact sampling; the tool layer only auto-fills normal versions and gives a local hint. Review does not force a Work version. A warm session still attaches the version it has already read when withdrawing (a stale version is refused), while a cold, versionless withdraw is authorized by submission identity and does not establish a publish baseline. An identical same-process retry after an unknown result replays its original parameters.
 - **Unknown outcome (`outcome_unknown`)**: Read current state before retrying; if a `retry_ref` was returned, reuse it only with identical fields for that exact call.
 
 ---
