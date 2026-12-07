@@ -74,6 +74,10 @@ def supervision_route(core, conn, project_ref, now_ts, *, operator=None):
 SUPERVISION_NEED = "恢复此项目的管理授权并安排阻塞统筹"
 
 
+def wait_key(work_ref, version):
+    return f"work-wait:{work_ref}:{version}"
+
+
 def block_key(fact):
     return ":".join(fact.split(":", 3)[:3]) if isinstance(fact, str) else None
 
@@ -107,7 +111,7 @@ def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
     # 「还是这个段吗」要能从**行上**回答：`coord.respond` 与到期重读都拿它对，
     # 别处没有这个事实。信即使不发（下面两条不发原因），键也要写 —— 段身份不随
     # 通知策略走。
-    fact = "work-wait:%s:%d" % (work_ref, facts["version"])
+    fact = wait_key(work_ref, facts["version"])
     stamped = dict(facts["waiting"])
     stamped["key"] = fact
     conn.execute("UPDATE work SET waiting_json=? WHERE work_ref=?",

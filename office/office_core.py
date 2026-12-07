@@ -1124,10 +1124,12 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         result, before = work_business.update(self.storage, conn, actor, work_ref=work_ref, action=action,
                                     reason=reason, now_ts=now_ts, can_manage=manage,
                                     is_registered=self._is_registered_principal, **fields)
-        if action == "wait" and result["was_waiting"]:
+        if action == "wait" and (result["was_waiting"] or before is None):
             # A retry can outlive the original route. Return the current notices for this waiting segment.
             from delivery import coord
-            key = (result["waiting"] or {}).get("key")
+            key = ((result["waiting"] or {}).get("key") if result["was_waiting"]
+                   else coord.wait_key(work_ref, result["version"]))
+            result.pop("notification", None)
             work = before if before is not None else work_flow._work_row(conn, work_ref)
             if (key and work["state"] == work_flow.WORK_ACTIVE
                     and (work_business._waiting(work) or {}).get("key") == key

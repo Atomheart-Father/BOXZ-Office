@@ -212,15 +212,18 @@ def configure(core, conn, actor, work, spec, at):
     return state
 
 
-def _results(conn, ref, lower=0, limit=5, *, include_blocked=False):
+def _results(conn, ref, lower=0, limit=5, *, include_blocked=False, through=None):
+    count = ", count(*) OVER () AS total" if through is not None else ""
+    upper = " AND json_extract(e.payload_json,'$.cycle')<=?" if through is not None else ""
+    bounds = (through,) if through is not None else ()
     rows = conn.execute(
         "SELECT s.sub_ref, s.created_at, substr(s.note,1,440) AS note, s.change_set_json,"
-        " json_extract(e.payload_json,'$.cycle') AS cycle"
+        " json_extract(e.payload_json,'$.cycle') AS cycle" + count +
         " FROM work_events e JOIN subs s ON s.sub_ref=json_extract(e.payload_json,'$.sub_ref')"
         " WHERE e.work_ref=? AND e.op='work.publish' AND json_extract(e.payload_json,'$.cycle')>?"
         " AND s.state<>'withdrawn'"
-        " AND (? OR COALESCE(json_extract(e.payload_json,'$.cycle_blocked'),0)=0)"
-        " ORDER BY e.seq DESC LIMIT ?", (ref, lower, include_blocked, limit))
+        " AND (? OR COALESCE(json_extract(e.payload_json,'$.cycle_blocked'),0)=0)" + upper +
+        " ORDER BY e.seq DESC LIMIT ?", (ref, lower, include_blocked, *bounds, limit))
     results = []
     for row in rows:
         result = dict(row)
@@ -303,19 +306,40 @@ def _report(core, conn, work, state, at):
     if not unit:
         return
     cutoff = results[0]["cycle"]
+    letter = _send_digest(core, conn, ref, unit, after, cutoff, at, results, count)
+    state.update(reported=cutoff, unreported=0)
+    return {"letter_id": letter, "boxes": [unit]}
+
+
+def _send_digest(core, conn, ref, unit, lower, cutoff, at, results, count, *, withdrawn=None):
     zh = core._locale_of(core._config(), unit) == "zh"
-    head = (f"{ref} 已完成 {count} 轮。请看近期结果，读后无需回信。全部记录在原 Work。"
-            if zh else f"{ref} completed {count} runs. Read the recent results below; no reply is needed. "
-                       "The Work holds the full record.")
-    lines = [head]
+    lines = []
+    occurrence = f"{lower}-{cutoff}"
+    if withdrawn:
+        lines.append(f"{withdrawn} 已撤回。" if zh else f"{withdrawn} was withdrawn.")
+        occurrence = f"withdraw:{withdrawn}:{occurrence}"
+    lines.append(f"{ref} 已完成 {count} 轮。读后无需回信。全部记录在原 Work。"
+                 if zh else f"{ref} completed {count} runs. No reply is needed. The Work holds the full record.")
     for result in reversed(results):
         lines.append(f"{result['sub_ref']} · {result['note']}")
         lines.extend(_evidence(result["sub_ref"], result["files"], result["omitted_files"], zh))
-    body = "\n".join(lines)
-    letter = _letter(core, conn, ref, unit, REPORT, cutoff, f"{'周期 Work 汇总' if zh else 'Recurring Work digest'} · {ref}",
-                     body, "查看汇总结论，有待办再处理" if zh else "Read the digest and act on any outstanding issue", at)
-    state.update(reported=cutoff, unreported=0)
-    return {"letter_id": letter, "boxes": [unit]}
+    return _letter(core, conn, ref, unit, REPORT, occurrence,
+                   f"{'周期 Work 汇总' if zh else 'Recurring Work digest'} · {ref}", "\n".join(lines),
+                   "查看汇总结论，有待办再处理" if zh else "Read the digest and act on any outstanding issue", at)
+
+
+def _digest_bounds(core, conn, ref, occurrence):
+    lower, sep, cutoff = occurrence.partition("-")
+    if sep:
+        return int(lower), int(cutoff)
+    # Older digest keys stored only their cutoff. The preceding digest is the lower bound.
+    cutoff = int(occurrence)
+    previous = conn.execute(
+        "SELECT json_extract(meta_json,'$.fact_key') FROM letters"
+        " WHERE from_actor=? AND json_valid(meta_json) AND json_extract(meta_json,'$.work_ref')=?"
+        " AND json_extract(meta_json,'$.system')=?", (core.SYSTEM_MAIL_SENDER, ref, REPORT))
+    cutoffs = (int(row[0].rsplit(":", 1)[-1].rsplit("-", 1)[-1]) for row in previous)
+    return max((value for value in cutoffs if value < cutoff), default=0), cutoff
 
 
 def _manager(core, conn, work, requested, at):
@@ -506,42 +530,49 @@ def withdrawn(core, conn, work, sub_ref, at, *, resumed=False):
     payload = conn.execute(
         "SELECT payload_json FROM work_events WHERE work_ref=? AND op='work.publish'"
         " AND json_extract(payload_json,'$.sub_ref')=? LIMIT 1", (ref, sub_ref)).fetchone()
+    cycle = None
     if payload:
         event = json.loads(payload["payload_json"])
-        if (event.get("cycle") or 0) > state["reported"] and not event.get("cycle_blocked"):
+        if not event.get("cycle_blocked"):
+            cycle = event.get("cycle")
+        if cycle is not None and cycle > state["reported"]:
             state["unreported"] = max(0, state.get("unreported", 0) - 1)
         if event.get("issue"):
             _clear_issue(conn, ref, state, sub_ref=sub_ref)
     save(conn, ref, state)
-    # A summary or start signal may already be queued with this submission in its preview.
-    # Keep the original for audit and hand the pending reader a current, bounded pointer.
+    # Replace only unread copies. A digest keeps all surviving results in its original range.
     pending = conn.execute(
         "SELECT l.letter_id,l.subject,l.need,l.meta_json,s.box FROM letters l JOIN letter_states s USING(letter_id)"
         " WHERE l.from_actor=? AND s.state='delivered' AND s.accepted_at IS NULL"
         " AND json_extract(l.meta_json,'$.work_ref')=?"
-        " AND json_extract(l.meta_json,'$.system') IN (?,?)"
-        " AND (json_extract(l.meta_json,'$.sub_ref')=? OR instr(l.body, ?)>0)",
-        (core.SYSTEM_MAIL_SENDER, ref, TICK, REPORT, sub_ref, sub_ref + " · ")).fetchall()
+        " AND ((json_extract(l.meta_json,'$.system')=? AND instr(l.body, ?)>0)"
+        " OR (json_extract(l.meta_json,'$.system')=? AND ? IS NOT NULL))",
+        (core.SYSTEM_MAIL_SENDER, ref, TICK, sub_ref + " · ", REPORT, cycle)).fetchall()
     for row in pending:
         meta = json.loads(row["meta_json"])
-        kind = meta["system"]
-        _retire(conn, row)
-        box = row["box"] if kind == TICK else _recipient(core, conn, work, state, at)
-        if not box:
-            continue
-        zh = core._locale_of(core._config(), box) == "zh"
-        text = (f"{sub_ref} 已撤回。请按 {ref} 当前记录继续。"
-                if zh else f"{sub_ref} was withdrawn. Use the current record on {ref}.")
         occurrence = meta["fact_key"].rsplit(":", 1)[-1]
-        if kind == TICK:
-            cycle = (state.get("active") or {}).get("cycle")
-            if str(cycle) != occurrence:
+        if meta["system"] == REPORT:
+            lower, cutoff = _digest_bounds(core, conn, ref, occurrence)
+            if not lower < cycle <= cutoff:
                 continue
-            text += (f" 使用 office_work_publish(cycle={cycle}) 交当前轮次。"
-                     if zh else f" Submit this run with office_work_publish(cycle={cycle}).")
-        else:
-            text += " 读后无需回信。" if zh else " No reply needed."
-        _letter(core, conn, ref, box, kind, f"withdraw:{sub_ref}:{occurrence}", row["subject"], text, row["need"], at)
+            _retire(conn, row)
+            box = _recipient(core, conn, work, state, at)
+            if not box:
+                continue
+            results = _results(conn, ref, lower, through=cutoff)
+            count = results[0]["total"] if results else 0
+            _send_digest(core, conn, ref, box, lower, cutoff, at, results, count, withdrawn=sub_ref)
+            continue
+        _retire(conn, row)
+        active_cycle = (state.get("active") or {}).get("cycle")
+        if str(active_cycle) != occurrence:
+            continue
+        box = row["box"]
+        zh = core._locale_of(core._config(), box) == "zh"
+        text = (f"{sub_ref} 已撤回。请按 {ref} 当前记录继续。使用 office_work_publish(cycle={active_cycle}) 交当前轮次。"
+                if zh else f"{sub_ref} was withdrawn. Use the current record on {ref}. "
+                           f"Submit this run with office_work_publish(cycle={active_cycle}).")
+        _letter(core, conn, ref, box, TICK, f"withdraw:{sub_ref}:{occurrence}", row["subject"], text, row["need"], at)
 
 
 def _retire(conn, row):
@@ -577,6 +608,36 @@ def _clear_issue(conn, ref, state, *, sub_ref=None):
     _archive_notice(conn, notice)
     for field in ("issue_notice", "issue_signature", "last_issue", "issue_sub_ref", "issue_report"):
         state.pop(field, None)
+
+
+def restore_pending_digests(core, conn, at):
+    """Separate unread digests left inside issue letters by the earlier 4.1 candidate."""
+    rows = conn.execute(
+        "SELECT w.work_ref,w.project_ref,m.v FROM meta m JOIN work w ON m.k=?||w.work_ref"
+        " WHERE m.k GLOB ? AND w.state='Active' AND json_type(m.v,'$.issue_digest')='array'"
+        " AND NOT EXISTS (SELECT 1 FROM meta WHERE k=?||w.project_ref)",
+        (PREFIX, PREFIX + "*", PROJECT_ARCHIVE_PREFIX)).fetchall()
+    for work in rows:
+        state = json.loads(work["v"])
+        notice = state.get("issue_notice")
+        pending = conn.execute("SELECT 1 FROM letter_states WHERE letter_id=? AND state='delivered'"
+                               " AND accepted_at IS NULL", (notice,)).fetchone()
+        if not pending or conn.execute(
+                "SELECT 1 FROM letter_states WHERE letter_id=? AND accepted_at IS NOT NULL"
+                " UNION ALL SELECT 1 FROM round_ref WHERE ref=? AND ref_state='active'",
+                (notice, notice)).fetchone():
+            continue
+        ref = work["work_ref"]
+        unit = _recipient(core, conn, work, state, at)
+        if not unit:
+            continue
+        lower, cutoff, _ = state.pop("issue_digest")
+        results = _results(conn, ref, lower, through=cutoff)
+        if results:
+            _send_digest(core, conn, ref, unit, lower, cutoff, at, results, results[0]["total"])
+        state["issue_notice"] = _send_issue(core, conn, work, state, f"separate:{notice}", at, unit, False)
+        _archive_notice(conn, notice)
+        save(conn, ref, state)
 
 
 def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=None):

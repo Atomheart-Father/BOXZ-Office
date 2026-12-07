@@ -327,6 +327,7 @@ class Officed:
             work_once.upgrade_delivery_receipts(conn)
             now = time.time()
             work_periodic.restore_schedule(conn, now)
+            work_periodic.restore_pending_digests(self.core, conn, now)
             work_periodic.retarget_pending(self.core, conn, now)
         self._write_descriptor()
         self.assistant.recover()
