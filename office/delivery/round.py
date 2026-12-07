@@ -5,10 +5,14 @@ from pathlib import Path
 MESSAGES = json.loads(Path(__file__).with_name("messages.json").read_text(encoding="utf-8"))
 
 
+def delivery_messages(locale):
+    return MESSAGES["en"] if locale == "en" else MESSAGES
+
+
 def batch_text(conn, unit: str, refs, *, locale="zh") -> str:
     """Render the current actionable refs from the same Core snapshot used to select them."""
     refs = [ref for ref in (refs or ()) if isinstance(ref, str) and ref]
-    copy = MESSAGES["en"] if locale == "en" else MESSAGES
+    copy = delivery_messages(locale)
     if not refs:
         return copy["empty_batch"] % unit
     marks = ",".join("?" * len(refs))
