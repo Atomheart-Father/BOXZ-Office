@@ -29,6 +29,11 @@
     "body": "你被派了一件 Work：%s\n目标：%s\n先用 office_work_get 读取现状，完成并按要求提交；要等外部输入就用 Work 的 wait 状态。",
     "need": "开始并提交这件 Work"
   },
+  "work_unblocked": {
+    "subject": "可以开始了：%s",
+    "body": "%s 的前置条件都已满足，现在可以开工。\n先用 office_work_get 读取现状，再按承办人职责完成并提交。",
+    "need": "开始并提交这件 Work"
+  },
   "work_unassigned": {
     "subject": "Work 已改派：%s",
     "body": "Work %s 已改派，原承办责任已解除。\n说明：%s\n请停止按原责任继续。",
@@ -78,6 +83,11 @@
     "work_assigned": {
       "subject": "New work: %s",
       "body": "You have been assigned %s.\nObjective: %s\nRead the current requirements with office_work_get, then complete and submit the work. Record a wait if blocked.",
+      "need": "Start and submit the work"
+    },
+    "work_unblocked": {
+      "subject": "Ready to start: %s",
+      "body": "The prerequisites for %s are satisfied.\nUse office_work_get to read the current requirements, then complete and submit the work.",
       "need": "Start and submit the work"
     },
     "work_unassigned": {

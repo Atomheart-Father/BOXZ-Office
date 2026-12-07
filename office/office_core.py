@@ -1337,7 +1337,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             self._notify_work(conn, result, "assigned", objective, now_ts)
 
     def _notify_work(self, conn, result, event, detail, now_ts, *, recipient=None, handover=None):
-        from delivery.round import MESSAGES
+        from delivery.round import delivery_messages
 
         work_ref = result["work_ref"]
         if event == "assigned" and work_periodic.read(conn, work_ref):
@@ -1351,8 +1351,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 return
         who = recipient or (row["reviewer_ref"] if event == "review_requested" else row["assignee_ref"])
         locale = self._locale_of(self._config(), who)
-        messages = MESSAGES["en"] if locale == "en" else MESSAGES
-        copy = messages["work_" + event]
+        copy = delivery_messages(locale)["work_" + event]
         args = (work_ref, detail or row["objective"])
         if event == "returned":
             args = (work_ref, result["version"], detail)
@@ -1548,6 +1547,9 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                  if isinstance(item, dict) and item.get("work_ref")]
         if not items:
             return
+        from delivery.round import delivery_messages
+
+        config = self._config()
         now = float(now_ts) if now_ts is not None else time.time()
         upstream_epoch = None
         for item in sorted(items, key=lambda it: it["work_ref"]):
@@ -1570,13 +1572,11 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                     upstream = conn.execute("SELECT epoch FROM work WHERE work_ref=?", (up_ref,)).fetchone()
                     upstream_epoch = int(upstream["epoch"] or 0) if upstream else 0
                 fact = "work-unblocked:%s:%s:%d" % (work_ref, up_ref, upstream_epoch)
+            copy = delivery_messages(self._locale_of(config, unit))["work_unblocked"]
             self.system_letter(
                 letter_id="unlock-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16],
-                boxes=[unit],
-                subject="可以开始了：%s" % work_ref,
-                body=(f"{work_ref} 的前置条件都已满足，现在可以开工。\n"
-                      "先用 office_work_get 读取现状，再按承办人职责完成并提交。"),
-                need="开始并提交这件 Work",
+                boxes=[unit], subject=copy["subject"] % work_ref,
+                body=copy["body"] % work_ref, need=copy["need"],
                 kind="work.unblocked", fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now)
 
     def work_publish(self, actor, *, work_ref, change_set=None, act_key, note="", replaces=None,
