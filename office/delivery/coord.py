@@ -126,6 +126,18 @@ def _other_supervisors(core, conn, assignee, boxes):
     return [box for box in boxes if declarers.isdisjoint({box, *core._live_holders(conn, box)})]
 
 
+def current_blocked_notices(core, conn, work, key, now_ts):
+    boxes, fallback = supervision_route(core, conn, work["project_ref"], now_ts, operator=core._request_user())
+    recipients = set(_other_supervisors(core, conn, work["assignee_ref"], boxes))
+    by_letter = {}
+    for notice in wait_notices(core, conn, key):
+        if (notice["kind"] == "work.blocked" and notice["box"] in recipients
+                and (notice["need"] == SUPERVISION_NEED) == fallback):
+            by_letter.setdefault(notice["letter_id"], []).append(notice["box"])
+    return [{"letter_id": letter_id, "recipients": sorted(boxes), "kind": "work.blocked"}
+            for letter_id, boxes in sorted(by_letter.items())]
+
+
 def _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts):
     work_ref = facts["work_ref"]
     waiting = facts["waiting"]

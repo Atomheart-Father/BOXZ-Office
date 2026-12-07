@@ -1124,6 +1124,20 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         result, before = work_business.update(self.storage, conn, actor, work_ref=work_ref, action=action,
                                     reason=reason, now_ts=now_ts, can_manage=manage,
                                     is_registered=self._is_registered_principal, **fields)
+        if action == "wait" and result["was_waiting"]:
+            # A retry can outlive the original route. Return the current notices for this waiting segment.
+            from delivery import coord
+            key = (result["waiting"] or {}).get("key")
+            work = before if before is not None else work_flow._work_row(conn, work_ref)
+            if (key and work["state"] == work_flow.WORK_ACTIVE
+                    and (work_business._waiting(work) or {}).get("key") == key
+                    and work_flow._is_holder(conn, actor, work)):
+                notices = coord.current_blocked_notices(self, conn, work, key, now_ts)
+                if len(notices) == 1:
+                    result["notification"] = notices[0]
+                elif notices:
+                    result["notifications"] = notices
+            return result
         if before is None:
             return result
         if periodic:
@@ -1189,7 +1203,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 notice_kind = "work.review_requested"
         elif action == "wait":
             from delivery import coord
-            sent = coord.notify_blocked(self, conn, work_ref, was_waiting=result["was_waiting"], now_ts=now_ts)["sent"]
+            sent = coord.notify_blocked(self, conn, work_ref, was_waiting=False, now_ts=now_ts)["sent"]
             notice_kind = "work.blocked"
         self._record_work_notification(conn, actor, "work.update", fields["act_key"], result, sent, notice_kind)
         if action in ("assign", "references", "start", "cancel"):
