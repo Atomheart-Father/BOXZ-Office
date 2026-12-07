@@ -25,8 +25,8 @@
 	},
 	"_shared": {
 		"WORKFLOW": {
-			"en": "Record agreed deliverables in Work. Reuse the same Work for delivery and revisions; use planned=true for later. Managers own design, implementation and decisions. Do quick steps yourself. For multi-step routine work such as running tests, extracting evidence or sorting logs, call office_work_create with parent_work_ref, objective and temporary=true, or assign a standing Assist when role knowledge matters. Continue your work or end the turn and use the completion receipt when it arrives. Use waits_for only for a hard dependency. Pause recurring checks while waiting for a decision.",
-			"zh": "说定的交付记在 Work，交付和返工沿用原单，以后做用 planned=true。经理负责设计、实现和判断。顺手一两步自己做，多步骤的杂活如跑回归、找出处、整理日志，用 office_work_create 填 parent_work_ref、objective、temporary=true；需要岗位经验就派常驻助理。派完继续主线或结束本轮，收到回执直接用。下一步确实依赖才用 waits_for。周期检查等人决定时可以暂停。"
+			"en": "Managers own design, code and decisions. For chores like log triage use office_work_create(parent_work_ref, objective, temporary=true). Continue or end the turn. Assign full regression to a standing assistant. Record deliverables in Work. Reuse the same Work for revisions and use planned=true for later. Do quick steps yourself. Use waits_for only for a hard dependency. Pause recurring checks while waiting for a decision.",
+			"zh": "经理负责设计、实现和判断。整理日志、找出处等多步骤杂活用 office_work_create(parent_work_ref, objective, temporary=true)，派完继续主线或结束本轮，等回执。整套回归交常驻助理。说定的交付记在 Work，交付和返工沿用原单，以后做用 planned=true。顺手的小活自己做。下一步确实依赖才用 waits_for。周期检查等人决定时可暂停。"
 		},
 		"REQUEST_REF": { "zh": "申请编号。", "en": "Request reference." },
 		"REQUEST_QUOTES": { "zh": "旧版兼容字段，不参与审批；需要保留的话写在决定理由中。", "en": "Legacy field, not used for approval; include any relevant wording in the decision reason." },
@@ -564,8 +564,8 @@
 		},
 		"office_work_create": {
 			"description": {
-				"en": "Register one independently usable result per Work, with its acceptance and materials. Use planned=true for later work. Attach an assistant's task to the main Work with belongs_to. Use a standing assistant for role knowledge, or temporary=true for a self-contained task.",
-				"zh": "每件 Work 登记一个可独立验收的结果，写清验收和材料。以后做用 planned=true。用 belongs_to 把助理的小活挂到主 Work。需要岗位经验就交给常驻助理，能一次交代清楚就用 temporary=true。"
+				"en": "Register one usable result per Work. Use planned=true for later and parent_work_ref for assistant tasks. Use a standing assistant for role knowledge or full regression. For routine chores, set temporary=true, then continue or end the turn and use the receipt when it arrives.",
+				"zh": "每件 Work 登记一个可验收的结果。以后做用 planned=true，派助理填 parent_work_ref。需要岗位经验或跑整套回归时用常驻助理。能一次交代清楚的杂活用 temporary=true，派完继续主线或结束本轮，等回执。"
 			},
 			"label": {
 				"en": "Create Work",
