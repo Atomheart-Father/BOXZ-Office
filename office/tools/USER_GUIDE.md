@@ -1,8 +1,8 @@
-# BOXZ OFFICE Preview 3.2 使用指南
+# BOXZ OFFICE Preview 3 使用指南
 
 [English](USER_GUIDE.en.md) · [返回 README](../../README.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md) · [六宿主行为差异](HOSTS.md)
 
-本指南面向日常使用 BOXZ OFFICE 的老板（人类用户）、管理员、项目经理与 AI 员工会话，介绍核心概念、日常工作流、App 与 Agent 工具对应关系、本地资源管理以及排障与备份。安装与升级步骤见 [README](../../README.md#build-and-install-on-macos) 与[统一发布说明](README_deploy_release.md)；全部工具参数见[MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)。
+本指南面向日常使用 BOXZ OFFICE 的老板（人类用户）、管理员、项目经理与 AI 员工会话，介绍核心概念、日常工作流、App 与 Agent 工具对应关系、本地资源管理以及排障与备份。安装与升级步骤见 [README](../../README.md#安装与升级) 与[统一发布说明](README_deploy_release.md)；全部工具参数见[MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)。
 
 ---
 
@@ -16,7 +16,7 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
 | **个人信箱** | 会话通过 `office_request_create({ "kind": "join", "reason": "..." })` 自助开通后获得的个人地址。 | 无需先建项目或审批；不同会话各自独立。归档个人信箱会停收新信，但不会自动撤会话绑定或岗位授权。 |
 | **岗位（`@role`）** | 组织或项目内的稳定责任主体，地址以 `@` 标识（如 `@promo.lead`、`@office.admin`）。 | 信件、Work 承办/审核责任、项目管理授权与岗位知识都跟随**岗位**；换任时历史留存，新任在同岗位上接着办。 |
 | **受控会话（Binding）** | 宿主会话与邮局之间的一条绑定关系。 | 身份永远由受控端点注入，任何工具或 CLI 参数都不能自报或冒充 `actor`。 |
-| **项目与工作区** | 项目登记了名称、经理岗位、可见性（`shared` 默认全员可读 / `private` 仅相关与授权人可读）以及 `workspace_refs`。 | 本机真实目录由 App「资源 / Resources」页登记，运行时以数据库 `workspaces` 表为唯一真相（首次升级自动从旧版 `workspace-map.json` 导入一次，无需手改）；项目与 Work 只引用逻辑名（如 `promo`），不写本机绝对路径。 Boss 与现任 Office 管理员可发现私密项目，Work 和成果按原有权限访问。 |
+| **项目与工作区** | 项目登记了名称、经理岗位、可见性（`shared` 默认全员可读 / `private` 仅相关与授权人可读）以及 `workspace_refs`。 | 本机真实目录由 App「资源 / Resources」页登记（底层存于 `<Office home>/workspace-map.json`，无需手改）；项目与 Work 只引用逻辑名（如 `promo`），不写本机绝对路径。 |
 
 ---
 
@@ -33,9 +33,9 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
 - `office_position_knowledge_update`（持岗人或汇报线上级可用）支持 `add` / `replace` / `remove` / `restore`。修改或删除需传条目级 `expected_version`，恢复需传当前岗位版本与 `to_version`。
 - 写入时可指定 `use_for` 与 `when`（项目编号如 `prj-1` 或路径前缀如 `office/lib`）：
   - `general`：通用上下文（不填 `when`），随岗位上下文提供。
-  - `plan`：派工统筹经验（`when` 仅按项目匹配），随该项目的 `office_work_list(role="managed")` 首页带出。
-  - `execute` / `review`：执行与审阅经验（可按项目或材料路径匹配），随当前责任人打开单件 `office_work_get` 自动匹配带出；直接派到个人名下时，仅在此人只担任单一岗位时自动匹配。
-- 每次自动注入最多带出 2 条、正文合计不超过 800 字；完整条目随时可用 `office_position_knowledge_read` 查阅。
+  - `plan`：派工统筹经验（`when` 仅按项目匹配），随该项目的 `office_work_list(role="managed")` 首页带出，经理打开一件已计划的 Work 也能看到。
+  - `execute` / `review`：执行与审阅经验（可按项目或材料路径匹配），随当前责任人打开单件 `office_work_get` 自动匹配带出；直接派到个人名下时，仅在此人只担任单一岗位时自动匹配。执行经验也可匹配详情里看得到的已交付输入；只用文件路径匹配，正文按需打开。
+- 每次自动注入最多带出 2 条、正文合计不超过 800 字；完整条目随时可用 `office_position_knowledge_read` 查阅。岗位经验由这些读取入口带出，不另发经验提醒。
 
 ---
 
@@ -55,23 +55,17 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
 
 ## 4. Work 完整生命周期
 
-### 状态流转
-```text
-Active ──(publish, 需审)──▶ Submitted ──(review accept, final=true)──▶ Done
-  ▲                             │
-  ├──(review return / accept 阶段版)┘
-  └──(withdraw 作者撤回)─────────┘
-Active / Submitted ──(update cancel)──▶ Cancelled
-Active ──(publish, review="none", final=true)──▶ Done
-```
+### 计划、开工与交付
 
-### 交付、阶段交接与不可变成果
-- **建项与显式关系（`office_work_create`）**：建项必须显式传 `relations`（无关联时传 `[]`；支持 `belongs_to` / `modifies` / `waits_for` / `based_on` / `references`），确保来历与依赖链路不被静默漏填。
-- **读取与并发基准**：修改或交付前先用 `office_work_get` 查看完整目标、验收要求、当前版本与 `available_actions`（`office_work_list` 的长目标仅为预览）。
-- **交付（`office_work_publish`）**：`files` 填相对 Work 交付范围（`scope`）的工作区路径；删除文件使用 `{"path": "旧文件.md", "op": "delete"}`。提交会把真实字节按 SHA-256 存入邮局成果库，之后工作区改动不影响已钉住的提交版本。
-- **阶段交付与终版**：`final` 省略或为 `false` 表示阶段提交（Work 保持打开）；`final: true` 表示最终交付。免审 Work（`reviewer: "none"`）的 `final: true` 直接完成；需审 Work 只有终版通过独立审核才进入 `Done`。
-- **免审阶段交接**：免审 Work 交了 `final: false` 阶段提交后仍处于 `Active`。经合法改派（`update: assign`）或同岗位换任后，新任可通过 `replaces` 指向当前阶段提交继续交付，原阶段提交的作者、事件与字节原样保留在历史中。真正处于 `Submitted` 待审的前任提交仍受作者保护，新任不可越权替换或撤回。
-- **前任撤回后恢复现任续办**：若 Work 处于 `Submitted` 时改派或换任，之后由原提交人调用 `office_work_withdraw` 撤回旧提交，邮局会在同一事务内使旧审核提醒失效，并向无等待/依赖阻塞的现任发出一次新的续办通知并重新唤醒。
+- **留档和开工**。有项目管理权的人可以用 `office_work_create(planned: true)` 为未来事项编号、登记目标和保存材料。计划不派工，也不进进行中和空闲巡查。承办人或项目经理用 `office_work_update(action: "start")` 开工，也可从 App 的 Work 详情开始。确定立刻开工时，创建即可直接进入进行中。
+- **随时分工**。经理负责主线的设计、判断和整合。常驻助理承担需要岗位经验的支持工作，例如并行调研、提炼证据、批量核对和整理。发现可独立交付的部分时，再派一件 Work，并用 `belongs_to` 关联主线。交付说明先写与决定有关的结论、能改变结论的例外，以及关键原始出处。经理先用结论，有疑问再点开证据。
+- **临时工**。在「设置 → 临时工」选择已安装的宿主并填写模型标识。支持 Codex、Claude Code、OpenCode、Pi、DeepSeek Harness 和 Antigravity CLI。Pi、OpenCode 和 DeepSeek Harness 填 `provider/model`。项目经理用 `office_work_create(temporary: true)` 一次建 Work 并启动，省略承办人。已有自己承办的计划 Work 可用 `office_work_update(action: "run_once", operation_ref: ...)` 启动。Work 里统一显示「临时工」，留存成果、输入、输出和缓存用量。引用的已完成上游成果按固定提交提供给临时工。宿主无响应会在 Work 留下中断状态，会话随运行结束清理。如指定独立审核人，正式交付按现有流程送审。 临时工在每次独立的目录里产出，共享工作区作为材料入口。经理打开父 Work 时先看到有限条协作回执。审核退回后由经理在原 Work 接手。
+- **周期 Work**。在 Work 页选「新建周期 Work」，或在 `office_work_create` 填 `recurrence`。到期唤醒常驻岗位，或者启动配置好的临时工。常驻助理用来信中的 `cycle` 交本轮，只有文字时可传 `files: []` 与 `note`。
+- **周期汇总**。每完成指定轮数或在指定时间唤醒经理一次，由汇总信直接给出短结果和固定证据。读信后无需回复。需经理立即处理的情况用 `issue: true`。暂停和结束的周期 Work 可在 Work 页展开。
+- **结果怎么接回**。一句问答直接发行动信。需要同时保留成果和责任时派 Work。引用已有成果用 `based_on`，确实不能继续才用 `waits_for`。详情中的可读输入关系指向已结清的固定提交，可按提交号和文件引用核查。
+- **读取与存档**。修改或交付前先用 `office_work_get` 读取完整约定、当前版本和可用动作。`office_work_publish` 的 `files` 填相对 `scope` 的路径，删除文件可用 `{"path": "旧文件.md", "op": "delete"}`。省略 `final` 或传 `false` 保存一版文件，保持原 Work 状态，不送审、不解除等待。每版真实字节按 SHA-256 保存，历史版本可按原提交号读取。
+- **自验与正式交付**。承办人先自验，再用 `final: true` 正式交付。省略审核人或填写 `reviewer: "none"` 都会免审结清。有明确的独立签收责任时才指定审核人，可以是人或 Agent。主 Work 的审核安排不会传给子 Work，阅读或采用成果也不会自动产生审核。中途需要某人拍板，就直接发行动信说清问题；确实受阻时走下面的等待流程。 审核看成果风险与必要签收，项目经理可在正式交付前决定。复审从退回点和本版变化开始，只有影响交付的问题需要退回。
+- **交接与旧待审件**。岗位交接后，新任可在原 Work 继续保存和交付，原作者、版本、字节仍可追查。升级前已送审的阶段稿照常审核。真正待审的提交保留作者保护；改派后若原提交人撤回，旧审核提醒失效，邮局向已可继续的现任发一次续办通知。
 
 ### 待审期间的约定冻结与审阅独立性
 - **独立审核**：系统禁止自审——承办人、当前持岗人或实际提交人不能审核自己的提交，审核人须先用 `office_work_read` 检查实际提交字节与 `content_verified`，再调用 `office_work_review` 决定 `accept` 或 `return`（退回必须写明 `reason`）。
@@ -79,7 +73,8 @@ Active ──(publish, review="none", final=true)──▶ Done
 - **完成或取消后**：除 `action: "references"` 仍可维护固定参考与关系外，终态 Work 不再修改或重开；后续工作应新建 Work 并通过 `relations`（`modifies` / `based_on` / `belongs_to`）关联。
 
 ### 硬依赖、阻塞等待与统筹交接
-- **前置硬依赖（`waits_for`）**：存在未完成（非 `Done`）的 `waits_for` 前置时，下游 Work 不能提交或被通过，也不会进入 `office_work_runnable`；上游全部完成或移除依赖后，系统自动向下游发出唯一解锁通知。`Submitted` 状态不允许新增 `waits_for`，也不允许形成依赖环。
+- **等助理回交**。派发助理 Work 后，若主 Work 下一步必须用到其成果，在主 Work 用 `office_work_update(action: "references")` 加 `{"work":"助理 Work 编号","relation":"waits_for"}`。回读一次，已有回执就使用；仍在运行就结束本轮。全部前置交付后由邮局唤醒主 Work 的承办人。项目内临时工失败时，等待它的承办人收到一次异常通知，可重试、接手或移除前置。
+- **前置硬依赖（`waits_for`）**：存在未完成（非 `Done`）的 `waits_for` 前置时，下游 Work 可以留档，但不能正式交付、通过审核或进入 `office_work_runnable`；上游全部完成或移除依赖后，系统向已开工且恢复可办的下游发一次解锁通知。`Submitted` 状态不允许新增 `waits_for`，也不允许形成依赖环。
 - **声明阻塞与统筹**：客观受阻时，当前承办人调用 `office_work_update(action="wait", reason="...", on="...")` 声明等待，系统会在同一事务内向负责经理发一封阻塞统筹通知，并暂停该 Work 的 `work_runnable` 待办。经理使用 `office_coord_respond` 处理：
   - `handle`：经理亲自接手处理该阻塞；
   - `delegate`：明确交回给当前承办人/岗位处理，向其发出一封可行动的 `work.delegated` 通知；
@@ -94,6 +89,8 @@ Active ──(publish, review="none", final=true)──▶ Done
 - **更新与交付类操作**（`office_work_update`、`office_work_publish`）：需先在当前会话读取该 Work，或显式传入此前读到的有效正整数 `expected_version` 做乐观并发检查。缺失、`null`、非整数或非正数会由公共 Endpoints 边界统一拒绝，发布在成果取样前就失败；工具层只做正常版本自动填充与本地提示。审核不强制 Work 版本；已有读取版本的会话撤回时仍附带该版本（过期会被拒绝），冷启动无版本撤回按提交身份允许且不建立发布基准。未知结果的同进程原样重试仍按原参数回放。
 - **结果未知（`outcome_unknown`）**：断线后不要盲目重发不同参数的新请求；先读回现状，若返回了 `retry_ref`，仅用于原样重试那一次动作。
 
+- **Work 中断与额度耗尽**。仍有可办 Work 时，宿主确认中断、失败或额度耗尽后，先找能接管的项目经理，其次是能接管的组织管理员，最后到 Boss 信箱。故障会话的同一持岗人不因换了岗位名称而变成接管人。
+
 ---
 
 ## 5. 审批流程
@@ -101,7 +98,7 @@ Active ──(publish, review="none", final=true)──▶ Done
 所有需要授权或组织变更的事项统一经 `office_request_create` 发起（或通过对应的便捷工具 `office_project_create` / `office_grant_create` / `office_grant_revoke`）：
 
 - **路由规则**：项目内申请优先交所属项目经理；组织级申请在管理员「在岗」时交管理员，否则交 Boss；涉及必须由用户决定的事项直接交 Boss。审批人不能批准自己的申请。
-- **常见申请类型（`kind`）**：`join`（自助开通个人箱）、`holder`（申请任职或换任，可带 `create` 同步建岗位或建项目+经理岗）、`project`（为已有经理岗建项目）、`grant` / `revoke`（授/撤 `project.manage`）、`workspace`（新增或改指本机工作区目录映射，可带 `expected_path` 与 `project_ref`）、`retire`（撤经理岗或组织岗；项目内普通岗位由项目经理直接用 `office_position_retire`）、`deactivate`（归档他人个人箱；本人直接用 `office_identity_deactivate`）、`unbind`（撤他人绑定；本人直接用 `office_binding_revoke`）、`broadcast`（公告）、`read_mail`（申请读取他人指定信件，批准后可由原审批人或 Boss 用 `office_request_revoke` 立即收回）。
+- **常见申请类型（`kind`）**：`join`（自助开通个人箱）、`holder`（申请任职或换任，可带 `create` 同步建岗位或建项目+经理岗）、`project`（为已有经理岗建项目）、`grant` / `revoke`（授/撤 `project.manage`）、`retire`（撤经理岗或组织岗；项目内普通岗位由项目经理直接用 `office_position_retire`）、`deactivate`（归档他人个人箱；本人直接用 `office_identity_deactivate`）、`unbind`（撤他人绑定；本人直接用 `office_binding_revoke`）、`broadcast`（公告）、`read_mail`（申请读取他人指定信件，批准后可由原审批人或 Boss 用 `office_request_revoke` 立即收回）。
 - **决定与撤回**：审批人先用 `office_request_list` 拿到 `request_ref` 与当前版本，再调用 `office_request_decide`（`approve` / `refuse` / `escalate` / `to_user` + `expected_version`）。申请人可在结清前用 `office_request_withdraw` 撤回自己的待批申请。
 
 ---
@@ -110,20 +107,19 @@ Active ──(publish, review="none", final=true)──▶ Done
 
 App 的 **「资源 / Resources」** 页统一管理本机发现的 **Skills** 与 **托管 MCP**，作用域支持「全局 / Global」及各项目的映射工作区（多工作区项目可通过下拉框切换）：
 
-- **工作区目录（本机路径映射）**：工作区映射运行时以 SQLite 数据库 `workspaces` 表为唯一真相（首次升级自动从旧版 `workspace-map.json` 导入一次；损坏的旧文件会原样保留并报 `workspace_map_invalid`），无需手改 `workspace-map.json`。切到某个项目后，页面顶部显示所选工作区的本机目录；未映射时显示「未映射」。点 **「修改目录 / Change folder」** 或 **「新增工作区 / Add workspace」** 会打开 macOS 原生目录选择器，选中已存在的绝对路径并确认逻辑名后，App 通过 `office_request_create(kind="workspace")` 提交映射申请，Boss 提交后当场生效，其他申请人提交的会在「待批权限」批准后自动刷新清单。**新增**工作区不传 `expected_path`，逻辑名撞上其他项目的映射时由后端拒绝（`workspace_exists`），不会静默覆盖；**修改**已有映射会带上当前路径作为 `params.expected_path`，若等待批准期间该映射被他人改过，批准会以 `workspace_changed` 拒绝。共享工作区或多个项目共用的工作区保持只读，修改共享目录前 App 会再次确认影响范围。
+- **工作区目录（本机路径映射）**：切到某个项目后，页面顶部显示所选工作区的本机目录；未映射时显示「未映射」。点 **「修改目录 / Change folder」** 或 **「新增工作区 / Add workspace」** 会打开 macOS 原生目录选择器，选中已存在的绝对路径并确认逻辑名后，App 通过 `office_request_create(kind="workspace")` 提交映射申请，Boss 提交后当场生效，其他申请人提交的会在「待批权限」批准后自动刷新清单；无需手改 `workspace-map.json`。**新增**工作区不传 `expected_path`，逻辑名撞上其他项目的映射时由后端拒绝，不会静默覆盖；**修改**已有映射会带上当前路径作为 `params.expected_path`，若等待批准期间该映射被他人改过，批准会以 `workspace_changed` 拒绝。共享工作区或多个项目共用的工作区保持只读，修改共享目录前 App 会再次确认影响范围。
 - **Skills 原件、符号链接共享与目录边界**：
-  - **原件来源与链接共享**：Skill 原件来自 `<Office home>/shared-resources/skills` 或已知宿主/本机工作区（包括已映射工作区目录及已知 Claude / Codex 本机项目根）。Office 启用共享 Skill 时以**符号链接**方式挂出，不默认复制原件，并在 `<Office home>/shared-resources/managed-links.json` 记录设备号与 inode 归属；禁用只删 Office 自己建立的链接，非 Office 同名既有条目原样保留并报冲突。
-  - **同名合并与版本选择**：跨宿主发现的同名 Skill 仅在全目录内容完全一致且可比对时才合并为一行并由统一托管开关（`host="shared"`）控制；若同名目录内容不同，或包含不可比对的符号链接/不可读文件，Office 绝不静默合并，而是保留各版本与内容摘要并在 App 中要求显式选择版本。
+  - **原件来源与链接共享**：Skill 原件来自 `<Office home>/shared-resources/skills` 或已知宿主/本机工作区（包括 `workspace-map.json` 映射目录及已知 Claude / Codex 本机项目根）。Office 启用共享 Skill 时以**符号链接**方式挂出，不默认复制原件，并在 `<Office home>/shared-resources/managed-links.json` 记录设备号与 inode 归属；禁用只删 Office 自己建立的链接，非 Office 同名既有条目原样保留并报冲突。
   - **共享投影目录（Office 建链接的目标根，覆盖 5 个宿主）**：
     - 全局：`~/.agents/skills/<name>`（Codex、Pi、OpenCode、DeepSeek Harness）与 `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/<name>`（Claude Code、OpenCode）；
     - 项目工作区：`<workspace>/.agents/skills/<name>` 与 `<workspace>/.claude/skills/<name>`。
   - **实际同时扫描的宿主原生目录（清单发现）**：除上述投影目录外，Office 还会扫描各宿主自身的原生 Skill 目录——Codex 用户级 `${CODEX_HOME:-~/.codex}/skills`；Pi 用户级 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills` 与项目 `<workspace>/.pi/skills`（及 `settings.json` 中配置的 `skills` 路径）；OpenCode 用户级 `${XDG_CONFIG_HOME:-~/.config}/opencode/skills` 与项目 `<workspace>/.opencode/skills`（及配置路径）；DeepSeek Harness 用户级 `${DSH_HOME:-~/.dsh}/skills` 与项目 `<workspace>/.dsh/skills`。Antigravity 暂不扫描也不投影托管 Skills。
-  - 全局 Skills 与托管 MCP 均由 Boss 或在任管理员控制；若工作区被多个项目共用，项目级开关保持只读以避免互相覆盖。
+  - 若工作区被多个项目共用，项目级开关保持只读以避免互相覆盖。
 - **托管 MCP 与顶栏刷新扫描**：
   - **无独立「扫描本机 MCP」按钮**：切到「资源 / Resources」页后，点击右上角 **「刷新 / Refresh」**（或按 `⌘R`）即按当前所选范围扫描本机 stdio 与本机 HTTP/SSE MCP 配置并刷新清单（全局扫描全局配置与全部已登记工作区；项目扫描所选工作区；无映射或共享工作区等只读范围仅重读现有清单）。可安全共享的定义自动纳入托管清单，项目独有定义留在项目内。
   - **后台轮询只读**：App 前台每 30 秒自动轮询、切换页面与切换项目均只做只读刷新，不会触发扫描。
   - **继承与覆盖**：托管 MCP 由 Boss 或在任管理员控制全局开关。全局开启时项目默认继承，项目经理可在项目工作区单独禁用；全局关闭时项目无法开启；重新开启全局时保留项目原先的禁用选择。
-  - **宿主差异、能力边界与部分完成提示**：带宿主相对启动路径的定义标为 `host_specific` 并保持只读；DeepSeek Harness 仅沿用全局 MCP 设置（不支持项目级覆盖），检测到外部管理器接管时按单宿主报告未核验状态，不阻塞其他独立宿主；App 可提示部分完成，工具可返回各宿主结果或保留外部原生来源的警告；Antigravity 全局写入 `~/.gemini/config/mcp_config.json`，项目级写入 `<workspace>/.agents/mcp_config.json`；`office-agy` 的会话覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留，AGY 项目配置无法禁用继承自全局的 MCP；覆盖层只把 `mcp_config.json` 作为受控副本，会话、登录与设置（首次运行时创建的 `antigravity-cli` 目录）仍落在真实 Gemini 根；Codex 与 Pi 的项目配置仍需各自宿主的原生工作区信任。
+  - **宿主差异**：DeepSeek Harness 仅沿用全局 MCP 设置（不支持项目级覆盖）；Antigravity 全局写入 `~/.gemini/config/mcp_config.json`，项目级写入 `<workspace>/.agents/mcp_config.json`；`office-agy` 的会话覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留，AGY 项目配置无法禁用继承自全局的 MCP；覆盖层只把 `mcp_config.json` 作为受控副本，会话、登录与设置（首次运行时创建的 `antigravity-cli` 目录）仍落在真实 Gemini 根；Codex 与 Pi 的项目配置仍需各自宿主的原生工作区信任。
 - **CLI 与 MCP 管理**：有权限的经理可在已绑定会话中用 `office_resource_list` / `office_resource_set` 查看或切换资源开关；`office-cli resources list/set` 复用同一套工具定义：
   ```sh
   office-cli --json resources list --project-ref prj-1
@@ -142,7 +138,7 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 |---|---|---|
 | **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；打开岗位抽屉查看职责、来信、关联 Work，或给席位发信 | `office_lookup`、`office_position_profile`、`office_position_duties_set`、`office_letter_list`、`office_letter_send` |
 | **宿主 / Hosts** | 查看全部已登记会话、宿主类型、承载岗位、加载版本、额度阻断与投递计数；执行会话下线（`unbind`，立即撤销当前绑定并从列表移除；岗位、岗位信箱、历史与 Work 保留；同一原会话可再次 `join`，但需管理员/Boss 审批，原岗位需另行任命；额度耗尽时无需下线） | `office_release_status`、`office_whoami`、`office_binding_revoke`、`office_request_create(kind="unbind")` |
-| **工作 / Work** | 按项目查看待审 Work、已完成 Work 来历图（`based_on` / `modifies`）与双向接续关系（明确区分真正无关联的 Work 与因私有项目权限导致关系数据缺失/部分不可读的项）、按模型筛选、并排比较审核轮次与用量；打开抽屉读提交并执行通过/退回审核 | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_runnable` |
+| **工作 / Work** | 按项目查看待审 Work 与已完成 Work 关系图（`based_on` / `modifies`）、按模型筛选、并排比较审核轮次与用量；打开抽屉读提交并执行通过/退回审核 | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_runnable` |
 | **资源 / Resources** | 在全局或项目工作区查看/开关本机 Skills 与托管 MCP；查看当前工作区本机路径，用「修改目录 / 新增工作区」选择目录并提交映射申请；在本页点右上角「刷新」按所选范围扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office_resource_list`、`office_resource_set`、`office_request_create(kind="workspace")`、`office-cli resources list/set` |
 | **用量 / Usage** | 查看按会话绑定汇总的线程 token 用量（输入、输出、缓存读取、含估算标记与未绑定记录） | `office_usage_read`（`group_by: "binding"` 或按 `project_ref` 查询） |
 | **设置 / Settings** | 切换管理员审批「在岗 / 停用」、调整合批窗口秒数（默认 90 秒，0 跳过等待）、切换 App 界面语言与浅/深色主题；语言切换会同步写入后端 `panel.locale`，各宿主在下次安全点或重载后按新语言输出 | `office_request_admin_set`、`office.locale.set`（App 写后端语言；合批窗口与界面偏好仅在 App 设置） |
@@ -162,7 +158,7 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 | **App 提示未连接** | 确认后台服务已运行：`launchctl print "gui/$(id -u)/com.agent-postoffice.officed"`；确认打开的是所选 Office home 下的 `BOXZ OFFICE.app`，然后点「刷新」。 |
 | **工具提示未绑定 / 未登记** | 在目标宿主会话先调用 `office_request_create({ "kind": "join", "reason": "..." })`，再用 `office_whoami({})` 确认个人地址。 |
 | **行动信发出后对方未自动唤醒** | ① 检查发送的是 `intent: "request"` 而非 `fyi` 或 `cc`；② 检查合批窗口是否尚未到期（默认 90 秒）；③ 在 App「宿主」页或 `office_release_status` 核对对方是否在线、是否处于额度阻断、岗位是否空缺，以及宿主是否属于支持自动唤醒的入口（普通 `agy` 终端不支持自动唤醒，须用 `office-agy`）；④ 读原信或 Work 现状，不要靠反复发信催促。 |
-| **交付或编辑被拒** | 看返回 `reason_code`：`stale` 请先 `office_work_get` 取最新 `version`；`submitted_contract_frozen` 说明 Work 正在待审，请先退回或撤回再改；`dependency_open` 说明 `waits_for` 前置未完成；`not_submitter` 说明待审提交属于前任，须由原提交人撤回或审核人退回；`out_of_scope` 请在 App「资源 / Resources」页或 `office_lookup` 核对已登记的工作区映射与 Work `scope`。 |
+| **交付或编辑被拒** | 看返回 `reason_code`：`stale` 请先 `office_work_get` 取最新 `version`；`submitted_contract_frozen` 说明 Work 正在待审，请先退回或撤回再改；`dependency_open` 说明 `waits_for` 前置未完成；`not_submitter` 说明待审提交属于前任，须由原提交人撤回或审核人退回；`out_of_scope` 请核对 `workspace-map.json` 与 Work `scope`。 |
 | **升级后旧会话仍是旧版本** | 刷新 App 不会重载宿主会话。请按各宿主原生方式重载/重连（详见[六宿主行为差异](HOSTS.md)），再用 `office_whoami` 核对 `loaded.version`。运行中的 MCP 客户端因协议 `listChanged=false` 不会自动推送新工具说明；**说明文字在重连或重载后更新，工具返回与系统信即时生效**。 |
 | **点「下线 / 全部下线」后会话消失，如何恢复上线** | 「下线」执行 `unbind`，立即撤销当前绑定并从「宿主」页移除；**岗位、岗位信箱、历史信件与 Work 全部保留**。同一原会话再次调用 `office_request_create({ "kind": "join", "reason": "..." })` 时，不再自动通过，而是进入管理员/Boss 审批；批准后以新代次恢复原个人信箱，原岗位需另行任命。若是模型额度耗尽，**无需点下线**——邮局会自动暂停唤醒并将审批按顺位流转，额度恢复后在原会话完成一轮对话即自动解封并补送积压来信。 |
 

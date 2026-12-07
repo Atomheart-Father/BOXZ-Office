@@ -145,24 +145,40 @@ class Endpoints:
         "letter.send": {"op", "act_key", "to", "cc", "subject", "intent", "need", "body",
                         "reply_to", "keep_open", "retry_ref"},
         "letter.archive": {"op", "act_key", "letter_id", "unit"},
-        "work.publish": {"op", "act_key", "work_ref", "files", "note", "replaces", "expected_version", "final"},
+        "work.publish": {"op", "act_key", "work_ref", "files", "note", "replaces", "expected_version", "final", "cycle", "issue"},
         # `work.read` 的展示字段：读权与字节鉴别全在 Core 的 `work.read`（唯一判据），
         # 分页/搜看形状全在 `r/artifact_read.stream_view`（唯一投影器）。两者都不认这四个字段 ——
         # 原样透传只会被 Core 的签名校验拒掉（“请求含未知字段”），于是线路永远拿不到分页。
         # 分流在端点：先扣下来，Core 只收身份与定位（work_ref/sub_ref/path），
         # 展示参数留给本模块交给 Core 的流式投影，不进 Core 业务签名。
-        "work.read": {"op", "work_ref", "sub_ref", "path", "lines", "search", "cursor", "limit"},
+        "work.read": {"op", "work_ref", "sub_ref", "compare_to", "path", "lines", "search", "cursor", "limit"},
     }
 
-    def _with_prepared_change_set(self, req):
+    def _with_prepared_change_set(self, req, *, workspace=None, report=None):
         """Wire files become a lazy snapshot, called only after Core authorizes access."""
         out = dict(req)
-        files = out.pop("files")
+        files = out["files"]
         work_ref = out.get("work_ref")
 
+        def groups_for():
+            if workspace is None:
+                if req.get("cycle") is not None and files == [] and isinstance(req.get("note"), str) and req["note"].strip():
+                    return []
+                return self._groups_for(work_ref, files)
+            scope, expected, output = workspace
+            if self.work_directory(work_ref, scope, conn=None) != expected:
+                raise self.mod.CoreError("conflict", "工作目录已变更",
+                                         en="The workspace mapping changed")
+            groups = [(str(output), scope, [f"{scope}/{file}" for file in files])] if files else []
+            groups.append((str(report.parent), scope, [report.name]))
+            return groups
+
         def prepare(check_paths, *, verify_only):
-            # Replays still verify the source digest without staging another copy.
-            groups = self._groups_for(work_ref, files)
+            # Older action rows can only be matched to their original file digests.
+            groups = groups_for()
+            if not groups:
+                check_paths([])
+                return [], [], lambda: {}, lambda: None
             roots = [(root, prefix) for root, prefix, _ in groups]
             artifact_root = None if verify_only else str(self.core._artifact_root())
             change_set, skipped, commit, close = self._publisher.prepare_change_sets(
@@ -171,7 +187,7 @@ class Endpoints:
             def guarded_commit():
                 # A repoint between the snapshot and the Core transaction must not publish
                 # bytes read under the old root: resolve the same scopes again before commit.
-                now = [(root, prefix) for root, prefix, _ in self._groups_for(work_ref, files)]
+                now = [(root, prefix) for root, prefix, _ in groups_for()]
                 if now != roots:
                     raise self._publisher.PublishRefused(
                         "工作区映射在读取成果后已变化，请重新提交交付",
@@ -246,10 +262,21 @@ class Endpoints:
             name = name.rsplit("/", 1)[0] if "/" in name else ""
         return None
 
-    def _groups_for(self, work_ref, files):
+    def work_directory(self, work_ref, scope, *, conn):
+        descriptor = self._groups_for(work_ref, [scope + "/.office-assistant"], conn=conn)[0]
+        return self._work_directory(descriptor, scope)
+
+    @staticmethod
+    def _work_directory(group, scope):
+        root, prefix, _ = group
+        base = Path(root).resolve()
+        directory = (base / scope[len(prefix):].lstrip("/")).resolve()
+        return directory if directory.is_relative_to(base) else None
+
+    def _groups_for(self, work_ref, files, *, conn=None):
         """Locate files under each Work scope's nearest authorized project root."""
-        roots, project_roots = self.core.work_scope_roots(work_ref)
-        mapping = read_workspace_map(self.core.home)
+        roots, project_roots = self.core.work_scope_roots(work_ref, conn=conn)
+        mapping = read_workspace_map(self.core.home, conn)
         if not isinstance(files, list) or not files:
             raise self.mod.CoreError("invalid_request", "files 必须是非空列表", en="files must be a non-empty list")
 
@@ -323,7 +350,7 @@ class Endpoints:
             en="%s requires a valid expected_version (the current Work version)" % op,
             field="expected_version")
 
-    def dispatch(self, req, trusted_ctx):
+    def dispatch(self, req, trusted_ctx, *, one_shot=False, workspace=None, report=None, source_version=None):
         """One request → one frame. Never raises for a business refusal."""
         try:
             if isinstance(req, dict) and (internal := {"prepare", "render", "groups"} & req.keys()):
@@ -360,11 +387,17 @@ class Endpoints:
             if op == "work.publish":
                 if "files" not in req:
                     raise self.mod.CoreError('invalid_request', '交付须提供 files', en='Publication requires files')
-                req = self._with_prepared_change_set(req)
+                req = self._with_prepared_change_set(req, workspace=workspace, report=report)
             if op == "work.read":
                 options = {k: req.pop(k) for k in ("lines", "search", "cursor", "limit") if k in req}
-                req["render"] = partial(self._artifacts.stream_view, **options)
-            result = self.core.handle(req, trusted_ctx)
+                view = self._artifacts.stream_view if req.get("compare_to") is None else self._artifacts.comparison_view
+                req["render"] = partial(view, **options)
+            if one_shot:
+                req.pop("op")
+                result = self.core._with_pending(trusted_ctx, lambda: self.core.work_publish(
+                    trusted_ctx["actor"], **req, _once=True, _once_source=source_version))
+            else:
+                result = self.core.handle(req, trusted_ctx)
         except self.mod.CoreError as exc:
             return self.refused(exc)
         except StorageError as exc:

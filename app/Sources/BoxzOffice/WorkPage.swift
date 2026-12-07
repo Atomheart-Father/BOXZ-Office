@@ -1,9 +1,7 @@
 import SwiftUI
 import OfficeClient
 
-/// Work：已完成 Work 的来历图。每个项目一页；只画已完成的，节点之间只有"依据"和"修改"两种线，从左到右 = 从来源到后续；
-/// 没有任何关系的放在图下方。节点上写承办人、承办用量和审核轮次。
-/// 数据来自带摘要的已完成 Work 列表。
+/// 当前项目的主线 Work 图。依据、修改画线，其余关系仍可直达详情。
 struct WorkPage: View {
     @ObservedObject var desk: DeskModel
     @State private var reviewOpen = false
@@ -13,17 +11,17 @@ struct WorkPage: View {
     }
 
     var body: some View {
-        let nodes = desk.doneInTab.map { NodeFacts(row: $0, desk: desk) }
+        let nodes = desk.mainWorkInTab.map { NodeFacts(row: $0, desk: desk) }
         PageScaffold {
             PageTitle(title: Page.work.title, fixture: nodes.contains { $0.usage.simulated }) { stats }
-            Text(tr("已完成 Work 分析", "Completed-Work analysis")).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 2)
             if reviewOpen { reviewList.padding(.top, 18) }
             if let tab = desk.currentWorkTab {
                 ProjectTabs(desk: desk, current: tab).padding(.top, 26)
                 if workVisibility == .none {
                     Text(workVisibility.note ?? "").font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
                 } else {
-                    PanelBody(panel: desk.completed) { list in
+                    RecurringWorkSection(desk: desk, project: tab).id(tab + "/" + workVisibility.rawValue)
+                    PanelBody(panel: desk.mainWork) { list in
                         let count = workVisibility == .limited
                             ? tr("本页 \(list.items.count) / 可见 \(list.total)", "This page \(list.items.count) / \(list.total) visible")
                             : tr("本页 \(list.items.count) / 共 \(list.total)", "This page \(list.items.count) / \(list.total) total")
@@ -31,14 +29,14 @@ struct WorkPage: View {
                             .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 12)
                         graph(nodes, rows: list.items)
                         HStack {
-                            if desk.completedCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadCompleted(cursor: nil) } } }
-                            if list.hasMore, let next = list.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadCompleted(cursor: next) } } }
+                            if desk.mainWorkCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadMainWork(cursor: nil) } } }
+                            if list.hasMore, let next = list.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadMainWork(cursor: next) } } }
                         }.padding(.top, 12)
                     }
-                    if case .done = desk.completed, desk.completed.fact != nil {
+                    if case .done = desk.mainWork, desk.mainWork.fact != nil {
                         HStack {
-                            BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadCompleted(cursor: desk.completedCursor) } }
-                            if desk.completedCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadCompleted(cursor: nil) } } }
+                            BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadMainWork(cursor: desk.mainWorkCursor) } }
+                            if desk.mainWorkCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadMainWork(cursor: nil) } } }
                         }
                     }
                 }
@@ -47,7 +45,7 @@ struct WorkPage: View {
                     Text(tr("0 个项目", "No projects")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
                 }
             }
-            ReadAt(desk: desk, what: "Work", fact: desk.completed.fact).padding(.top, 40)
+            ReadAt(desk: desk, what: "Work", fact: desk.mainWork.fact).padding(.top, 40)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { if desk.workPicked.count >= 2 { CompareBar(desk: desk, refs: desk.workPicked) { desk.workPicked = [] } } }
     }
@@ -56,8 +54,8 @@ struct WorkPage: View {
 
     @ViewBuilder private var stats: some View {
         HStack(alignment: .bottom, spacing: Theme.statGap) {
-            let label = workVisibility == .full ? tr("本项目已完成", "Project completed") : tr("可见已完成", "Visible completed")
-            let count = workVisibility == .none ? tr("不可见", "Hidden") : desk.completed.text { "\($0.total)" }
+            let label = workVisibility == .full ? tr("本项目主线", "Project Work") : tr("可见主线", "Visible project Work")
+            let count = workVisibility == .none ? tr("不可见", "Hidden") : desk.mainWork.text { "\($0.total)" }
             Stat(value: count, label: label)
             Button { reviewOpen.toggle() } label: {
                 Stat(value: desk.reviews.text { "\($0.total)" }, label: tr("待你审核", "Awaiting your review"))
@@ -80,7 +78,7 @@ struct WorkPage: View {
                         Text(w.ref).font(Theme.Font.mono)
                         Text(w.objective).font(Theme.Font.f14).lineLimit(1)
                         Spacer(minLength: 0)
-                        Text(desk.seatName(w.assignee)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        Text(workAssigneeName(w, desk: desk)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
                     }
                     .padding(.vertical, 9).contentShape(Rectangle())
                 }
@@ -112,11 +110,13 @@ struct WorkPage: View {
         let complete = Set(all.filter(\.relationsKnown).map(\.row.ref))
         let g = WorkGraph(refs: rows.map(\.ref), relations: outgoing, reversed: incoming, complete: complete)
         let layout = GraphLayout(graph: g)
+        let placed = Set(g.layers.joined()).union(g.isolated)
+        let related = all.filter { !placed.contains($0.row.ref) }
         let names = Self.modelNames(all)
         if rows.isEmpty {
             Text(workVisibility == .limited
-                 ? tr("没有可见的已完成 Work", "No visible completed Work")
-                 : tr("这个项目还没有已完成的 Work", "No completed Work in this project yet")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
+                 ? tr("没有可见的主线 Work", "No visible project Work")
+                 : tr("这个项目还没有 Work", "No Work in this project yet")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
         } else {
             if !names.isEmpty { modelFilter(names).padding(.top, 18) }
             if !g.layers.isEmpty {
@@ -134,6 +134,11 @@ struct WorkPage: View {
                 }
                 .padding(.top, 12)
                 legend.padding(.top, 18)
+            }
+            if !related.isEmpty {
+                FlowLayout(spacing: GraphLayout.rowGap) {
+                    ForEach(related, id: \.row.ref) { node($0) }
+                }.padding(.top, 12)
             }
             relationPanel(all, rows: rows)
             if !g.isolated.isEmpty {
@@ -167,8 +172,14 @@ struct WorkPage: View {
                         ForEach(f.relations ?? [], id: \.self) { r in
                             relationButton(r.forwardLabel, r.target)
                         }
-                        ForEach(f.reversed ?? [], id: \.self) { r in
+                        ForEach((f.reversed ?? []).filter { $0.kind != "belongs_to" }, id: \.self) { r in
                             relationButton(r.reverseLabel, r.target)
+                        }
+                        if f.collaboratorCount > 0 {
+                            Button { desk.openWork(f.row.ref, collaboration: true) } label: {
+                                Text(tr("协作 \(f.collaboratorCount) 件", "Collaboration · \(f.collaboratorCount)"))
+                                    .font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                            }.buttonStyle(.plain).focusRing()
                         }
                     }
                 }
@@ -244,6 +255,7 @@ struct WorkPage: View {
         return s.relationsComplete && s.reversedComplete
     }
     var hasAnyRelation: Bool { !(relations ?? []).isEmpty || !(reversed ?? []).isEmpty }
+    var collaboratorCount: Int { (reversed ?? []).filter { $0.kind == "belongs_to" && $0.target != row.ref }.count }
     var rounds: Int? { row.summary?.reviewRounds }
     var spent: UsageCell? { usage.card.flatMap { $0.covered ? $0.assignee?.cell : nil } }
     /// 承办用的模型（没拆 / 没读到 = 空 = "未知"）。
@@ -280,14 +292,20 @@ private struct GraphNode: View {
                 if NSEvent.modifierFlags.contains(.command) { toggle() } else { desk.openWork(w.ref) }
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(w.ref).font(Theme.Font.mark.weight(.semibold)).foregroundStyle(Theme.ink2)
-                    Text(desk.seatName(w.assignee) + " · " + facts.modelText).font(Theme.Font.small)
-                        .foregroundStyle(facts.assigneeModels.isEmpty ? Theme.ink3 : Theme.ink2).lineLimit(1)
-                    HStack(spacing: 10) {                                                          // ③ 入 / 出 token（醒目）+ 审核轮次
-                        Text(tr("入 ", "In ") + facts.inText + tr("  出 ", "  Out ") + facts.outText).font(.system(size: 14, weight: .bold, design: .monospaced)).lineLimit(1).minimumScaleFactor(0.7)
-                        Spacer(minLength: 0)
-                        Text(tr("审核 ", "Rounds ") + facts.roundsText).font(Theme.Font.sub).foregroundStyle(Theme.ink2).lineLimit(1)
-                    }
+                    Text(w.ref).font(Theme.Font.mark.weight(.semibold)).foregroundStyle(Theme.ink3)
+                    Text(w.objective).font(Theme.Font.f14Bold).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Text(w.waiting ? tr("等待中", "Waiting") : w.state.displayName)
+                        if w.state == .submitted, !w.reviewer.isEmpty {
+                            let reviewer = desk.seatName(w.reviewer)
+                            Text(tr("审核 \(reviewer)", "Review · \(reviewer)")).lineLimit(1)
+                        } else {
+                            Text(workAssigneeName(w, desk: desk)).lineLimit(1)
+                        }
+                        if facts.collaboratorCount > 0 {
+                            Text(tr("协作 \(facts.collaboratorCount)", "Team \(facts.collaboratorCount)"))
+                        }
+                    }.font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(1)
                 }
                 .padding(.horizontal, 11).padding(.vertical, 9)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -297,7 +315,7 @@ private struct GraphNode: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).onHover { hover = $0 }.focusRing()
-            .accessibilityLabel(Text(w.ref))
+            .accessibilityLabel(Text(w.ref + " · " + w.objective + " · " + w.state.displayName))
             Button(action: toggle) {                                                              // 右上角：选中以便比较
                 Square(filled: picked, tone: Theme.ink).padding(7).contentShape(Rectangle())
             }
@@ -335,7 +353,7 @@ private struct CompareBar: View {
     private let labelW: CGFloat = 72, colW: CGFloat = 214
 
     var body: some View {
-        let items = refs.compactMap { r in desk.doneInTab.first { $0.ref == r }.map { NodeFacts(row: $0, desk: desk) } }
+        let items = refs.compactMap { r in desk.mainWorkInTab.first { $0.ref == r }.map { NodeFacts(row: $0, desk: desk) } }
         VStack(alignment: .leading, spacing: 0) {
             Rectangle().fill(Theme.ink).frame(height: Theme.Line.hair)
             HStack(alignment: .top, spacing: 0) {
@@ -371,7 +389,7 @@ private struct CompareBar: View {
                 Text(f.row.ref).font(Theme.Font.mark.weight(.semibold)).foregroundStyle(Theme.ink3)
                 Text(f.row.objective).font(Theme.Font.small.weight(.bold)).lineLimit(1)
             }.frame(height: 34, alignment: .topLeading)
-            cell(desk.seatName(f.row.assignee)); cell(f.modelText); cell(f.inText, mono: true); cell(f.outText, mono: true)
+            cell(workAssigneeName(f.row, desk: desk)); cell(f.modelText); cell(f.inText, mono: true); cell(f.outText, mono: true)
             cell(f.roundsText); cell(f.cacheText, mono: true)
         }
         .frame(width: colW, alignment: .leading)
@@ -420,4 +438,9 @@ struct FlowLayout: Layout {
         }
         return (frames, CGSize(width: maxW, height: y + rowH))
     }
+}
+
+@MainActor
+func workAssigneeName(_ work: WorkRow, desk: DeskModel) -> String {
+    work.temporaryWorker ? tr("临时工", "Temporary worker") : desk.seatName(work.assignee)
 }

@@ -271,26 +271,6 @@ def _snapshot(scope_fd, rel, cap, store_fd, where):
             os.close(f)
 
 
-def _intact(store_fd, name, size):
-    try:
-        st = os.stat(name, dir_fd=store_fd, follow_symlinks=False)
-    except OSError:
-        return False
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != size:
-        return False
-    h = hashlib.sha256()
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=store_fd)
-    try:
-        while True:
-            chunk = os.read(fd, CHUNK)
-            if not chunk:
-                break
-            h.update(chunk)
-    finally:
-        os.close(fd)
-    return h.hexdigest() == name
-
-
 #: macOS shadow files on exFAT/external disks are not results. Only real AppleDouble content is skipped (counted).
 APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
 
@@ -342,15 +322,6 @@ def _drop_temps(store_fd, temps):
             pass
 
 
-def _commit_temps(store_fd, temps):
-    """把临时对象改名成摘要名（**固化**）。摘要名已存在且字节一致 ⇒ 只删临时对象。"""
-    for tmp, digest, size in temps:
-        if _intact(store_fd, digest, size):
-            os.unlink(tmp, dir_fd=store_fd)
-        else:
-            os.rename(tmp, digest, src_dir_fd=store_fd, dst_dir_fd=store_fd)
-
-
 def _plan_group(scope, prefix, files):
     """校验这一组的文件（**不碰成果库**）：返回 `(where, items)`。
 
@@ -379,8 +350,7 @@ def _plan_group(scope, prefix, files):
 def _snapshot_group(scope, prefix, where, items, store_fd, max_bytes):
     """这一组的**快照阶段**：读文件、算摘要、把字节写进成果库的临时对象。
 
-    返回 `(out, skipped, temps)`；**不提交**（提交由 `_commit_temps` 做）——
-    这样多个工作空间可以“全部成功才一起固化”（W77 / #24）。
+    返回 `(out, skipped, temps)`；所有工作区快照通过后才一起固化。
     任何一步失败 ⇒ 这一组写的临时对象全部清掉（不留半份）。
     """
     scope_fd = os.open(scope, os.O_RDONLY | os.O_DIRECTORY)
@@ -418,7 +388,7 @@ def prepare_change_sets(groups, *, artifact_root=None, max_bytes=MAX_BYTES, chec
 
     Returns ``(change_set, skipped_shadow_paths, commit, close)``. The caller must pass
     ``commit`` to Core's authenticated submission transaction and call ``close`` in a
-    ``finally`` block. Until Core invokes ``commit`` after its write-transaction checks, all
+    ``finally`` block. Commit returns the bytes counted for each installed digest. Until Core invokes ``commit`` after its write-transaction checks, all
     result bytes remain temporary and ``close`` removes them on refusal or conflict.
     """
     plans = [(root, prefix, *_plan_group(root, prefix, files)) for root, prefix, files in groups]
@@ -428,7 +398,7 @@ def prepare_change_sets(groups, *, artifact_root=None, max_bytes=MAX_BYTES, chec
     store_fd = _open_store(artifact_root)
     pending = []
     closed = False
-    committed = False
+    committed = None
     try:
         out, skipped = [], []
         for scope_root, prefix, where, items in plans:
@@ -450,10 +420,14 @@ def prepare_change_sets(groups, *, artifact_root=None, max_bytes=MAX_BYTES, chec
         nonlocal committed
         if closed:
             raise RuntimeError("prepared workspace publish is already closed")
-        if not committed:
-            _commit_temps(store_fd, pending)
+        if committed is None:
+            # Each temp was hashed while writing and synced. Concurrent publishers of
+            # the same digest can replace only identical bytes. GC holds the exclusive store lock.
+            for tmp, digest, _ in pending:
+                os.replace(tmp, digest, src_dir_fd=store_fd, dst_dir_fd=store_fd)
+            committed = {digest: size for _, digest, size in pending}
             pending.clear()
-            committed = True
+        return committed
 
     def close():
         nonlocal closed, store_fd

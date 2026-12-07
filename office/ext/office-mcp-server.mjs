@@ -17,7 +17,7 @@
 // descriptor the endpoint host wrote and the listener fixed to the socket; a tool argument that
 // claimed one would be an unknown field and would be refused.
 
-import { OFFICE_TOOLS, TOOL_NAMES, toolSpecs } from "../ext/office_tool_spec.mjs";
+import { OFFICE_TOOLS, TOOL_NAMES, toolSpecs, workInstructions } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
 import { renderToolResult } from "../ext/office_result.mjs";
 import { createOfficeSocket, openSession, resolveLocale, splitFlags } from "../ext/office_socket.mjs";
@@ -101,6 +101,7 @@ async function handle(msg) {
 				protocolVersion: "2024-11-05",
 				capabilities: { tools: { listChanged: false } },
 				serverInfo: { name: "office-tools", version: "1.1.0" },
+				instructions: workInstructions(locale()),
 			};
 		case "tools/list": {
 			// Capabilities are unknown before the first whoami, so the table is the honest full set:

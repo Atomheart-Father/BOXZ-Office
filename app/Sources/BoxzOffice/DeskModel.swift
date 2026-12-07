@@ -39,12 +39,13 @@ private struct Needs {
 
 @MainActor
 final class DeskModel: ObservableObject {
+    @Published var periodicRevision = 0
     @Published var page: Page = .org {
         didSet {
             guard page != oldValue else { return }
             if page != .host { focusBinding = nil }
             if page == .org { wake() }
-            if page == .work { queueCompleted(includeReviews: true) } else { load(needs(page)) }
+            if page == .work { queueMainWork(includeReviews: true) } else { load(needs(page)) }
         }
     }
     /// Resources 页当前项目页签（nil = 全局）；启动参数取证也会先放这里。
@@ -53,7 +54,7 @@ final class DeskModel: ObservableObject {
     @Published var resourceRefresh = 0
     /// Work 页当前项目页签（nil = 第一个项目）。
     @Published var workTab: String? {
-        didSet { if page == .work && effectiveWorkTab(oldValue) != currentWorkTab { queueCompleted() } }
+        didSet { if page == .work && effectiveWorkTab(oldValue) != currentWorkTab { queueMainWork() } }
     }
     /// 界面语言（设置页切换；存本机）。
     @Published var lang: Lang {
@@ -81,6 +82,8 @@ final class DeskModel: ObservableObject {
     @Published var threads: Panel<ThreadUsagePage> = .loading
     @Published var adminApproval: Panel<AdminApproval> = .loading
     @Published var batchWindowSeconds: Int?
+    @Published var assistantProfile: AssistantProfile?
+    @Published var assistantHosts: [String] = []
     @Published var adminHolder: Panel<String?> = .loading
     /// 宿主页要高亮 / 滚到的绑定（从组织页的"未分配"点过来）。
     @Published var focusBinding: String?
@@ -91,8 +94,9 @@ final class DeskModel: ObservableObject {
     @Published var whoami: Panel<String> = .loading
     @Published var projects: Panel<[ProjectDetail]> = .loading
     @Published var work: Panel<WorkList> = .loading
-    @Published var completed: Panel<WorkList> = .loading
-    @Published private(set) var completedCursor: String?
+    @Published var workCollaborationExpanded = false
+    @Published var mainWork: Panel<WorkList> = .loading
+    @Published private(set) var mainWorkCursor: String?
     @Published var projectWork: Panel<WorkList> = .loading
     @Published private(set) var projectCursor: String?
     @Published var reviews: Panel<WorkList> = .loading
@@ -284,16 +288,20 @@ final class DeskModel: ObservableObject {
         inbox = .done(inboxResult)
         if current("requests", requestGeneration), requestCursor == requestPage { requests = .done(requestResult) }
         hosts = .done(hostResult)
-        if page == .work { await fetchCompleted(cursor: completedCursor) }
+        if page == .work { await fetchMainWork(cursor: mainWorkCursor) }
         if case .project = drawer { await fetchProjectWork(cursor: projectCursor) }
         guard current("refresh", generation) else { return }
         adminApproval = .done(contract.adminApproval(context: context))
         if !isFixture, case .ok(let office) = context {
             batchWindowSeconds = office.batchWindowSeconds
+            assistantProfile = office.assistantProfile
+            assistantHosts = office.assistantHosts
             contextWorkspaces = office.workspaces ?? []
             if let raw = office.locale, let remote = Lang(rawValue: raw), remote != lang { lang = remote }
         } else {
             batchWindowSeconds = nil
+            assistantProfile = nil
+            assistantHosts = []
             contextWorkspaces = []
         }
         if !inboxTabChosen, let rs = requests.value {         // 待办抽屉默认落在有事要做的那一页
@@ -319,15 +327,25 @@ final class DeskModel: ObservableObject {
         }
 
         if tab != currentWorkTab || scopeChanged(tab) {
-            _ = ticket("completed")
-            completedCursor = nil
-            completed = .loading
+            _ = ticket("mainWork")
+            mainWorkCursor = nil
+            mainWork = .loading
             workPicked = []
         }
         if case .project(let ref) = drawer, scopeChanged(ref) {
             _ = ticket("projectWork")
             projectCursor = nil
             projectWork = .loading
+        }
+        if case .work(let ref) = drawer, let roster = panel.value {
+            let project = String(ref.prefix { $0 != "/" })
+            let visible = roster.first { $0.ref == project }?.workVisibility
+            let hidden = visible == nil || visible == ProjectDetail.WorkVisibility.none
+            if hidden || scopeChanged(project) {
+                _ = ticket("work:" + ref)
+                workDetails.removeValue(forKey: ref)
+                if hidden { drawer = nil }
+            }
         }
     }
 
@@ -395,8 +413,8 @@ final class DeskModel: ObservableObject {
         projects.value?.first { $0.ref == project }?.workVisibility ?? .full
     }
 
-    /// 当前页签里画在图上的 Work：已完成的。进行中 / 待审核 / 已取消的不画，也不读详情。
-    var doneInTab: [WorkRow] { completed.value?.items ?? [] }
+    /// 只拉当前项目这一页主线，协作成果留在详情。
+    var mainWorkInTab: [WorkRow] { mainWork.value?.items ?? [] }
     func loadRequests(cursor: String?) async {
         requestCursor = cursor
         requests = .loading
@@ -417,29 +435,30 @@ final class DeskModel: ObservableObject {
         contract.workUsage(ref: ref, real: usage)
     }
 
-    private func fetchCompleted(cursor: String?) async {
-        guard let project = currentWorkTab else { completed = .loading; return }
-        let generation = ticket("completed")
+    private func fetchMainWork(cursor: String?) async {
+        guard let project = currentWorkTab else { mainWork = .loading; return }
+        let generation = ticket("mainWork")
         guard workVisibility(in: project) != .none else {
-            completedCursor = nil
-            completed = .loading
+            mainWorkCursor = nil
+            mainWork = .loading
             workPicked = []
             return
         }
-        completedCursor = cursor
+        mainWorkCursor = cursor
         let reads = self.reads
-        let read = await Task.detached { reads.projectWorkPage(projectRef: project, cursor: cursor, completedOnly: true) }.value
-        if current("completed", generation) && currentWorkTab == project && completedCursor == cursor {
-            completedCursor = read.cursor
-            completed = .done(read.result)
+        let read = await Task.detached { reads.projectWorkPage(projectRef: project, cursor: cursor, mainOnly: true) }.value
+        if current("mainWork", generation) && currentWorkTab == project && mainWorkCursor == cursor {
+            mainWorkCursor = read.cursor
+            mainWork = .done(read.result)
+            periodicRevision += 1
             if case .ok(let page) = read.result { workPicked = workPicked.filter { ref in page.items.contains { $0.ref == ref } } }
         }
     }
 
-    func loadCompleted(cursor: String?) async {
+    func loadMainWork(cursor: String?) async {
         workPicked = []
-        completed = .loading
-        await fetchCompleted(cursor: cursor)
+        mainWork = .loading
+        await fetchMainWork(cursor: cursor)
     }
 
     private func fetchProjectWork(cursor: String?) async {
@@ -464,17 +483,17 @@ final class DeskModel: ObservableObject {
         await fetchProjectWork(cursor: cursor)
     }
 
-    private func queueCompleted(includeReviews: Bool = false) {
+    private func queueMainWork(includeReviews: Bool = false) {
         workPicked = []
-        completedCursor = nil
-        completed = .loading
+        mainWorkCursor = nil
+        mainWork = .loading
         let project = currentWorkTab
         let prev = loading
         loading = Task {
             await prev?.value
             guard self.page == .work else { return }
             async let review: Void = includeReviews ? self.loadReviews(cursor: self.reviewCursor) : ()
-            if self.currentWorkTab == project { await self.loadCompleted(cursor: nil) }
+            if self.currentWorkTab == project { await self.loadMainWork(cursor: nil) }
             await review
         }
     }
@@ -544,7 +563,10 @@ final class DeskModel: ObservableObject {
 
     // MARK: 视图用的小方法
 
-    func openWork(_ ref: String) { drawer = .work(ref) }
+    func openWork(_ ref: String, collaboration: Bool = false) {
+        workCollaborationExpanded = collaboration
+        drawer = .work(ref)
+    }
     func openSeat(_ addr: String) { drawer = .seat(addr) }
 
     /// 从组织页的"未分配"跳到宿主页对应的那张卡。

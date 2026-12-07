@@ -52,8 +52,11 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
         let workspaceFields = kind == "workspace"
             ? [params["path"] as? String, params["project_ref"] as? String].compactMap { $0 }
             : []
+        let projectAction = kind == "project_archive"
+            ? [params["archived"] as? Bool == false ? tr("恢复项目", "Restore project") : tr("归档项目", "Archive project")]
+            : []
         let details = [params["name"], params["action"], params["grant_ref"], proposed?["name"], proposed?["project_ref"]]
-            .compactMap { $0 as? String } + workspaceFields + scope + (params["letter_ids"] as? [String] ?? [])
+            .compactMap { $0 as? String } + workspaceFields + projectAction + scope + (params["letter_ids"] as? [String] ?? [])
         let paramsText = summaryParams.isEmpty ? "" : ((try? JSONSerialization.data(withJSONObject: summaryParams, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])).flatMap { String(data: $0, encoding: .utf8) } ?? "")
         return PendingRequest(ref: ref, version: version, state: state, kind: kind, applicant: applicant,
                               target: r["target"] as? String, position: r["position"] as? String, reason: r["reason"] as? String ?? "",
@@ -203,10 +206,23 @@ public struct OfficeContext: Sendable {
     public let actor: String
     public let adminApproval: AdminApproval?
     public let batchWindowSeconds: Int?
+    public let assistantProfile: AssistantProfile?
+    public let assistantHosts: [String]
     /// 后端当前语言；旧服务不返回 = nil（保持本机选择）。
     public let locale: String?
     /// 后端可见的工作区逻辑名；旧服务不返回 = nil。
     public let workspaces: [String]?
+}
+
+public struct AssistantProfile: Equatable, Sendable {
+    public let host: String
+    public let model: String
+
+    static func parse(_ raw: Any?) -> Self? {
+        guard let values = raw as? [String: Any], let host = values["host"] as? String,
+              let model = values["model"] as? String else { return nil }
+        return Self(host: host, model: model)
+    }
 }
 
 /// 运行时读受控端点。演示和截图显式注入夹具。

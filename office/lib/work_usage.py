@@ -23,6 +23,16 @@ ACTION = "usage.record"
 ISSUED_AT = "SELECT MIN(acted_at_ms)/1000.0 FROM binding_events WHERE binding_id={} AND op='registered'"
 
 
+def record_temporary_usage(conn, run, manager, tokens):
+    """An ephemeral process uses its Work as the only attribution target."""
+    if tokens and any(value is not None for value in tokens.values()):
+        conn.execute(
+            "INSERT OR IGNORE INTO usage(entry_id,harness,actor,work_ref,role_in_work,model,"
+            " tokens_in,tokens_out,tokens_cache,attribution,at) VALUES(?,?,?,?,'assignee',?,?,?,?,'temporary',?)",
+            ("work-once:" + run["run_id"], run["host"], manager, run["work_ref"], run["model"],
+             *(tokens.get(key) for key in USAGE_KEYS), time.time()))
+
+
 class UsageOperations:
     def _usage_bad(self, field, msg, code="invalid_request", **kw):
         t = TEXT[msg]
@@ -116,6 +126,8 @@ class UsageOperations:
             where, params = "actor=? AND ", (actor,)
             if by_binding and actor == self._request_user():
                 where, params = "", ()
+            if project_ref is None:
+                where += "attribution <> 'temporary' AND "
             if project_ref is not None:
                 project = conn.execute("SELECT * FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
                 holders = _positions_held(conn, actor) if project and project["visibility"] == "private" else None

@@ -4,6 +4,7 @@ import json
 import position_knowledge
 import work_result
 import work_runnable
+from storage import PROJECT_ARCHIVE_PREFIX
 
 
 def archived_recipients(conn, boxes):
@@ -36,22 +37,24 @@ class PositionOperations:
         self._check_actor(actor)
         position = self._profile_position(position)
         with self._txn(read_only=True) as conn:
-            can_edit, _ = self._position_duty_access(conn, actor, position, now_ts)
-            if not can_edit and not self._on_duty(conn, actor, position):
+            can_edit, _ = self._position_edit_access(conn, actor, position, now_ts)
+            if not can_edit:
                 raise self.CoreError("forbidden", "无权查看该岗位职责", en="You cannot view this position's duties")
             if not self._position_exists(conn, position):
                 raise self.CoreError("not_found", "岗位不存在或已撤销", en="The position does not exist or is retired")
             return {"ok": True, **self._position_spec(conn, position), "can_edit": can_edit}
 
-    def _position_duty_access(self, conn, actor, position, now_ts):
+    def _position_edit_access(self, conn, actor, position, now_ts):
+        """The same authority edits duties and knowledge on an existing position."""
         row = conn.execute("SELECT holder, project_ref FROM position_holders WHERE position=?",
                            (position,)).fetchone()
+        governance = actor == self._request_user() or self._is_governance(conn, actor)
         if row is None:
-            return actor == self._request_user(), False
+            return governance, False
         holder = row["holder"]
         own = actor == position or bool(holder and (actor == holder or self._request_person(conn, actor) == holder))
-        can_edit = (actor == self._request_user() or own
-                    or self._can_manage_project(conn, actor, row["project_ref"], now_ts))
+        can_edit = (governance or own or self._can_manage_project(conn, actor, row["project_ref"], now_ts)
+                    or self._on_duty(conn, actor, position))
         return can_edit, bool(holder and not own)
 
     def _profile_position(self, position):
@@ -69,10 +72,10 @@ class PositionOperations:
         params = {"position": position, "duties": duties, "expected_duties": expected_duties}
         op = "position.duties.set"
         with self._txn() as conn:
-            can_edit, notify = self._position_duty_access(conn, actor, position, now_ts)
+            can_edit, notify = self._position_edit_access(conn, actor, position, now_ts)
             if not can_edit:
-                raise self.CoreError("forbidden", "只有组织用户、现任或所属项目的经理可以编辑岗位职责",
-                                     en="Only the operator, current holder, or project manager can edit these duties")
+                raise self.CoreError("forbidden", "无权编辑这个岗位",
+                                     en="You cannot edit this position")
             replay, digest = self.storage.action_replay(conn, actor, op, act_key, params)
             if replay is not None:
                 return replay
@@ -96,7 +99,7 @@ class PositionOperations:
             return result
 
     def _on_duty(self, conn, actor, position):
-        """"在岗"的唯一一份：本人是该岗现任（或本人就是岗位会话），或沿汇报线（`reports_to` 逐级向上）某一岗的现任。知识、资源、信箱共用。"""
+        """"在岗"的唯一一份：本人是该岗现任（或本人就是岗位会话），或沿汇报线（`reports_to` 逐级向上）某一岗的现任。"""
         seen, cur = set(), position
         while isinstance(cur, str) and cur and cur not in seen:
             seen.add(cur)
@@ -151,16 +154,24 @@ class PositionOperations:
         if not self._position_exists(conn, position):
             raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field="position")
         now, up = self._now(now_ts), self._position_spec(conn, position).get("reports_to")
-        duties = conn.execute("SELECT work_ref, assignee_ref FROM work WHERE state IN ('Active','Submitted')"
+        duties = conn.execute("SELECT work_ref, assignee_ref, state FROM work WHERE state IN ('Planned','Active','Submitted')"
                               " AND (assignee_ref=? OR reviewer_ref=?) ORDER BY work_ref", (position, position)).fetchall()
-        open_reviews = [ref for ref, assignee in duties if assignee != position]
+        review_assignments = [ref for ref, assignee, _ in duties if assignee != position]
+        open_reviews = list(work_result.current_submissions(conn, (
+            ref for ref, assignee, state in duties if assignee != position and state == "Submitted")))
         if open_reviews:
-            raise self.CoreError("conflict", "请先为岗位 %r 的审核任务换审或单独取消：%s"
+            raise self.CoreError("conflict", "请先为岗位 %r 的待审 Work 换审或单独取消：%s"
                                  % (position, "、".join(open_reviews)),
-                                 en="Reassign review or explicitly cancel these Work items before retiring %r: %s"
+                                 en="Reassign review or explicitly cancel these pending reviews before retiring %r: %s"
                                     % (position, ", ".join(open_reviews)),
                                  reason_code="position_has_open_reviews", work=open_reviews)
-        open_work = [ref for ref, _ in duties]
+        if review_assignments:
+            raise self.CoreError("conflict", "请先为岗位 %r 预定审核的 Work 换审或单独取消：%s"
+                                 % (position, "、".join(review_assignments)),
+                                 en="Reassign review or explicitly cancel these Work items with future review assigned to %r: %s"
+                                    % (position, ", ".join(review_assignments)),
+                                 reason_code="position_has_review_assignments", work=review_assignments)
+        open_work = [ref for ref, _, _ in duties]
         if open_work and not cancel_work:
             raise self.CoreError("conflict", "岗位 %r 名下还有未完成的 Work：%s；先改派，或带 cancel_work 一并取消"
                                  % (position, "、".join(open_work)),
@@ -263,12 +274,20 @@ class PositionOperations:
     def _position_inherited_work(self, conn, position, who, generation, now_ts):
         runnable = work_runnable.runnable_work(conn, who, position, person=who, now_ts=now_ts)
         from delivery import coord
+        from lib import work_periodic
         from delivery.selection import candidates, FORMAL_KINDS
+        at = work_periodic.due.now() if now_ts is None else now_ts
+        seat = conn.execute("SELECT project_ref FROM position_holders WHERE position=?", (position,)).fetchone()
+        if seat and seat["project_ref"]:
+            work_periodic.retarget_pending(self, conn, at, project=seat["project_ref"], handover=position)
         notices = {(row["meta"].get("work_ref"), row["meta"].get("system"))
                    for row in candidates(conn, position)
                    if row["created_at"] is not None and row["kind"] in FORMAL_KINDS}
         for item in runnable["items"]:
             event = "review_requested" if item["action"] == "review" else "assigned"
+            if event == "assigned" and (periodic := work_periodic.read(conn, item["work_ref"])):
+                work_periodic.handover_cycle(self, conn, item, periodic, position, generation, at)
+                continue
             kinds = (("work.review_requested",) if event == "review_requested"
                      else work_runnable.ASSIGNEE_NOTICE_KINDS)
             if not any((item["work_ref"], kind) in notices for kind in kinds):
@@ -323,6 +342,7 @@ class PositionOperations:
         operator = self._request_user()
         with self._txn(read_only=True) as conn:
             full_directory = (roster or project_search) and (actor == operator or self._is_governance(conn, actor))
+            include_archived = full_directory and (project_ref is not None or project_search)
             held = work_result._positions_held(conn, actor)
             allowed_positions = held | {actor}
             matching_positions = [name for name in allowed_positions if query and query == name.casefold()]
@@ -332,11 +352,18 @@ class PositionOperations:
             managed = self._managed_project_refs(conn, actor, now_ts=now_ts)
             projects, matches = [], []
             for project in conn.execute(
-                    "SELECT project_ref, name, visibility FROM projects WHERE (? IS NULL OR project_ref=?)"
-                    " ORDER BY project_ref", (project_ref, project_ref)):
+                    "SELECT project_ref, name, visibility,"
+                    " EXISTS (SELECT 1 FROM meta WHERE k=?||projects.project_ref) AS archived"
+                    " FROM projects WHERE (? IS NULL OR project_ref=?) ORDER BY project_ref",
+                    (PROJECT_ARCHIVE_PREFIX, project_ref, project_ref)):
                 ref = project["project_ref"]
                 project_matches = not query or query == ref.casefold() or project["name"].casefold().startswith(query)
                 if project_search and not project_matches:
+                    continue
+                if project["archived"]:
+                    if include_archived:
+                        projects.append({"project_ref": ref, "name": project["name"],
+                                         "visibility": project["visibility"], "archived": True})
                     continue
                 include_project = project_ref is not None or project_matches or query in {"manager", "经理"}
                 restricted = project["visibility"] == "private" and ref not in managed
@@ -447,17 +474,15 @@ class PositionOperations:
     def _knowledge_refusal(self, e):
         return self.CoreError(e.code, e.zh, en=e.en, reason_code=e.reason_code, **e.fields)
 
-    def _knowledge_gate(self, conn, actor, position):
-        """岗位的现任持有人，或登记汇报线上某一岗的现任，才能读写这个岗位的知识。"""
+    def _knowledge_gate(self, conn, actor, position, now_ts):
         if not isinstance(position, str) or not position.strip():
             raise self._knowledge_refusal(position_knowledge.Refused("invalid_request", "position_required"))
         if not self._position_exists(conn, position):
             raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position,
                                  field="position")
-        if not self._on_duty(conn, actor, position):
-            raise self.CoreError("forbidden", "%r 不是 %r 的现任或汇报线负责人" % (actor, position),
-                                 en="%r is neither a current holder of %r nor a manager on its reporting line"
-                                    % (actor, position),
+        if not self._position_edit_access(conn, actor, position, now_ts)[0]:
+            raise self.CoreError("forbidden", "无权读写 %r 的岗位知识" % position,
+                                 en="You cannot read or edit the knowledge of %r" % position,
                                  reason_code="position_knowledge_role_required", actor=actor, position=position)
 
     def knowledge_read(self, actor, *, position, version=None, now_ts=None):
@@ -467,7 +492,7 @@ class PositionOperations:
             raise self.CoreError("invalid_request", "version 必须是整数快照号", en="version must be an integer snapshot number",
                                  field="version")
         with self._txn(read_only=True) as conn:
-            self._knowledge_gate(conn, actor, position)
+            self._knowledge_gate(conn, actor, position, now_ts)
             out = position_knowledge.read(conn, position)
             if version is not None:
                 try:
@@ -485,7 +510,7 @@ class PositionOperations:
         if use_for is not None:
             params["use_for"] = use_for
         with self._txn() as conn:
-            self._knowledge_gate(conn, actor, position)
+            self._knowledge_gate(conn, actor, position, now_ts)
             replay, digest = self.storage.action_replay(conn, actor, "knowledge.update", act_key, params)
             if replay is not None:
                 return replay

@@ -60,20 +60,28 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 			return {error: 'no_controlled_endpoint', state: 'not_connected'};
 		}
 		const key = [located.socketPath, e.actor, e.bindingId, e.generation, e.instance].join("\u0000");
-		if (live && live.key === key) return { office: live.office };
+		if (live && live.key === key) return { office: live.office, session };
 		closeLive();
 		const socket = createOfficeSocket({ socketPath: located.socketPath, tokenFile: located.tokenFile });
 		live = { key, socket, office: createOfficeTools({ endpoint: e, core: socket, locale }) };
-		return { office: live.office };
+		return { office: live.office, session };
 	}
 
-	async function call(name: string, args: Record<string, unknown>, ctx: any) {
+	async function call(name: string, args: Record<string, unknown>, ctx: any, toolCallId: string) {
 		const l = current(ctx);
 		if (l.error) {
 			// 没有端点也是三态里的"未执行"：`sent:false` + 共享渲染层给的原因句，不编造结果。
 			return { ok: false, error: l.error, state: l.state, message: l.message, sent: false };
 		}
-		return l.office.callTool(name, args ?? {});
+		let invocationRef;
+		if (name === "office_work_create" && l.session && toolCallId && !args?.operation_ref && !args?.retry_ref) {
+			const entry = ctx?.sessionManager?.getBranch?.().findLast((item: any) =>
+				item.type === "message" && item.message.role === "assistant" &&
+				item.message.content.some((part: any) => part.type === "toolCall"
+					&& part.id === toolCallId && part.name === name));
+			if (entry?.id) invocationRef = JSON.stringify(["pi", l.session, entry.id, toolCallId]);
+		}
+		return l.office.callTool(name, args ?? {}, invocationRef);
 	}
 
 	async function nativeJoin(params: Record<string, unknown>, ctx: any) {
@@ -99,14 +107,14 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 				label: spec.label,
 				description: full ? spec.description : TOOL_TEXT._office_join.description[locale()],
 				parameters: spec.parameters as never,
-				async execute(_id: string, params: Record<string, unknown>, _signal: any, _update: any, ctx: any) {
+				async execute(toolCallId: string, params: Record<string, unknown>, _signal: any, _update: any, ctx: any) {
 					if (!full) {
 						const invalid = validateArgs(spec, params ?? {});
 						if (invalid) return renderToolResult(invalid, locale()) as never;
 						if (params?.kind !== "join") return renderToolResult({ok: false, error: "no_controlled_endpoint", sent: false}, locale()) as never;
 						return renderToolResult(await nativeJoin(params, ctx), locale()) as never;
 					}
-					const result = await call(spec.name, params ?? {}, ctx);
+					const result = await call(spec.name, params ?? {}, ctx, toolCallId);
 					if (spec.name === "office_request_create" && params?.kind === "join" && reconnectRefusal(result))
 						return renderToolResult(await nativeJoin(params, ctx), locale()) as never;
 					return renderToolResult(result, locale()) as never;

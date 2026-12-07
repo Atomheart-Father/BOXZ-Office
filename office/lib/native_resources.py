@@ -136,28 +136,50 @@ def _recorded_unlink(path):
 # Adapter capability subset for native Skills (MCP adapters live in host_discovery.HOSTS).
 HOSTS = ("codex", "claude", "pi", "opencode")
 NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
-JSONC = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/|,(?=\s*[}\]])')
+JSONC_COMMENTS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/')
 
 
 def _object(value):
     return value if isinstance(value, dict) else {}
 
 
-def _read(path):
+def _jsonc_comment_mask(raw):
+    return JSONC_COMMENTS.sub(
+        lambda match: match.group() if match.group().startswith('"') else " " * len(match.group()), raw)
+
+
+def _jsonc_mask(raw):
+    masked = _jsonc_comment_mask(raw)
+
+    def trailing(match):
+        if match.group().startswith('"'):
+            return match.group()
+        prefix = masked[:match.start()].rstrip()
+        return " " if prefix and prefix[-1] not in "[{," else ","
+
+    return re.sub(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])', trailing, masked)
+
+
+def read_document(path):
+    """Return raw text for safe rewriting and parsed data, or None data if unreadable."""
     try:
-        raw = path.read_text()
+        raw = path.read_text(encoding="utf-8")
         if path.suffix == ".toml":
             return raw, tomllib.loads(raw)
         try:
             data = json.loads(raw)
-            return (raw, data) if isinstance(data, dict) else (None, {})
         except ValueError:
-            clean = JSONC.sub(lambda m: m[0] if m[0].startswith('"') else '', raw)
-            return None, _object(json.loads(JSONC.sub(lambda m: m[0] if m[0].startswith('"') else '', clean)))
+            raw, data = None, json.loads(_jsonc_mask(raw))
+        return (raw, data) if isinstance(data, dict) else (None, None)
     except FileNotFoundError:
-        return "", {}
+        return (None, None) if path.is_symlink() else ("", {})
     except (OSError, ValueError):
-        return None, {}
+        return None, None
+
+
+def _read(path):
+    raw, data = read_document(path)
+    return raw, {} if data is None else data
 
 
 def _oc_config(root):
@@ -425,10 +447,15 @@ def workspace_skill_sources(workspace_map, installed, read, paths):
     return sources
 
 
-def _configured_paths(data, root):
+def _configured_paths(data, root, *, strict=False):
     for entry in _array(data.get("skills")):
         if isinstance(entry, str) and entry and not entry.startswith(("-", "!", "http:", "https:")):
-            path = Path(entry.removeprefix("+")).expanduser()
+            try:
+                path = Path(entry.removeprefix("+")).expanduser()
+            except RuntimeError:
+                if strict:
+                    raise
+                continue
             yield path if path.is_absolute() else root / path
 
 

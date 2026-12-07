@@ -22,6 +22,8 @@ from pathlib import Path
 
 
 SCHEMA_VERSION = "office-core/5"
+_ROUND_CONTENT_VERSION = "ALTER TABLE round_ref ADD COLUMN content_version INTEGER"
+PROJECT_ARCHIVE_PREFIX = "project.archived:"
 HOST_PROGRESS_KINDS = ("model_progress", "tool_progress")
 HOST_PROGRESS_RETENTION = 7 * 24 * 60 * 60
 _PROGRESS_FLOOR_KEY = "host_progress_floor"
@@ -719,6 +721,7 @@ REQUIRED_COLUMNS = required_columns_from_schema(SCHEMA)
 _SYSTEM_FACT_INDEX = ("CREATE INDEX IF NOT EXISTS ix_letters_system_fact ON letters(from_actor, "
                       "CASE WHEN json_valid(meta_json) THEN json_extract(meta_json,'$.fact_key') END)")
 _DERIVED_INDEXES = {
+    "work_events_work_seq": "CREATE INDEX IF NOT EXISTS work_events_work_seq ON work_events(work_ref, seq)",
     "ix_letters_system_fact": _SYSTEM_FACT_INDEX,
     "ix_letter_states_box": "CREATE INDEX IF NOT EXISTS ix_letter_states_box ON letter_states(box, state, letter_id)",
     "ix_actions_progress_age": (f"CREATE INDEX IF NOT EXISTS ix_actions_progress_age ON actions({_PROGRESS_AT_SQL})"
@@ -781,6 +784,8 @@ def _schema_definitions_match(conn):
             expected.execute(stmt)
         for definition in _DERIVED_INDEXES.values():
             expected.execute(definition)
+        if any(col[1] == "content_version" for col in conn.execute("PRAGMA table_info(round_ref)")):
+            expected.execute(_ROUND_CONTENT_VERSION)
         wanted = {row[0]: row[1:] for row in expected.execute(query)}
     found = {row[0]: row[1:] for row in conn.execute(query)}
     for name in _DERIVED_INDEXES.keys() - found.keys():
@@ -892,7 +897,7 @@ class Storage:
         if self._ready:
             return
         if _schema_is_current_readonly(self.db_path):
-            self._ensure_derived_indexes()
+            self._ensure_schema_extensions()
             self._import_workspace_map()
             self._ready = True
             return
@@ -961,13 +966,16 @@ class Storage:
         if not _schema_is_current_readonly(self.db_path):
             raise StorageError("schema_initialization_failed", "当前 Core schema 初始化后校验失败",
                                en="Current Core schema failed verification after initialization")
-        self._ensure_derived_indexes()
+        self._ensure_schema_extensions()
         self._import_workspace_map()
         self._ready = True
 
-    def _ensure_derived_indexes(self):
+    def _ensure_schema_extensions(self):
         conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         try:
+            # Nullable for existing rounds. A body hash alone cannot identify a revised copy.
+            if not any(col[1] == "content_version" for col in conn.execute("PRAGMA table_info(round_ref)")):
+                conn.execute(_ROUND_CONTENT_VERSION)
             for definition in _DERIVED_INDEXES.values():
                 conn.execute(definition)
         finally:

@@ -24,6 +24,10 @@
 		}
 	},
 	"_shared": {
+		"WORKFLOW": {
+			"en": "Track agreed deliverables in Work. Reuse a known Work. Check office_work_list if you need to find it; use planned=true for later commitments. Quick exploration and routine edits can use the host tools directly. Follow assignment and revision notices on the same Work. Delegate independent, high-volume checks and research to an Assist while keeping core decisions and implementation with the manager. Use the short result, inspect decisive evidence as needed, and use waits_for only when the next step depends on it.",
+			"zh": "用 Work 记录说定的交付。已知原单就沿用，需要找时再查 office_work_list；以后做用 planned=true。快速摸底和日常小改直接用宿主工具。收到派工直接打开信里的 Work，在原单交付和返工。独立且材料多的检查或调研交给助理，经理保留核心判断和实现。先用短回执，需要时再查证据；下一步确实依赖成果才用 waits_for。"
+		},
 		"REQUEST_REF": { "zh": "申请编号。", "en": "Request reference." },
 		"REQUEST_QUOTES": { "zh": "旧版兼容字段，不参与审批；需要保留的话写在决定理由中。", "en": "Legacy field, not used for approval; include any relevant wording in the decision reason." },
 		"APPOINTMENT_POSITION": { "zh": "岗位名。", "en": "Position name." },
@@ -48,12 +52,16 @@
 			"zh": "Work 引用"
 		},
 		"REVIEWER": {
-			"en": "Reviewer: a mailbox, or a role with one holder; write none for no review",
-			"zh": "审核者：员工信箱名或只有一人在岗的岗位；不需要审核写 none"
+			"en": "Optional, defaults to none. Choose one independent person or position if final delivery needs their judgment or sign-off. Choose boss only if the user should sign off. A project manager can add a reviewer before final delivery.",
+			"zh": "可选，默认 none。正式交付需要独立判断或签收时，指定一名人员或一个岗位。需要用户签收才选 boss。项目经理可在正式交付前补设审核人。"
 		},
 		"OPERATION_REF": {
 			"en": "Required for a new operation except join. Choose a unique id before calling and reuse it with the same fields after a lost answer or restart.",
 			"zh": "新操作必填（join 除外）。调用前取定唯一编号，回包丢失或重启后用同一编号和同样的参数重试。"
+		},
+		"WORK_OPERATION_REF": {
+			"en": "Optional operation ID for cross-session recovery. Choose it before the first send and supply the original work_version as expected_version. Reuse all fields and this ID on retry.",
+			"zh": "可选的跨会话操作编号。首次调用前取定，expected_version 填原 work_version；重试时沿用全部原参数和编号。"
 		},
 		"RETRY_REF": {
 			"en": "Only if an earlier call returned outcome_unknown: pass its retry_ref unchanged with the same fields to continue that same operation.",
@@ -90,10 +98,10 @@
 			"label": { "zh": "提交申请", "en": "Submit request" },
 			"description": { "zh": "申请本人上岗：用 office_lookup 查项目，再提交 kind=holder。经理批准后，邮局把岗位绑定到本会话。新会话用 join 自助开个人信箱。", "en": "To join a project, find it with office_lookup and submit kind=holder. Manager approval binds the position to this session. Use join to open a personal mailbox." },
 			"parameters": {
-				"kind": { "zh": "holder 任职，grant/revoke 授权/收回，project 建项目，deactivate 归档个人信箱（不撤销会话绑定或岗位权限），retire 撤岗，unbind 撤绑定，broadcast 广播，read_mail 读指定信件，join 自助开箱（只填 reason），workspace 映射工作区目录。", "en": "holder: appoint; grant/revoke: change authority; project: create; deactivate: archive a personal mailbox (bindings and position authority remain); retire: close a position; unbind: revoke a binding; broadcast: announce; read_mail: read specific letters; join: open a personal mailbox (reason only); workspace: map a workspace directory." },
-				"target": { "zh": "holder 申请自己上岗时省略，替他人申请填个人信箱。unbind 填绑定号，broadcast 填标题，retire 填 position，read_mail 填信箱名，workspace 填工作区逻辑名。", "en": "For holder, omit to appoint this session or give the successor's mailbox. For unbind use a binding ID, broadcast a title, retire a position, read_mail a mailbox, workspace a logical workspace name." },
+				"kind": { "zh": "holder 任职，grant/revoke 授权/收回，project 建项目，project_archive 归档或恢复项目，deactivate 归档个人信箱（不撤销会话绑定或岗位权限），retire 撤岗，unbind 撤绑定，broadcast 广播，read_mail 读指定信件，join 自助开箱（只填 reason），workspace 映射工作区目录。", "en": "holder: appoint; grant/revoke: change authority; project: create; project_archive: archive or restore a project; deactivate: archive a personal mailbox (bindings and position authority remain); retire: close a position; unbind: revoke a binding; broadcast: announce; read_mail: read specific letters; join: open a personal mailbox (reason only); workspace: map a workspace directory." },
+				"target": { "zh": "holder 申请自己上岗时省略，替他人申请填个人信箱。project_archive 填项目编号，unbind 填绑定号，broadcast 填标题，retire 填 position，read_mail 填信箱名，workspace 填工作区逻辑名。", "en": "For holder, omit to appoint this session or give the successor's mailbox. For project_archive use a project reference. For unbind use a binding ID, broadcast a title, retire a position, read_mail a mailbox, workspace a logical workspace name." },
 				"reason": { "zh": "申请理由。", "en": "Reason for the request." },
-				"params": { "zh": "授权填 scope、actions。单独建项目时 target 必须是已登记的经理岗位，params 填 name 和 workspace_refs（workspace-map.json 中的名称）。广播填 body，读信填 letter_ids；workspace 填 path 与可选 project_ref。新增工作区留空 expected_path（撞名会被拒绝，不会静默覆盖其他项目）；确认改指已有映射时传原路径 expected_path，若等待期间被他人改过会以 workspace_changed 拒绝。", "en": "For grants, use scope and actions. A stand-alone project request needs a registered manager position as target and name and workspace_refs (keys in workspace-map.json) in params. For broadcasts use body; for read_mail use letter_ids; for workspace use path and optional project_ref. Leave expected_path empty when adding a new workspace (a name collision is refused, never silently overwritten); to repoint an existing mapping, pass its current path as expected_path, so a concurrent change is refused with workspace_changed." },
+				"params": { "zh": "project_archive 填 archived（true 归档、false 恢复）。授权填 scope、actions。单独建项目时 target 必须是已登记的经理岗位，params 填 name 和 workspace_refs（workspace-map.json 中的名称）。广播填 body，读信填 letter_ids；workspace 填 path 与可选 project_ref。新增工作区留空 expected_path（撞名会被拒绝，不会静默覆盖其他项目）；确认改指已有映射时传原路径 expected_path，若等待期间被他人改过会以 workspace_changed 拒绝。", "en": "For project_archive use archived (true archives, false restores). For grants, use scope and actions. A stand-alone project request needs a registered manager position as target and name and workspace_refs (keys in workspace-map.json) in params. For broadcasts use body; for read_mail use letter_ids; for workspace use path and optional project_ref. Leave expected_path empty when adding a new workspace (a name collision is refused, never silently overwritten); to repoint an existing mapping, pass its current path as expected_path, so a concurrent change is refused with workspace_changed." },
 				"create": { "zh": "新经理岗和新项目用一份 holder 申请，例如 create={position:{},project:{name:\"推广\",owner_ref:\"promo.lead\",workspace_refs:[\"promo\"]}}，position 填 promo.lead。为已有项目新建岗位时填 create.position.project_ref；组织岗位填 null。接任已有岗位时省略 create。", "en": "Submit one holder request to create a manager position and its first project: position=promo.lead, create={position:{},project:{name:\"Promotion\",owner_ref:\"promo.lead\",workspace_refs:[\"promo\"]}}. For a new role in an existing project set create.position.project_ref; use null for an organization role. Omit create when taking over an existing role." }
 			}
 		},
@@ -392,14 +400,14 @@
 		},
 		"office_position_profile": {
 			"label": { "en": "Read position duties", "zh": "读岗位职责" },
-			"description": { "en": "Read a position's current duties and whether you can edit them.", "zh": "查看岗位当前职责及你是否可以编辑。" },
+			"description": { "en": "Read current duties and whether you can maintain the position's duties and knowledge.", "zh": "查看岗位当前职责及你是否可以维护该岗职责和知识。" },
 			"parameters": {
 				"position": { "en": "Position address, e.g. @app.dev", "zh": "岗位地址，如 @app.dev" }
 			}
 		},
 		"office_position_duties_set": {
 			"label": { "en": "Edit position duties", "zh": "改岗位职责" },
-			"description": { "en": "Replace duties as the operator, current holder, or project manager. The current holder is notified of changes made by others.", "zh": "组织用户、现任或所属项目经理可替换职责。由他人修改时会通知现任。" },
+			"description": { "en": "Replace position duties with the same editing permission shown by office_position_profile. The holder is notified of changes made by others.", "zh": "按 office_position_profile 显示的编辑权限更新职责。由他人修改时会通知现任。" },
 			"parameters": {
 				"duties": { "en": "The full new list of duties", "zh": "完整的新职责列表" },
 				"expected_duties": { "en": "The current list from office_position_profile, unchanged", "zh": "原样填写 office_position_profile 读到的现有职责列表" }
@@ -407,8 +415,8 @@
 		},
 		"office_position_knowledge_read": {
 			"description": {
-				"en": "Read a position's practice notes, their scope and versions. Pass a version to read a snapshot as text. Available to current holders and reporting-line managers.",
-				"zh": "现任或汇报线上级可读岗位经验、适用范围与版本。给 version 可读该版快照正文。"
+				"en": "Read position knowledge, scope and versions with the same access as editing its duties. Pass a version to read that snapshot.",
+				"zh": "按编辑岗位职责的同一权限读取岗位知识、适用范围与版本。给 version 可读该版快照。"
 			},
 			"label": {
 				"en": "Read position knowledge",
@@ -427,8 +435,8 @@
 		},
 		"office_position_knowledge_update": {
 			"description": {
-				"en": "Maintain reusable position notes as its holder or reporting-line manager. Read the version before editing and refresh on conflict.",
-				"zh": "现任或汇报线上级可维护可复用的岗位经验。修改前读版本，冲突时重读。"
+				"en": "Maintain position knowledge with the same access as editing its duties. Read the version before editing and refresh on conflict.",
+				"zh": "按编辑岗位职责的同一权限维护岗位知识。修改前读版本，冲突时重读。"
 			},
 			"label": {
 				"en": "Update position knowledge",
@@ -515,7 +523,7 @@
 			"parameters": {
 				"query": { "zh": "可选：信箱、岗位地址、项目名称或其开头（如 REV）、manager。", "en": "Optional mailbox, @position address, project name or its prefix (e.g. REV), or manager." },
 				"project_ref": { "zh": "可选：项目编号。", "en": "Optional project reference." },
-				"roster": { "zh": "可选：设为 true 读取项目名册。带 query 时按项目编号或名称开头查简要条目。老板和现任管理员可发现私密项目；Work 访问权限照旧。", "en": "Optional: set true to read project rosters. With query, returns brief project matches by reference or name prefix. The owner and current administrators can discover private projects. Work access rules still apply." }
+				"roster": { "zh": "可选：设为 true 读取项目名册。带 query 时按项目编号或名称开头查简要条目。老板和在任管理员可发现私密项目，也可按编号或名称定向查归档项目；Work 访问权限照旧。", "en": "Optional: set true to read project rosters. With query, returns brief project matches by reference or name prefix. Boss and current administrators can discover private projects and find archived projects by reference or name. Work access rules still apply." }
 			}
 		},
 		"office_resource_list": {
@@ -528,7 +536,7 @@
 		},
 		"office_resource_set": {
 			"label": { "zh": "切换本机资源", "en": "Set local resource" },
-			"description": { "zh": "切换一个本机 Skill 或托管 MCP 在指定宿主上的启用状态；带预期值防止覆盖并发修改。", "en": "Toggle one local Skill or managed MCP server for a host; expected_enabled guards against concurrent changes." },
+			"description": { "zh": "切换本机 Skill 或托管 MCP，预期值防止覆盖并发修改。若全局停用提示有归档工作区离线，接回后用新操作号重提 enabled=false、expected_enabled=false。", "en": "Toggle a local Skill or managed MCP server. The expected state guards against concurrent changes. If global disable warns that an archived workspace is offline, reconnect it and submit enabled=false, expected_enabled=false with a new operation reference." },
 			"parameters": {
 				"resource_id": { "zh": "资源编号。", "en": "Resource identifier." },
 				"host": { "zh": "shared（统一托管开关）或单个宿主名，如 codex、claude、pi、opencode、dsh、agy。", "en": "shared (unified managed switch) or a single host name, e.g. codex, claude, pi, opencode, dsh, agy." },
@@ -540,8 +548,8 @@
 		},
 		"office_whoami": {
 			"description": {
-				"en": "Check your identity, positions, reporting line, permissions, session quota, and delivery and unresolved counts for carried mailboxes. Unresolved sends are not retried automatically. Use office_work_runnable for actionable Work.",
-				"zh": "查自己的身份、岗位、直属上级、权限、会话额度与各承载信箱的待投和未决投递。未决不自动重发。可执行的 Work 用 office_work_runnable 查询。"
+				"en": "Shows your identity, duties, general practice, authority, quota and mailbox delivery. Unresolved sends are not retried automatically. Use office_work_runnable for actionable Work.",
+				"zh": "查看身份、职责、通用经验、权限、额度和信箱投递状态。未决投递不自动重发。可办 Work 用 office_work_runnable 查询。"
 			},
 			"label": {
 				"en": "Who am I",
@@ -556,33 +564,53 @@
 		},
 		"office_work_create": {
 			"description": {
-				"en": "Create Work in a project you manage. You can assign it to a personal mailbox. The assignee is notified.",
-				"zh": "在你管理的项目里创建 Work。可直接派给有个人信箱的人。系统通知承办人。"
+				"en": "Register one independently usable result per Work, with its acceptance and materials. Use planned=true for later work. Attach an assistant's task to the main Work with belongs_to. Use a standing assistant for role knowledge, or temporary=true for a self-contained task.",
+				"zh": "每件 Work 登记一个可独立验收的结果，写清验收和材料。以后做用 planned=true。用 belongs_to 把助理的小活挂到主 Work。需要岗位经验就交给常驻助理，能一次交代清楚就用 temporary=true。"
 			},
 			"label": {
-				"en": "Create work",
-				"zh": "派工"
+				"en": "Create Work",
+				"zh": "登记 Work"
 			},
 			"parameters": {
+				"recurrence": {
+					"en": "Cyclical schedule. Set interval seconds or at={time:'HH:mm',days:[0..6] (Monday=0)} and an IANA timezone. Choose report_every completed runs, report_at, or omit both for exceptions only. temporary=true uses the App's temporary worker profile. recipient defaults to the project manager position.",
+					"zh": "周期执行设置。interval 填秒，或 at={time:'HH:mm',days:[0..6]（周一为 0）}，配 IANA 时区 timezone。report_every 按完成轮数，report_at 按指定时间，均不填只报异常。temporary=true 复用 App 临时工设置，recipient 默认项目经理岗位。"
+				},
 				"acceptance": {
-					"en": "Optional: acceptance notes in plain words",
-					"zh": "可选：验收说明（自然语言）"
+					"en": "Optional: state the observable behavior or usable result. Include a check or example when the result could be interpreted differently.",
+					"zh": "可选：说清成果怎样才算可用。容易理解不一致时，给一个检查办法或样例。"
 				},
 				"assignee": {
 					"en": "Assignee (person, or a role with exactly one holder)",
 					"zh": "执行者（员工或只有一人在岗的岗位）"
 				},
+				"parent_work_ref": {
+					"en": "For an assistant task, give its main Work. Office fills the project and belongs_to. Add other relations only when needed.",
+					"zh": "派助理时填主 Work 编号，邮局补齐项目和归属。其他关系按需提供。"
+				},
+				"operation_ref": {
+					"en": "Omit when the host supplies a persistent call ID (Pi). Otherwise choose a unique ID; on retry reuse the original ID or retry_ref.",
+					"zh": "Pi 提供会话内稳定调用编号时可省略。其他入口请取唯一编号，重试时复用原编号或 retry_ref。"
+				},
 				"objective": {
 					"en": "Goal: what must be achieved",
 					"zh": "目标：要做成什么"
+				},
+				"temporary": {
+					"en": "For a project manager, true creates and launches a temporary worker in one call using the App-configured host and model. Omit assignee and planned. Use for independently deliverable checks, research, or routine tasks. The worker reads project inputs and delivers from a private output folder. For a check tied to a Git revision, include a git:<full commit SHA> reference. Results and usage are on the Work.",
+					"zh": "项目经理填 true 即可用 App 配好的宿主和模型创建并启动临时工。省略 assignee 和 planned。适合可独立交付的检查、调研和日常工作，临时工读取项目材料，在独立目录产出。检查指定 Git 版本时，附上 git:<完整提交 SHA> 引用。成果和用量都在 Work 上。"
+				},
+				"planned": {
+					"en": "True records a quiet plan with its own Work number. Start it with work update when ready. Omit to start now.",
+					"zh": "true 先安静登记并取编号，准备好后用 Work 更新开工。不填即现在开工。"
 				},
 				"project_ref": {
 					"en": "Project reference, e.g. prj-1.",
 					"zh": "项目编号，如 prj-1。"
 				},
 				"relations": {
-					"en": "Required: relations to existing Work; pass [] when there are none",
-					"zh": "必填：与已有 Work 的关系；没有关系传 []"
+					"en": "Use based_on for an existing result, and waits_for only when the work is blocked without it. Pass [] for a standalone Work without relations.",
+					"zh": "依照已有成果用 based_on，当前确实没法推进才用 waits_for。独立 Work 没有关联时传 []。"
 				},
 				"scope": {
 					"en": "Optional: delivery scope (choose when the project has several workspaces). A workspace reference name such as repo/app — a name, not a directory",
@@ -592,8 +620,8 @@
 		},
 		"office_work_get": {
 			"description": {
-				"en": "Read a Work's goal, responsibility, submission, feedback, references, relations and available actions. history=true adds history; todo=true adds up to 20 items you or your positions can act on, with total count, skipped and omitted. Long objectives are previews; open a Work to see its full objective. Both sections default off.",
-				"zh": "打开 Work 的目标、责任、提交、反馈、参考、关系和可用动作。history=true 附加履历；todo=true 附加本人及现任岗位可动手的最多 20 项，并给出总数、跳过和省略数。长目标为预览，打开该 Work 可看全文。两段默认不返回。"
+				"en": "Open the Work for its goal, materials, and actions when needed. Deliver on the same Work. For routine checks, report the result, exact evidence, and any consequential checks you could not complete. Use an Assist receipt directly when it answers your question. Managers take over returned temporary deliveries. Use material to find a specific reference or finished input. history=true includes the full timeline; todo=true adds up to 20 actionable previews. For review, use review_compare_to with office_work_read to inspect changes.",
+				"zh": "需要目标、材料或可用动作时打开 Work，在原单交付。常规核对报结论、准确出处和影响判断的未核项。助理回执能回答问题就直接采用。临时工交付被退回，由经理接手。用 material 查指定材料或已完成的上游。history=true 查看完整履历，todo=true 附加最多 20 条可办预览。复审时可用 review_compare_to 读取变更。"
 			},
 			"label": {
 				"en": "Open work",
@@ -604,6 +632,18 @@
 					"en": "Optional: include full history",
 					"zh": "可选：附带全部历史"
 				},
+				"material": {
+					"en": "Find references, links or delivered files. Use * to browse or ref:<seq>, relation:<id> or this Work's current or final submission ID to read its full note.",
+					"zh": "按名称或编号查材料、关系和交付文件。用 * 分页浏览，或用 ref:<seq>、relation:<id>、本单当前或最终提交编号读取原备注。"
+				},
+				"cursor": {
+					"en": "Use next_cursor from the previous result with the same material and source. For a file manifest, use material=* and set source to this Work's submission or an upstream Work or final submission.",
+					"zh": "沿用上页的 material 和 source，并传 next_cursor。查完整文件清单时，用 material=*，source 填本单提交、上游 Work 或上游最终提交编号。"
+				},
+				"source": {
+					"en": "With material, select this Work, one of its submissions, an upstream Work, or its exact final submission. Use it to distinguish files with the same name.",
+					"zh": "配合 material，按本单、本单提交、上游 Work 或上游最终提交缩小范围，用来区分同名文件。"
+				},
 				"todo": {
 					"en": "Optional: true adds the current actionable Work for you and your positions, with up to 20 previews and counts for all.",
 					"zh": "可选：true 附加本人及现任岗位当前可动手的 Work，最多显示 20 项预览并给出完整计数。"
@@ -612,8 +652,8 @@
 		},
 		"office_work_list": {
 			"description": {
-				"en": "List related Work with objective previews. Use role=all for visible Work, or role=managed with a project for managed Work and matching planning notes.",
-				"zh": "列与自己相关的 Work 和目标预览。role=all 列可见 Work，role=managed 加项目可看管理清单和匹配的统筹经验。"
+				"en": "Find existing Work when a project request arrives, including plans not yet started. Use role=all for visible Work, or role=managed with a project for its managed Work and planning notes.",
+				"zh": "接到项目要求时先找有没有原 Work，包括待开工的计划。role=all 列可见 Work，role=managed 加项目可看管理清单和匹配的统筹经验。"
 			},
 			"label": {
 				"en": "Work list",
@@ -632,13 +672,17 @@
 					"en": "Optional: one project",
 					"zh": "可选：只看某项目"
 				},
+				"query": {
+					"en": "Filter by words in the objective or by exact Work ID.",
+					"zh": "按目标关键词或完整 Work 编号查找。"
+				},
 				"role": {
 					"en": "assigned / review / managed / all",
 					"zh": "assigned / review / managed / all"
 				},
 				"state": {
-					"en": "Optional: Active / Submitted / Done / Cancelled",
-					"zh": "可选：Active / Submitted / Done / Cancelled"
+					"en": "Defaults to Planned, Active and Submitted together. Specify Done or Cancelled to search closed Work.",
+					"zh": "默认同时查 Planned、Active、Submitted。查已结清或已取消的 Work 时指定 Done 或 Cancelled。"
 				},
 				"top_level": {
 					"en": "For a project overview, use with role=all. Lists top-level deliverables; office_work_get shows their visible children and revisions.",
@@ -648,57 +692,69 @@
 		},
 		"office_work_publish": {
 			"description": {
-				"en": "Submit changed files from the workspace registered for this Work's scope. In scope repo/app, `export.py` becomes repo/app/export.py; the scope-prefixed path is equivalent. The system notifies reviewers and sends feedback.",
-				"zh": "交付本 Work 的 scope 所登记工作区中的文件。scope 为 repo/app 时，`export.py` 生成 repo/app/export.py，带 scope 前缀等价。系统通知审核者并投递退回理由。"
+				"en": "Save or deliver files from this Work's registered workspace. Save progress with final=false if available. Use final=true when the result meets this Work's acceptance and is ready for its named reviewer, if any. Fix review returns and submit the new version on the same Work. Ask by letter when you need a decision during execution.",
+				"zh": "从本 Work 登记的工作区存档或交付。可存档时用 final=false 保存进度；达到本件验收要求才用 final=true 正式交付，有审核人时由邮局送审。审核退回后在原 Work 修改并交新版。中途需要判断，发信问具体问题。"
 			},
 			"label": {
 				"en": "Publish",
 				"zh": "交付"
 			},
 			"parameters": {
+				"issue": {
+					"en": "For a recurring run, true immediately wakes its manager to handle the exception described in note.",
+					"zh": "周期轮次有异常、需要经理处理时填 true，note 写异常和出处，经理会立刻收到。"
+				},
+				"cycle": {
+					"en": "Run number in the recurring Work letter. Save the run with final=false. Use files=[] with a note if there is no file.",
+					"zh": "周期 Work 来信注明的轮次。用 final=false 交这一轮。只有文字结论时填 files=[] 和 note。"
+				},
 				"files": {
-					"en": "Paths relative to the Work's scope, e.g. `export.py` (ref repo/app/export.py). Delete with {path, op:\"delete\"}.",
-					"zh": "路径相对 Work 的 scope，如 `export.py`（结果 repo/app/export.py）。删除用 {path, op:\"delete\"}。"
+					"en": "Paths relative to the actual directory for this Work's scope, e.g. `export.py`. If repo/app maps to the app directory, write export.py there. The repo/app prefix in the published ref labels that scope. Delete with {path, op:\"delete\"}.",
+					"zh": "填相对本 Work 的 scope 对应实际目录的路径，如 `export.py`。repo/app 映射到 app 目录时，在该目录写 export.py。成果引用的 repo/app 前缀标记 scope。删除用 {path, op:\"delete\"}。"
 				},
 				"final": {
-					"en": "Optional: true = final delivery (completes a no-review Work; a reviewed Work completes when the final submission passes). Omitted or false = an interim submission; the Work stays open.",
-					"zh": "可选：true = 最终交付（免审直接完成；需审核的最终版通过后完成）。不填或 false = 中途提交，Work 保持进行中。"
+					"en": "Optional: true = final delivery (completes a no-review Work; a reviewed Work completes when the final submission passes). Omitted or false saves a draft without changing the Work state or waking anyone.",
+					"zh": "可选：true = 最终交付（免审直接完成；需审核的最终版通过后完成）。不填或 false 只存稿，不改变 Work 状态，也不唤醒。"
 				},
 				"note": {
-					"en": "Optional: what changed and how it was checked; no length limit, be complete",
-					"zh": "可选：本次交付说明（改了什么、怎么验证的）；长度不限，写清即可"
+					"en": "Optional: say what is ready to use, how this version was checked, and any unresolved exception. Put the handoff first.",
+					"zh": "可选：先说这版有什么可直接使用、怎么验证的、还有什么例外要处理。"
 				},
 				"replaces": {
-					"en": "Optional: the submission to replace: an Active stage submission (the current incumbent may take it over) or your own pending submission.",
-					"zh": "可选：要替换的提交：Active 的阶段成果（现任可接拢）或本人待审提交。"
+					"en": "Optional for a saved draft with a current Work version. To replace your own pending final delivery, pass its exact submission ref and final=true.",
+					"zh": "有当前 Work 版本时可省略，系统接续当前稿。替换本人待审终稿时须给准确提交编号，并用 final=true。"
 				}
 			}
 		},
 		"office_work_read": {
 			"description": {
-				"en": "Read a file from a submission, with the same access as office_work_get. Text is paged; binary returns size only. Returns content_verified.",
-				"zh": "读提交里的文件。权限同 office_work_get。文本分页，二进制只返回大小。返回 content_verified。"
+				"en": "Inspect an immutable submission using the same access as office_work_get. With compare_to, omit path to see changes and diff previews first. Pass path if the preview is incomplete. Omit compare_to to page through the submitted original.",
+				"zh": "查看不可变提交，权限同 office_work_get。给 compare_to 时，先省略 path 看变更和差异预览，预览不全时再指定 path。不填 compare_to 则分页看提交原文。"
 			},
 			"label": {
 				"en": "Read one file from a submission",
 				"zh": "读提交里那一份文件"
 			},
 			"parameters": {
+				"compare_to": {
+					"en": "Earlier submission of the same Work. Use review_compare_to from office_work_get when reviewing a revision. A file omitted from this submission is not a deletion. Binary and oversized file comparisons report a fallback; open the submitted versions separately.",
+					"zh": "同一 Work 更早的提交，复审可用 office_work_get 的 review_compare_to。此次未提交的文件不算删除；二进制或较大文件会提示分别查看各版本。"
+				},
 				"search": {
 					"en": "Search text in the submitted file; use the returned cursor to continue matches.",
 					"zh": "搜索提交文件中的文字；用返回的 cursor 继续查看匹配。"
 				},
 				"cursor": {
-					"en": "Previous page’s cursor (line number or long-line continuation); pass it unchanged.",
-					"zh": "上一页的 cursor（行号或长行续读标记），原样传回。"
+					"en": "Cursor from the previous page. Pass it unchanged.",
+					"zh": "上一页返回的 cursor，原样传回。"
 				},
 				"limit": {
-					"en": "Maximum lines, subject to the byte cap. has_more signals another page.",
-					"zh": "最大行数，响应还受字节上限约束。has_more 表示有下一页。"
+					"en": "Maximum lines or manifest entries, subject to response caps. has_more signals another page.",
+					"zh": "最大行数或清单项数，受回包上限约束。has_more 表示有下一页。"
 				},
 				"path": {
-					"en": "The file path within the submission; required when it holds several files, otherwise optional. Use the full ref when the path is ambiguous",
-					"zh": "提交里的文件路径；多文件提交必填，其余时候可选。路径不唯一时用完整 ref"
+					"en": "File path, or full ref when ambiguous. Required for ordinary reads of multi-file submissions. With compare_to, omission gives the change list.",
+					"zh": "文件路径，不唯一时用完整 ref。普通多文件读取须填写；搭配 compare_to 时留空返回变更清单。"
 				},
 				"sub_ref": {
 					"en": "A submission ref (e.g. prj-1/W1/S1). With it, work_ref is not needed; pass it to read an earlier submission",
@@ -712,8 +768,8 @@
 		},
 		"office_work_review": {
 			"description": {
-				"en": "Review the exact submission after inspection. Only final acceptance completes the Work. Return reasons go to the assignee.",
-				"zh": "查阅具体提交再审核。只有最终提交通过才完成 Work。退回理由会送给承办人。"
+				"en": "Judge the exact submission against the Work’s acceptance. Reuse existing evidence and verify material risks. On re-review, start with the returned issues and the new changes. Return only issues that block delivery, with a concrete check.",
+				"zh": "按 Work 验收判断这份具体提交。复用已有证据，核查实质风险。复审先看上次退回点和本版改动。只退回影响交付的问题，并说明怎样复验。"
 			},
 			"label": {
 				"en": "Review",
@@ -764,17 +820,21 @@
 				"zh": "更新工作"
 			},
 			"parameters": {
+				"recurrence": {
+					"en": "With action=schedule, replace settings, pass {paused:true} or {paused:false}, or pass {close_cycle:N} to close an overdue run after checking the assistant has stopped. Use assignee to change the standing assistant.",
+					"zh": "action=schedule 可换设置，或只传 {paused:true} / {paused:false}，或确认助理已停止后传 {close_cycle:N} 结束逾期轮次。assignee 可更换常驻助理。"
+				},
 				"acceptance": {
 					"en": "edit: new acceptance notes",
 					"zh": "edit：新验收说明"
 				},
 				"action": {
-					"en": "assign / reviewer / edit / references / wait / continue / cancel",
-					"zh": "assign / reviewer / edit / references / wait / continue / cancel"
+					"en": "assign / start / run_once / reviewer / edit / references / wait / continue / cancel. For a self-assigned Planned Work with update:run_once, pass operation_ref to delegate asynchronously to the App-selected assistant. Retry with the same operation_ref and expected_version.",
+					"zh": "assign / start / run_once / reviewer / edit / references / wait / continue / cancel。经理自己承办的尚未开工 Work 若有 update:run_once，带 operation_ref 可交给 App 选定的一次性助理，异步交付到同一件 Work。重试沿用原 operation_ref 和 expected_version。"
 				},
 				"add": {
-					"en": "references: add materials or relations {work, relation}; also allowed on Done/Cancelled Work.",
-					"zh": "references：新增参考或关系 {work, relation}，已完成/已取消也可用。"
+					"en": "references: add materials or relations {work, relation}. On the main Work, use waits_for with the required assistant Work as the target. Read the main Work once to check for a result already available, then end the turn while it is pending. Reserve wait for a separate manual pause. A failed temporary run is visible on its child Work.",
+					"zh": "references：新增参考或关系 {work, relation}。主 Work 需要助理成果才能继续时，加指向助理 Work 的 waits_for。回读主 Work 一次，已有结果就接着做；仍在运行就结束本轮。wait 用于另外需要手动继续的暂停。临时工失败原因见子 Work。"
 				},
 				"assignee": {
 					"en": "assign: new assignee",
@@ -797,12 +857,12 @@
 					"zh": "wait / cancel：原因"
 				},
 				"remove": {
-					"en": "references: remove by {\"resource\":\"…\"} or {\"work\":\"…\",\"relation\":\"…\"}, using the values from office_work_get",
-					"zh": "references：按 office_work_get 的值，用 {\"resource\":\"…\"} 移除资料引用，或用 {\"work\":\"…\",\"relation\":\"…\"} 移除关系"
+					"en": "references: remove by {\"resource\":\"…\"} or {\"work\":\"…\",\"relation\":\"…\"}, using the values from office_work_get. Remove an unavailable prerequisite by {\"relation_id\":…}.",
+					"zh": "references：按 office_work_get 的值，用 {\"resource\":\"…\"} 移除资料引用，或用 {\"work\":\"…\",\"relation\":\"…\"} 移除关系。失效前置可用 {\"relation_id\":…} 移除。"
 				},
 				"reviewer": {
-					"en": "reviewer: the new reviewer. Use none if there is no submission awaiting review.",
-					"zh": "reviewer：新审核者。没有待审提交时可用 none 设为免审。"
+					"en": "Required for this action. Name an independent reviewer or explicitly use none when no submission awaits review. If resolving a review decision raised through wait, hand the Work back with office_coord_respond(delegate) on the blockage notice.",
+					"zh": "此动作必填独立审核人，或在无待审提交时明确填 none。若在处理承办人因审核决定而声明的等待，在阻塞通知上用 office_coord_respond(delegate) 将 Work 交回承办人。"
 				},
 				"scope": {
 					"en": "assign: optional delivery scope (a workspace reference name such as repo/app; a name, not a directory)",

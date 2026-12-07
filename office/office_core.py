@@ -31,6 +31,7 @@ import storage
 import position_knowledge
 import work_business
 import work_flow
+from lib import work_once, work_periodic
 import work_release
 import work_result
 import work_runnable
@@ -460,7 +461,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                             missing=missing)
 
     # ================================================================ 受控统一入口
-    def handle(self, request, trusted_ctx):
+    def handle(self, request, trusted_ctx, *, temporary_work=False):
         """受控统一入口。身份只来自 trusted_ctx；正文不得携带/覆盖任何身份字段。
 
         返回业务结果（`ok` 为真时由入口包成 `ok`+`result`）；拒绝抛 `CoreError`，由入口包成
@@ -501,6 +502,8 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             payload.pop("act_key", None)
         self._validate_payload(getattr(self, method), payload)
         payload = self._normalize_blank_optionals(getattr(self, method), payload)
+        if temporary_work:
+            payload["_temporary"] = True
         # 先核一次（未知/未登记 Binding 立刻拒），再把 ctx 挂为 pending：业务方法的每个事务
         # 都会在开头按当前事实重读它（闭合「校验一次、提交时已撤权」的窗）。
         with self._txn(read_only=True) as conn:
@@ -675,7 +678,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         return project_ref
 
     # ================================================================ 申请（request.*，A2）
-    _REQUEST_KINDS = ("holder", "grant", "revoke", "project", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join", "workspace")
+    _REQUEST_KINDS = ("holder", "grant", "revoke", "project", "project_archive", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join", "workspace")
 
     def request_create(self, actor, *, kind, reason, target=None, position=None, params=None,
                        quotes=None, create=None, act_key, now_ts=None):
@@ -719,7 +722,8 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 raise CoreError("invalid_request", "负责人由 target 指定", en="Specify the owner as target")
         else:
             fields = {"grant": {"scope", "actions", "project_ref", "expires_at", "grant_ref"},
-                      "holder": {"target_session_ref"}, "unbind": {"target_generation"}, "join": {"session_ref"}, "retire": {"cancel_work"}, "broadcast": {"body"}, "read_mail": {"letter_ids"}, "workspace": {"path", "project_ref", "expected_path"}}
+                      "holder": {"target_session_ref"}, "unbind": {"target_generation"}, "join": {"session_ref"}, "retire": {"cancel_work"}, "broadcast": {"body"}, "read_mail": {"letter_ids"}, "workspace": {"path", "project_ref", "expected_path"},
+                      "project_archive": {"archived"}}
             unknown = sorted(rparams.keys() - fields.get(kind, set()))
             if unknown:
                 raise CoreError("invalid_request", "申请参数含未知字段", en="Unknown request parameters",
@@ -772,7 +776,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                     tgt = self._holder_bind_target(conn, target, rparams, now_ts=now_ts)
                     rparams.update(target_session_ref=tgt["session_ref"], target_binding_id=tgt["binding_id"], target_generation=tgt["generation"],
                                    target_instance=tgt["instance"])
-                if kind in ("unbind", "broadcast", "read_mail", "join", "workspace"):
+                if kind in ("unbind", "broadcast", "read_mail", "join", "workspace", "project_archive"):
                     self._request_prepare(conn, actor, kind, target, rparams)
                 personal_join = kind == "join" and not rparams.get("rejoin_actor")
                 params_json = self.canonical_json(rparams)
@@ -1063,36 +1067,57 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                   "visibility": visibility, "created_at": now}
         return result
 
-    def work_create(self, actor, *, project_ref, objective, assignee, review=None,
-                    acceptance=None, references=(), relations=(), scope=None, act_key,
-                    now_ts=None):
+    def work_create(self, actor, *, project_ref, objective, assignee=None, review=None,
+                    acceptance=None, references=(), relations=(), scope=None, planned=False, act_key,
+                    now_ts=None, recurrence=None, _temporary=False):
         """建 Work（建与派工同一事务）。判权、幂等、事件都在 `work_business.create` 里。"""
         self._check_actor(actor)
+        if recurrence is not None:
+            recurrence = work_periodic.settings(recurrence)
+            if planned or _temporary:
+                raise CoreError("invalid_request", "周期 Work 直接交由定时调度", en="Recurring Work starts on its schedule")
+            if recurrence["temporary"] and assignee is None:
+                assignee = actor
         with self._txn() as conn:
+            manager = (partial(work_periodic.manage, self, conn, actor, now=now_ts) if recurrence is not None
+                       else partial(self._can_manage_project, conn, actor, now_ts=now_ts))
             result, created = work_business.create(
                 self.storage, conn, actor, project_ref=project_ref, objective=objective,
                 assignee=assignee, review=review, acceptance=acceptance, references=references,
-                relations=relations, scope=scope, act_key=act_key, now_ts=now_ts,
-                can_manage=partial(self._can_manage_project, conn, actor, now_ts=now_ts),
-                is_registered=self._is_registered_principal)
+                relations=relations, scope=scope, planned=planned, act_key=act_key, now_ts=now_ts,
+                can_manage=manager, is_registered=self._is_registered_principal, temporary=_temporary,
+                recurrence=recurrence)
+            if recurrence is not None:
+                if created:
+                    work_periodic.configure(self, conn, actor, work_flow._work_row(conn, result["work_ref"]),
+                                            recurrence, time.time() if now_ts is None else now_ts)
+                return result
             if created:
-                self._notify_work(conn, result, "assigned", objective, now_ts)
+                self._notify_initial_assignment(conn, result, objective, now_ts)
+                if result["state"] == work_flow.WORK_ACTIVE:
+                    work_once.notify_waiting_failures(self, conn, result["work_ref"], now_ts)
             return result
 
     def work_update(self, actor, *, work_ref, action, expected_version=None, assignee=None,
                     scope=None, review=None, objective=None, acceptance=None, add=None,
-                    remove=None, reason=None, on=None, note=None, act_key, now_ts=None):
+                    remove=None, reason=None, on=None, note=None, recurrence=None, act_key, now_ts=None):
         """改派/审核安排/修改约定/补参考关系/等待/继续/取消。一处判权、一处版本。"""
         self._check_actor(actor)
         with self._txn() as conn:
-            return self._work_update_in_txn(
+            result = self._work_update_in_txn(
                 conn, actor, work_ref=work_ref, action=action, expected_version=expected_version,
                 assignee=assignee, scope=scope, review=review, objective=objective, acceptance=acceptance,
-                add=add, remove=remove, reason=reason, on=on, note=note, act_key=act_key, now_ts=now_ts)
+                add=add, remove=remove, reason=reason, on=on, note=note, recurrence=recurrence, act_key=act_key, now_ts=now_ts)
+            return self._work_action_receipt(conn, actor, result, now_ts)
 
     def _work_update_in_txn(self, conn, actor, *, work_ref, action, reason=None, now_ts=None,
                             retiring_position=None, **fields):
         manage = partial(self._can_manage_project, conn, actor, now_ts=now_ts)
+        periodic = work_periodic.read(conn, work_ref)
+        if periodic and action == "schedule":
+            manage = partial(work_periodic.manage, self, conn, actor, now=now_ts)
+            if isinstance(fields.get("recurrence"), dict) and fields["recurrence"].get("temporary") is True:
+                fields["assignee"] = actor
         if retiring_position:  # The retirement entry point already authorized this cancellation.
             manage = lambda _project: True
         result, before = work_business.update(self.storage, conn, actor, work_ref=work_ref, action=action,
@@ -1100,9 +1125,34 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                                     is_registered=self._is_registered_principal, **fields)
         if before is None:
             return result
-        if action == "assign":
+        if periodic:
+            at = time.time() if now_ts is None else now_ts
+            if action == "schedule":
+                work = work_flow._work_row(conn, work_ref)
+                state = work_periodic.configure(self, conn, actor, work, fields["recurrence"], at)
+                if (state["settings"]["recipient"] != periodic["settings"]["recipient"] and
+                        work_periodic._recipient(self, conn, work, state, at) !=
+                        work_periodic._recipient(self, conn, work, periodic, at)):
+                    work_periodic.retarget_pending(self, conn, at, work_ref=work_ref)
+                return result
+            if action == "cancel":
+                work_periodic.end(self, conn, work_ref, periodic, at)
+            if action == "assign":
+                work_periodic.require_executor(self, conn, work_flow._work_row(conn, work_ref), periodic, at)
+                if before["assignee_ref"] != result["assignee"]:
+                    work_periodic.clear_active(self, conn, work_ref, periodic)
+                    work_periodic.save(conn, work_ref, periodic)
+                    return result
+        if result["state"] == work_runnable.WORK_PLANNED:
+            if action == "references":
+                work_once.notify_waiting_failures(self, conn, work_ref, now_ts)
+            return result
+        if action == "start":
+            self._notify_initial_assignment(conn, result, None, now_ts)
+        elif action == "assign":
             if before["state"] == "Active" and before["assignee_ref"] != result["assignee"]:
                 self._notify_work(conn, result, "unassigned", reason, now_ts, recipient=before["assignee_ref"])
+                work_once.retarget_deliveries(self, conn, work_ref, before["assignee_ref"], now_ts)
             if (before["state"] == "Active" and before["waiting_json"]
                     and before["assignee_ref"] != result["assignee"]):
                 from delivery import coord
@@ -1110,7 +1160,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 coord.notify_delegated(self, conn, actor, coord.block_facts(conn, work_ref), now_ts=now_ts)
             else:
                 self._notify_work(conn, result, "assigned", None, now_ts)
-        elif action == "cancel":
+        elif action == "cancel" and before["state"] in work_runnable.WORK_OPEN:
             recipient = before["reviewer_ref"] if before["state"] == "Submitted" else before["assignee_ref"]
             if retiring_position and recipient == retiring_position:
                 holder = conn.execute("SELECT holder FROM position_holders WHERE position=?", (retiring_position,)).fetchone()
@@ -1134,6 +1184,8 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         elif action == "wait":
             from delivery import coord
             coord.notify_blocked(self, conn, work_ref, was_waiting=result["was_waiting"], now_ts=now_ts)
+        if action in ("assign", "references", "start", "cancel"):
+            work_once.notify_waiting_failures(self, conn, work_ref, now_ts)
         self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=work_ref, now_ts=now_ts)
         self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
         return result
@@ -1154,6 +1206,9 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 self.storage, conn, actor, work_ref=work_ref, sub_ref=sub_ref,
                 expected_version=expected_version, act_key=act_key, now_ts=now_ts,
                 person=person)
+            if before is not None:
+                work_periodic.withdrawn(self, conn, before, sub_ref, time.time() if now_ts is None else now_ts,
+                                        resumed=before["state"] == "Submitted")
             if before is not None and before["state"] == "Submitted":
                 assignee = before["assignee_ref"]
                 same_owner = assignee == actor or bool(
@@ -1268,10 +1323,25 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             self.storage.record_action(conn, actor, "coord.respond", act_key, digest, out, now_ts)
             return out
 
+    def _notify_initial_assignment(self, conn, result, objective, now_ts):
+        if result["state"] != work_flow.WORK_ACTIVE:
+            return
+        binding, _ = self._current_binding()
+        sessions = conn.execute(
+            "SELECT DISTINCT target.host_session_ref, target.host_session_ref = own.host_session_ref"
+            " FROM bindings target LEFT JOIN bindings own ON own.binding_id=?"
+            " AND own.state='active' AND own.revoked_at IS NULL"
+            " WHERE target.actor=? AND target.state='active' AND target.revoked_at IS NULL",
+            (binding, result["assignee"])).fetchall()
+        if len(sessions) != 1 or not (sessions[0][0] and sessions[0][1]):
+            self._notify_work(conn, result, "assigned", objective, now_ts)
+
     def _notify_work(self, conn, result, event, detail, now_ts, *, recipient=None, handover=None):
         from delivery.round import MESSAGES
 
         work_ref = result["work_ref"]
+        if event == "assigned" and work_periodic.read(conn, work_ref):
+            return
         row = conn.execute("SELECT assignee_ref, reviewer_ref, objective, state, waiting_json"
                            " FROM work WHERE work_ref=?", (work_ref,)).fetchone()
         if event in work_runnable.ASSIGNEE_NOTICE_EVENTS and handover is None:
@@ -1296,7 +1366,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             need=copy["need"], kind="work." + event, fact_key=fact, work_ref=work_ref, sub_ref=result.get("sub_ref") if event == "review_requested" else None, conn=conn, now_ts=now_ts)
 
     def work_list(self, actor, *, project_ref=None, role=None, state=None, limit=None,
-                  cursor=None, top_level=False, reviewable=False, summary=False, now_ts=None):
+                  cursor=None, top_level=False, reviewable=False, summary=False, main_only=False, periodic=None, query=None, now_ts=None):
         """我相关的 Work（UI 的公共业务入口）：过滤、分页、逐项判权都在 `work_business.list_work`。
 
         `role=all` 仍是"这个项目里我能打开的每一件"（私密项目逐件判权），与 `work.get` 同一句话 ——
@@ -1305,22 +1375,39 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         self._check_actor(actor)
         with self._txn(read_only=True) as conn:
             result = work_business.list_work(conn, actor, project_ref=project_ref, role=role, state=state,
-                                 limit=20 if limit is None else limit, cursor=cursor, top_level=top_level,
-                                 reviewable=reviewable, summary=summary is True,
+                                 limit=20 if limit is None else limit, cursor=cursor, top_level=top_level, query=query,
+                                 reviewable=reviewable, summary=summary is True, main_only=main_only, periodic=periodic,
                                  person=self._request_person(conn, actor) if reviewable is True else actor,
                                  now_ts=now_ts, can_manage=partial(self._can_manage_project, conn, actor, now_ts=now_ts))
+            self._mark_temporary_work(conn, result["items"])
+            if periodic:
+                result["can_schedule"] = bool(project_ref and work_periodic.manage(self, conn, actor, project_ref, now_ts))
+                work_periodic.list_view(conn, result["items"])
             if project_ref and role == "managed" and cursor is None and not summary and not reviewable:
-                principals = self._principals(actor, conn)
-                managers = {g["subject_ref"] for g in self._project_grants(conn, project_ref, now_ts)
-                            if g["subject_ref"] in principals}
-                if len(managers) == 1:
-                    position = next(iter(managers))
-                    hint = position_knowledge.context(conn, position, "plan", project_ref)
-                    if hint:
-                        result["position_knowledge"] = hint
+                hint = self._work_planning_knowledge(conn, actor, project_ref, now_ts)
+                if hint:
+                    result["position_knowledge"] = hint
             return result
 
-    def work_get(self, actor, *, work_ref, now_ts=None, history=False, summary=False, todo=False, loc=None):
+    @staticmethod
+    def _mark_temporary_work(conn, items):
+        if not items:
+            return
+        refs = [work_once.RUN_PREFIX + item["work_ref"] for item in items]
+        temporary = {row["k"] for row in conn.execute(
+            "SELECT k FROM meta WHERE k IN (SELECT value FROM json_each(?))", (json.dumps(refs),))}
+        for item, ref in zip(items, refs):
+            if ref in temporary:
+                item["temporary_worker"] = True
+
+    def _work_planning_knowledge(self, conn, actor, project_ref, now_ts):
+        principals = self._principals(actor, conn)
+        managers = {g["subject_ref"] for g in self._project_grants(conn, project_ref, now_ts)
+                    if g["subject_ref"] in principals}
+        if len(managers) == 1:
+            return position_knowledge.context(conn, next(iter(managers)), "plan", project_ref)
+
+    def work_get(self, actor, *, work_ref, now_ts=None, history=False, summary=False, todo=False, loc=None, compact=True, material=None, source=None, cursor=None):
         """单件 Work 的读面。`history`、`summary`、`todo` 都是可选段。
 
         判权不在这里：`work_business.get` 内部的 `_require_read` 与 `work.list` 是同一句话，
@@ -1329,12 +1416,59 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         """
         self._check_actor(actor)
         with self._txn(read_only=True) as conn:
+            periodic = work_periodic.read(conn, work_ref)
+            manage = partial(self._can_manage_project, conn, actor, now_ts=now_ts)
             result = work_business.get(conn, actor, work_ref=work_ref, now_ts=now_ts, person=self._request_person(conn, actor),
-                           history=bool(history), summary=summary is True, todo=bool(todo),
-                           can_manage=partial(self._can_manage_project, conn, actor, now_ts=now_ts),
-                           loc=(loc or self._locale_of(self._config(), actor)) if history else None)
+                           history=bool(history), summary=summary is True, todo=bool(todo), can_manage=manage,
+                           loc=(loc or self._locale_of(self._config(), actor)) if history else None,
+                           material=material, source=source, cursor=cursor)
+            if material is not None or source is not None or cursor is not None:
+                return result
+            if periodic:
+                result["recurrence"] = work_periodic.view(conn, work_ref, periodic)
+                if result["state"] == "Active" and work_periodic.manage(self, conn, actor, result["project_ref"], now_ts):
+                    result["available_actions"].append("update:schedule")
+            detailed = summary is True or history
+            if detailed or {"manager", "assignee"}.intersection(result["your_roles"]):
+                children, omitted = work_business.collaboration(
+                    conn, actor, result, manage, run_prefix=work_once.RUN_PREFIX,
+                    preview_limit=None if detailed else 5)
+                if children:
+                    result["collaboration"] = children
+                if omitted:
+                    result["collaboration_omitted"] = omitted
+            run = work_once.read(conn, work_once.RUN_PREFIX + work_ref)
+            if run:
+                if run.get("status") == "running" and "update:start" in result["available_actions"]:
+                    result["available_actions"].remove("update:start")
+                receipt = result["one_shot"] = work_once.public_receipt(run)
+                feedback = result["latest_feedback"]
+                if work_business.assistant_returned(result["state"], run, feedback):
+                    receipt.update(status="returned", reason="manager_takeover")
+                    if detailed:
+                        receipt["report"] = feedback["reason"]
+                elif not periodic and run["status"] == "blocked" and result["state"] == work_flow.WORK_ACTIVE:
+                    receipt.pop("status", None)
+                    receipt.pop("reason", None)
+                elif run.get("report"):
+                    receipt["report"] = run["report"] if detailed else run["report"][:1500]
+            if (result["state"] == work_runnable.WORK_PLANNED
+                    and {"manager", "assignee"} <= set(result["your_roles"])
+                    and len(result["scope"]) == 1
+                    and (not run or run["status"] != "running")
+                    and (work_once.read(conn, work_once.PROFILE) or {}).get("host")
+                    and not work_flow._open_dependencies(conn, [work_ref]).get(work_ref)
+                    and not work_flow.assist_parent_cancelled(conn, work_ref)):
+                result["available_actions"].append("update:run_once")
             if not (summary or history or result["waiting"]):
-                self._work_knowledge(conn, result)
+                if result["state"] == work_runnable.WORK_PLANNED and "manager" in result["your_roles"]:
+                    hint = self._work_planning_knowledge(conn, actor, result["project_ref"], now_ts)
+                    if hint:
+                        result["position_knowledge"] = hint
+                else:
+                    self._work_knowledge(conn, result)
+            if compact and not detailed:
+                work_business.compact_materials(result)
             return result
 
     def _work_knowledge(self, conn, result):
@@ -1351,8 +1485,12 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             return
         materials = [ref["resource"] for ref in result["references"]]
         materials.extend(file["ref"] for file in (result["current_submission"] or {}).get("files", ()))
-        hint = position_knowledge.context(conn, position, use_for, result["project_ref"], materials)
-        if hint and not work_runnable._open_dependencies(conn, [result["work_ref"]]):
+        def paths():
+            upstream = (work_business.input_file_refs(conn, result["relations"]["relations"])
+                        if use_for == "execute" else ())
+            return [*materials, *upstream]
+        hint = position_knowledge.context(conn, position, use_for, result["project_ref"], paths)
+        if hint and (use_for == "execute" or not work_runnable._open_dependencies(conn, [result["work_ref"]])):
             result["position_knowledge"] = hint
 
     def work_runnable(self, actor, *, unit=None, now_ts=None):
@@ -1367,9 +1505,9 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 conn, actor, unit, now_ts=now_ts,
                 person=self._request_person(conn, actor), preview_limit=work_runnable.TODO_PREVIEW_LIMIT)
 
-    def work_scope_roots(self, work_ref):
+    def work_scope_roots(self, work_ref, *, conn=None):
         """Return authorized scope mappings and this project’s explicit workspace prefixes."""
-        with self._txn(read_only=True) as conn:
+        with (contextlib.nullcontext(conn) if conn is not None else self._txn(read_only=True)) as conn:
             row = conn.execute("SELECT * FROM work WHERE work_ref=?", (work_ref,)).fetchone()
             if row is None:
                 return {}, ()
@@ -1382,6 +1520,23 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         return {scope: max((root for root in roots if self.scope_covers((root,), scope)),
                            key=len, default=None) for scope in scopes}, roots
 
+    def _work_action_receipt(self, conn, actor, result, now_ts):
+        """Keep complete routing facts inside the transaction and recheck access even on replay."""
+        if "unblocked" not in result:
+            return result
+        readable = work_business._other_readable(
+            conn, actor, partial(self._can_manage_project, conn, actor, now_ts=now_ts))
+        visible = [item["work_ref"] for item in result["unblocked"] if readable(item["work_ref"])]
+        receipt = {**result, "unblocked_count": len(visible),
+                   "unblocked": [{"work_ref": ref} for ref in visible[:10]]}
+        if len(receipt.get("change_set", ())) > 10:
+            files = receipt.pop("change_set")
+            verified = receipt.pop("content_verified")
+            unverified = receipt["content_unverified"]
+            receipt.update(file_count=len(files), verified_count=len(verified),
+                           unverified_count=len(unverified), content_unverified=unverified[:10])
+        return receipt
+
     def _notify_unblocked(self, conn, unblocked, *, upstream_ref, now_ts=None):
         """解锁时：**同一事务**里给刚解锁的下游写**唯一一封**系统信（§1.4）。两种来路一封信 ——
         上游交付完成（`publish`/`review` 的 `unblocked`）、最后一项阻塞被撤（`work.update` 撤
@@ -1392,23 +1547,22 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         items = [item for item in (unblocked or ())
                  if isinstance(item, dict) and item.get("work_ref")]
         if not items:
-            return []
+            return
         now = float(now_ts) if now_ts is not None else time.time()
-        sent = []
         upstream_epoch = None
         for item in sorted(items, key=lambda it: it["work_ref"]):
             unit, work_ref = item.get("assignee"), item["work_ref"]
-            if not (isinstance(unit, str) and unit.strip()):
-                continue                     # 没有承办人：没有可留的通知对象
-            objective = (item.get("objective") or "").strip()
+            if not (isinstance(unit, str) and unit.strip()) or work_periodic.read(conn, work_ref):
+                continue
             why = item.get("because") == "dependency_withdrawn"
             up_ref = upstream_ref
             if why:
                 # 身份取**这次撤回事件**本身（被撤的那一行 id + 本次版本），不取"因为撤回"——
                 # 同一条依赖 撤→加回→再撤 是两个合法解除，拿 because 当键会把第二封吞掉。
-                got = conn.execute("SELECT target_work_ref FROM work_relations WHERE id=?",
-                                   (item.get("relation_id"),)).fetchone()
-                up_ref = (got or {"target_work_ref": up_ref})["target_work_ref"]
+                if not item.get("restricted"):
+                    got = conn.execute("SELECT target_work_ref FROM work_relations WHERE id=?",
+                                       (item.get("relation_id"),)).fetchone()
+                    up_ref = (got or {"target_work_ref": up_ref})["target_work_ref"]
                 fact = "work-unblocked:%s:%s:w:%d:%d" % (work_ref, up_ref,
                                                          item["relation_id"], item["version"])
             else:                                            # 上游完成：旧键形不变（旧账还对得上）
@@ -1416,87 +1570,121 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                     upstream = conn.execute("SELECT epoch FROM work WHERE work_ref=?", (up_ref,)).fetchone()
                     upstream_epoch = int(upstream["epoch"] or 0) if upstream else 0
                 fact = "work-unblocked:%s:%s:%d" % (work_ref, up_ref, upstream_epoch)
-            lead = ("依赖 %s 已撤除" if why else "上游 %s 已交付完成") % up_ref
-            sent.append(self.system_letter(
+            self.system_letter(
                 letter_id="unlock-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16],
                 boxes=[unit],
                 subject="可以开始了：%s" % work_ref,
-                body=("%s，%s 的前置条件都已满足，现在可以开工。\n"
-                      "目标：%s\n先用 office_work_get 读取现状，再按承办人职责完成并提交。"
-                      % (lead, work_ref, objective or "（见 Work 本身）")),
+                body=(f"{work_ref} 的前置条件都已满足，现在可以开工。\n"
+                      "先用 office_work_get 读取现状，再按承办人职责完成并提交。"),
                 need="开始并提交这件 Work",
-                kind="work.unblocked", fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now))
-        return sent
+                kind="work.unblocked", fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now)
 
     def work_publish(self, actor, *, work_ref, change_set=None, act_key, note="", replaces=None,
-                     expected_version=None, final=False, now_ts=None, prepare=None):
-        """Authorize workspace access before taking a snapshot, and recheck before recording it."""
+                     expected_version=None, final=False, now_ts=None, prepare=None, files=None,
+                     cycle=None, issue=False, _once=False, _once_source=None):
+        """Replay a recorded request or authorize and snapshot a new publication."""
         self._check_actor(actor)
         if type(final) is not bool:
             raise CoreError("invalid_request", "final 必须是布尔值", en="final must be a boolean", field="final")
+        request_digest = None
+        if prepare is not None and not _once:
+            inputs = {"work_ref": work_ref, "files": files, "note": note or "", "replaces": replaces,
+                      "expected_version": expected_version, "final": final}
+            if cycle is not None or issue is not False:
+                inputs.update(cycle=cycle, issue=issue)
+            request_digest = "files:" + hashlib.sha256(storage.canonical_json(inputs).encode("utf-8")).hexdigest()
+
+        def prior_publication(conn):
+            record = conn.execute("SELECT param_digest, result_json FROM actions"
+                                  " WHERE actor=? AND op='work.publish' AND act_key=?",
+                                  (actor, act_key)).fetchone()
+            if record is None:
+                return None, False
+            prior = json.loads(record["result_json"])
+            from work_runnable import same_submitter
+            if prior["work_ref"] != work_ref:
+                raise CoreError("conflict", "同一 act_key 已用于其他交付",
+                                en="The act_key was already used for a different publication")
+            if same_submitter(conn, work_ref, prior["sub_ref"], actor,
+                              self._request_person(conn, actor)) is not True:
+                raise CoreError("unauthorized_attempt", "只有原提交人可以重试该交付",
+                                en="Only the original submitter may retry this publication", reason_code="not_submitter")
+            by_request = record["param_digest"].startswith("files:")
+            if by_request and request_digest != record["param_digest"]:
+                raise CoreError("conflict", "同一 act_key 已用于不同交付参数",
+                                en="The act_key was already used with different publication parameters")
+            return prior, by_request
+
+        def checked_version(conn):
+            row = work_flow._work_row(conn, work_ref)
+            work_periodic.check_result(conn, row, cycle, temporary=_once, final=final, issue=issue)
+            if _once and cycle is not None and work_periodic.compatible_version(conn, row, expected_version):
+                return row["version"]
+            return expected_version
+
+        def check_access(conn, refs):
+            prior, by_request = prior_publication(conn)
+            if prior is None:
+                work_flow.plan(conn, actor, work_ref=work_ref, change_set=refs, expected_version=checked_version(conn),
+                               replaces=replaces, now_ts=now_ts, final=final,
+                               person=self._request_operator(conn, actor), once=_once)
+            elif not by_request:
+                known = {(item["ref"], item["op"]) for item in prior["change_set"]}
+                extra = [item for item in refs if (item["ref"], item["op"]) not in known]
+                if extra:
+                    # Older action rows didn't record the paths skipped by snapshotting.
+                    row = work_flow._work_row(conn, work_ref)
+                    if (not work_flow._is_holder(conn, actor, row)
+                            or work_flow._outside_scope(work_flow._scopes(row), extra)):
+                        raise CoreError("conflict", "同一 act_key 已用于其他交付",
+                                        en="The act_key was already used for a different publication")
+            return prior, by_request
+
         with contextlib.ExitStack() as resources:
+            commit = None
             if prepare is not None:
                 if not act_key:
-                    raise CoreError('invalid_request', '交付需要 act_key', en='Publication requires an act_key')
-
-                def check_access(conn, refs):
-                    record = conn.execute("SELECT result_json FROM actions WHERE actor=? AND op='work.publish' AND act_key=?",
-                                          (actor, act_key)).fetchone()
-                    if record is not None:
-                        prior = json.loads(record['result_json'])
-                        if prior['work_ref'] != work_ref:
-                            raise CoreError('conflict', '同一 act_key 已用于其他交付', en='The act_key was already used for a different publication')
-                        from work_runnable import same_submitter
-                        if same_submitter(conn, work_ref, prior['sub_ref'], actor,
-                                          self._request_person(conn, actor)) is not True:
-                            raise CoreError('unauthorized_attempt', '只有原提交人可以重试该交付',
-                                            en='Only the original submitter may retry this publication', reason_code='not_submitter')
-                        known = {(item['ref'], item['op']) for item in prior['change_set']}
-                        extra = [item for item in refs if (item['ref'], item['op']) not in known]
-                        if extra:
-                            # The snapshot may have skipped filesystem metadata on the first call.
-                            row = work_flow._work_row(conn, work_ref)
-                            if (not work_flow._is_holder(conn, actor, row)
-                                    or work_flow._outside_scope(work_flow._scopes(row), extra)):
-                                raise CoreError('conflict', '同一 act_key 已用于其他交付',
-                                                en='The act_key was already used for a different publication')
-                        return True
-                    work_flow.plan(conn, actor, work_ref=work_ref, change_set=refs, expected_version=expected_version,
-                             replaces=replaces, now_ts=now_ts,
-                             person=self._request_operator(conn, actor))
-                    return False
-
+                    raise CoreError("invalid_request", "交付需要 act_key", en="Publication requires an act_key")
                 with self._txn(read_only=True) as conn:
-                    replaying = check_access(conn, [])
+                    prior, by_request = check_access(conn, [])
+                    if by_request:
+                        return self._work_action_receipt(conn, actor, prior, now_ts)
 
                 def check_paths(refs):
                     with self._txn(read_only=True) as conn:
                         check_access(conn, refs)
 
-                if not replaying:
+                if prior is None:
                     resources.enter_context(storage.directory_lock(self.home, exclusive=False))
-                change_set, _, commit, close = prepare(check_paths, verify_only=replaying)
+                change_set, _, commit, close = prepare(check_paths, verify_only=prior is not None)
                 resources.callback(close)
-            else:
-                commit = None
-            return self._commit_publication(actor, work_ref=work_ref, change_set=change_set, act_key=act_key,
-                                            note=note, replaces=replaces, expected_version=expected_version,
-                                            final=final, now_ts=now_ts, commit=commit)
 
-    def _commit_publication(self, actor, *, work_ref, change_set, act_key, note, replaces,
-                            expected_version, final, now_ts, commit):
-        with self._txn() as conn:
-            result, changed = work_flow.publish(self.storage, conn, actor, work_ref=work_ref,
-                               change_set=change_set, store_root=str(self._artifact_root()),
-                               act_key=act_key, note=note, replaces=replaces,
-                               expected_version=expected_version, final=final, commit_snapshot=commit,
-                               now_ts=now_ts,
-                               operator=lambda: self._request_operator(conn, actor),
-                               locale=lambda: self._locale_of(self._config(), actor))
-            if changed:
-                self._notify_submission_result(conn, result, now_ts)
-                self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
-            return result
+            with self._txn() as conn:
+                if request_digest is not None:
+                    prior, by_request = prior_publication(conn)
+                    if by_request:
+                        return self._work_action_receipt(conn, actor, prior, now_ts)
+                if _once and not work_once.can_run(self, conn, actor, work_flow._work_row(conn, work_ref), cycle=cycle):
+                    raise CoreError("unauthorized_attempt", "临时工的承办或管理权限已变化",
+                                    en="The temporary worker's assignment or management authority has changed")
+                result, changed = work_flow.publish(
+                    self.storage, conn, actor, work_ref=work_ref, change_set=change_set,
+                    store_root=str(self._artifact_root()), act_key=act_key, note=note, replaces=replaces,
+                    expected_version=checked_version(conn), final=final, commit_snapshot=commit,
+                    now_ts=now_ts, operator=lambda: self._request_operator(conn, actor), once=_once,
+                    request_digest=request_digest, cycle=cycle, issue=issue)
+                if changed and _once and _once_source:
+                    conn.execute("INSERT INTO meta(k,v) VALUES(?,?)",
+                                 (work_business.ASSIST_SOURCE_PREFIX + result["sub_ref"], _once_source))
+                if changed and cycle is not None:
+                    work_periodic.completed(self, conn, work_flow._work_row(conn, work_ref), cycle, result["sub_ref"],
+                                            note, issue, time.time() if now_ts is None else now_ts, blocked=bool(_once and issue))
+                if changed and final:
+                    if result["state"] == self.WORK_DONE and (periodic := work_periodic.read(conn, work_ref)):
+                        work_periodic.end(self, conn, work_ref, periodic, time.time() if now_ts is None else now_ts)
+                    self._notify_submission_result(conn, result, now_ts)
+                    self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
+                return self._work_action_receipt(conn, actor, result, now_ts)
 
     def work_review(self, actor, *, work_ref, sub_ref, decision, act_key, reason=None,
                     evidence=None, now_ts=None):
@@ -1505,12 +1693,11 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         with self._txn() as conn:
             result, changed = work_flow.review(self.storage, conn, actor, work_ref=work_ref, sub_ref=sub_ref,
                                 decision=decision, reason=reason, evidence=evidence,
-                                act_key=act_key, now_ts=now_ts, operator=lambda: self._request_operator(conn, actor),
-                                locale=lambda: self._locale_of(self._config(), actor))
+                                act_key=act_key, now_ts=now_ts, operator=lambda: self._request_operator(conn, actor))
             if changed:
                 self._notify_submission_result(conn, result, now_ts, reason=reason)
                 self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
-            return result
+            return self._work_action_receipt(conn, actor, result, now_ts)
 
     def _notify_submission_result(self, conn, result, now_ts, *, reason=None):
         self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=result["work_ref"], now_ts=now_ts)
@@ -1518,24 +1705,44 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             self._notify_work(conn, result, "review_requested", None, now_ts)
         elif result.get("decision") == "return":
             self._notify_work(conn, result, "returned", reason, now_ts)
+            ref = result["work_ref"]
+            if periodic := work_periodic.read(conn, ref):
+                work_periodic.schedule(conn, ref, periodic, time.time() if now_ts is None else now_ts)
+        elif result["state"] == self.WORK_DONE:
+            ref = result["work_ref"]
+            if periodic := work_periodic.read(conn, ref):
+                work_periodic.end(self, conn, ref, periodic, time.time() if now_ts is None else now_ts)
+            work_once.notify_delivery(self, conn, result["sub_ref"], now_ts)
         elif result.get("decision") == "accept" and result["state"] == self.WORK_ACTIVE:
             self._notify_work(conn, result, "stage_accepted", result["sub_ref"], now_ts)
 
-    def work_read(self, actor, *, work_ref=None, sub_ref=None, path=None, render=None):
+    def work_read(self, actor, *, work_ref=None, sub_ref=None, compare_to=None, path=None, render=None):
         """按（Work，路径，版本）读回那一份成果，由受控端点决定展示形状。"""
         self._check_actor(actor)
         if not callable(render):
             raise CoreError("invalid_request", "成果读取需要受控展示入口", en="A controlled artifact view is required")
         with self._txn(read_only=True) as conn:
-            facts = work_result.read_by_path(conn, actor, work_ref=work_ref, sub_ref=sub_ref, path=path,
-                                     management=partial(self._can_manage_project, conn, actor))
-        digest = facts.pop("_digest")
-        view, why = work_result.read_version(self._artifact_root(), digest, render)
+            source = dict(work_ref=work_ref, sub_ref=sub_ref, path=path,
+                          management=partial(self._can_manage_project, conn, actor))
+            if compare_to is None:
+                facts = work_result.read_by_path(conn, actor, **source)
+            else:
+                facts, changes = work_result.compare_submissions(conn, actor, compare_to=compare_to, **source)
+        read = partial(self._read_artifact, facts)
+        if compare_to is not None:
+            return {**facts, **render(changes, read=read, path=path)}
+        return {**facts, **read(facts["exact_version"], render)}
+
+    def _read_artifact(self, facts, exact_version, render, *, max_bytes=None):
+        digest = work_result.store_name(exact_version)
+        view, why = work_result.read_version(self._artifact_root(), digest, render, max_bytes=max_bytes)
         if why["reason"] is not None:
+            if max_bytes is not None:
+                return {"reason": why["reason"], "content_verified": False}
             raise work_result.ResultRefused("mismatch", "库里这一份字节与声明的版本不一致",
                                     en="the stored bytes for this version do not match",
                                     work_ref=facts["work_ref"], sub_ref=facts["sub_ref"], **why)
-        return {**facts, **view, "size": why["bytes"], "content_verified": True}
+        return {**view, "size": why["bytes"], "content_verified": True}
 
     def _artifact_refs(self, conn):
         """`subs.change_set_json` 里要求库里**必须还在**的对象地址（库外对象唯一的引用来源）。
@@ -1610,6 +1817,9 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 if actor == self._request_user():
                     ctx["locale"] = self._locale_of(cfg, actor)
                     ctx["workspaces"] = storage.read_workspace_map(self.home, conn)
+                    ctx["assistant_profile"] = work_once.read(conn, work_once.PROFILE) or {"host": "", "model": ""}
+                    from lib.host_discovery import installed
+                    ctx["assistant_hosts"] = [host for host, binary in installed().items() if binary]
                 return ctx
             positions = self.position_summaries(conn, self._positions_of(conn, actor))
             managers = self._managers_of(conn, actor, positions)
@@ -1684,21 +1894,44 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                     out.append({"role": up})
         return out
 
-    def _monitor_work_managers(self, conn, items, now_ts):
+    def _incident_supervisors(self, conn, actor, managers):
+        """Send an incident to the first tier that can take over."""
+        interrupted = self._request_person(conn, actor) or actor
+        admins = (name for name in self._governance_positions() if self._is_position_address(conn, name))
+        for tier in (managers, admins):
+            holders = {interrupted}
+            recipients = []
+            for name in sorted(tier):
+                holder = self._request_person(conn, name)
+                if holder and holder not in holders and self._responder_available(conn, name):
+                    recipients.append(name)
+                    holders.add(holder)
+            if recipients:
+                return recipients
+        operator = self._request_user()
+        return [operator] if operator else []
+
+    def _monitor_work_managers(self, conn, items, now_ts, *, interrupted_actor=None):
         managers = {}
         for project in sorted({item['project_ref'] for item in items}):
-            for grant in self._project_grants(conn, project, now_ts):
-                managers.setdefault(grant['subject_ref'], []).append(project)
+            recipients = [grant['subject_ref'] for grant in self._project_grants(conn, project, now_ts)]
+            if interrupted_actor is not None:
+                recipients = self._incident_supervisors(conn, interrupted_actor, recipients)
+            for recipient in recipients:
+                managers.setdefault(recipient, []).append(project)
         return managers
 
     def _monitor_recipients(self, conn, actor, now_ts=None):
-        """Session faults use the reporting line, or affected project managers for direct assignments."""
-        managers = [p['role'] for p in self._managers_of(conn, actor, self._positions_of(conn, actor))]
-        if managers:
-            return managers, None
-        from work_runnable import runnable_work
-        items = runnable_work(conn, actor, person=self._request_person(conn, actor))['items']
-        projects = self._monitor_work_managers(conn, items, now_ts)
+        """Work incidents use the same chain, with the reporting line for non-Work activity."""
+        items = work_runnable.runnable_work(conn, actor, person=self._request_person(conn, actor))['items']
+        if not items:
+            return [p['role'] for p in self._managers_of(conn, actor, self._positions_of(conn, actor))], None
+        affected = sorted({item['project_ref'] for item in items})
+        if len(affected) > 1:
+            # A session-level fault does not identify which Work triggered it.
+            projects = dict.fromkeys(self._incident_supervisors(conn, actor, ())[:1], affected)
+        else:
+            projects = self._monitor_work_managers(conn, items, now_ts, interrupted_actor=actor)
         return list(projects), {'actor': actor, 'projects': projects} if projects else None
 
     # ================================================================ 信件与 due
@@ -2421,7 +2654,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         return {"monitor_recorded": True, "quota_recovered": recovered}
 
     def _record_interruption(self, conn, actor, binding, state, turn, at, items, now_ts):
-        managers = self._monitor_work_managers(conn, items, now_ts)
+        managers = self._monitor_work_managers(conn, items, now_ts, interrupted_actor=actor)
         responsibilities = {manager: {item['work_ref']: self._idle_fingerprint(item) for item in items
                                       if item['project_ref'] in projects}
                             for manager, projects in managers.items()}
@@ -2462,6 +2695,11 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         boxes, route = self._monitor_recipients(conn, actor, now_ts)
         if not boxes:
             return
+        if route is None:
+            units = dict.fromkeys([actor, *self._carried_position_units(conn, binding[0])])
+            if not any(letter for unit in units for letter in self._pending_reply_letters(
+                    conn, unit, include_approvals=True)):
+                return
         from delivery.round import MESSAGES
         episode = int(state.get('episode', 0)) + 1
         fact = 'turn-failure-' + hashlib.sha256(('%s:%s:%s' % (*binding, episode)).encode()).hexdigest()[:24]
@@ -2735,7 +2973,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         if decision.notify:
             episode += 1
             out["episode"] = episode
-            # 收件人是**直接责任人**：这条绑定上的人，不是岗位、不是广播。
+            # 段号按故障绑定计算，收件人是此刻能接管的一层。
             letter_id = "quota-%s-%s-%d" % (binding[0].replace("/", "_"), binding[1], episode)
             out["notice_letter"] = letter_id
             from delivery.round import MESSAGES

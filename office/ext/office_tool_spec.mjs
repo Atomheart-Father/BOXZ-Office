@@ -27,6 +27,15 @@ const textOf = (key, metadata = false) => {
 const textPair = (key) => { const e = textOf(key, true); return [e.zh, e.en]; };
 //: The same entry as an object's own `description_zh` / `description_en` pair (schema nodes).
 const textFields = (key) => { const e = textOf(key); return { description_zh: e.zh, description_en: e.en }; };
+const CLOCK = { type: "object", additionalProperties: false, required: ["time", "days"], properties: {
+    time: { type: "string" }, days: { type: "array", items: { type: "integer", minimum: 0, maximum: 6 } },
+} };
+const RECURRENCE = { type: "object", additionalProperties: false, properties: {
+    interval: { type: "integer", minimum: 1 }, at: CLOCK, timezone: { type: "string" },
+    report_every: { type: "integer", minimum: 1 }, report_at: CLOCK, recipient: { type: "string" },
+    temporary: { type: "boolean" }, paused: { type: "boolean" },
+} };
+const WORKFLOW = textPair("_shared/WORKFLOW");
 const S = (key, extra = {}) => ({ type: "string", ...textFields(key), ...extra });
 const I = (key, extra = {}) => ({ type: "integer", ...textFields(key), ...extra });
 const B = (key) => ({ type: "boolean", ...textFields(key) });
@@ -66,7 +75,7 @@ const QUOTES = { type: "array", items: { type: "object" }, ...textFields("_share
 const REQUEST_TOOLS = [
 	["request.admin_set", { enabled: B("office_request_admin_set/enabled") }, ["enabled"]],
 	["request.create", {
-		kind: S("office_request_create/kind", { enum: ["grant", "holder", "revoke", "project", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join", "workspace"] }),
+		kind: S("office_request_create/kind", { enum: ["grant", "holder", "revoke", "project", "project_archive", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join", "workspace"] }),
 		target: S("office_request_create/target"), reason: S("office_request_create/reason"),
 		position: S("_shared/APPOINTMENT_POSITION"), quotes: QUOTES,
 		params: { type: "object", ...textFields("office_request_create/params") },
@@ -170,7 +179,7 @@ export const OFFICE_TOOLS = [
 	{
 		name: "office_whoami", op: "office.context", write: false,
 		label: textPair("office_whoami/label"),
-		description: textPair("office_whoami/description"),
+		description: textPair("office_whoami/description").map((description, i) => `${WORKFLOW[i]} ${description}`),
 		parameters: { type: "object", additionalProperties: false,
 			properties: { include_todo: B("office_whoami/include_todo") } },
 	},
@@ -189,16 +198,21 @@ export const OFFICE_TOOLS = [
 			type: "object",
 			properties: {
 				project_ref: S("office_work_create/project_ref"),
+				parent_work_ref: S("office_work_create/parent_work_ref"),
 				objective: S("office_work_create/objective"),
 				assignee: S("office_work_create/assignee"),
 				reviewer: REVIEWER,
+				planned: B("office_work_create/planned"),
+				temporary: B("office_work_create/temporary"),
+				recurrence: { ...RECURRENCE, ...textFields("office_work_create/recurrence") },
 				acceptance: S("office_work_create/acceptance"),
 				references: { type: "array", items: { anyOf: [{ type: "string" }, RESOURCE_REFERENCE] }, ...REFERENCE },
 				relations: { type: "array", items: RELATION, ...textFields("office_work_create/relations") },
 				scope: S("office_work_create/scope"),
-				...OPERATION_ID,
+				operation_ref: S("office_work_create/operation_ref"),
+				retry_ref: S("_shared/RETRY_REF"),
 			},
-			required: ["project_ref", "objective", "assignee", "reviewer", "relations"],
+			required: ["objective"],
 			additionalProperties: false,
 		},
 	},
@@ -213,19 +227,26 @@ export const OFFICE_TOOLS = [
 				work_ref: WORK,
 				expected_version: I("_shared/WORK_VERSION", {minimum: 1}),
 				action: S("office_work_update/action",
-					{ enum: ["assign", "reviewer", "edit", "references", "wait", "continue", "cancel"] }),
+					{ enum: ["assign", "start", "run_once", "reviewer", "edit", "references", "wait", "continue", "cancel", "schedule"] }),
 				assignee: S("office_work_update/assignee"),
+				recurrence: { ...RECURRENCE, ...textFields("office_work_update/recurrence"),
+                    properties: { ...RECURRENCE.properties, close_cycle: { type: "integer", minimum: 1 } } },
 				scope: S("office_work_update/scope"),
 				reviewer: S("office_work_update/reviewer"),
 				objective: S("office_work_update/objective"),
 				acceptance: S("office_work_update/acceptance"),
 				add: { type: "array", items: { anyOf: [{ type: "string" }, RESOURCE_REFERENCE, RELATION] },
 					...textFields("office_work_update/add") },
-				remove: { type: "array", items: { anyOf: [RESOURCE_REFERENCE, RELATION] },
+				remove: { type: "array", items: { anyOf: [RESOURCE_REFERENCE, RELATION, {
+					type: "object", properties: { relation_id: { type: "integer", minimum: 1 } },
+					required: ["relation_id"], additionalProperties: false,
+				}] },
 					...textFields("office_work_update/remove") },
 				reason: S("office_work_update/reason"),
 				on: S("office_work_update/on"),
 				note: S("office_work_update/note"),
+				operation_ref: S("_shared/WORK_OPERATION_REF"),
+				retry_ref: S("_shared/RETRY_REF"),
 			},
 			required: ["work_ref", "action"],
 			additionalProperties: false,
@@ -252,11 +273,15 @@ export const OFFICE_TOOLS = [
 			properties: {
 				work_ref: WORK,
 				expected_version: I("_shared/WORK_VERSION", {minimum: 1}),
-				files: { type: "array", minItems: 1, items: { anyOf: [{ type: "string" }, FILE_CHANGE] },
+				files: { type: "array", items: { anyOf: [{ type: "string" }, FILE_CHANGE] },
 					...textFields("office_work_publish/files") },
 				note: S("office_work_publish/note"),
 				replaces: S("office_work_publish/replaces"),
 				final: B("office_work_publish/final"),
+				cycle: I("office_work_publish/cycle", { minimum: 1 }),
+				issue: B("office_work_publish/issue"),
+				operation_ref: S("_shared/WORK_OPERATION_REF"),
+				retry_ref: S("_shared/RETRY_REF"),
 			},
 			required: ["work_ref", "files"],
 			additionalProperties: false,
@@ -405,7 +430,8 @@ export const OFFICE_TOOLS = [
 				role: S("office_work_list/role", { enum: ["assigned", "review", "managed", "all"] }),
 				project_ref: S("office_work_list/project_ref"),
 				top_level: B("office_work_list/top_level"),
-				state: S("office_work_list/state", { enum: ["Active", "Submitted", "Done", "Cancelled"] }),
+				state: S("office_work_list/state", { enum: ["Planned", "Active", "Submitted", "Done", "Cancelled"] }),
+				query: S("office_work_list/query", { minLength: 1, maxLength: 200 }),
 				cursor: S("office_work_list/cursor"),
 				limit: I("office_work_list/limit",
 					{ minimum: 1, maximum: 200 }),
@@ -422,6 +448,9 @@ export const OFFICE_TOOLS = [
 			properties: {
 				work_ref: WORK,
 				history: B("office_work_get/history"),
+				material: S("office_work_get/material", { minLength: 1 }),
+				source: S("office_work_get/source", { minLength: 1 }),
+				cursor: I("office_work_get/cursor", { minimum: 0 }),
 				todo: B("office_work_get/todo"),
 			},
 			required: ["work_ref"],
@@ -449,6 +478,7 @@ export const OFFICE_TOOLS = [
 			properties: {
 				work_ref: S("office_work_read/work_ref"),
 				sub_ref: S("office_work_read/sub_ref"),
+				compare_to: S("office_work_read/compare_to"),
 				path: S("office_work_read/path"),
 				search: S("office_work_read/search"),
 				cursor: { anyOf: [{ type: "integer", minimum: 1 }, { type: "string" }], ...textFields("office_work_read/cursor") },
@@ -617,6 +647,10 @@ export function isLocale(loc) {
 
 export function normLocale(loc) {
 	return isLocale(loc) ? loc : DEFAULT_LOCALE;
+}
+
+export function workInstructions(locale) {
+	return WORKFLOW[normLocale(locale) === "en" ? 1 : 0];
 }
 
 /** The shared tool catalog. Core authorizes each operation when called. */

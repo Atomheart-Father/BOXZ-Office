@@ -396,6 +396,46 @@ def register(office_home, definition, *, apply=False, workspace=None, workspaces
     return path
 
 
+def _shared_id(name):
+    return hashlib.sha256(f"mcp\0shared\0{name}".encode()).hexdigest()
+
+
+def _inherited_enabled(host, state, default):
+    if default.exists and default.matches and default.enabled is True and not default.conflict:
+        # AGY does not let project configuration override a global entry.
+        if host == "agy":
+            return True
+        if not state.exists and (not state.conflict or state.enabled is not None):
+            return state.enabled is not False
+    return None
+
+
+def sync_pending(definition, workspace, cache, *, inherited=False):
+    """Verify the effective intent against owned native entries, even offline."""
+    if definition is None:
+        return True
+    for host in HOSTS:
+        if host == "dsh" and workspace is not None:
+            continue  # DSH has no project configuration.
+        try:
+            state = mcp_native.read(host, definition, workspace, cache=cache, inspect_config=True)
+            if state.conflict and state.enabled is None:
+                return True
+            effective = state.enabled if state.matches else None
+            if inherited and (not state.exists or host == "agy"):
+                default = mcp_native.read(host, definition, None, cache=cache, inspect_config=True)
+                if default.conflict and default.enabled is None:
+                    return True
+                inherited_state = _inherited_enabled(host, state, default)
+                if inherited_state is not None:
+                    effective = inherited_state
+        except (OSError, mcp_native.HostError, native_resources.ConfigConflict):
+            return True
+        if effective is not None and effective != definition["enabled"]:
+            return True
+    return False
+
+
 def inventory(office_home, workspace, writable, *, cache=None, installed=None):
     """Return rows and ``(id, "shared") -> (current, control)`` controls."""
     definitions = _load(office_home)
@@ -412,12 +452,11 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
         scoped_only = name in scoped
         if scoped_only:
             registered = definition = scoped[name]
-            identity = f"mcp\0scoped\0{ws}\0{name}"
+            item_id = hashlib.sha256(f"mcp\0scoped\0{ws}\0{name}".encode()).hexdigest()
         else:
             registered = definitions[name]
             definition = _effective(office_home, registered, ws)
-            identity = f"mcp\0shared\0{name}"
-        item_id = hashlib.sha256(identity.encode()).hexdigest()
+            item_id = _shared_id(name)
         host_relative = _host_relative_launch(registered)
         project_inherits = ws is not None and not scoped_only
         blocked_by_global = project_inherits and not registered["enabled"]
@@ -444,14 +483,8 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
                     all_native_writable = False
                 continue
             global_state = mcp_native.read(host, registered, None, cache=cache) if project_inherits else state
-            inherited = (project_inherits and not state.exists and not state.conflict
-                         and state.enabled is not False and definition["enabled"] and global_state.matches)
-            # AGY 的项目条目不会覆盖继承的全局条目；项目侧即使写着 disabled，
-            # 只要全局条目仍是 Office 登记的启用连接，实际仍在生效。用这份已匹配的
-            # 全局事实参与后面的 mismatch 计算，不另造状态、也不改项目原意图。
-            agy_global_effective = bool(host == "agy" and project_inherits
-                                        and global_state.exists and global_state.enabled is True
-                                        and global_state.matches and not global_state.conflict)
+            inherited = _inherited_enabled(host, state, global_state) if project_inherits else None
+            agy_global_effective = host == "agy" and inherited is True
             agy_project_global_only |= agy_global_effective
             available = bool(base and state.can_toggle
                              and (not state.exists or state.matches)
@@ -463,7 +496,7 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
             else:
                 all_native_writable = all_native_writable and available
                 writable_native = writable_native or available
-            host_enabled = (global_state.enabled if inherited or agy_global_effective else
+            host_enabled = (inherited if inherited is not None else
                             False if not state.exists and not state.conflict else state.enabled)
             source_state = global_state if project_inherits and (not state.exists or agy_global_effective) else state
             applied.append((host, host_enabled))
@@ -541,6 +574,19 @@ class _Control:
         if definition is None:
             raise DefinitionError(f"未登记共享 MCP：{self.name}")
         return _effective(self.office_home, definition, self.workspace)["enabled"]
+
+    def pending(self, workspace, cache):
+        try:
+            definition = (self._local_definition() if self.scoped
+                          else _load_existing(self.office_home, self.name))
+            # While shutting down the global entry, its pending readback covers
+            # any project that still inherits it. Project overrides are checked separately.
+            inherited = bool(workspace is not None and not self.scoped and definition and definition["enabled"])
+            if definition is not None and not self.scoped:
+                definition = _effective(self.office_home, definition, workspace)
+            return sync_pending(definition, workspace, cache, inherited=inherited)
+        except (ConflictError, DefinitionError):
+            return True
 
     def write(self, enabled, *, workspaces=()):
         if type(enabled) is not bool:

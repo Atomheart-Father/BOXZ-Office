@@ -1,8 +1,14 @@
-# BOXZ OFFICE 1.1 Preview 3.3
+# BOXZ OFFICE 1.1 Preview 4
 
 [中文使用指南](office/tools/USER_GUIDE.md)
 
-BOXZ OFFICE puts local organizations, projects, positions, mail, Work items, approvals, and local resources behind one controlled local post-office service. The macOS native App (Boss Duty Desk) and six AI hosts (Codex Desktop, Claude Code, Pi, OpenCode, DeepSeek Harness, and Antigravity) share the same local store and controlled endpoints.
+BOXZ OFFICE puts local organizations, projects, positions, mail, Work items (including Assist tasks, pinned evidence, and recurring schedules), approvals, and local resources behind one controlled local post-office service. The macOS native App (Boss Duty Desk) and six AI hosts (Codex Desktop, Claude Code, Pi, OpenCode, DeepSeek Harness, and Antigravity) share the same local store and controlled endpoints.
+
+## What's New in Preview 4
+
+- **Mainline Work & Assist**: Keep agreed deliverables on the main Work and attach independent checks or research as Assist tasks (`belongs_to` / `parent_work_ref`), using a standing seat or a one-shot temporary worker (`temporary: true`). Configure one temporary-worker host and model at a time in App **Settings**, covering all six hosts (Codex Desktop, Claude Code, Pi, OpenCode, DeepSeek Harness, and Antigravity).
+- **Pinned evidence**: Submissions and Assist receipts pin exact artifact snapshots and source versions for direct readback (`office_work_read`, `content_verified`, and `review_compare_to`).
+- **Recurring Work with pause & resume**: Run cyclical Work on an interval or fixed schedule (with IANA timezone), receive periodic digests or immediate exception alerts (`issue: true`), and pause or resume schedules at any time without losing history.
 
 ## Documentation Map
 
@@ -15,13 +21,13 @@ BOXZ OFFICE puts local organizations, projects, positions, mail, Work items, app
 
 ## Install on macOS
 
-Download the [Preview 3.3 universal macOS ZIP](https://github.com/Atomheart-Father/BOXZ-Office/releases/tag/v1.1.0-preview.3.3) and follow its included `INSTALL.txt`. The prebuilt package requires macOS 14+, Python 3.12+, and Node.js 22+.
+Download the [Preview 4 universal macOS ZIP](https://github.com/Atomheart-Father/BOXZ-Office/releases/tag/v1.1.0-preview.4) and follow its included `INSTALL.txt`. The prebuilt universal package (Apple silicon & Intel) requires macOS 14+, Python 3.12+, and Node.js 22+; the App is ad-hoc signed and not notarized by Apple.
 
 ### Build and install on macOS
 
 Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and **Python 3.12+**.
 
-- **First install or upgrading to a new commit (requires a brand-new, non-existent staging directory)**: `stage_release.py` refuses an existing directory. Check out the `v1.1.0-preview.3.3` tag and run from the repository root (if re-staging the same commit, pick a fresh directory name such as adding a timestamp):
+- **First install or upgrading to a new commit (requires a brand-new, non-existent staging directory)**: `stage_release.py` refuses an existing directory. Check out the `v1.1.0-preview.4` tag and run from the repository root (if re-staging the same commit, pick a fresh directory name such as adding a timestamp):
   ```sh
   sha="$(git rev-parse HEAD)"
   release="$HOME/office-releases/office-${sha:0:8}"
@@ -34,7 +40,7 @@ Requires **macOS 14+**, full **Xcode**, **Git**, **Node.js 22+**, **Bun**, and *
   python3 "$release/office/tools/install_release.py" --home "${POSTOFFICE_HOME:-$HOME/office11}"
   ```
 - **First-time OpenCode workspace**: append `--opencode-workspace /absolute/path/to/workspace`; subsequent upgrades retain it automatically.
-- **Upgrade behavior**: running the installer against the same `--home` backs up modified entries first, skips hosts that are not installed, and preserves existing Codex / Antigravity MCP user settings. After upgrading, reload each host natively and verify `loaded.version` via `office_whoami`.
+- **Upgrading from an existing Office home on macOS**: extract a prebuilt release to a permanent folder (or stage a new commit) and run `install_release.py` against your existing `--home` (default `~/office11`). The installer backs up modified entries first, retains your Office data and workspace mappings, skips hosts that are not installed, and preserves existing Codex / Antigravity MCP user settings. After upgrading, open `BOXZ OFFICE.app` in that Office home, reload or restart each original host session (Claude Code requires a fresh process with `--resume`), and verify `loaded.version` via `office_whoami`.
 - **All six hosts install automatically**: when DeepSeek Harness is detected, the installer writes the `office-dsh` plugin and preserves other plugins on upgrade; for Antigravity automatic wake, launch `office-agy` installed in `~/.local/bin/office-agy` (plain `agy` terminals expose tools on demand without automatic wake).
 
 ## First-Time Onboarding (First Mail & First Work Delivery)

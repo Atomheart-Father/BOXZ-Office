@@ -22,7 +22,10 @@ struct SettingsPage: View {
     @ObservedObject var desk: DeskModel
     @AppStorage(Prefs.appearanceKey) private var appearance = "system"
     @State private var batchDraft: (expected: Int, text: String)?
+    @State private var assistantDraft: String?
+    @State private var assistantHostDraft: String?
     private let batchAction = "batch-window"
+    private let assistantAction = "assistant-profile"
 
     var body: some View {
         PageScaffold {
@@ -62,6 +65,12 @@ struct SettingsPage: View {
                     }
                     ActionBox(desk: desk, key: batchAction)
                 }
+                if let profile = desk.assistantProfile {
+                    section(tr("临时工", "Temporary worker")) {
+                        assistantSettings(profile)
+                        ActionBox(desk: desk, key: assistantAction)
+                    }
+                }
                 section(tr("界面", "Interface")) {
                     row(tr("语言", "Language"), sub: nil) {
                         Segmented(options: [("zh", "中文"), ("en", "English")],
@@ -77,6 +86,47 @@ struct SettingsPage: View {
                     }
                 }
                 .onChange(of: appearance) { _ in Prefs.applyAppearance() }
+        }
+    }
+
+    @ViewBuilder private func assistantSettings(_ profile: AssistantProfile) -> some View {
+        let host = assistantHostDraft ?? profile.host
+        let model = host.isEmpty ? "" : (assistantDraft ?? profile.model).trimmingCharacters(in: .whitespacesAndNewlines)
+        let waiting = desk.book.unresolved[assistantAction]
+        row(tr("宿主", "Host"), sub: nil) {
+            Picker(tr("宿主", "Host"), selection: Binding(get: { host }, set: { value in
+                assistantHostDraft = value
+                assistantDraft = value == profile.host ? profile.model : ""
+            })) {
+                Text(tr("关闭", "Off")).tag("")
+                ForEach(desk.assistantHosts, id: \.self) { Text(assistantHostName($0)).tag($0) }
+                if !host.isEmpty, !desk.assistantHosts.contains(host) {
+                    Text(assistantHostName(host) + tr("（未安装）", " (uninstalled)")).tag(host)
+                }
+            }
+            .labelsHidden().disabled(waiting != nil)
+        }
+        if !host.isEmpty {
+            row(tr("模型", "Model"), sub: nil) {
+                TextField(["pi", "opencode", "dsh"].contains(host) ? "provider/model" : tr("模型 ID", "Model ID"), text: Binding(get: { assistantDraft ?? profile.model },
+                                                         set: { assistantDraft = $0 }))
+                    .textFieldStyle(.roundedBorder).frame(width: 270).disabled(waiting != nil)
+            }
+        }
+        row(tr("本机执行", "Local execution"), sub: tr("项目经理可以用此模型委托自己承办的 Work。助理可运行本机命令。",
+                  "Project managers can delegate their own Work to this model. The assistant can run local commands.")) {
+            if desk.book.isHeld(assistantAction), let waiting {
+                BoxButton(title: tr("查看未决操作", "View unresolved save")) {
+                    desk.beginAction(assistantAction, waiting.intent)
+                }
+            } else {
+                BoxButton(title: tr("保存", "Save"), disabled: waiting != nil
+                          || (host == profile.host && model == profile.model)
+                          || (!host.isEmpty && (model.isEmpty || !desk.assistantHosts.contains(host)))) {
+                    desk.beginAction(assistantAction, .assistantProfile(host: host, model: model))
+                    if desk.actions[assistantAction]?.phase == .editing { desk.confirmAction(assistantAction) }
+                }
+            }
         }
     }
 
@@ -169,4 +219,9 @@ private struct Segmented: View {
             }
         }
     }
+}
+
+func assistantHostName(_ host: String) -> String {
+    ["codex": "Codex", "claude": "Claude Code", "pi": "Pi", "opencode": "OpenCode",
+     "dsh": "DeepSeek Harness", "agy": "Antigravity CLI"][host] ?? host
 }

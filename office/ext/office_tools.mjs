@@ -57,8 +57,8 @@ function canonical(v) {
 	return v;
 }
 
-function digest(v) {
-	return createHash("sha256").update(JSON.stringify(canonical(v))).digest("hex").slice(0, 16);
+function digest(v, length = 16) {
+	return createHash("sha256").update(JSON.stringify(canonical(v))).digest("hex").slice(0, length);
 }
 
 // ★ W24: an operation_ref is chosen by the caller before the first send, so it survives a lost answer
@@ -145,13 +145,21 @@ function invalidField(schema, value, path) {
 	}
 }
 
-export function validateArgs(tool, args = {}) {
+export function validateArgs(tool, args = {}, invocationRef) {
 	const spec = tool.parameters ?? {};
 	const props = spec.properties ?? {};
 	const allowed = Object.keys(props);
 	const required = [...(spec.required ?? [])].map(k =>
 		tool.op === "letter.send" && args?.intent == null && k === "intent" ? "need" : k);
-	if (needsOperationRef(tool, args) && !(typeof args?.retry_ref === "string" && args.retry_ref.trim()))
+	const parent = tool.op === "work.create" && args?.parent_work_ref;
+	if (tool.op === "work.create") {
+		if (!parent) {
+            required.push("project_ref");
+            if (!args?.recurrence) required.push("relations");
+        }
+        if (args?.temporary !== true && args?.recurrence?.temporary !== true) required.push("assignee");
+	}
+	if (needsOperationRef(tool, args) && !invocationRef && !(typeof args?.retry_ref === "string" && args.retry_ref.trim()))
 		required.push("operation_ref");
 	const given = Object.keys(args ?? {});
 	const unknown = given.filter((k) => !Object.hasOwn(props, k));
@@ -159,8 +167,15 @@ export function validateArgs(tool, args = {}) {
 		const v = args?.[k];
 		return v === undefined || v === null || (typeof v === "string" && v.trim() === "");
 	});
-	const invalid = !unknown.length && !missing.length
+	let invalid = !unknown.length && !missing.length
 		? invalidField({ ...spec, required }, args, "arguments") : null;
+	if (!invalid && tool.op === "work.publish" && Array.isArray(args?.files) && !args.files.length && !args.cycle)
+        invalid = "arguments.files";
+	if (!invalid && parent) {
+		const match = /^(prj-[0-9]+)\/W[0-9]+$/.exec(parent);
+		if (!match || (args.project_ref && args.project_ref !== match[1]))
+			invalid = "arguments.parent_work_ref";
+	}
 	if (!unknown.length && !missing.length && !invalid) return null;
 	const error = unknown.length ? "unknown_arguments" : missing.length ? "missing_required_arguments" : "invalid_arguments";
 	const V = TOOLS_TEXT.validate;
@@ -217,6 +232,14 @@ export function buildBody(tool, args) {
 		body.box = body.to;
 		delete body.to;
 	}
+	if (tool.op === "work.create" && body.parent_work_ref) {
+		const parent = body.parent_work_ref;
+		body.project_ref ??= parent.split("/")[0];
+		body.relations ??= [];
+		if (!body.relations.some(edge => edge.relation === "belongs_to" && edge.work === parent))
+			body.relations = [...body.relations, { work: parent, relation: "belongs_to" }];
+		delete body.parent_work_ref;
+	}
 	body.op = tool.op;
 	return body;
 }
@@ -232,14 +255,16 @@ export function buildBody(tool, args) {
 const RETRY_REF_PREFIX = "r1.";
 function needsOperationRef(tool, args) {
 	return Object.hasOwn(tool.parameters?.properties ?? {}, "operation_ref")
+		&& tool.op !== "work.publish"
+		&& (tool.op !== "work.update" || args?.action === "run_once")
 		&& !(tool.op === "request.create" && args?.kind === "join");
 }
 // ★ W229 R3.2（R3-W229.2 第 ② 条）：**不设客户端时间门**。回执里带 `t` 只是给人看，
 //   不参与判定：多久之后能续接，取决于 Core 里那条动作事实还在不在（Core 不删 actions，
 //   所以同键重放就一直回放首次结果）。过期后要求"当新信重发"反而会制造重复。
 
-function makeRetryRef({ actor, op, paramsDigest, actKey, at }) {
-	const payload = { v: 1, a: actor, o: op, d: paramsDigest, k: actKey, t: at };
+function makeRetryRef({ actor, op, paramsDigest, actKey, at, expectedVersion }) {
+	const payload = { v: 1, a: actor, o: op, d: paramsDigest, k: actKey, t: at, b: expectedVersion };
 	return RETRY_REF_PREFIX + Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
@@ -248,7 +273,8 @@ function parseRetryRef(ref) {
 	try {
 		const o = JSON.parse(Buffer.from(ref.slice(RETRY_REF_PREFIX.length), "base64url").toString("utf8"));
 		if (!o || o.v !== 1 || typeof o.a !== "string" || typeof o.o !== "string"
-			|| typeof o.d !== "string" || typeof o.k !== "string" || !Number.isFinite(o.t)) return null;
+			|| typeof o.d !== "string" || typeof o.k !== "string" || !Number.isFinite(o.t)
+			|| (o.b !== undefined && (!Number.isSafeInteger(o.b) || o.b < 1))) return null;
 		return o;
 	} catch {
 		return null;
@@ -273,6 +299,7 @@ const MSG = {
 	operation_retry_hint: () => fill("operation_retry_hint", {}),
 	outcome_unknown_operation: () => fill("outcome_unknown_operation", {}),
 	outcome_unknown_write: () => fill("outcome_unknown_write", {}),
+	outcome_unknown_work: () => fill("outcome_unknown_work", {}),
 };
 
 function previewWork(item) {
@@ -336,11 +363,12 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 		return res;
 	}
 
-	async function callTool(name, args) {
+	async function callTool(name, args, invocationRef) {
 		const tool = BY_NAME[name];
 		if (!tool) return { ok: false, error: "unknown_tool", message: say("unknown_tool", name), sent: false };
 		// ★ W390：唯一共享执行入口，参数按 spec 校验（不认识的字段 / 缺 required 都拒绝，不发往 Core）。
-		const invalid = validateArgs(tool, args);
+		const hostOperation = tool.op === "work.create" ? invocationRef : undefined;
+		const invalid = validateArgs(tool, args, hostOperation);
 		if (invalid) {
 			return {
 				ok: false,
@@ -356,6 +384,7 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 		if (name === "office_letter_list" || name === "office_usage_read") body.limit ??= 50;
 		if (name === "office_letter_read") body.accept_on_read = true;
 		if (name === "office_whoami") body.include_todo ??= false;
+		if (tool.op === "work.list") body.state ??= ["Planned", "Active", "Submitted"];
 		if (tool.write) {
 			// ★ W229 R3：回执只在适配器里解释，绝不作为业务字段上线路。
 			const retryArg = typeof body.retry_ref === "string" ? body.retry_ref.trim() : "";
@@ -363,10 +392,22 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 			// ★ W24：创建类动作的显式操作身份。模型在第一次发送前就能取定它，所以即使 Core 已提交、
 			//   回包在适配器重启前丢失（连 retry_ref 都没拿到），恢复后仍能回到同一条 Core 动作记录。
 			//   它不从业务参数推导；不同 operation_ref 就是两次主动创建，字段完全相同也一样。
-			const identified = needsOperationRef(tool, args);
-			const operationArg = identified && typeof args?.operation_ref === "string" ? args.operation_ref.trim() : "";
+			const operationArg = args?.operation_ref?.trim?.() || (!retryArg && hostOperation) || "";
+			const identified = needsOperationRef(tool, args) || Boolean(operationArg || retryArg);
+			const versionedWork = tool.op === "work.publish" ||
+				(tool.op === "work.update" && body.action !== "run_once");
+			const retry = retryArg ? parseRetryRef(retryArg) : null;
+			if (retryArg && !retry)
+				return { ok: false, error: "invalid_retry_ref", message: say("retry_ref_invalid"), sent: false };
 			const k = digest([name, body]);
-			const unknownText = identified ? "outcome_unknown_operation" : "outcome_unknown_write";
+			if (versionedWork && retry?.b !== undefined) body.expected_version ??= retry.b;
+			if (identified && versionedWork && body.expected_version === undefined)
+				return {ok:false, error:"work_version_required", sent:false, message:normLocale(locale()) === "en"
+					? "Supply the original work_version from office_work_get as expected_version for this operation."
+					: "用 operation_ref 或 retry_ref 时，请把原先 office_work_get 返回的 work_version 填入 expected_version。"};
+			let unknownText = "outcome_unknown_write";
+			if (versionedWork && !operationArg) unknownText = "outcome_unknown_work";
+			else if (identified) unknownText = "outcome_unknown_operation";
 			const rememberUnknown = !identified && !retryArg;
 			const pending = rememberUnknown && unresolved.get(k);
 			if (pending) body = pending;
@@ -382,29 +423,32 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 				return {ok:false, error:"work_version_required", sent:false, message:normLocale(locale()) === "en"
 					? "Read the Work with office_work_get, or supply expected_version from a prior read."
 					: "请先用 office_work_get 读这件 Work，或提供此前读到的 expected_version。"};
+			const { act_key: pendingKey, ...params } = body;
+			const paramsDigest = digest([name, params]);
 			let actKey;
-			if (retryArg) {
+			if (retry) {
 				// 续接：回执必须与**这次身份、这个动作、这份业务参数**一致（没有时间门）；
 				// 任何一项不符就明确拒绝（不猜、不降级成新动作）。
-				const parsed = parseRetryRef(retryArg);
-				if (!parsed) return { ok: false, error: "invalid_retry_ref", message: say("retry_ref_invalid"), sent: false };
-				if (parsed.a !== trusted?.actor) {
+				if (retry.a !== trusted?.actor) {
 					return { ok: false, error: "retry_ref_actor_mismatch", message: say("retry_ref_mismatch", "actor"), sent: false };
 				}
-				if (parsed.o !== tool.op) {
+				if (retry.o !== tool.op) {
 					return { ok: false, error: "retry_ref_op_mismatch", message: say("retry_ref_mismatch", "op"), sent: false };
 				}
-				if (parsed.d !== k || (operationArg && operationKey(tool, operationArg) !== parsed.k)) {
+				if (retry.d !== paramsDigest || (operationArg && operationKey(tool, operationArg) !== retry.k)) {
 					return { ok: false, error: "retry_ref_payload_mismatch", message: say("retry_ref_mismatch", "payload"), sent: false };
 				}
-				actKey = parsed.k;      // 回执自描述、无签名：它不是凭证/授权，只用来沿用原操作键；
+				actKey = retry.k;      // 回执自描述、无签名：它不是凭证/授权，只用来沿用原操作键；
 				                        // 真正拦住越界的是上面三项一致性 + Core 自己的身份与冲突保护。
 			} else if (operationArg) {
 				actKey = operationKey(tool, operationArg);
-			} else if (pending) {
-				actKey = pending.act_key;        // 同一进程内结果未知后原样重试才续接
+			} else if (pendingKey) {
+				actKey = pendingKey;
+			} else if (versionedWork) {
+				// Reusing the original CAS version and fields reproduces the key after a restart.
+				actKey = `workv:${digest([name, params], 32)}`;
 			} else {
-				actKey = mintKey(tool.op);       // 带版本或天然幂等的动作沿用原有键
+				actKey = mintKey(tool.op);
 			}
 			body.act_key = actKey;
 			const sentBody = pending || (rememberUnknown && structuredClone(body));
@@ -420,17 +464,18 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 				if (rememberUnknown) unresolved.set(k, sentBody);
 				const out = { ...res, error: "outcome_unknown", message: say(unknownText) };
 				delete out.message_en;
-				if (identified && trusted?.actor) {
-					// 给**同一次**操作的续接回执；模型主动新动作（不带它）不受影响。
-					out.retry_ref = makeRetryRef({ actor: trusted.actor, op: tool.op, paramsDigest: k,
-						actKey: body.act_key, at: now() });
-					out.retry_hint = say("operation_retry_hint");
+				if ((identified || versionedWork) && trusted?.actor) {
+					out.retry_ref = makeRetryRef({ actor: trusted.actor, op: tool.op, paramsDigest,
+						actKey, at: now(), expectedVersion: versionedWork ? body.expected_version : undefined });
+					if (unknownText === "outcome_unknown_operation") out.retry_hint = say("operation_retry_hint");
 				}
 				return out;
 			}
 			// Busy and unsent retries do not resolve an earlier unknown write.
-			if (unresolved.get(k)?.act_key === actKey
-				&& (res?.ok !== false || (res.error !== "busy" && res.sent !== false))) unresolved.delete(k);
+			if (res?.ok !== false || (res.error !== "busy" && res.sent !== false)) {
+				for (const [request, saved] of unresolved)
+					if (saved.act_key === actKey) unresolved.delete(request);
+			}
 			if (res?.ok !== false) {
 				if (tool.op === "work.create") observe(res);
 				else if (body.expected_version !== undefined) {
@@ -450,7 +495,10 @@ export function createOfficeTools({ endpoint, core, now = () => Date.now(), loca
 				res = identity;
 			}
 		}
-		if (tool.op === "work.get" && res && res.ok !== false) observe(res);
+		if (tool.op === "work.get" && res && res.ok !== false) {
+			observe(res);
+			if (Number.isInteger(res.version)) res = { ...res, work_version: res.version };
+		}
 		if (tool.op === "work.list" && res?.ok !== false && Array.isArray(res?.items)) {
 			// Deliberately no observe(): a list item is a preview, not the full contract this
 			// session read. Caching it would let a later write auto-upgrade over unseen fields.

@@ -69,7 +69,7 @@ struct DrawerView: View {
 
 // MARK: - 抽屉里的小件
 
-private struct Sec: View {
+struct Sec: View {
     let title: String
     var count: String? = nil
     var body: some View {
@@ -386,7 +386,7 @@ private struct MailboxContents: View {
     }
 }
 
-private struct ExpandableText: View {
+struct ExpandableText: View {
     let text: String
     @State private var expanded = false
 
@@ -475,19 +475,109 @@ private struct WorkDetailView: View {
         Text(w.objective).font(Theme.Font.h3Small).tracking(-0.4).padding(.top, 4).padding(.bottom, 10)
             .lineLimit(6).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         KV(k: tr("状态", "State"), v: "\(w.state.number) \(w.state.displayName)")
-        KV(k: tr("承办", "Assignee"), v: w.assignee)
+        KV(k: tr("承办", "Assignee"), v: w.temporaryWorker || w.recurrence?.settings.temporary == true ? tr("临时工", "Temporary worker") : w.assignee)
         KV(k: tr("审核", "Reviewer"), v: w.reviewer + (detail.reviewRounds.map { tr(" · \($0) 轮", " · \($0) \(pl($0, "round"))") } ?? ""))
         KV(k: tr("创建", "Created"), v: shortTime(detail.createdAt))
         if !detail.acceptance.trimmingCharacters(in: .whitespaces).isEmpty {
             Sec(title: tr("验收", "Acceptance"))
             ExpandableText(text: detail.acceptance)
         }
+        if let recurring = w.recurrence { RecurringWorkDetails(desk: desk, detail: detail, recurrence: recurring) }
+        collaboration
+        let startKey = "start:" + w.ref
+        if let status = detail.assistantStatus {
+            KV(k: tr("临时工状态", "Temporary worker status"), v: assistantStatus(status, reason: detail.assistantReason))
+            if let report = detail.assistantReport, status != "returned" {
+                Sec(title: tr("临时工报告", "Temporary worker report"))
+                ExpandableText(text: report)
+            }
+        }
+        if w.state == .planned, w.version > 0,
+           detail.availableActions?.contains("update:start") == true, desk.actions[startKey] == nil {
+            HStack(spacing: 8) {
+                BoxButton(title: tr("开始 Work", "Start Work")) {
+                    desk.beginAction(startKey, .startWork(workRef: w.ref, version: w.version))
+                }
+                HeldMark(desk: desk, key: startKey)
+
+            }
+        }
+        ActionBox(desk: desk, key: startKey)
         submission(tr("当前提交", "Current submission"), detail.current)
+        if let feedback = detail.latestFeedback ?? (detail.assistantStatus == "returned" ? detail.assistantReport : nil) {
+            Sec(title: tr("上次退回意见", "Previous review feedback"))
+            ExpandableText(text: feedback)
+        }
         review
         submission(tr("最终提交", "Final submission"), detail.final)
         relationsSection
         provenance
         usageSection
+    }
+
+    @ViewBuilder private var collaboration: some View {
+        if let children = detail.collaboration, !children.isEmpty {
+            Rule(color: Theme.ink).padding(.top, 18)
+            DisclosureGroup(isExpanded: $desk.workCollaborationExpanded) {
+                ForEach(children) { child in
+                    let row = child.row
+                    let activeStatus = child.assistantStatus.flatMap { ["running", "blocked", "returned"].contains($0) ? $0 : nil }
+                    let state = row.state == .cancelled ? row.state.displayName : activeStatus.map {
+                        assistantStatus($0, reason: child.assistantReason)
+                    } ?? row.state.displayName
+                    Button { desk.openWork(row.ref) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(row.objective).font(Theme.Font.f14Bold).lineLimit(2)
+                            Text("\(row.ref) · \(workAssigneeName(row, desk: desk)) · \(state)")
+                                .font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).focusRing()
+                    if !child.resultPreview.isEmpty {
+                        Text(child.resultPreview).font(Theme.Font.small).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let source = child.sourceVersion {
+                        Text(executionSourceLabel(source))
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).textSelection(.enabled)
+                    } else if let source = child.reportedSourceVersion {
+                        Text(tr("提交者注明的来源：\(source)", "Reported source: \(source)"))
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).textSelection(.enabled)
+                    }
+                    if let usage = child.usage, usage.covered, let cell = usage.assignee?.cell {
+                        let input = NodeFacts.n(cell.tokensIn), output = NodeFacts.n(cell.tokensOut)
+                        Text(tr("入 \(input) · 出 \(output)", "In \(input) · Out \(output)"))
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                    }
+                    ForEach(child.relations, id: \.self) { relationRow($0.forwardLabel, $0.target) }
+                    ForEach(child.reversed, id: \.self) { relationRow($0.reverseLabel, $0.target) }
+                    Rule().padding(.vertical, 7)
+                }
+            } label: {
+                Text(tr("协作 \(children.count) 件", "Collaboration · \(children.count)")).font(Theme.Font.f14Bold)
+            }.padding(.vertical, 8)
+        }
+    }
+
+    private func assistantStatus(_ status: String, reason: String?) -> String {
+        if status == "blocked" {
+            if reason == "host_unresponsive" { return tr("宿主超时无响应", "Host stopped responding") }
+            if reason == "upstream_unavailable" || reason == "upstream_changed" {
+                return tr("上游固定成果无法读取", "Pinned upstream result unavailable")
+            }
+            if reason == "quota_exhausted" { return tr("模型额度用尽", "Model quota exhausted") }
+            if reason == "model_unavailable" { return tr("所选模型不可用", "Selected model unavailable") }
+            if reason == "host_cleanup_pending" { return tr("等待清理会话", "Session cleanup pending") }
+            if reason == "host_authentication_required" { return tr("宿主需要登录", "Sign in to the host") }
+            if reason == "host_permission_denied" { return tr("宿主操作被权限拒绝", "Host action was denied") }
+            if reason == "host_io_failed" { return tr("宿主本地读写失败", "Host could not read or write locally") }
+            if reason == "missing_output" { return tr("交付清单有缺失文件", "A declared deliverable is missing") }
+        }
+        return switch status {
+        case "running": tr("运行中", "Running")
+        case "delivered": tr("已交付", "Delivered")
+        case "returned": tr("已退回 · 经理接手", "Returned · Manager takes over")
+        case "blocked": tr("已中断", "Stopped")
+        default: tr("未知", "Unknown")
+        }
     }
 
     /// 接续：我指向谁（等待 / 依据 / …）+ 谁指向我（谁在等我）。后端没给 = 未知，不写"没有"。点编号打开那一件。
@@ -499,7 +589,9 @@ private struct WorkDetailView: View {
             Text(tr("无", "None")).font(Theme.Font.f14).foregroundStyle(Theme.ink3)
         }
         ForEach(detail.relations ?? [], id: \.self) { r in relationRow(r.forwardLabel, r.target) }
-        ForEach(detail.reversed ?? [], id: \.self) { r in relationRow(r.reverseLabel, r.target) }
+        ForEach((detail.reversed ?? []).filter { detail.collaboration == nil || $0.kind != "belongs_to" }, id: \.self) { r in
+            relationRow(r.reverseLabel, r.target)
+        }
         if !detail.relationsComplete || !detail.reversedComplete {
             Text(tr("关系数据不完整：部分端点无权读取", "Relation data is incomplete: some endpoints are not readable"))
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 4)
@@ -605,6 +697,13 @@ private struct WorkDetailView: View {
     }
 }
 
+private func executionSourceLabel(_ source: String) -> String {
+    if source == "live workspace (unfrozen)" {
+        return tr("执行环境：实时工作区（未冻结）", "Execution source: live workspace (unfrozen)")
+    }
+    return tr("执行环境：\(source)", "Execution source: \(source)")
+}
+
 private struct SubmissionDetails: View {
     let reads: OfficeReads
     let submission: SubmissionSummary
@@ -615,6 +714,9 @@ private struct SubmissionDetails: View {
             HStack { Text(submission.ref).font(Theme.Font.mono); Spacer(); Chip(text: Labels.submissionState(submission.state)) }
             Text(shortTime(submission.createdAt)).font(Theme.Font.small).monospacedDigit().foregroundStyle(Theme.ink3)
             if !submission.note.isEmpty { ExpandableText(text: submission.note) }
+            if let source = submission.sourceVersion {
+                Text(executionSourceLabel(source)).font(Theme.Font.small).foregroundStyle(Theme.ink3).textSelection(.enabled)
+            }
             if let final = submission.final {
                 Text(final ? tr("最终成果", "Final delivery") : tr("阶段成果", "Interim delivery"))
                     .font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink2)
@@ -637,7 +739,7 @@ private struct SubmissionDetails: View {
     }
 }
 
-private struct SubmissionFileView: View {
+struct SubmissionFileView: View {
     let reads: OfficeReads
     let subRef: String
     let file: SubmissionFile

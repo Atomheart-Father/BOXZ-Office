@@ -16,7 +16,23 @@ from functools import cache
 from pathlib import Path
 
 from lib import host_discovery, local_mcp, managed_mcp, managed_skills, mcp_native, native_resources
-from storage import read_workspace_map
+from storage import PROJECT_ARCHIVE_PREFIX, read_workspace_map
+
+# Keep the stored key used by earlier versions. Both directions share the same pending scopes.
+_MCP_PENDING_PREFIX = "resource.mcp.pending-off:"
+
+
+def _mcp_pending(conn):
+    return {key.removeprefix(_MCP_PENDING_PREFIX): set(json.loads(value)) for key, value in conn.execute(
+        "SELECT k,v FROM meta WHERE k GLOB ?", (_MCP_PENDING_PREFIX + "*",))}
+
+
+def _save_mcp_pending(conn, key, workspaces):
+    if workspaces:
+        conn.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                     (key, json.dumps(sorted(workspaces))))
+    else:
+        conn.execute("DELETE FROM meta WHERE k=?", (key,))
 
 
 def _same_file(left, right):
@@ -140,30 +156,96 @@ class SharedNativeSkillControl:
 
 
 class ResourceOperations:
-    def _resource_workspaces(self, conn, *, require_complete=False):
+    def _upgrade_mcp_pending(self, conn):
+        """Recover disabled definitions whose older receipts overstated what was applied."""
+        migration = "resource.mcp.pending-off.upgraded-v4"
+        if conn.execute("SELECT 1 FROM meta WHERE k=?", (migration,)).fetchone():
+            return
+        disabled = [definition for definition in managed_mcp._load(self.home).values() if not definition["enabled"]]
+        if disabled:
+            protected = self._resource_config_roots()
+            if protected is None:
+                return  # Retry the same readback on startup once ownership can be checked.
+            roots = {}
+            for project, ref, root in self._resource_workspaces(conn):
+                if root is not None and any(_inside(path, root) for path in protected):
+                    continue
+                try:
+                    available = root is not None and root.is_dir()
+                except OSError:
+                    available = False
+                roots[f"{project}/{ref}"] = root if available else None
+            scanned = {}
+            for definition in disabled:
+                pending = {scope for scope, root in roots.items()
+                           if root is None or managed_mcp.sync_pending(definition, root, scanned)}
+                if managed_mcp.sync_pending(definition, None, scanned):
+                    pending.add("global")
+                _save_mcp_pending(conn, _MCP_PENDING_PREFIX + managed_mcp._shared_id(definition["name"]), pending)
+        conn.execute("INSERT INTO meta(k,v) VALUES(?,'1')", (migration,))
+
+    def _resource_workspaces(self, conn):
+        """Read registered roots, including offline ones that still constrain ownership."""
         mapping = read_workspace_map(self.home, conn)
-        test_root = os.environ.get("OFFICE_TEST_ROOT")
-        for project_ref, ref in conn.execute("SELECT project_ref,ref FROM project_refs WHERE kind='workspace' ORDER BY ref"):
+        test_root = Path(test).resolve() if (test := os.environ.get("OFFICE_TEST_ROOT")) else None
+        for project_ref, ref in conn.execute(
+                "SELECT project_ref,ref FROM project_refs WHERE kind='workspace' ORDER BY ref"):
             entry = mapping.get(ref)
-            root = Path(entry).resolve() if isinstance(entry, str) and Path(entry).is_absolute() else None
-            if root is None or not root.is_dir() or test_root and not root.is_relative_to(Path(test_root).resolve()):
-                if require_complete:
-                    raise self.CoreError("conflict", "项目工作区映射不完整，无法修改全局 MCP",
-                                         en="Global MCP changes require a complete project workspace map",
-                                         reason_code="workspace_map_unavailable", workspace_ref=ref)
-                continue
+            try:
+                root = Path(entry).resolve() if isinstance(entry, str) and Path(entry).is_absolute() else None
+            except (OSError, RuntimeError, ValueError):
+                root = None  # Retain the scope so an unreadable path cannot be mistaken for a settled one.
+            if root is not None and test_root is not None and not root.is_relative_to(test_root):
+                root = None
             yield project_ref, ref, root
 
+    def _global_mcp_workspaces(self, conn, actor, enabled):
+        blocked = self._resource_config_roots()
+        if blocked is None:
+            raise self.CoreError("conflict", "无法核实资源保护路径，未修改 MCP 配置",
+                                 en="Resource protection paths could not be verified. MCP settings were not changed.",
+                                 reason_code="resource_paths_unavailable")
+        workspaces, warnings = [], {}
+        for project, ref, root in self._resource_workspaces(conn):
+            if root is not None and root.is_dir():
+                if not any(_inside(path, root) for path in blocked):
+                    workspaces.append(root)
+            elif not enabled and conn.execute("SELECT 1 FROM meta WHERE k=?||?",
+                                              (PROJECT_ARCHIVE_PREFIX, project)).fetchone():
+                zh = self._locale_of(self._config(), actor) == "zh"
+                warnings[f"{project}/{ref}"] = (
+                    "归档工作区离线，接回后可再次同步停用。"
+                    if zh else "Archived workspace is offline. Reconnect it and reapply the disabled state.")
+            else:
+                raise self.CoreError("conflict", "项目工作区映射不完整，无法修改全局 MCP",
+                                     en="Global MCP changes require a complete project workspace map",
+                                     reason_code="workspace_map_unavailable", workspace_ref=ref)
+        return workspaces, warnings
+
     def _resource_config_roots(self):
-        blocked = [native_resources.user_home(), Path(self.home)]
-        configs = native_resources.home_configs()
-        for config_root, _, skill_dirs in configs.values():
-            blocked.extend([config_root, *skill_dirs])
-        pi_root = configs["pi"][0]
-        oc_root, oc_config, _ = configs["opencode"]
-        for root, config in ((pi_root, pi_root / "settings.json"), (oc_root, oc_config)):
-            blocked.extend(native_resources._configured_paths(native_resources._read(config)[1], root))
-        return {path.resolve() for path in blocked}
+        """Return the complete protection set, or None when project writes cannot be verified."""
+        try:
+            blocked = [native_resources.user_home(), Path(self.home)]
+            configs = native_resources.home_configs()
+            for config_root, _, skill_dirs in configs.values():
+                blocked.extend([config_root, *skill_dirs])
+            pi_root = configs["pi"][0]
+            oc_root = configs["opencode"][0]
+            for root, config in ((pi_root, pi_root / "settings.json"),
+                                 (oc_root, oc_root / "opencode.json"), (oc_root, oc_root / "opencode.jsonc")):
+                _, data = native_resources.read_document(config)
+                if data is None:
+                    return None
+                blocked.extend(native_resources._configured_paths(data, root, strict=True))
+            resolved = set()
+            for path in blocked:
+                try:
+                    resolved.add(path.resolve(strict=True))
+                except FileNotFoundError:
+                    resolved.add(path.resolve())
+            return resolved
+        except (OSError, RuntimeError, ValueError):
+            return None
 
     def _inventory_scope(self, conn, actor, project_ref, workspace_ref):
         operator = actor == self._request_user()
@@ -171,25 +253,30 @@ class ResourceOperations:
             if workspace_ref is not None or (not operator and not self._is_governance(conn, actor)):
                 raise self.CoreError("forbidden", "全局资源需要老板或在任管理员权限",
                                      en="Global resources require the Office operator or an active administrator")
-            return None, [], None, True
+            return None, {}, None, True
         if not operator and not self._can_manage_project(conn, actor, project_ref):
             raise self.CoreError("forbidden", "只能管理自己的项目资源", en="Only manage resources for your own projects")
         refs, others = {}, []
-        for other, ref, root in self._resource_workspaces(conn):
-            if other == project_ref:
-                refs[ref] = root
-            else:
-                others.append(root)
+        archived = conn.execute("SELECT 1 FROM meta WHERE k=?||?", (PROJECT_ARCHIVE_PREFIX, project_ref)).fetchone()
+        if not archived:
+            # Archive hides the project scope but retains its workspace ownership.
+            for other, ref, root in self._resource_workspaces(conn):
+                if root is None:
+                    continue
+                if other != project_ref:
+                    others.append(root)
+                elif root.is_dir():
+                    refs[ref] = root
         if workspace_ref is not None and workspace_ref not in refs:
             raise self.CoreError("not_found", "找不到该项目工作区", en="Project workspace not found")
         selected = workspace_ref or next(iter(refs), None)
         root = refs.get(selected)
         blocked = self._resource_config_roots()
         # 当工作区本身是全局目录，或包含全局配置或 Skill 根时，只读。
-        writable = (root is not None
+        writable = (root is not None and blocked is not None
                     and not any(_inside(root, other) or _inside(other, root) for other in others)
                     and not any(_inside(path, root) for path in blocked))
-        return root, list(refs), selected, writable
+        return root, refs, selected, writable
 
     def _merge_managed_skill_group(self, name, measured, controls, *, home, workspace,
                                    writable, installed):
@@ -441,14 +528,24 @@ class ResourceOperations:
         skill_scan = {"candidates": 0, "compared": 0, "bytes": 0, "elapsed_ms": 0, "groups": []}
         with self._txn(read_only=True) as conn:
             workspace, refs, selected, writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
-            paths = ({ref: str(root) for project, ref, root in self._resource_workspaces(conn)
-                      if project == project_ref} if project_ref is not None else {})
             discover = actor == self._request_user() or self._is_governance(conn, actor)
+            pending = _mcp_pending(conn)
         rows = []
         if workspace is not None or project_ref is None:
             rows, _ = self._resource_catalog(workspace, writable, discover_sources=discover,
                                              scan_out=skill_scan)
-        return {"items": rows, "workspace_refs": refs, "workspace_paths": paths,
+        for row in rows:
+            if row["kind"] != "mcp" or row["id"] not in pending:
+                continue
+            scopes = pending[row["id"]]
+            workspaces = scopes - {"global"}
+            if project_ref is not None:
+                workspaces &= {f"{project_ref}/{selected}"}
+            if workspaces or (project_ref is None and "global" in scopes):
+                row["managed_control"].update(needs_reconcile=True, pending_workspaces=sorted(workspaces))
+            if "global" in scopes:
+                row["managed_control"]["pending_global"] = True
+        return {"items": rows, "workspace_refs": list(refs), "workspace_paths": {ref: str(root) for ref, root in refs.items()},
                 "workspace_ref": selected, "shared_workspace": bool(workspace and not writable),
                 "skill_scan": skill_scan}
 
@@ -459,8 +556,12 @@ class ResourceOperations:
         with self._authority_lock():
             cache = {}
             with self._txn(read_only=True) as conn:
-                workspace, refs, selected, writable = self._inventory_scope(
+                workspace, _, selected, writable = self._inventory_scope(
                     conn, actor, project_ref, workspace_ref)
+                roots = {f"{project}/{ref}": str(root) for project, ref, root in self._resource_workspaces(conn)
+                         if root is not None}
+                pending = {rid: {None if scope == "global" else roots[scope] for scope in scopes
+                                 if scope == "global" or scope in roots} for rid, scopes in _mcp_pending(conn).items()}
                 if project_ref is not None:
                     if workspace is None:
                         raise self.CoreError("conflict", "项目没有已映射的本机工作区",
@@ -471,12 +572,12 @@ class ResourceOperations:
                     workspaces = []
                 else:
                     blocked = self._resource_config_roots()
-                    mapped = list(self._resource_workspaces(conn))
+                    mapped = [(project, root) for project, _, root in self._resource_workspaces(conn) if root is not None]
                     workspaces = [
-                        root for project, _, root in mapped
-                        if not any(_inside(path, root) for path in blocked)
+                        root for project, root in mapped
+                        if blocked is not None and root.is_dir() and not any(_inside(path, root) for path in blocked)
                         and not any(_inside(root, other_root) or _inside(other_root, root)
-                                    for other_project, _, other_root in mapped if other_project != project)
+                                    for other_project, other_root in mapped if other_project != project)
                     ]
             if workspace is not None and managed_mcp._project_targets_global(workspace, cache):
                 raise self.CoreError("conflict", "需要该项目独有的工作区",
@@ -484,7 +585,7 @@ class ResourceOperations:
             if project_ref is None:
                 workspaces = [root for root in workspaces
                               if not managed_mcp._project_targets_global(root, cache)]
-            result = local_mcp.scan(self.home, workspace=workspace, workspaces=workspaces, cache=cache)
+            result = local_mcp.scan(self.home, workspace=workspace, workspaces=workspaces, cache=cache, pending=pending)
         return {"ok": True, **result, "project_ref": project_ref,
                 "workspace_ref": selected}
 
@@ -554,7 +655,7 @@ class ResourceOperations:
                 if (enabled and project_ref is None
                         and isinstance(control, managed_skills.ManagedControl)):
                     with self._txn(read_only=True) as conn:
-                        roots = {root for _, _, root in self._resource_workspaces(conn)}
+                        roots = {root for _, _, root in self._resource_workspaces(conn) if root is not None and root.is_dir()}
                     control.check_workspaces(sorted(roots), resource_id)
             except managed_skills.NameConflict as exc:
                 raise self.CoreError("conflict", exc.message("zh"), en=exc.message("en"),
@@ -566,8 +667,13 @@ class ResourceOperations:
             must_apply = current != enabled or host == "shared"
             receipt = {"outcome_unknown": True} if must_apply else result
             workspaces = None
+            workspace_warnings = {}
+            pending_key = _MCP_PENDING_PREFIX + resource_id
+            prior_pending, carried_pending = set(), set()
+            verify_roots = {}
+            managed = isinstance(control, managed_mcp._Control)
             with self._txn() as conn:
-                checked, _, _, still_writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
+                checked, _, selected, still_writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
                 if checked != workspace or not still_writable:
                     raise unknown()
                 replay, digest = self.storage.action_replay(conn, actor, op, act_key, params)
@@ -577,10 +683,19 @@ class ResourceOperations:
                     if replay.get("outcome_unknown"):
                         raise unknown()
                     return replay
-                if isinstance(control, managed_mcp._Control) and project_ref is None:
-                    blocked = self._resource_config_roots()
-                    workspaces = [root for _, _, root in self._resource_workspaces(conn, require_complete=True)
-                                  if not any(_inside(path, root) for path in blocked)]
+                if managed:
+                    prior = conn.execute("SELECT v FROM meta WHERE k=?", (pending_key,)).fetchone()
+                    prior_pending = set(json.loads(prior["v"])) if prior else set()
+                    if project_ref is None:
+                        workspaces, workspace_warnings = self._global_mcp_workspaces(conn, actor, enabled)
+                        verify_roots = {"global": None, **{
+                            f"{project}/{ref}": root for project, ref, root in self._resource_workspaces(conn)
+                            if root in workspaces or f"{project}/{ref}" in prior_pending}}
+                    else:
+                        verify_roots = {f"{project_ref}/{selected}": workspace}
+                        carried_pending = prior_pending - verify_roots.keys()
+                    # Persist the verification scope in the same transaction as the uncertain action.
+                    _save_mcp_pending(conn, pending_key, carried_pending | verify_roots.keys() | workspace_warnings.keys())
                 if retry:
                     write_receipt(conn, receipt)
                 else:
@@ -598,6 +713,16 @@ class ResourceOperations:
                     control.write(enabled, workspaces=workspaces)
                 else:
                     control.write(enabled)
+                if managed:
+                    scanned = {}
+                    zh = self._locale_of(self._config(), actor) == "zh"
+                    for scope, root in verify_roots.items():
+                        if scope in workspace_warnings:
+                            continue
+                        if ((scope != "global" and workspaces is not None and root not in workspaces)
+                                or control.pending(root, scanned)):
+                            workspace_warnings[scope] = ("尚未核实 MCP 同步结果。" if zh
+                                                         else "MCP synchronization has not been verified.")
                 host_results = getattr(control, "results", None)
                 if host_results:
                     result["hosts"] = host_results
@@ -606,7 +731,7 @@ class ResourceOperations:
                 targets = getattr(control, "targets", None)
                 if targets:
                     result["targets"] = [str(directory) for directory, _ in targets]
-                warnings = getattr(control, "warnings", None)
+                warnings = {**(getattr(control, "warnings", None) or {}), **workspace_warnings}
                 if warnings:
                     result["warnings"] = warnings
                     result["partial"] = True
@@ -614,12 +739,16 @@ class ResourceOperations:
                     checked, _, _, still_writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
                     if checked != workspace or not still_writable:
                         raise unknown()
+                    if managed:
+                        _save_mcp_pending(conn, pending_key, carried_pending | workspace_warnings.keys())
                     write_receipt(conn, result)
             except (native_resources.ConfigConflict, managed_mcp.DefinitionError) as exc:
                 if isinstance(exc, native_resources.ConfigWriteError) and not exc.rollback_verified:
                     raise unknown() from exc
                 try:
                     with self._txn() as conn:
+                        if managed:
+                            _save_mcp_pending(conn, pending_key, prior_pending)
                         write_receipt(conn, {"rolled_back": True})
                 except sqlite3.Error:
                     raise unknown() from exc
