@@ -245,11 +245,13 @@ def notify_delivery(core, conn, sub, now_ts, *, parent=None):
         if parent is not None and ref != parent:
             continue
         zh = core._locale_of(core._config(), unit) == "zh"
-        core.system_letter(
+        sent = core.system_letter(
             letter_id="assist-" + hashlib.sha256(fact.encode()).hexdigest()[:24],
             boxes=[unit], kind="work.once", fact_key=fact, work_ref=ref, sub_ref=sub, conn=conn, now_ts=now_ts,
             need="采用协作成果" if zh else "Use the collaboration result",
             **_delivery_content(conn, ref, sub, submission, zh))
+        if len(routes) == 1:
+            return ref, sent
 
 
 def delivery_notice_current(core, conn, fact, box, cache, now_ts):

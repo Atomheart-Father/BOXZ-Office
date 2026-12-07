@@ -291,7 +291,7 @@ def view(conn, ref, state):
             **({"issue_sub_ref": state["issue_sub_ref"]} if state.get("issue_sub_ref") else {})}
 
 
-def _report(core, conn, work, state, at):
+def _digest(core, conn, work, state, at):
     ref, after = work["work_ref"], state["reported"]
     count = state.get("unreported", 0)
     if not count:
@@ -311,11 +311,19 @@ def _report(core, conn, work, state, at):
     for result in reversed(results):
         lines.append(f"{result['sub_ref']} · {result['note']}")
         lines.extend(_evidence(result["sub_ref"], result["files"], result["omitted_files"], zh))
-    body = "\n".join(lines)
-    _letter(core, conn, ref, unit, REPORT, cutoff, f"{'周期 Work 汇总' if zh else 'Recurring Work digest'} · {ref}",
-            body, "查看汇总结论，有待办再处理" if zh else "Read the digest and act on any outstanding issue", at)
-    state["reported"] = cutoff
-    state["unreported"] = 0
+    return unit, cutoff, "\n".join(lines)
+
+
+def _report(core, conn, work, state, at):
+    if not (digest := _digest(core, conn, work, state, at)):
+        return
+    unit, cutoff, body = digest
+    ref = work["work_ref"]
+    zh = core._locale_of(core._config(), unit) == "zh"
+    letter = _letter(core, conn, ref, unit, REPORT, cutoff, f"{'周期 Work 汇总' if zh else 'Recurring Work digest'} · {ref}",
+                     body, "查看汇总结论，有待办再处理" if zh else "Read the digest and act on any outstanding issue", at)
+    state.update(reported=cutoff, unreported=0)
+    return {"letter_id": letter, "boxes": [unit]}
 
 
 def _manager(core, conn, work, requested, at):
@@ -393,20 +401,33 @@ def check_result(conn, work, cycle, *, temporary, final, issue):
         raise ResultRefused("conflict", "请先结束当前周期轮次", en="Finish the current recurring run first")
 
 
+def _digest_due(conn, ref, state, at):
+    if state["unreported"] >= state["settings"].get("report_every", float("inf")):
+        return True
+    if state["paused"] or not state["settings"].get("report_at"):
+        return False
+    scheduled = due.get(conn, due.due_key(DIGEST, ref))
+    return bool(scheduled and scheduled["state"] == "armed" and scheduled["due_at"] <= at)
+
+
 def completed(core, conn, work, cycle, sub_ref, note, issue, at, *, blocked=False):
     ref = work["work_ref"]
     state = read(conn, ref)
+    if not issue:
+        _clear_issue(conn, ref, state)
+    state["unreported"] = state.get("unreported", 0) + (not blocked)
+    sent, kind = None, ISSUE
     if issue:
         reason = "assistant_blocked" if blocked else note[:600]
-        _issue(core, conn, work, state, cycle, reason, at, sub_ref=sub_ref,
-               report=note if blocked else None)
-    else:
-        _clear_issue(conn, ref, state)
+        sent = _issue(core, conn, work, state, cycle, reason, at, sub_ref=sub_ref,
+                      report=note if blocked else None, include_digest=True)
     clear_active(core, conn, ref, state)
-    state["unreported"] = state.get("unreported", 0) + (not blocked)
     if state["unreported"] >= state["settings"].get("report_every", float("inf")):
-        _report(core, conn, work, state, at)
+        report_notice = _report(core, conn, work, state, at)
+        if not sent:
+            sent, kind = report_notice, REPORT
     save(conn, ref, state)
+    return (sent, kind) if sent else None
 
 
 def _issue_route(core, conn, work, at, manager):
@@ -417,7 +438,7 @@ def _issue_route(core, conn, work, at, manager):
     return (boxes[0], True) if fallback and boxes else (None, False)
 
 
-def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, overdue=None):
+def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, overdue=None, digest=None):
     if not unit:
         return None
     ref, project = work["work_ref"], work["project_ref"]
@@ -440,6 +461,8 @@ def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, over
         row = conn.execute("SELECT change_set_json FROM subs WHERE sub_ref=?", (sub_ref,)).fetchone()
         files = json.loads(row["change_set_json"]) if row else []
         lines.extend(_evidence(sub_ref, files[:3], max(0, len(files) - 3), zh))
+    if digest:
+        lines.extend(("", digest))
     title = f"{'周期 Work 异常' if zh else 'Recurring Work issue'} · {ref}"
     return _letter(core, conn, ref, unit, ISSUE, occurrence, title, "\n".join(lines),
                    "处理异常" if zh else "Handle the issue", at, sub_ref=sub_ref)
@@ -453,16 +476,32 @@ def _notify_overdue(core, conn, work, state, at):
     save(conn, work["work_ref"], state)
 
 
-def _issue(core, conn, work, state, cycle, reason, at, *, sub_ref=None, report=None):
+def _issue(core, conn, work, state, cycle, reason, at, *, sub_ref=None, report=None, include_digest=False):
     ref = work["work_ref"]
     signature = hashlib.sha256(json.dumps([reason, report or ""], ensure_ascii=False).encode()).hexdigest()
     previous = _current_issue(conn, ref, state)
     changed = signature != state.get("issue_signature")
     state.update(last_issue=reason, issue_signature=signature, issue_sub_ref=sub_ref, issue_report=(report or "")[:600])
-    if changed or not previous:
-        _archive_notice(conn, previous)
-        unit, fallback = _issue_route(core, conn, work, at, _recipient(core, conn, work, state, at))
-        state["issue_notice"] = _send_issue(core, conn, work, state, cycle, at, unit, fallback)
+    unit, fallback = _issue_route(core, conn, work, at, _recipient(core, conn, work, state, at))
+    if not (changed or not previous):
+        if unit and conn.execute(
+                "SELECT 1 FROM letter_states WHERE letter_id=? AND box=? AND state_reason IS NOT 'obsolete'",
+                (previous, unit)).fetchone():
+            return {"letter_id": previous, "boxes": [unit]}
+        return
+    _retire_issue(conn, state, previous)
+    digest = None
+    if include_digest and unit and not fallback and _digest_due(conn, ref, state, at):
+        digest = _digest(core, conn, work, state, at)
+    if digest and digest[0] != unit:
+        digest = None
+    letter = _send_issue(core, conn, work, state, cycle, at, unit, fallback, digest=digest[2] if digest else None)
+    state["issue_notice"] = letter
+    if letter:
+        if digest:
+            state["issue_digest"] = [state["reported"], digest[1], state["unreported"]]
+            state.update(reported=digest[1], unreported=0)
+        return {"letter_id": letter, "boxes": [unit]}
 
 
 def failed(core, conn, ref, cycle, reason, at, *, report=None):
@@ -555,6 +594,19 @@ def _archive_notice(conn, letter_id):
                      " WHERE letter_id=? AND state_reason IS NOT 'obsolete'", (letter_id,))
 
 
+def _retire_issue(conn, state, notice):
+    if merged := state.pop("issue_digest", None):
+        previous, cutoff, count = merged
+        if state["reported"] == cutoff and not conn.execute(
+                "SELECT 1 FROM letter_states WHERE letter_id=? AND accepted_at IS NOT NULL"
+                " UNION ALL SELECT 1 FROM round_ref WHERE ref=? AND ref_state='active'",
+                (notice, notice)).fetchone():
+            # The issue went stale before delivery. Keep its scheduled digest due.
+            state["reported"] = previous
+            state["unreported"] += count
+    _archive_notice(conn, notice)
+
+
 def _clear_issue(conn, ref, state, *, sub_ref=None):
     notice = _current_issue(conn, ref, state)
     if sub_ref and state.get("issue_sub_ref") != sub_ref:
@@ -562,7 +614,7 @@ def _clear_issue(conn, ref, state, *, sub_ref=None):
                 "SELECT 1 FROM letters WHERE letter_id=? AND json_extract(meta_json,'$.sub_ref')=?",
                 (notice, sub_ref)).fetchone():
             return
-    _archive_notice(conn, notice)
+    _retire_issue(conn, state, notice)
     for field in ("issue_notice", "issue_signature", "last_issue", "issue_sub_ref", "issue_report"):
         state.pop(field, None)
 

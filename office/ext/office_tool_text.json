@@ -352,8 +352,8 @@
 		},
 		"office_letter_send": {
 			"description": {
-				"en": "Use request and name the action for decisions, fixes, handoffs or required acknowledgment. FYI/cc are passive and never wake alone. Keep doing your next step. If blocked, record Work wait or request help.",
-				"zh": "需要决策、修复、接手或确认收到时，用 request 并写明行动。FYI/抄送仅供查阅，不单独唤醒。下一步仍归你就继续做，确实受阻就登记 Work 等待或发请求求助。"
+				"en": "Use request and name the action for decisions, fixes, handoffs or required acknowledgment. FYI/cc are passive and never wake alone. Keep doing your next step. If a Work receipt already lists a notification for the same recipient and action, add evidence to the Work instead. Send a request when a new decision is needed.",
+				"zh": "需要决策、修复、接手或确认收到时，用 request 并写明行动。FYI/抄送仅供查阅，不单独唤醒。下一步仍归你就继续做，Work 回执已列出同一收件人和同一行动的通知时，补证据到 Work；需要新决定才另发请求。"
 			},
 			"label": {
 				"en": "Send a letter",
@@ -692,8 +692,8 @@
 		},
 		"office_work_publish": {
 			"description": {
-				"en": "Save or deliver files from this Work's registered workspace. Save progress with final=false if available. Use final=true when the result meets this Work's acceptance and is ready for its named reviewer, if any. Fix review returns and submit the new version on the same Work. Ask by letter when you need a decision during execution.",
-				"zh": "从本 Work 登记的工作区存档或交付。可存档时用 final=false 保存进度；达到本件验收要求才用 final=true 正式交付，有审核人时由邮局送审。审核退回后在原 Work 修改并交新版。中途需要判断，发信问具体问题。"
+				"en": "Save or deliver files from this Work's registered workspace. Save progress with final=false if available. Use final=true when the result meets this Work's acceptance and is ready for its named reviewer, if any. Fix review returns and submit the new version on the same Work. Use the notification in the receipt for system-arranged handoff. Ask by letter for a new decision.",
+				"zh": "从本 Work 登记的工作区存档或交付。可存档时用 final=false 保存进度；达到本件验收要求才用 final=true 正式交付，有审核人时由邮局送审。审核退回后在原 Work 修改并交新版。回执中的 notification 列出邮局已安排的通知。需要对方作新决定时发信。"
 			},
 			"label": {
 				"en": "Publish",
