@@ -107,7 +107,9 @@ def _context_entries(entries, use_for, project_ref=None, paths=()):
         classified = entry.get("use_for") == use_for
         legacy = use_for in ("execute", "review") and "use_for" not in entry and entry["when"]
         if classified or legacy:
-            rank = _match_rank(entry["when"], project_ref, paths)
+            if callable(paths) and any(map(_is_path, entry["when"])):
+                paths = paths()
+            rank = _match_rank(entry["when"], project_ref, () if callable(paths) else paths)
             ranks.append((classified, rank, entry))
     shown, remaining = [], CONTEXT_LIMIT
     for _, rank, entry in sorted(ranks, key=lambda item: item[:2], reverse=True):

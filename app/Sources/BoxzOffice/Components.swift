@@ -161,7 +161,7 @@ struct Stat: View {
     }
 }
 
-/// Work 状态标记：01–04 就是后端四态；方框里的数字 + 旁边的文字，不靠颜色。
+/// Work 状态标记：方框里的数字和文字一起表示状态。
 struct WorkMark: View {
     let state: WorkState
     var label = false

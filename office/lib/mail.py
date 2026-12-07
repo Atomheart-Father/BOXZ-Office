@@ -357,7 +357,7 @@ class MailOperations:
             klass = "receipt"
         elif (informational_need(letter_fields(row, st, ("need",))["need"],
                                  system=row["from_actor"] == cls.SYSTEM_MAIL_SENDER)
-              or meta.get("system") in ("position.welcome", "position.duties_updated")
+              or meta.get("system") in ("position.welcome", "position.duties_updated", "work.once", "work.cycle", "work.digest")
               and row["from_actor"] == cls.SYSTEM_MAIL_SENDER):
             klass = "notice"
         def verdict(terminal, terminal_reason=None, *, needs_reply=False):
@@ -423,9 +423,10 @@ class MailOperations:
                 out.append(b)
         return out
 
-    def _letter_recipient_state(self, conn, actor, letter_id, unit):
+    def _letter_recipient_state(self, conn, actor, letter_id, unit, now_ts):
         """Select the recipient row this session may update."""
-        if conn.execute("SELECT 1 FROM letters WHERE letter_id=?", (letter_id,)).fetchone() is None:
+        row = conn.execute("SELECT from_actor,meta_json FROM letters WHERE letter_id=?", (letter_id,)).fetchone()
+        if row is None or not self._assist_receipt_reader(conn, actor, now_ts)(row):
             raise self._letter_not_found(letter_id)
         box = actor if unit is None else unit
         sql = "SELECT * FROM letter_states WHERE letter_id=? AND box=?"
@@ -506,7 +507,10 @@ class MailOperations:
                      and self._may_accept_for(conn, box, actor)), default_box)
 
     def _inbox_waiting_count(self, conn, box):
-        # The badge needs current reply facts, not full contents or the displayed page.
+        return sum(1 for _ in self._pending_reply_letters(conn, box))
+
+    def _pending_reply_letters(self, conn, box, *, include_approvals=False):
+        """Yield outstanding replies without reading bodies or requiring unaccepted delivery."""
         candidates = conn.execute(
             "SELECT l.letter_id,l.from_actor,l.meta_json,l.need,s.state,s.category,s.state_reason,"
             " s.accepted_at,s.content_override_json FROM letter_states s JOIN letters l USING(letter_id)"
@@ -517,18 +521,48 @@ class MailOperations:
             (box, json.dumps(sorted(NEED_PURE_NEG)), self.SYSTEM_MAIL_SENDER))
         def eligible(row):
             kind = self._system_kind(row["meta_json"])
-            return (kind not in _APPROVAL_NOTICES
+            return ((include_approvals or kind not in _APPROVAL_NOTICES)
                     and not (kind in _WORK_NOTICE_SYSTEMS and row["from_actor"] == self.SYSTEM_MAIL_SENDER)
                     and not (kind is None and (
                         row["from_actor"] == self.NOTICE_SENDER or self._derived_meta(row["meta_json"]))))
 
-        waiting = 0
         while rows := candidates.fetchmany(200):
-            # Work and approval notices have their own counters; don't resolve their state for this badge.
             replies = [row for row in rows if eligible(row)]
             facts = self._mail_facts(conn, replies, box=box) if replies else {}
-            waiting += sum(self._letter_lifecycle(row, row, facts=facts, box=box)["needs_reply"] for row in replies)
-        return waiting
+            for row in replies:
+                if self._letter_lifecycle(row, row, facts=facts, box=box)["needs_reply"]:
+                    yield row["letter_id"]
+
+    def _assist_receipt_reader(self, conn, actor, now_ts):
+        from lib import work_periodic
+        from lib.work_once import receipt_work_refs
+        from work_business import _may_read
+
+        readable = {}
+
+        def can_read(ref):
+            if not isinstance(ref, str):
+                return False
+            if ref not in readable:
+                readable[ref] = _may_read(
+                    conn, actor, ref, lambda project: self._can_manage_project(conn, actor, project, now_ts))
+            return readable[ref]
+
+        def permitted(row):
+            if row["from_actor"] != self.SYSTEM_MAIL_SENDER:
+                return True
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except ValueError:
+                return True
+            if not isinstance(meta, dict):
+                return True
+            if meta.get("system") in (work_periodic.TICK, work_periodic.REPORT, work_periodic.ISSUE):
+                if work_periodic.supervision_notice(meta.get("fact_key")):
+                    return True  # The notice carries only project-level governance information.
+                return can_read(meta.get("work_ref"))
+            return all(map(can_read, receipt_work_refs(conn, meta)))
+        return permitted
 
     def letter_read(self, actor, *, letter_id=None, target=None, direction="inbox", include_archived=False, archived_only=False,
                     cursor=None, limit=None, accept_on_read=False, with_waiting_count=False, now_ts=None):
@@ -614,9 +648,10 @@ class MailOperations:
                                 "logical_address": r["logical_address"],
                                 "headers": heads})
                 return {"ok": True, "box": box, "direction": "sent", "count": len(out), "letters": out}
+            may_read_receipt = self._assist_receipt_reader(conn, actor, now_ts)
             if letter_id:
                 row = conn.execute("SELECT * FROM letters WHERE letter_id=?", (letter_id,)).fetchone()
-                if row is None:
+                if row is None or not may_read_receipt(row):
                     raise self._letter_not_found(letter_id)
                 st = conn.execute("SELECT * FROM letter_states WHERE letter_id=? AND box=?",
                                   (letter_id, box)).fetchone()
@@ -660,6 +695,16 @@ class MailOperations:
             elif not include_archived:
                 where += " AND s.state IN ('delivered','read')"
             params = [box]
+            from lib import work_periodic
+            hidden = [r["letter_id"] for r in conn.execute(
+                "SELECT l.letter_id,l.from_actor,l.meta_json" + where +
+                " AND l.from_actor=? AND CASE WHEN json_valid(l.meta_json)"
+                " THEN json_extract(l.meta_json,'$.system') END IN (?,?,?,?)",
+                (box, self.SYSTEM_MAIL_SENDER, "work.once", work_periodic.TICK,
+                 work_periodic.REPORT, work_periodic.ISSUE)) if not may_read_receipt(r)]
+            if hidden:
+                where += " AND s.letter_id NOT IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(hidden))
             if paged:
                 if limit is not None and (type(limit) is not int or not 1 <= limit <= 200):
                     raise self.CoreError("invalid_request", "limit 须为 1..200 的整数",
@@ -667,14 +712,15 @@ class MailOperations:
                 limit = limit or 50
                 count = conn.execute("SELECT count(*)" + where, params).fetchone()[0]
                 if cursor is not None:
-                    anchor = (conn.execute("SELECT l.created_at, l.letter_id FROM letter_states s"
-                                           " JOIN letters l USING(letter_id) WHERE s.box=? AND l.letter_id=?",
+                    anchor = (conn.execute("SELECT l.created_at, l.letter_id, l.from_actor, l.meta_json"
+                                           " FROM letter_states s JOIN letters l USING(letter_id)"
+                                           " WHERE s.box=? AND l.letter_id=?",
                                            (box, cursor)).fetchone() if isinstance(cursor, str) else None)
-                    if anchor is None:
+                    if anchor is None or not may_read_receipt(anchor):
                         raise self.CoreError("invalid_request", "请使用本箱列表返回的 next_cursor",
                                              en="Use this inbox's next_cursor", field="cursor")
                     where += " AND (l.created_at,l.letter_id)<(?,?)"
-                    params.extend(anchor)
+                    params.extend((anchor["created_at"], anchor["letter_id"]))
             order = " ORDER BY l.created_at, l.letter_id"
             if paged:
                 order = " ORDER BY l.created_at DESC, l.letter_id DESC LIMIT ?"
@@ -1022,7 +1068,8 @@ class MailOperations:
         now = time.time() if now_ts is None else float(now_ts)
         alert_refs, origins = set(), {}
         tools, quotas, failures, interruptions, idle, delivery_alerts = {}, {}, {}, {}, {}, {}
-        monitor_routes, request_notices = {}, {}
+        monitor_routes, request_notices, dependency_routes, assist_routes = {}, {}, {}, {}
+        schedule_managers, schedule_states = {}, {}
         review_refs, block_refs = set(), set()
         for row in rows:
             if row["from_actor"] != cls.SYSTEM_MAIL_SENDER:
@@ -1038,6 +1085,51 @@ class MailOperations:
                 block_refs.add(meta["work_ref"])
             if kind == "work.review_requested" and isinstance(meta.get("work_ref"), str):
                 review_refs.add(meta["work_ref"])
+            if kind in ("work.digest", "work.cycle_issue") and isinstance(fact, str):
+                from lib import work_periodic
+                alert_refs.add(row["letter_id"])
+                ref = meta.get("work_ref")
+                project = ref.partition("/")[0] if isinstance(ref, str) else None
+                if project and project not in schedule_managers:
+                    schedule_managers[project] = {grant["subject_ref"] for grant in cls._project_grants_rows(conn, project, now)}
+                managers = schedule_managers.get(project, set())
+                if kind == work_periodic.ISSUE and project:
+                    if ref not in schedule_states:
+                        schedule_states[ref] = work_periodic.read(conn, ref) or {}
+                    state = schedule_states[ref]
+                    current = ((state.get("active") or {}).get("overdue"), work_periodic._current_issue(conn, ref, state))
+                    if row["letter_id"] not in current:
+                        continue
+                    if work_periodic.supervision_notice(fact):
+                        from delivery.coord import supervision_route
+                        boxes, fallback = supervision_route(cls, conn, project, now, operator=operator)
+                        if fallback and (box is None or box in boxes):
+                            origins[row["letter_id"]] = ""
+                        continue
+                if managers and (box is None or box in managers):
+                    origins[row["letter_id"]] = ""
+                continue
+            if kind == "work.cycle" and isinstance(fact, str):
+                from lib.work_periodic import read
+                state = read(conn, meta["work_ref"]) if isinstance(meta.get("work_ref"), str) else None
+                active = (state or {}).get("active") or {}
+                alert_refs.add(row["letter_id"])
+                if (fact.rsplit(":", 1)[-1] == str(active.get("cycle"))
+                        and box in (None, active.get("assignee"))):
+                    origins[row["letter_id"]] = ""
+                continue
+            if kind == "work.once" and isinstance(fact, str) and fact.startswith("work-assist-delivery:"):
+                from lib.work_once import delivery_notice_current
+                alert_refs.add(row["letter_id"])
+                if delivery_notice_current(cls, conn, fact, box, assist_routes, now):
+                    origins[row["letter_id"]] = ""
+                continue
+            if kind == "work.once" and isinstance(fact, str) and fact.startswith(("work-once-blocked:", "work-dependency:")):
+                from lib.work_once import failure_notice_current
+                alert_refs.add(row["letter_id"])
+                if failure_notice_current(cls, conn, fact, box, dependency_routes):
+                    origins[row["letter_id"]] = ""
+                continue
             if isinstance(kind, str) and kind in _APPROVAL_NOTICES and isinstance(fact, str):
                 parts = fact.split(":", 2)
                 if len(parts) == 3 and parts[0] == _APPROVAL_NOTICES[kind]:
@@ -1092,6 +1184,17 @@ class MailOperations:
                 manager_projects[manager] = {g['project_ref'] for g in grants
                                              if not cls._expiry_expired(g['expires_at'], now, g['due_at'])}
             return manager_projects[manager]
+        active = cls._active_txn_core()
+        incident_operator = cls._delivery_alert_operator(operator) if interruptions or monitor_routes else None
+
+        def supervises(recipient, projects):
+            if not recipient or not projects:
+                return False
+            if recipient == incident_operator or projects & managed_projects(recipient):
+                return True
+            return bool(active is not None and recipient in active._governance_positions()
+                        and active._request_person(conn, recipient))
+
         def record_origins(refs, matches):
             origins.update({ref: matches[fact] for ref, fact in refs.items() if fact in matches})
 
@@ -1157,7 +1260,8 @@ class MailOperations:
                                 if (isinstance(entry := entries.get(item['work_ref']), dict)
                                     and entry.get('fact') == row['fact']
                                     and entry.get('fingerprint') == cls._idle_fingerprint(item))}
-                if projects & managed_projects(manager):
+                if (supervises(manager, projects) if kind == 'interruption_facts'
+                        else projects & managed_projects(manager)):
                     valid[row['fact']] = row['host_session_ref']
             record_origins(refs, valid)
 
@@ -1176,9 +1280,11 @@ class MailOperations:
             actor = route.get('actor')
             routed = route.get('projects')
             projects = routed.get(box) if isinstance(routed, dict) else None
-            if (not isinstance(actor, str) or not actor or not isinstance(projects, list)
-                    or not (managed_projects(box).intersection(projects)
-                            & {item['project_ref'] for item in runnable_items(actor)})):
+            if not isinstance(actor, str) or not actor or not isinstance(projects, list):
+                del origins[ref]
+                continue
+            current = set(projects) & {item['project_ref'] for item in runnable_items(actor)}
+            if not supervises(box, current):
                 del origins[ref]
         if delivery_alerts:
             from delivery.selection import formal_refs
@@ -1276,15 +1382,17 @@ class MailOperations:
         out = {}
         if not refs:
             return out
+        from lib.work_periodic import PREFIX
         for chunk in _chunks(refs, size=500):                # SQLite 变量上限内分批
             # `waiting_json` 是 `wait_resolved` 那一支需要的（同一条查询、同一张表，不新增查询）。
             q = ("SELECT work_ref, project_ref, state, assignee_ref, reviewer_ref, waiting_json,"
+                 " EXISTS (SELECT 1 FROM meta WHERE k=?||work_ref) AS periodic,"
                  " CASE WHEN json_valid(waiting_json) THEN json_extract(waiting_json,'$.key') END AS wait_key"
                  " FROM work WHERE work_ref IN (%s)" % ",".join("?" * len(chunk)))
             open_deps = _open_dependencies(conn, chunk)
-            for r in conn.execute(q, chunk).fetchall():
+            for r in conn.execute(q, (PREFIX, *chunk)).fetchall():
                 out[r["work_ref"]] = {"state": r["state"], "project_ref": r["project_ref"], "assignee": r["assignee_ref"],
-                                      "reviewer": r["reviewer_ref"], "sub": None,
+                                      "reviewer": r["reviewer_ref"], "sub": None, "periodic": r["periodic"],
                                       "waiting": bool(r["waiting_json"]), "wait_key": r["wait_key"],
                                       "dependency_open": bool(open_deps.get(r["work_ref"]))}
         if review_refs:
@@ -1335,7 +1443,7 @@ class MailOperations:
             return verdict(bool(accepted), "accepted_notice" if accepted else None)
         if f:
             state, assignee = f.get("state"), f.get("assignee")
-            if state in (cls.WORK_DONE, cls.WORK_CANCELLED):
+            if state in (cls.WORK_DONE, cls.WORK_CANCELLED) or notice == "assigned" and f.get("periodic"):
                 return verdict(True, "work_obsolete")
             if system == "work.blocked":
                 from delivery.coord import SUPERVISION_NEED, block_key
@@ -1429,7 +1537,7 @@ class MailOperations:
             replay, digest = self.storage.action_replay(conn, actor, "letter.accept", act_key, params)
             if replay is not None:
                 return replay
-            box, st = self._letter_recipient_state(conn, actor, letter_id, unit)
+            box, st = self._letter_recipient_state(conn, actor, letter_id, unit, now_ts)
             result = self._write_letter_accept(conn, actor, box, letter_id, st, channel, now_ts)
             self.storage.record_action(conn, actor, "letter.accept", act_key, digest, result, now_ts)
             return result
@@ -1625,7 +1733,7 @@ class MailOperations:
             replay, digest = self.storage.action_replay(conn, actor, "letter.archive", act_key, params)
             if replay is not None:
                 return replay
-            box, st = self._letter_recipient_state(conn, actor, letter_id, unit)
+            box, st = self._letter_recipient_state(conn, actor, letter_id, unit, now_ts)
             now = self._now(now_ts)
             already = (st["state"] == "archived")
             if not already:
@@ -1655,6 +1763,8 @@ class MailOperations:
                 "SELECT l.letter_id, l.from_actor, l.meta_json, l.need, s.state, s.category, "
                 "s.content_override_json, s.state_reason, s.accepted_at FROM letter_states s"
                 " JOIN letters l USING(letter_id) WHERE s.box=? AND s.state='delivered'", (box,)).fetchall()
+            may_read_receipt = self._assist_receipt_reader(conn, actor, now_ts)
+            rows = [row for row in rows if may_read_receipt(row)]
             completed, _, kind_map, _, _ = self._terminal_report(conn, rows, box=box)
             pending = unresolved_refs(conn, box)
             # The Boss is a human operator with no AI carrier surface, so notice/receipt

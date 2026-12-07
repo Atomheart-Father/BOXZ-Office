@@ -3,7 +3,7 @@ import OfficeClient
 
 /// 来历图的版面：每列一层（左 → 右），列与列之间的空隙里走直角线；跨列的边在中间各列留一个空槽穿过，线永远不压节点和字。
 struct GraphLayout {
-    static let nodeW: CGFloat = 216, nodeH: CGFloat = 72, rowGap: CGFloat = 12, passH: CGFloat = 14, headH: CGFloat = 26
+    static let nodeW: CGFloat = 216, nodeH: CGFloat = 88, rowGap: CGFloat = 12, passH: CGFloat = 14, headH: CGFloat = 26
     static let laneStep: CGFloat = 9, gapBase: CGFloat = 46
 
     struct Route { let edge: WorkEdge; let points: [CGPoint] }

@@ -116,6 +116,8 @@ class RoundOperations:
                             answer[extra] = list(plan[extra])
                     return answer
 
+                from lib.work_once import upgrade_delivery_receipts
+                upgrade_delivery_receipts(conn, deliver + carry)
                 now = time.time()
                 ctx = self._pending_ctx_ctx() or {}
                 if proto is None and isinstance(ctx.get("instance"), str) and ctx["instance"]:
@@ -141,23 +143,22 @@ class RoundOperations:
                 for ref, role in selected:
                     # Freeze the same recipient copy that letter.read presents.
                     frozen = conn.execute(
-                        "SELECT l.body_sha256, l.subject, l.need, s.content_override_json,"
+                        "SELECT l.body_sha256, l.subject, l.need, s.content_override_json, s.content_version,"
                         " CASE WHEN s.content_override_json IS NOT NULL THEN l.body END AS body"
                         " FROM letters l JOIN letter_states s ON s.letter_id=l.letter_id"
                         " WHERE l.letter_id=? AND s.box=?", (ref, target_box)).fetchone()
                     if frozen is None:
                         raise self.CoreError("capability_missing", "selected round ref has no letter",
                                              en="selected round ref has no letter", ref=ref)
-                    digest = (self._letter_content(frozen, frozen)["body_sha256"]
-                              if frozen["content_override_json"] else frozen["body_sha256"])
+                    digest = self._letter_content(frozen, frozen)["body_sha256"]
                     frozen_hashes[ref] = digest
                     prior = conn.execute(
                         "SELECT COALESCE(MAX(attempt),0) AS n FROM round_ref WHERE box=? AND ref=?",
                         (target_box, ref)).fetchone()
                     conn.execute(
-                        "INSERT INTO round_ref(token,box,ref,role,content_sha256,attempt,ref_state)"
-                        " VALUES(?,?,?,?,?,?, 'active')",
-                        (token, target_box, ref, role, digest, int(prior["n"] or 0) + 1))
+                        "INSERT INTO round_ref(token,box,ref,role,content_sha256,content_version,attempt,ref_state)"
+                        " VALUES(?,?,?,?,?,?,?, 'active')",
+                        (token, target_box, ref, role, digest, frozen["content_version"] or 1, int(prior["n"] or 0) + 1))
                 if channel == "codex" and expected_refs is not None and plan.get("rest"):
                     # Ready overflow can join the pending Codex item as another authorized batch.
                     due_mod.push_back(conn, 'batch', target_box, now)
@@ -331,18 +332,19 @@ class RoundOperations:
                     "revoked": row["revoked_at"] is not None}
 
     @staticmethod
-    def _release_round_refs(conn, token):
+    def _release_round_refs(conn, token, *, only=None):
         """退掉这一轮还占着的 active refs。**唯一实现**，三个调用方共用。
 
         "释放"只是"这些 ref 不再占着这个箱"，不是作废这一轮：`settle` 取的是本轮**全部** refs
         （不按 `ref_state` 过滤），所以晚到的 `accepted` 仍会把每一封记成受理。
         """
-        released = [r["ref"] for r in conn.execute(
-            "SELECT ref FROM round_ref WHERE token=? AND ref_state='active'",
-            (token,)).fetchall()]
-        conn.execute(
-            "UPDATE round_ref SET ref_state='released' WHERE token=? AND ref_state='active'",
-            (token,))
+        where = " WHERE token=? AND ref_state='active'"
+        args = (token,)
+        if only is not None:
+            where += " AND ref IN (SELECT value FROM json_each(?))"
+            args += (json.dumps(only),)
+        released = [r["ref"] for r in conn.execute("SELECT ref FROM round_ref" + where, args)]
+        conn.execute("UPDATE round_ref SET ref_state='released'" + where, args)
         return released
 
     def _round_not_in_unit(self, token):
@@ -524,6 +526,9 @@ class RoundOperations:
 
         if quota_blocked(conn, binding_id, generation):
             return "quota_blocked"
+        if conn.execute("SELECT 1 FROM round_ref r JOIN letter_states s ON s.box=r.box AND s.letter_id=r.ref"
+                        " WHERE r.token=? AND COALESCE(r.content_version,1)!=s.content_version", (token,)).fetchone():
+            return "stale_frame"
         refs = {row[0] for row in conn.execute("SELECT ref FROM round_ref WHERE token=?", (token,))}
         current = selection.candidates(conn, unit, only=refs, own_round=token)
         if not refs or refs != {item["ref"] for item in current}:
@@ -702,8 +707,9 @@ class RoundOperations:
         src = "adapter_late" if late else "adapter"
         now = time.time()
         counted = int(bool(row["counted"]) or status in ("accepted", "unknown"))
-        refs = [r["ref"] for r in conn.execute(
-            "SELECT ref FROM round_ref WHERE token=?", (token,)).fetchall()]
+        frozen = conn.execute("SELECT ref,content_sha256,content_version FROM round_ref WHERE token=?", (token,)).fetchall()
+        refs = [r["ref"] for r in frozen]
+        reopened = []
         if status == "rejected":
             # 退掉这一次的冻结，并记下 `rejected` 本身。**没有动作账要清**：文件时代那个
             # "作废这一次提醒"的记号（`mailbox.remind`）在 1.1 没有写手，调用它只会抛
@@ -718,29 +724,48 @@ class RoundOperations:
                     raise self.CoreError("invalid_request", "A native mail receipt is required")
             conn.execute("UPDATE round_ref SET dup_risk=1 WHERE token=? AND ref_state='superseded'",
                          (token,))
-            for ref in refs:
-                self._record_round_letter_accept(conn, actor, unit, ref, row["channel"], now)
+            for item in frozen:
+                if self._record_round_letter_accept(conn, actor, unit, item["ref"], row["channel"], now,
+                                                    frozen=item) is None:
+                    reopened.append(item["ref"])
         conn.execute("UPDATE round SET state=?,result=?,result_src=?,result_ts=?,counted=?,fx_done=1,"
                      "detail=COALESCE(?,detail) WHERE token=?",
                      (status, status, src, now, counted, detail_text, token))
         if harness_ref is not None:
             conn.execute("UPDATE round_ref SET harness_ref=COALESCE(harness_ref,?) WHERE token=?",
                          (_round_harness_ref_value(harness_ref), token))
+        if status != "unknown":
+            from lib.work_once import upgrade_delivery_receipts
+            reopened.extend(upgrade_delivery_receipts(conn, refs, accepted_unit=unit if status == "accepted" else None))
+            if reopened:
+                from delivery.due import arm_batch
+                self._release_round_refs(conn, token, only=reopened)
+                arm_batch(conn, unit, now, now_ts=now)
         return {"token": token, "state": status, "result_src": src,
                 "counted": counted, "late": late, "created": 1}
 
-    def _record_round_letter_accept(self, conn, actor, unit, letter_id, channel, now_ts):
+    def _record_round_letter_accept(self, conn, actor, unit, letter_id, channel, now_ts, *, frozen=None):
         if not self._may_accept_for(conn, unit, actor):
             raise self.CoreError("unauthorized_attempt", "当前受控会话不再承载受理单元",
                                  en="The current trusted session no longer carries the accepting unit",
                                  reason_code="unit_not_carried", unit=unit)
-        state = conn.execute("SELECT * FROM letter_states WHERE letter_id=? AND box=?",
-                             (letter_id, unit)).fetchone()
+        state = conn.execute(
+            "SELECT s.*,l.body_sha256,l.subject,l.need,"
+            " CASE WHEN s.content_override_json IS NOT NULL THEN l.body END AS body"
+            " FROM letter_states s JOIN letters l USING(letter_id)"
+            " WHERE s.letter_id=? AND s.box=?", (letter_id, unit)).fetchone()
         if state is None:
             raise self.CoreError("capability_missing", "round ref has no Core recipient state",
                                  en="round ref has no Core recipient state", reason_code="round_ref_state_missing",
                                  letter_id=letter_id, unit=unit)
+        # Legacy rounds can only prove the original version. Revised copies get a fresh delivery.
+        if frozen is not None and ((frozen["content_version"] or 1) != state["content_version"]
+                                   or frozen["content_sha256"] not in (None, self._letter_content(state, state)["body_sha256"])):
+            # A late result can settle the old round, but only an unaccepted current copy needs a new delivery.
+            return None if state["state"] == "delivered" and state["accepted_at"] is None else False
         act_key = "accept:%s:%s:%s" % (unit, letter_id, channel)
+        if state["content_version"] > 1:
+            act_key += f":v{state['content_version']}"
         params = {"letter_id": letter_id, "channel": channel, "unit": unit}
         replay, digest = self.storage.action_replay(conn, actor, "letter.accept", act_key, params)
         if replay is not None:
@@ -906,9 +931,12 @@ class RoundOperations:
                 (token,)).fetchone()
             if unit is None and round_row is not None:
                 unit = round_row["box"]
-            unit, _binding_id, _generation, _instance = self._round_unit_identity(conn, actor, unit)
+            unit, binding_id, generation, _instance = self._round_unit_identity(conn, actor, unit)
             if round_row is None or round_row["box"] != unit:
                 raise self._round_not_in_unit(token)
+            if (round_row["binding_id"], round_row["binding_gen"]) != (binding_id, generation):
+                raise self.CoreError("stale", "round binding no longer matches the current trusted binding",
+                                     reason_code="round_binding_stale", token=token)
             sql = ("SELECT token,ref,attempt_key,payload_text AS text,payload_sha256,payload_bytes,capture_reason,"
                    "binding_id,binding_gen,owner_instance,captured_at FROM round_payload WHERE token=?")
             args = [token]
@@ -916,4 +944,10 @@ class RoundOperations:
                 sql += " AND ref=?"
                 args.append(ref)
             payloads = [dict(row) for row in conn.execute(sql + " ORDER BY ref,attempt_key", args)]
+            if payloads:
+                permitted = self._assist_receipt_reader(conn, actor, None)
+                letters = conn.execute("SELECT l.from_actor,l.meta_json FROM round_ref rr"
+                                       " JOIN letters l ON l.letter_id=rr.ref WHERE rr.token=?", (token,))
+                if not all(permitted(letter) for letter in letters):
+                    raise self._round_not_in_unit(token)
             return {"token": token, **dict(round_row), "count": len(payloads), "payloads": payloads}

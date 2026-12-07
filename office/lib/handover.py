@@ -319,6 +319,8 @@ class HandoverOperations:
         if kind == "project":
             return {"op": "project.create", **self._project_insert(
                 conn, actor, owner_ref=target, now_ts=now_ts, **{k: v for k, v in rparams.items() if k != "quotes"})}
+        if kind == "project_archive":
+            return self._project_archive(conn, target, rparams, now)
         if kind == "deactivate":
             return {"op": "identity.deactivate", **self._identity_deactivate_apply(conn, actor, target, act_key, now_ts)}
         if kind == "retire":
@@ -358,6 +360,19 @@ class HandoverOperations:
         if kind == "workspace":
             self._workspace_check(conn, target, rparams)
             return
+        if kind == "project_archive":
+            if (actor != self._request_user() and not self._is_governance(conn, actor)
+                    and not self._can_manage_project(conn, actor, target)):
+                raise self.CoreError("forbidden", "只有本项目经理或组织管理者能申请归档或恢复",
+                                     en="Only the project manager or Office governance can request archiving or restoration")
+            archived = rparams.setdefault("archived", True)
+            if type(archived) is not bool:
+                raise self.CoreError("invalid_request", "archived 必须是布尔值", en="archived must be a boolean")
+            row = conn.execute("SELECT version FROM projects WHERE project_ref=?", (target,)).fetchone()
+            if row is None:
+                raise self.CoreError("not_found", "找不到该项目", en="Project not found")
+            rparams["project_version"] = row["version"]
+            return
         if kind == "join":
             self._join_check(conn, target, actor, rparams)
             return
@@ -390,6 +405,25 @@ class HandoverOperations:
                                  en="revoke your own binding directly (binding.revoke); no request needed", reason_code="own_binding")
         rparams["target_generation"] = row["generation"]
         rparams["target_binding_event"] = self._last_binding_event(conn, target)
+
+    def _project_archive(self, conn, target, rparams, now):
+        key = storage.PROJECT_ARCHIVE_PREFIX + target
+        archived = rparams["archived"]
+        row = conn.execute("SELECT version FROM projects WHERE project_ref=?", (target,)).fetchone()
+        if row is None or row["version"] != rparams["project_version"]:
+            raise self.CoreError("conflict", "项目已变化，请刷新后再申请",
+                                 en="The project changed. Refresh and submit a new request.")
+        if archived and conn.execute("SELECT 1 FROM work WHERE project_ref=? AND state NOT IN ('Done','Cancelled') LIMIT 1",
+                                     (target,)).fetchone():
+            raise self.CoreError("conflict", "项目还有未结清的 Work", en="The project still has open Work",
+                                 reason_code="project_has_open_work")
+        if archived:
+            change = conn.execute("INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)", (key, json.dumps(now)))
+        else:
+            change = conn.execute("DELETE FROM meta WHERE k=?", (key,))
+        if change.rowcount:
+            conn.execute("UPDATE projects SET version=version+1 WHERE project_ref=?", (target,))
+        return {"op": "project.archive", "project_ref": target, "archived": archived}
 
     def _workspace_check(self, conn, target, rparams):
         """工作区申请提交与批准执行各核一次：命名、真实目录、项目与显式改指都只能是已存在的事实。"""
@@ -621,7 +655,7 @@ class HandoverOperations:
                         self._request_hard_refusal(conn, name, kind, target)
                     except self.CoreError:
                         continue
-                    if require_carrier and not self._approval_available(conn, name):
+                    if require_carrier and not self._responder_available(conn, name):
                         continue
                     if self._item_power(conn, name, item, now_ts, authority):
                         valid.append(name)
@@ -631,8 +665,8 @@ class HandoverOperations:
                     break
         return routes
 
-    def _approval_available(self, conn, name):
-        """Approval availability uses the delivery layer's one carrier/quota predicate."""
+    def _responder_available(self, conn, name):
+        """Check whether a verified responder has an available carrier."""
         if self._delivery_unit_quota_blocked(conn, name):
             return False
         if self._is_position_address(conn, name):

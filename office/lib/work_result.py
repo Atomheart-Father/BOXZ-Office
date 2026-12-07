@@ -208,7 +208,7 @@ def check_ref_shape(ref, *, what="ref", path=True):
     return ref
 
 
-def read_version(store_root, want, consume):
+def read_version(store_root, want, consume, *, max_bytes=None):
     """Consume a stored version and verify its entire digest before returning a result."""
     digest, size = hashlib.sha256(), 0
 
@@ -221,6 +221,8 @@ def read_version(store_root, want, consume):
 
     try:
         with open(os.path.join(str(store_root), want), "rb") as fh:
+            if max_bytes is not None and os.fstat(fh.fileno()).st_size > max_bytes:
+                return None, {"reason": "too_large"}
             blocks = chunks(fh)
             data = consume(blocks)
             for _ in blocks:                 # Verify even bytes outside the requested page.
@@ -233,11 +235,12 @@ def read_version(store_root, want, consume):
     return data, {"reason": None, "bytes": size}
 
 
-def verify_change_set(change_set, *, store_root):
+def verify_change_set(change_set, *, store_root, staged_bytes=None):
     """每一项的核验结论（**记在条目上**，不是整批一个布尔）。
 
     删除项没有新内容可核（`delete_has_no_content`），这与"核不到"不是同一件事。
     """
+    staged_bytes = staged_bytes or {}
     out = []
     for item in change_set:
         entry = dict(item)
@@ -245,7 +248,11 @@ def verify_change_set(change_set, *, store_root):
             entry["content_verified"] = False
             entry["content_check"] = {"reason": "delete_has_no_content"}
         else:
-            _, why = read_version(store_root, store_name(entry.get("exact_version")), lambda _: None)
+            digest = store_name(entry.get("exact_version"))
+            if digest in staged_bytes:
+                why = {"reason": None, "bytes": staged_bytes[digest]}
+            else:
+                _, why = read_version(store_root, digest, lambda _: None)
             entry["content_verified"] = why["reason"] is None
             entry["content_check"] = why
         out.append(entry)
@@ -263,14 +270,14 @@ def now_text(now_ts=None):
 
 
 def record_result(conn, actor, *, work_ref, change_set, store_root, epoch, act_key, note="",
-                  final=False, now_ts=None):
+                  final=False, now_ts=None, staged_bytes=None, note_only=False):
     """写一次提交（`subs` 一行），返回这次提交的事实。
 
     `final`：1.1 的最终交付标记，原样写进 `subs.final`。收不收、会不会因此关闭 Work 是审核/终交
     那一步的事，不在这里决定。
     """
     require_actor(actor)
-    if not isinstance(change_set, (list, tuple)) or not change_set:
+    if not isinstance(change_set, (list, tuple)) or (not change_set and not (note_only and isinstance(note, str) and note.strip())):
         raise ResultRefused("invalid_request", "change_set 至少一条成果",
                             en="change_set needs at least one result")
     checked, seen = [], set()
@@ -293,7 +300,7 @@ def record_result(conn, actor, *, work_ref, change_set, store_root, epoch, act_k
             # 写项先过令牌形状：一个写不进库的名字不该走到核验那一步。
             store_name(item.get("exact_version"))
             checked.append({"ref": ref, "exact_version": item["exact_version"], "op": WRITE})
-    verified = verify_change_set(checked, store_root=store_root)
+    verified = verify_change_set(checked, store_root=store_root, staged_bytes=staged_bytes)
 
     digest = digest_change_set(checked)
     n = conn.execute("SELECT COUNT(*) AS n FROM subs WHERE work_ref=?", (work_ref,)).fetchone()[0] + 1
@@ -421,16 +428,8 @@ def _deleted_in_submission(conn, sub, ref):
         reason_code="deleted_in_submission", previous_sub_ref=prev)
 
 
-def read_by_path(conn, actor, *, work_ref=None, sub_ref=None, path=None, management=None, holders=None):
-    """定位并授权 Work 成果，返回不可变摘要供事务外读取。
-    `path` 不唯一（多个范围下同名文件）时**不替调用方挑**，要求写完整 ref。
-
-    **判权先于"这一项是什么"**：先 `_require_read`，再解析路径与项。否则没读权的人能靠回答
-    分清"在提交里"与"根本没有"，进而探测一份读不到的提交里有哪些文件。
-
-    三种"读不到"分开：这一项是**删除记录**（没有字节，旧版仍可读，`reason_code` 点名）/
-    这一项**真的不在**这份提交里 / 这次提交或这件 Work **不存在**。
-    """
+def _readable_submission(conn, actor, work_ref, sub_ref, management, holders):
+    """Authorize before looking at an item's presence or metadata."""
     if sub_ref is not None:
         sub = _sub_row(conn, sub_ref)
         row = _work_row(conn, sub["work_ref"])
@@ -441,6 +440,9 @@ def read_by_path(conn, actor, *, work_ref=None, sub_ref=None, path=None, managem
         row = _work_row(conn, work_ref)
     prow = conn.execute("SELECT * FROM projects WHERE project_ref=?", (row["project_ref"],)).fetchone()
     require_read_work(conn, actor, row, prow, management=management, holders=holders)
+    if work_ref is not None and work_ref != row["work_ref"]:
+        raise ResultRefused("invalid_request", "sub_ref 须属于指定的 Work",
+                            en="sub_ref must belong to the given Work", field="sub_ref")
     if sub_ref is None:
         if row["state"] == "Done":
             sub = final_submission(conn, row)
@@ -451,6 +453,51 @@ def read_by_path(conn, actor, *, work_ref=None, sub_ref=None, path=None, managem
                                 "%s 还没有待审或最终的提交（要读历史提交请给 sub_ref）" % work_ref,
                                 en="%s has no pending or final submission (pass sub_ref to read an "
                                    "earlier one)" % work_ref, work_ref=work_ref)
+    return row, sub
+
+
+def compare_submissions(conn, actor, *, work_ref, sub_ref, compare_to, path, management):
+    row, sub = _readable_submission(conn, actor, work_ref, sub_ref, management, None)
+    require_text(compare_to, "compare_to", limit=200)
+    # Both submissions belong to the Work just authorized. A foreign ref reveals no metadata.
+    base = conn.execute("SELECT * FROM subs WHERE sub_ref=? AND work_ref=? AND seq<?",
+                        (compare_to, row["work_ref"], sub["seq"])).fetchone()
+    if base is None:
+        raise ResultRefused("invalid_request", "compare_to 须为本 Work 更早的提交",
+                            en="compare_to must be an earlier submission of this Work", field="compare_to")
+    before, after = ({c["ref"]: c for c in change_set_of(s["change_set_json"])
+                      if isinstance(c.get("ref"), str) and c["ref"]}
+                     for s in (base, sub))
+    changes = []
+    for ref in sorted(before.keys() | after.keys()):
+        old, new = before.get(ref, {}), after.get(ref, {})
+        old_version = old.get("exact_version") if old.get("op") != DELETE else None
+        new_version = new.get("exact_version") if new.get("op") != DELETE else None
+        if not new:
+            status = "not_submitted"
+        elif new.get("op") == DELETE:
+            status = "deleted"
+        elif not old_version:
+            status = "added"
+        else:
+            status = "unchanged" if old_version == new_version else "modified"
+        changes.append({"ref": ref, "status": status, "exact_version": new_version,
+                        "base_exact_version": old_version})
+    if path is not None:
+        hit = _match_path(changes, path)
+        if hit is None:
+            raise ResultRefused("not_found", "比较中未找到此路径（或需使用完整 ref）",
+                                en="Path not found in comparison (or use its full ref)", path=path)
+        changes = [hit]
+    else:
+        changes.sort(key=lambda item: item["status"] in ("unchanged", "not_submitted"))
+    return {"work_ref": row["work_ref"], "sub_ref": sub["sub_ref"], "compare_to": base["sub_ref"],
+            "project_ref": row["project_ref"]}, changes
+
+
+def read_by_path(conn, actor, *, work_ref=None, sub_ref=None, path=None, management=None, holders=None):
+    """定位并授权 Work 成果，返回不可变摘要供事务外读取。路径不唯一时要求写完整 ref。"""
+    row, sub = _readable_submission(conn, actor, work_ref, sub_ref, management, holders)
     changes = change_set_of(sub["change_set_json"])
     if path is None:
         if len(changes) != 1:
@@ -467,4 +514,4 @@ def read_by_path(conn, actor, *, work_ref=None, sub_ref=None, path=None, managem
         _deleted_in_submission(conn, sub, hit["ref"])
     exact_version = hit["exact_version"]
     return {"work_ref": row["work_ref"], "sub_ref": sub["sub_ref"], "ref": hit["ref"],
-            "exact_version": exact_version, "project_ref": row["project_ref"], "_digest": store_name(exact_version)}
+            "exact_version": exact_version, "project_ref": row["project_ref"]}

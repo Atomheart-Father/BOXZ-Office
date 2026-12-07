@@ -223,6 +223,37 @@ public struct OfficeWrites: Sendable {
         return send("request.create", p)
     }
 
+    public func startWork(_ workRef: String, expectedVersion: Int, actKey: String) -> WriteOutcome {
+        send("work.update", ["work_ref": workRef, "action": "start", "expected_version": expectedVersion, "act_key": actKey])
+    }
+
+    public func periodic(_ operation: PeriodicMutation, actKey: String) -> WriteOutcome {
+        switch operation {
+        case .create(let project, let objective, let assignee, let scope, let settings):
+            var payload: [String: Any] = ["project_ref": project, "objective": objective,
+                                           "recurrence": settings.fields, "act_key": actKey]
+            if !settings.temporary { payload["assignee"] = assignee }
+            if !scope.trimmingCharacters(in: .whitespaces).isEmpty { payload["scope"] = scope }
+            return send("work.create", payload)
+        case .edit(let work, let version, let assignee, let scope, let settings):
+            var payload: [String: Any] = ["work_ref": work, "expected_version": version,
+                                           "action": "schedule", "recurrence": settings.fields, "act_key": actKey]
+            if !settings.temporary { payload["assignee"] = assignee }
+            if let scope, !scope.trimmingCharacters(in: .whitespaces).isEmpty { payload["scope"] = scope }
+            return send("work.update", payload)
+        case .pause(let work, let version, let paused):
+            return send("work.update", ["work_ref": work, "expected_version": version, "action": "schedule",
+                                        "recurrence": ["paused": paused], "act_key": actKey])
+        case .closeRun(let work, let version, let cycle):
+            return send("work.update", ["work_ref": work, "expected_version": version, "action": "schedule",
+                                        "recurrence": ["close_cycle": cycle], "act_key": actKey])
+        }
+    }
+
+    public func setAssistant(host: String, model: String, actKey: String) -> WriteOutcome {
+        send("office.assistant.set", ["host": host, "model": model, "act_key": actKey])
+    }
+
     /// 审核一份提交：accept 通过，return 退回（退回必须写理由）。
     public func review(workRef: String, subRef: String, decision: ReviewDecision, reason: String,
                        actKey: String) -> WriteOutcome {

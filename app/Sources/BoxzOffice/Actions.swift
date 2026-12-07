@@ -17,6 +17,31 @@ extension DeskModel {
     }
     private static func newActKey() -> String { "boxz-" + UUID().uuidString.lowercased() }
 
+    func periodicKeys(_ prefix: String) -> [String] {
+        Set(actions.keys).union(book.held.keys)
+            .filter { $0 == prefix || $0.hasPrefix(prefix + ":") }.sorted()
+    }
+
+    func periodicActionBlocks(_ key: String, workVersion: Int) -> Bool {
+        if book.isHeld(key) { return true }
+        guard let action = actions[key] else { return false }
+        if case .done(let receipt) = action.phase, let committed = receipt.version {
+            return workVersion < committed
+        }
+        return true
+    }
+
+    func openPeriodicAttempt(_ key: String) {
+        if let held = book.held[key] { beginAction(key, held.intent) }
+    }
+
+    func submitPeriodic(_ key: String, _ operation: PeriodicMutation) {
+        let intent = Intent.periodic(operation)
+        beginAction(key, intent)
+        guard let action = actions[key], action.phase == .editing, action.intent == intent else { return }
+        confirmAction(key)
+    }
+
     func cancelAction(_ key: String) { book.cancel(key) }
     func reeditAction(_ key: String) { book.reedit(key, newKey: DeskModel.newActKey) }
 
@@ -24,7 +49,12 @@ extension DeskModel {
     func reloadAfterConflict(_ key: String) {
         Task {
             await refresh()
-            if case .review(let ref, _, _) = book.actions[key]?.intent, workDetails[ref]?.value == nil { return }
+            switch book.actions[key]?.intent {
+            case .review(let ref, _, _), .startWork(let ref, _),
+                 .periodic(.edit(let ref, _, _, _, _)), .periodic(.pause(let ref, _, _)), .periodic(.closeRun(let ref, _, _)):
+                guard workDetails[ref]?.value != nil else { return }
+            default: break
+            }
             book.actions[key] = nil
         }
     }
@@ -58,6 +88,8 @@ extension DeskModel {
                         return writes.adminApproval(enabled: enabled, actKey: snapshot.actKey)
                     case .batchWindow(let seconds, let expected):
                         return writes.setBatchWindow(seconds: seconds, expected: expected, actKey: snapshot.actKey)
+                    case .assistantProfile(let host, let model):
+                        return writes.setAssistant(host: host, model: model, actKey: snapshot.actKey)
                     case .archive(let id):
                         return writes.archive(letterID: id, actKey: snapshot.actKey)
                     case .takeover(let id):
@@ -73,6 +105,12 @@ extension DeskModel {
                     case .compose(let to):
                         return writes.letter(to: to, subject: snapshot.subject, body: snapshot.text,
                                              actKey: snapshot.actKey, retryRef: snapshot.retryRef, need: snapshot.need)
+                    case .startWork(let work, let version):
+                        return writes.startWork(work, expectedVersion: version, actKey: snapshot.actKey)
+                    case .periodic(let operation):
+                        return writes.periodic(operation, actKey: snapshot.actKey)
+                    case .createAssistant, .runAssistant:
+                        return .refused(code: "invalid_request", message: tr("请由项目经理从 Work 启动临时工", "The project manager launches temporary workers from Work"), reasonCode: nil, currentVersion: nil)
                     case .review(let w, let s, let d):
                         return writes.review(workRef: w, subRef: s, decision: d, reason: snapshot.text, actKey: snapshot.actKey)
                     case .unbind(let id, _, let generation):
@@ -149,6 +187,8 @@ extension Intent {
         case .batchWindow(let seconds, _):
             let saved = d.facts["batch_window_seconds"].flatMap(Int.init) ?? seconds
             return tr("已保存 · \(saved) 秒", "Saved · \(saved) seconds")
+        case .assistantProfile:
+            return tr("已保存一次性助理设置", "One-shot assistant settings saved")
         case .decide:
             let v = d.version.map { tr(" · 版本 \($0)", " · version \($0)") } ?? ""
             if d.facts["already_decided"] == "true" {
@@ -181,6 +221,12 @@ extension Intent {
             case "pending": return tr("已提交，等人批准", "Submitted, waiting for approval")
             default: return tr("后端已受理", "Accepted by the office") + (d.state.map { " · \($0)" } ?? "")
             }
+        case .startWork:
+            return tr("已开始 Work", "Work started")
+        case .periodic:
+            return tr("周期 Work 已保存", "Recurring Work saved") + (d.facts["work_ref"].map { " · \($0)" } ?? "")
+        case .runAssistant, .createAssistant:
+            return tr("旧版启动记录", "Previous launch record")
         case .review(_, _, let dec):
             let v = d.version.map { tr(" · 版本 \($0)", " · version \($0)") } ?? ""
             if dec == .return { return tr("已退回，Work 回到进行中", "Returned; Work is Active again") + v }

@@ -139,7 +139,7 @@ def _project_opt_out(definition, scope, hosts, cache):
     return False
 
 
-def scan(office_home, *, workspace=None, workspaces=(), cache=None):
+def scan(office_home, *, workspace=None, workspaces=(), cache=None, pending=None):
     """Scan global (plus every registered workspace) or one project workspace."""
     registered = matched = 0
     skipped, names, conflict_items = [], [], []
@@ -216,9 +216,13 @@ def scan(office_home, *, workspace=None, workspaces=(), cache=None):
     # When the global master switch is already off, project disables may be Office's own
     # global-off projection and must never be frozen into a permanent project opt-out.
     project_scopes = [str(root) for scope, root in scopes if scope is not None]
+    pending = pending or {}
     for scope in project_scopes:
         for name, global_definition in sorted(global_definitions.items()):
             if not global_definition["enabled"] or (name, scope) in conflicted_scoped:
+                continue
+            unsettled = pending.get(managed_mcp._shared_id(name), ())
+            if None in unsettled or scope in unsettled:
                 continue
             if _project_opt_out(global_definition, scope, installed_hosts, cache):
                 managed_mcp.record_scanned_project_disable(office_home, scope, name)

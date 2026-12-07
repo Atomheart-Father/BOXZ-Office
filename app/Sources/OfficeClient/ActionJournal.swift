@@ -50,7 +50,12 @@ public struct ActionJournal {
         guard fstat(fd, &info) == 0, info.st_uid == getuid(), (info.st_mode & S_IFMT) == S_IFREG,
               info.st_mode & 0o077 == 0 else { close(fd); throw POSIXError(.EACCES) }
         let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: true).readToEnd() ?? Data()
-        return try JSONDecoder().decode([String: Entry].self, from: data).mapValues(\.action)
+        return try JSONDecoder().decode([String: Entry].self, from: data).mapValues(\.action).filter {
+            switch $0.value.intent {
+            case .runAssistant, .createAssistant: false
+            default: true
+            }
+        }
     }
     public func load() throws -> [String: ActionState] { try locked { try read() } }
 

@@ -122,7 +122,7 @@ struct ResourcesPage: View {
             PanelBody(panel: inventory) { result in
                 VStack(alignment: .leading, spacing: 0) {
                     if result.sharedWorkspace {
-                        Text(tr("这个工作区由多个项目共用，项目开关只读。", "This workspace is shared by multiple projects. Its project controls are read-only."))
+                        Text(tr("这个工作区的资源设置只读。", "Resource settings for this workspace are read-only."))
                             .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.bottom, 12)
                     } else if project != nil && result.workspaceRef == nil {
                         Text(tr("这个项目没有已映射的本机工作区。", "This project has no mapped local workspace."))
@@ -334,8 +334,8 @@ struct ResourcesPage: View {
                       "This project has no mapped local workspace, so it cannot be scanned.")
         }
         if inventory.sharedWorkspace {
-            return tr("这个工作区由多个项目共用，不能登记扫描结果。",
-                      "This workspace is shared by multiple projects, so scan results cannot be registered here.")
+            return tr("这个工作区的资源设置只读，不能登记扫描结果。",
+                      "Resource settings are read-only in this workspace, so scan results cannot be registered here.")
         }
         return nil
     }
@@ -639,7 +639,12 @@ struct ResourcesPage: View {
         if let unknown = item.unknownHosts, !unknown.isEmpty {
             parts.append(tr("待验证 \(unknown.count) 个宿主", "\(unknown.count) host(s) unverified"))
         }
-        if !readOnly, item.hasHostConflict {
+        var pending = item.managedControl?.pendingWorkspaces ?? []
+        if item.managedControl?.pendingGlobal == true { pending.insert(tr("全局", "Global"), at: 0) }
+        if !pending.isEmpty {
+            let names = pending.joined(separator: ", ")
+            parts.append(tr("待同步：\(names)", "Pending sync: \(names)"))
+        } else if !readOnly, item.hasHostConflict {
             parts.append(tr("冲突", "Conflict"))
         } else if item.managedControl?.needsReconcile == true {
             parts.append(tr("待应用", "Not applied"))

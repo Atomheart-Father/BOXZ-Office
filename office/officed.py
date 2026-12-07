@@ -53,7 +53,7 @@ for _p in (str(_HERE), str(_HERE / "lib")):
 import office_core as core_mod
 from delivery import dispatch as dispatch_mod, due as due_mod, selection as selection_mod, worker as worker_mod
 from delivery.round import MESSAGES
-from lib import host_discovery
+from lib import host_discovery, work_once, work_periodic
 from lib.watchdog import shell_tool
 from r import endpoint as endpoint_mod
 from storage import StorageError, config_commit_lock, directory_lock, prune_backups
@@ -169,6 +169,8 @@ def build_handlers(core, *, notify=None, begin_round=None, warn=None):
     out = {"wait_deadline": worker_mod.WaitDeadlineHandler(core=core),
            "idle_work": worker_mod.IdleWorkHandler(core=core),
            "grant_expiry": worker_mod.GrantExpiryHandler(core=core)}
+    periodic = work_periodic.Deadline(core)
+    out.update({work_periodic.RUN: periodic, work_periodic.DIGEST: periodic})
     if begin_round is not None:
         out["batch"] = worker_mod.BatchHandler(
             consumers=core.due_consumers, begin_round=begin_round, warn=warn,
@@ -192,6 +194,7 @@ class Officed:
         self.core = core_mod.Core(self.home)
         self.store = self.core.storage
         self.ep = endpoint_mod.Endpoints(core_mod, self.core, self.socket_path.parent)
+        self.assistant = work_once.Assistant(self.core, self.ep, self._rearm)
         self._by_digest = {}
         self._bindings = []
         self._stop = threading.Event()
@@ -318,7 +321,15 @@ class Officed:
                         ctx=ctx, token=token, scope=it.get("scope"), host_session_ref=host)
             self._bindings.append(b)
             self._by_digest[_digest(token)] = b
+        with self.core._txn() as conn:
+            self.core._upgrade_mcp_pending(conn)
+            work_once.upgrade_dependency_notices(self.core, conn)
+            work_once.upgrade_delivery_receipts(conn)
+            now = time.time()
+            work_periodic.restore_schedule(conn, now)
+            work_periodic.retarget_pending(self.core, conn, now)
         self._write_descriptor()
+        self.assistant.recover()
         return self
 
     def _fresh_token(self, reserved=()):
@@ -883,7 +894,14 @@ class Officed:
             if type(pid) is int and pid > 0:
                 from delivery.process_observer import birth
                 ctx['observed_process_birth'] = birth(pid)
-        frame = self.ep.dispatch(req, ctx)
+        if (req.get("op") == "office.assistant.set"
+                or req.get("op") == "work.update" and req.get("action") == "run_once"
+                or req.get("op") == "work.create" and req.get("temporary") is True):
+            frame = self.assistant.request(req, ctx)
+        else:
+            if req.get("op") == "work.create" and req.get("temporary") is False:
+                req.pop("temporary")
+            frame = self.ep.dispatch(req, ctx)
         op, result = req.get("op"), frame.get("result") or {}
         unchanged_due = (op == "usage.record" or (op == "host.event" and (
                          result.get("idempotent") or result.get("reason") == "progress_expired"))
@@ -932,11 +950,18 @@ class Officed:
     #: 一次等待，按**绝对 due_at**。没有到期项就无限等（不轮询），提交或注册会 notify。
     def _rearm(self):
         """Recalculate the scheduler's next deadline after a write."""
+        self._reconcile_assistants()
         with self._wake:
             due_at = self._earliest_due_at()
             if due_at != self._next_due_at:
                 self._next_due_at = due_at
                 self._wake.notify()
+
+    def _reconcile_assistants(self):
+        try:
+            self.assistant.reconcile()
+        except (core_mod.CoreError, sqlite3.Error, OSError) as exc:
+            self._log(f"临时工执行权核对失败：{exc}")
 
     def _eligible_due(self, row):
         return (self._handed.get(row["due_key"]) != row["version"]
@@ -1231,6 +1256,8 @@ class Officed:
         # 交给投递层去**转态**：`worker.drain` 每行一个写事务，返回动作在提交之后才执行。
         # daemon 自己不写 due 行 —— 否则唤醒路径就成了第二个转态者。
         outcome = self._drain(rows, now_ts=now)
+        if any(row["kind"] == "grant_expiry" for row in rows):
+            self._reconcile_assistants()
         versions = {r['due_key']: int(r['version']) for r in rows}
         for item in outcome.get('handled', []):
             key = item['due_key']
@@ -1243,7 +1270,10 @@ class Officed:
             self._failed[key] = versions[key], time.time() + self.DUE_RETRY_SECONDS
         actions = outcome.get('actions', [])
         if actions:
-            self._dispatch(actions)
+            for action in actions:
+                if action.get("kind") == "work_cycle_start":
+                    self.assistant.scheduled(action["work_ref"], action["cycle"])
+            self._dispatch([action for action in actions if action.get("kind") != "work_cycle_start"])
         return rows
 
     def _drain(self, rows, now_ts=None):
@@ -1669,6 +1699,7 @@ class Officed:
 
     def stop(self):
         self._stop.set()
+        self.assistant.stop()
         with self._wake:
             self._wake.notify()
         with self._frames_ready:

@@ -52,7 +52,6 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 **41 个对外 `office_*` 工�
 - **只暴露一份 Office MCP**：正常安装会把 `office` 登记到全局 `~/.gemini/config/mcp_config.json`，供普通 `agy` 手动调用。`office-agy` 启动时会为本次 `agy acp` 建立临时 Gemini 配置覆盖层，只移除其中由安装器写入的托管 `office` 条目，再在副本内登记会话唯一的 Office MCP。常用收发信和 Work 工具直接加载，`office_work_update` 等较大的工具由 AGY 原生机制按需加载。其他全局 MCP 与普通 `agy` 的全局 Office 均保留。覆盖层只把 `mcp_config.json` 作为受控副本，其余路径（含首次运行时创建的 `antigravity-cli` 会话、登录与设置目录）直接链接到真实 Gemini 根，不复制用户原生状态。`office-agy` 启动时快照 `mcp_config.json`；修改全局 MCP 配置后需重启 `office-agy` 才生效。AGY 的项目配置（`.agents/mcp_config.json`）无法禁用继承自全局的 MCP。
 - **Office MCP 授权**。在 `office-agy` 第一次请求 Office 工具权限时选 **Allow**，再输入 `y` 记住该 Office home 的授权。第二问直接回车只允许这一次，第一问直接回车不会批准；在第二问输入 `c`、`/cancel` 或按 Ctrl+C 会取消本次授权，不写入授权也不执行该工具，下一条输入正常进入新回合。重开会话后，当行动信触发读信、查 Work 或交付时，`office-agy` 会沿用已记住的授权。其他 MCP、文件和命令继续遵守 AGY 原有的审批规则。
 - **撤销已记住的授权**。在终端运行 `office-agy --revoke-office-permissions`。若使用了自定义目录，加上启动时的 `--home DIR`。下次调用 Office 工具会重新询问。
-- **重绑安全点热挂接**：若同一会话下线后重新获批 `join` 生成新代次绑定，`office-agy` 会在无进行中回合的安全点自动热重绑到新端点，不会让运行中的原会话永久停留在旧绑定上。
 - **已知限制**：
   - 持久授权适用于 `office-agy` 为会话配置的 Office MCP。通过普通 `agy` 或外部 ACP 客户端调用时，沿用该客户端的授权流程。同名的其他 MCP 服务不会继承授权。
   - 若投递仅留有排队证据但在核实原生受理前进程异常退出，该信件会保持待核（`delivery_unresolved`），Office 不会自动重发。

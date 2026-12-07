@@ -10,6 +10,7 @@ Views (all bounded; a partial answer says so and how to continue):
   as if it were text, never claimed to be previewable."""
 import re
 from codecs import getincrementaldecoder
+from difflib import unified_diff
 from itertools import chain, groupby
 from operator import itemgetter
 
@@ -179,3 +180,64 @@ def stream_view(chunks, *, lines=None, search=None, cursor=None, limit=None):
                 else _page_stream(chunks, lines, cursor, limit))
     except UnicodeError:
         return _binary()
+
+
+def _comparison_text(chunks):
+    data = bytearray()
+    for block in chunks:
+        if len(data) + len(block) > MAX_BYTES:
+            return {"reason": "too_large"}
+        data.extend(block)
+    try:
+        if b"\0" in data:
+            raise UnicodeError
+        rows = data.decode("utf-8").splitlines(keepends=True)
+    except UnicodeError:
+        return {"reason": "binary"}
+    return {"rows": rows} if len(rows) <= MAX_LINES else {"reason": "too_large"}
+
+
+def comparison_view(changes, *, read, path, lines=None, search=None, cursor=None, limit=None):
+    """Render a bounded manifest, or a text diff drawn from two verified snapshots."""
+    check_view(lines, search, cursor, limit)
+    if lines is not None or search is not None or path is None and isinstance(cursor, str):
+        raise ArtifactReadRefused("invalid_request", "比较请使用返回的 cursor 和 limit",
+                                  en="Use the returned cursor and limit for a comparison")
+    if path is None:
+        start = (cursor or 1) - 1
+        end = start + min(limit or 20, 100)
+        page = changes[start:end]
+        for item in [item for item in page if item["status"] == "modified"][:2]:
+            view = _change_view(item, read, None, 60, max_bytes=MAX_BYTES)
+            if "content" in view:
+                text = view["content"]
+                content = text.encode("utf-8")[:4096].decode("utf-8", "ignore")
+                item["preview"] = {"content": content, "content_verified": True,
+                                   "has_more": view["has_more"] or content != text}
+            else:
+                item["preview"] = {"reason": view["reason"], "content_verified": view["content_verified"]}
+        more = end < len(changes)
+        return {"kind": "comparison", "changes": page, "total": len(changes),
+                "has_more": more, "cursor": end + 1 if more else None}
+    item = changes[0]
+    if item["status"] != "modified":
+        return {"kind": "comparison", **item}
+    return _change_view(item, read, cursor, limit)
+
+
+def _change_view(item, read, cursor, limit, *, max_bytes=None):
+    old, new = (read(item[key], _comparison_text, max_bytes=max_bytes)
+                for key in ("base_exact_version", "exact_version"))
+    reason = old.get("reason") or new.get("reason")
+    if reason:
+        return {"kind": "comparison", **item, "reason": reason,
+                "content_verified": old["content_verified"] and new["content_verified"]}
+
+    def diff_chunks():
+        for line in unified_diff(old["rows"], new["rows"], fromfile="base", tofile="current"):
+            if line[-1] not in _LINE_ENDS:
+                line += "\n\\ No newline at end of line\n"
+            yield line.encode("utf-8")
+
+    view = stream_view(diff_chunks(), cursor=cursor, limit=limit)
+    return {**item, **view, "kind": "diff", "content_verified": True}

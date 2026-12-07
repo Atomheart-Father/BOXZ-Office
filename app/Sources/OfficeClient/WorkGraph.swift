@@ -8,7 +8,7 @@ public struct WorkEdge: Sendable, Equatable {
     public let kind: Kind
 }
 
-/// 已完成 Work 的来历图：只算分层，不管怎么画。
+/// Work 的来历图：只算分层，不管怎么画。
 /// - 列 = 从来源到后续的最长路径长度（没有来源的在最左列 0；列 = 各来源的最大列 + 1）。
 /// - 没有任何边的（既无来源也无后续）单独放 `isolated`，画在最右。
 /// - 等待 / 属于 / 参考不画；两头不都在 `refs` 里的边不画。

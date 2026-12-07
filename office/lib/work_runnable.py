@@ -20,6 +20,7 @@
 """
 import json
 
+WORK_PLANNED = "Planned"
 WORK_OPEN = ("Active", "Submitted")
 WORK_DONE = "Done"
 TODO_PREVIEW_LIMIT = 20
@@ -58,6 +59,8 @@ def _open_rows(conn, holders, *, preview=False):
         f"SELECT work_ref, {detail} state, assignee_ref, reviewer_ref, waiting_json"
         "  FROM work"
         " WHERE state IN (?, ?)"
+        "   AND (state='Submitted' OR NOT EXISTS(SELECT 1 FROM meta p WHERE p.k='work.periodic:'||work_ref"
+        "       AND (json_extract(p.v,'$.active') IS NULL OR json_extract(p.v,'$.active.temporary')=1)))"
         "   AND (assignee_ref IN (%s) OR reviewer_ref IN (%s))"
         " ORDER BY created_at, work_ref" % (marks, marks),
         (WORK_OPEN[0], WORK_OPEN[1]) + args + args).fetchall()
@@ -74,13 +77,13 @@ def _open_dependencies(conn, work_refs):
     for chunk in _chunks(refs):
         marks = ",".join("?" * len(chunk))
         for r in conn.execute(
-                "SELECT w.work_ref, t.state AS target_state"
+                "SELECT w.work_ref, w.target_work_ref, t.state AS target_state"
                 "  FROM work_relations w"
                 "  LEFT JOIN work t ON t.work_ref = w.target_work_ref"
                 " WHERE w.relation = 'waits_for' AND w.removed_at IS NULL"
                 "   AND w.work_ref IN (%s)" % marks, tuple(chunk)).fetchall():
             if r["target_state"] != WORK_DONE:
-                out.setdefault(r["work_ref"], []).append(r["target_state"])
+                out.setdefault(r["work_ref"], []).append(r["target_work_ref"])
     return out
 
 
@@ -92,14 +95,14 @@ def assignee_ready(state, waiting, dependency_open):
     return state == WORK_OPEN[0] and not waiting and not dependency_open
 
 
-def is_active_stage_submission(state, sub_final):
-    """Non-final stage submission on an Active Work (not awaiting review)."""
-    return state == WORK_OPEN[0] and not bool(sub_final)
+def is_draft_submission(state, sub_final):
+    """An effective saved version that has not entered a formal review."""
+    return state in (WORK_PLANNED, WORK_OPEN[0]) and not bool(sub_final)
 
 
 def can_replace_submission(state, sub_final, submitter):
     """Whether the current holder may publish over an existing effective submission."""
-    return submitter is True or is_active_stage_submission(state, sub_final)
+    return submitter is True or is_draft_submission(state, sub_final)
 
 
 def can_review_submission(state, submission, submitter):
@@ -233,7 +236,7 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
          if row["work_ref"] in pending and (
              (row["state"] == WORK_OPEN[1] and row["reviewer_ref"] in holders)
              or (row["state"] == WORK_OPEN[0] and row["assignee_ref"] in holders
-                 and not is_active_stage_submission(row["state"], pending[row["work_ref"]]["final"])))],
+                 and not is_draft_submission(row["state"], pending[row["work_ref"]]["final"])))],
         person or actor)
 
     items = []

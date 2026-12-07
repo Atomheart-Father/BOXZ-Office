@@ -46,7 +46,7 @@
   },
   "work_returned": {
     "subject": "Work 已退回：%s",
-    "body": "工作 %s 已退回（退回时版本 v%d）。\n理由：%s\n用 office_work_get 读取当前版本和要求。修改并确认提交成功后，再通知审核人。",
+    "body": "工作 %s 已退回（退回时版本 v%d）。\n理由：%s\n用 office_work_get 读取当前版本和要求。修改后重新正式交付，邮局会通知审核人。",
     "need": "处理退回要求并重新提交"
   },
   "work_stage_accepted": {
@@ -97,7 +97,7 @@
     },
     "work_returned": {
       "subject": "Work returned: %s",
-      "body": "%s was returned at version v%d.\nReason: %s\nOpen office_work_get for the current version and requirements. Confirm the revised submission succeeded before notifying the reviewer.",
+      "body": "%s was returned at version v%d.\nReason: %s\nOpen office_work_get for the current version and requirements. Deliver the corrected version; Office will notify the reviewer.",
       "need": "Revise and submit the work again"
     },
     "work_stage_accepted": {

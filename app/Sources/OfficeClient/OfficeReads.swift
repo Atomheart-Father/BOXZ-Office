@@ -76,6 +76,8 @@ public struct ManagedResourceControl: Decodable, Sendable {
     public let canToggle: Bool
     public let blockedByGlobal: Bool?
     public let needsReconcile: Bool?
+    public var pendingGlobal: Bool? = nil
+    public var pendingWorkspaces: [String]? = nil
     public var hostRelativeLaunch: Bool? = nil
     /// 后端只在“这一行本来可操作、但项目开关被宿主边界限制”时给值；目前是 `agy_global_only`。
     public let projectControl: String?
@@ -268,12 +270,12 @@ public struct ProjectDetail: Sendable, Equatable, Identifiable {
     }
 }
 
-/// Work 的四态（后端 Active / Submitted / Done / Cancelled）；认不得的原样留在 `.other`。协议字面量只出现在这里。
+/// Work 的状态由后端提供。认不得的原样留在 `.other`。
 public enum WorkState: Sendable, Equatable {
-    case active, submitted, done, cancelled, other(String)
+    case planned, active, submitted, done, cancelled, other(String)
 
     init(_ raw: String) {
-        switch raw { case "Active": self = .active; case "Submitted": self = .submitted; case "Done": self = .done; case "Cancelled": self = .cancelled; default: self = .other(raw) }
+        switch raw { case "Planned": self = .planned; case "Active": self = .active; case "Submitted": self = .submitted; case "Done": self = .done; case "Cancelled": self = .cancelled; default: self = .other(raw) }
     }
     /// 还在流转：进行中或待审核（席位件数只数这两种）。
     public var isLive: Bool { self == .active || self == .submitted }
@@ -281,11 +283,11 @@ public enum WorkState: Sendable, Equatable {
     public var canReview: Bool { self == .submitted }
     /// 状态方框里的编号。
     public var number: String {
-        switch self { case .active: "01"; case .submitted: "02"; case .done: "03"; case .cancelled: "04"; case .other: "--" }
+        switch self { case .planned: "00"; case .active: "01"; case .submitted: "02"; case .done: "03"; case .cancelled: "04"; case .other: "--" }
     }
     public var displayName: String {
         switch self {
-        case .active: tr("进行中", "Active"); case .submitted: tr("待审核", "Submitted"); case .done: tr("已交付", "Done")
+        case .planned: tr("已计划", "Planned"); case .active: tr("进行中", "Active"); case .submitted: tr("待审核", "Submitted"); case .done: tr("已交付", "Done")
         case .cancelled: tr("已取消", "Cancelled"); case .other(let s): s
         }
     }
@@ -297,10 +299,13 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     public let objective: String
     public let state: WorkState
     public let assignee: String
+    public internal(set) var temporaryWorker = false
     public let reviewer: String
     public let waiting: Bool
     public let version: Int
     public internal(set) var summary: WorkSummary? = nil
+    public internal(set) var recurrence: WorkRecurrence? = nil
+    public internal(set) var scope: [String] = []
     public var id: String { ref }
 }
 
@@ -318,6 +323,7 @@ public struct WorkList: Sendable, Equatable {
     public let hasMore: Bool
     public let items: [WorkRow]
     public let nextCursor: String?
+    public internal(set) var canSchedule = false
 }
 
 public struct SubmissionFile: Sendable, Equatable, Identifiable {
@@ -337,20 +343,38 @@ public struct SubmissionSummary: Sendable, Equatable {
     public let ref: String
     public let state: String
     public let note: String
+    public let sourceVersion: String?
     public let createdAt: String
     public let final: Bool?
     public let files: [SubmissionFile]
 }
 
+public struct ChildWorkSummary: Sendable, Equatable, Identifiable {
+    public let row: WorkRow
+    public let resultPreview: String
+    public let sourceVersion: String?
+    public let reportedSourceVersion: String?
+    public let assistantStatus: String?
+    public let assistantReason: String?
+    public let usage: WorkUsageCard?
+    public let relations: [WorkRelation]
+    public let reversed: [WorkRelation]
+    public var id: String { row.ref }
+}
+
 public struct WorkDetail: Sendable, Equatable {
     public let row: WorkRow
     public let acceptance: String
-    public let reviewMode: String
     public let createdAt: String
     public let current: SubmissionSummary?
     public let final: SubmissionSummary?
+    public let latestFeedback: String?
     /// 后端 work.get 的 available_actions（对当前身份）。nil = 没报（未知），不是"没有动作"。
     public let availableActions: [String]?
+    public let assistantStatus: String?
+    public let assistantReason: String?
+    public let assistantReport: String?
+    public let collaboration: [ChildWorkSummary]?
     /// 这件 Work 指向谁（work.get 的 relations[]）。nil = 后端没给（未知）；[] = 没有。
     public let relations: [WorkRelation]?
     /// 谁指向我（work.get 的 relations.reversed：归属父 / 下游 / 修正者）。target = 对端那件 Work。nil = 没给（未知）。
@@ -460,6 +484,8 @@ public struct OfficeReads: Sendable {
             }()
             return OfficeContext(actor: actor, adminApproval: approval,
                                  batchWindowSeconds: r["batch_window_seconds"] as? Int,
+                                 assistantProfile: AssistantProfile.parse(r["assistant_profile"]),
+                                 assistantHosts: r["assistant_hosts"] as? [String] ?? [],
                                  locale: r["locale"] as? String, workspaces: workspaces)
         }
     }
@@ -505,13 +531,15 @@ public struct OfficeReads: Sendable {
     }
 
     /// 老板可读的全部 Work（role=all），一页 200；还有更多时 `hasMore` 为真，不装作读全了。
-    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false) -> Outcome<WorkList> {
+    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, mainOnly: Bool = false, periodic: String? = nil) -> Outcome<WorkList> {
         var params: [String: Any] = ["role": role, "limit": limit]
         params["state"] = state
         params["project_ref"] = projectRef
         params["cursor"] = cursor
         params["reviewable"] = reviewable
+        params["periodic"] = periodic
         if summary { params["summary"] = true }
+        if mainOnly { params["main_only"] = true }
         return call(.workList, params) { r in
             guard let rows = r["items"] as? [[String: Any]] else { return nil }
             let items = rows.compactMap { fields -> WorkRow? in
@@ -533,16 +561,17 @@ public struct OfficeReads: Sendable {
             let more = r["has_more"] as? Bool ?? false
             let next = r["next_cursor"] as? String
             guard !more || (next != nil && next != cursor) else { return nil }
-            return WorkList(total: r["total"] as? Int ?? items.count, hasMore: more, items: items, nextCursor: next)
+            return WorkList(total: r["total"] as? Int ?? items.count, hasMore: more, items: items, nextCursor: next,
+                            canSchedule: r["can_schedule"] as? Bool == true)
         }
     }
 
     /// 一个游标失效时只重读一次首页，把实际读取的游标交还给调用方。
-    public func projectWorkPage(projectRef: String, cursor: String?, completedOnly: Bool = false)
+    public func projectWorkPage(projectRef: String, cursor: String?, mainOnly: Bool = false)
         -> (cursor: String?, result: Outcome<WorkList>) {
         func read(_ cursor: String?) -> Outcome<WorkList> {
-            workList(projectRef: projectRef, state: completedOnly ? "Done" : nil,
-                     cursor: cursor, limit: completedOnly ? 30 : 200, summary: completedOnly)
+            workList(projectRef: projectRef, cursor: cursor, limit: mainOnly ? 30 : 200,
+                     summary: mainOnly, mainOnly: mainOnly)
         }
         let page = read(cursor)
         if cursor != nil, case .refused("invalid_request", _, "cursor") = page {
@@ -553,7 +582,7 @@ public struct OfficeReads: Sendable {
 
     /// 服务端筛选本人及现任岗位实际可审核的提交，再按候选页续读。
     public func reviewPage(cursor: String? = nil) -> Outcome<WorkList> {
-        workList(role: "review", state: "Submitted", cursor: cursor, limit: 20, reviewable: true)
+        workList(cursor: cursor, limit: 20, reviewable: true)
     }
 
     public static func tokens(_ g: [String: Any]) -> (i: Int?, o: Int?, c: Int?) {
@@ -567,10 +596,25 @@ public struct OfficeReads: Sendable {
             guard let row = Self.workRow(r) else { return nil }
             let history = r["history"] as? [String: Any]
             let summary = r["summary"] as? [String: Any]
+            let collaboration = (r["collaboration"] as? [[String: Any]])?.compactMap { fields -> ChildWorkSummary? in
+                guard let child = Self.workRow(fields) else { return nil }
+                return ChildWorkSummary(row: child, resultPreview: fields["result_preview"] as? String ?? "",
+                                        sourceVersion: fields["source_version"] as? String,
+                                        reportedSourceVersion: fields["reported_source_version"] as? String,
+                                        assistantStatus: fields["assistant_status"] as? String,
+                                        assistantReason: fields["assistant_reason"] as? String,
+                                        usage: (fields["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse),
+                                        relations: Self.relations(fields) ?? [], reversed: Self.relations(fields, "reversed") ?? [])
+            }
             return WorkDetail(row: row, acceptance: r["acceptance"] as? String ?? "",
-                              reviewMode: r["review_mode"] as? String ?? "", createdAt: r["created_at"] as? String ?? "",
+                              createdAt: r["created_at"] as? String ?? "",
                               current: Self.submission(r["current_submission"]), final: Self.submission(r["final_submission"]),
+                              latestFeedback: (r["latest_feedback"] as? [String: Any])?["reason"] as? String,
                               availableActions: r["available_actions"] as? [String],
+                              assistantStatus: (r["one_shot"] as? [String: Any])?["status"] as? String,
+                              assistantReason: (r["one_shot"] as? [String: Any])?["reason"] as? String,
+                              assistantReport: (r["one_shot"] as? [String: Any])?["report"] as? String,
+                              collaboration: collaboration,
                               relations: Self.relations(r["relations"]), reversed: Self.relations(r["relations"], "reversed"),
                               relationsComplete: ((r["relations"] as? [String: Any])?["relations_complete"] as? Bool)
                                   ?? (Self.relations(r["relations"]) != nil),
@@ -595,14 +639,16 @@ public struct OfficeReads: Sendable {
     static func workRow(_ w: [String: Any]) -> WorkRow? {
         guard let ref = w["work_ref"] as? String, let state = w["state"] as? String else { return nil }
         return WorkRow(ref: ref, projectRef: w["project_ref"] as? String ?? "", objective: w["objective"] as? String ?? "",
-                       state: WorkState(state), assignee: w["assignee"] as? String ?? "", reviewer: w["reviewer"] as? String ?? "",
+                       state: WorkState(state), assignee: w["assignee"] as? String ?? "", temporaryWorker: w["temporary_worker"] as? Bool == true || w["one_shot"] != nil,
+                       reviewer: w["reviewer"] as? String ?? "",
                        waiting: (w["waiting"] as? Bool) ?? (w["waiting"] != nil && !(w["waiting"] is NSNull)),
-                       version: w["version"] as? Int ?? 0)
+                       version: w["version"] as? Int ?? 0, recurrence: WorkRecurrence(w["recurrence"]), scope: w["scope"] as? [String] ?? [])
     }
 
     static func submission(_ raw: Any?) -> SubmissionSummary? {
         guard let s = raw as? [String: Any], let ref = s["sub_ref"] as? String else { return nil }
         return SubmissionSummary(ref: ref, state: s["state"] as? String ?? "", note: s["note"] as? String ?? "",
+                                 sourceVersion: s["source_version"] as? String,
                                  createdAt: s["created_at"] as? String ?? "", final: s["final"] as? Bool,
                                  files: (s["files"] as? [[String: Any]] ?? []).compactMap { f in
                                      guard let ref = f["ref"] as? String else { return nil }

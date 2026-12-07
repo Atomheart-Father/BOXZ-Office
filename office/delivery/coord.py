@@ -160,6 +160,8 @@ def _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts):
 
 
 def reroute_blocked(core, conn, project_ref, event, now_ts):
+    from lib.work_periodic import retarget_pending
+    retarget_pending(core, conn, time.time() if now_ts is None else now_ts, project=project_ref)
     boxes, fallback = supervision_route(core, conn, project_ref, now_ts, operator=core._request_user())
     for row in conn.execute(
             "SELECT work_ref, assignee_ref, json_extract(waiting_json,'$.key') AS wait_key FROM work"

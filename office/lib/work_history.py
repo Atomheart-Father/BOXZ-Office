@@ -23,7 +23,8 @@ from work_result import _chunks
 #: 事件 op → 履历里的一句话（不解析 payload 的措辞，只按 op 选词）。
 #: 词表以外的一律 `work.event`：宁可少描述一句，也不为未知 op 编一个说法。
 EVENT_ZH = {
-    "work.create": "建 Work 并派工",
+    "work.create": "创建并指派 Work",
+    "work.start": "开始 Work",
     "work.assign": "改派",
     "work.reviewer": "改审核安排",
     "work.edit": "改约定",
@@ -32,12 +33,15 @@ EVENT_ZH = {
     "work.continue": "解除等待",
     "work.cancel": "取消",
     "work.publish": "交付",
+    "work.schedule": "调整周期设置",
+    "work.cycle_failed": "周期执行异常",
     "work.submit": "交付",
     "work.withdraw": "撤回提交",
     "work.review": "审核决定",
 }
 EVENT_EN = {
     "work.create": "created and assigned this Work",
+    "work.start": "started this Work",
     "work.assign": "reassigned",
     "work.reviewer": "changed the review arrangement",
     "work.edit": "edited the goal",
@@ -46,6 +50,8 @@ EVENT_EN = {
     "work.continue": "cleared the wait",
     "work.cancel": "cancelled",
     "work.publish": "delivered",
+    "work.schedule": "updated the recurring schedule",
+    "work.cycle_failed": "scheduled run failed",
     "work.submit": "delivered",
     "work.withdraw": "withdrew a submission",
     "work.review": "decided a submission",
@@ -78,6 +84,8 @@ def events(conn, work_ref, *, loc="zh"):
                 "what": words.get(op, words.get("work.event", op)),
                 "version_after": e["version_after"]}
         if op == "work.create":
+            if p.get("state") == "Planned":
+                step["what"] = "登记计划" if loc == "zh" else "recorded a plan"
             step["assignee"] = p.get("assignee")
             step["reviewer"] = p.get("reviewer")
         elif op == "work.assign":
@@ -113,6 +121,13 @@ def events(conn, work_ref, *, loc="zh"):
             step["removed"] = p.get("removed") or []
         elif op == "work.cancel":
             step["reason"] = p.get("reason") or ""
+        elif op == "work.schedule" and (cycle := (p.get("recurrence") or {}).get("close_cycle")):
+            step["cycle"] = cycle
+            step["what"] = f"结束逾期未交付的第 {cycle} 轮" if loc == "zh" else f"closed overdue run {cycle} without a submission"
+        if "cycle" in p:
+            step["cycle"] = p["cycle"]
+        if op == "work.cycle_failed":
+            step["reason"] = p.get("reason")
         out.append(step)
     return out
 

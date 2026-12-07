@@ -8,12 +8,18 @@ public enum Intent: Equatable, Sendable, Codable {
     case decide(ref: String, version: Int, decision: RequestDecision)
     case adminApproval(enabled: Bool)
     case batchWindow(seconds: Int, expected: Int)
+    case assistantProfile(host: String, model: String)
     case reply(to: String, replyTo: String)
     case archive(letterID: String)
     case archiveCompleted(target: String?)
     /// Boss 接手一封当前有效的投递监督兜底告警；真正的受理事实仍由 Core 的 `letter.accept` 写。
     case takeover(letterID: String)
     case positionDuties(position: String, expected: [String])
+    case startWork(workRef: String, version: Int)
+    case periodic(PeriodicMutation)
+    // Retained to decode pending launches from older App builds.
+    case runAssistant(workRef: String, version: Int)
+    case createAssistant(project: String, objective: String, acceptance: String, scope: String, reviewer: String)
     case review(workRef: String, subRef: String, decision: ReviewDecision)
     /// 给一个地址写信（不是回信）。
     case compose(to: String)
@@ -33,8 +39,8 @@ public enum Intent: Equatable, Sendable, Codable {
     public var needsText: Bool {
         switch self {
         case .compose, .positionDuties: true
-        case .unbind: false
-        case .adminApproval, .batchWindow, .archive, .archiveCompleted, .takeover: false
+        case .unbind, .startWork, .runAssistant, .createAssistant, .periodic: false
+        case .adminApproval, .batchWindow, .assistantProfile, .archive, .archiveCompleted, .takeover: false
         case .decide(_, _, let d): d == .refuse            // 拒绝可以不写原因，但给框
         case .reply: true
         case .review(_, _, let d): d == .return            // 退回必须写理由
@@ -42,7 +48,8 @@ public enum Intent: Equatable, Sendable, Codable {
     }
     public var textRequired: Bool {
         switch self {
-        case .decide, .unbind, .adminApproval, .batchWindow, .archive, .archiveCompleted, .positionDuties, .takeover: false
+        case .decide, .unbind, .startWork, .runAssistant, .createAssistant, .periodic, .adminApproval, .batchWindow, .assistantProfile,
+             .archive, .archiveCompleted, .positionDuties, .takeover: false
         case .reply, .compose: true
         case .review(_, _, let d): d == .return
         }
@@ -52,6 +59,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .decide(_, _, let d): d == .approve ? tr("同意", "Approve") : tr("拒绝", "Refuse")
         case .adminApproval(let enabled): enabled ? tr("开启管理员审批", "Enable admin approval") : tr("停用管理员审批", "Disable admin approval")
         case .batchWindow(let seconds, _): tr("合批时间 \(seconds) 秒", "Batch window: \(seconds) seconds")
+        case .assistantProfile: tr("保存一次性助理设置", "Save one-shot assistant settings")
         case .reply: tr("回信", "Reply")
         case .archive: tr("归档", "Archive")
         case .archiveCompleted: tr("归档已结清", "Archive completed")
@@ -59,6 +67,9 @@ public enum Intent: Equatable, Sendable, Codable {
         case .positionDuties: tr("保存职责", "Save duties")
         case .compose: tr("写信", "Write")
         case .unbind: tr("下线", "Take offline")
+        case .startWork: tr("开始 Work", "Start Work")
+        case .periodic: tr("保存周期 Work", "Save recurring Work")
+        case .runAssistant, .createAssistant: tr("启动临时工", "Start temporary worker")
         case .review(_, _, let d): d == .accept ? tr("通过", "Accept") : tr("退回", "Return")
         }
     }
