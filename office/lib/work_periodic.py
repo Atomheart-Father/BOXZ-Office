@@ -359,8 +359,11 @@ def _digest_bounds(core, conn, ref, occurrence):
     return max((row["cycle"] for row in issues if _has_legacy_digest(ref, row["body"])), default=lower), cutoff
 
 
-def _hold_digest(state, lower, cutoff, withdrawn=None):
-    state.setdefault("pending_digests", {})[str(cutoff)] = [lower, withdrawn]
+def _hold_digest(state, lower, cutoff, withdrawn=None, *, source=None):
+    item = [lower, withdrawn]
+    if source:
+        item.append(source)
+    state.setdefault("pending_digests", {})[str(cutoff)] = item
 
 
 def _send_pending_digests(core, conn, work, state, at):
@@ -368,13 +371,26 @@ def _send_pending_digests(core, conn, work, state, at):
     if not pending or not (unit := _recipient(core, conn, work, state, at)):
         return
     ref = work["work_ref"]
-    for end, (lower, withdrawn) in pending.items():
+    for end, (lower, withdrawn, *legacy) in list(pending.items()):
+        if legacy:
+            [source] = legacy
+            if conn.execute("SELECT 1 FROM letter_states WHERE letter_id=? AND accepted_at IS NOT NULL",
+                            (source,)).fetchone():
+                del pending[end]
+                continue
+            if conn.execute("SELECT 1 FROM round_ref WHERE ref=? AND ref_state='active'", (source,)).fetchone():
+                continue
+            if state.get("issue_notice") == source:
+                state["issue_notice"] = _send_issue(core, conn, work, state, f"separate:{source}", at, unit, False)
+                _archive_notice(conn, source)
         cutoff = int(end)
         results = _results(conn, ref, lower, through=cutoff)
         if results or withdrawn:
             count = results[0]["total"] if results else 0
             _send_digest(core, conn, ref, unit, lower, cutoff, at, results, count, withdrawn=withdrawn)
-    state.pop("pending_digests")
+        del pending[end]
+    if not pending:
+        state.pop("pending_digests")
     return True
 
 
@@ -465,6 +481,7 @@ def completed(core, conn, work, cycle, sub_ref, note, issue, at, *, blocked=Fals
         sent = _issue(core, conn, work, state, cycle, reason, at, sub_ref=sub_ref,
                       report=note if blocked else None)
     clear_active(core, conn, ref, state)
+    _send_pending_digests(core, conn, work, state, at)
     if state["unreported"] >= state["settings"].get("report_every", float("inf")):
         report_notice = _report(core, conn, work, state, at)
         if not sent:
@@ -643,34 +660,35 @@ def _clear_issue(conn, ref, state, *, sub_ref=None):
         state.pop(field, None)
 
 
-def restore_pending_digests(core, conn, at):
+def restore_pending_digests(core, conn, at, refs=None):
     """Separate unread digests left inside issue letters by the earlier 4.1 candidate."""
+    scope, args = "", (PREFIX, PREFIX + "*", PROJECT_ARCHIVE_PREFIX)
+    if refs is not None:
+        if not refs:
+            return
+        scope = (" AND w.work_ref IN (SELECT json_extract(meta_json,'$.work_ref') FROM letters"
+                 " WHERE letter_id IN (SELECT value FROM json_each(?)) AND from_actor=?"
+                 " AND json_extract(meta_json,'$.system')=?)")
+        args += (json.dumps(refs), core.SYSTEM_MAIL_SENDER, ISSUE)
     rows = conn.execute(
         "SELECT w.work_ref,w.project_ref,m.v FROM meta m JOIN work w ON m.k=?||w.work_ref"
-        " WHERE m.k GLOB ? AND w.state='Active' AND json_type(m.v,'$.issue_digest')='array'"
-        " AND NOT EXISTS (SELECT 1 FROM meta WHERE k=?||w.project_ref)",
-        (PREFIX, PREFIX + "*", PROJECT_ARCHIVE_PREFIX)).fetchall()
+        " WHERE m.k GLOB ? AND w.state='Active' AND (json_type(m.v,'$.issue_digest')='array'"
+        " OR json_type(m.v,'$.pending_digests')='object')"
+        " AND NOT EXISTS (SELECT 1 FROM meta WHERE k=?||w.project_ref)" + scope, args).fetchall()
     for work in rows:
         state = json.loads(work["v"])
-        notice = state.get("issue_notice")
         ref = work["work_ref"]
-        pending = conn.execute("SELECT l.body FROM letters l JOIN letter_states s USING(letter_id)"
-                               " WHERE l.letter_id=? AND s.state='delivered' AND s.accepted_at IS NULL",
-                               (notice,)).fetchone()
-        if not pending or not _has_legacy_digest(ref, pending["body"]) or conn.execute(
-                "SELECT 1 FROM letter_states WHERE letter_id=? AND accepted_at IS NOT NULL", (notice,)).fetchone():
-            state.pop("issue_digest")
+        if digest := state.pop("issue_digest", None):
+            notice = state.get("issue_notice")
+            pending = conn.execute("SELECT l.body FROM letters l JOIN letter_states s USING(letter_id)"
+                                   " WHERE l.letter_id=? AND s.state='delivered' AND s.accepted_at IS NULL",
+                                   (notice,)).fetchone()
+            if pending and _has_legacy_digest(ref, pending["body"]):
+                lower, cutoff, _ = digest
+                _hold_digest(state, lower, cutoff, source=notice)
+        sent = _send_pending_digests(core, conn, work, state, at)
+        if digest or sent:
             save(conn, ref, state)
-            continue
-        if conn.execute("SELECT 1 FROM round_ref WHERE ref=? AND ref_state='active'", (notice,)).fetchone():
-            continue
-        lower, cutoff, _ = state.pop("issue_digest")
-        _hold_digest(state, lower, cutoff)
-        _send_pending_digests(core, conn, work, state, at)
-        unit, fallback = _issue_route(core, conn, work, at, _recipient(core, conn, work, state, at))
-        state["issue_notice"] = _send_issue(core, conn, work, state, f"separate:{notice}", at, unit, fallback)
-        _archive_notice(conn, notice)
-        save(conn, ref, state)
 
 
 def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=None):

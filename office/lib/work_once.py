@@ -186,6 +186,19 @@ def _delivery_content(conn, parent, sub, submission, zh):
             "body": f"{header}\n\n{note}" if note else header}
 
 
+def prerequisite_result(core, conn, actor, box, meta, now_ts):
+    """Use the same short result on unlock, with the reader's current access."""
+    sub = meta["sub_ref"]
+    submission = conn.execute("SELECT work_ref,note,change_set_json FROM subs WHERE sub_ref=?", (sub,)).fetchone()
+    if not submission or not work_business._may_read(
+            conn, actor, submission["work_ref"],
+            lambda project: core._can_manage_project(conn, actor, project, now_ts)):
+        return {}
+    zh = core._locale_of(core._config(), box) == "zh"
+    notice = _delivery_content(conn, meta["work_ref"], sub, submission, zh)
+    return {"prerequisite_result": notice["body"]}
+
+
 def upgrade_delivery_receipts(conn, refs=None, *, accepted_unit=None):
     """Restore old projected receipts as stored revisions without touching frozen rounds."""
     if refs is not None and not refs:
@@ -626,6 +639,8 @@ class Assistant:
                     executable = host_discovery.binary(run["host"])
                     once_hosts.cleanup_run(executable, run, assistant_env(),
                                            workspace if workspace.is_dir() else self.core.home)
+                if run.get("_temp"):
+                    shutil.rmtree(run["_temp"], ignore_errors=True)
                 shutil.rmtree(once_hosts.scratch(self.core.home, run), ignore_errors=True)
             except (OSError, TypeError, RuntimeError, subprocess.TimeoutExpired):
                 reason = "host_cleanup_pending"
@@ -657,7 +672,7 @@ class Assistant:
             if report:
                 result["report"] = report
         pending_cleanup = reason == "host_cleanup_pending"
-        save(conn, RUN_PREFIX + ref, {**result, **{k: run[k] for k in ("actor", "act_key", "_workspace", "_pid", "_birth")
+        save(conn, RUN_PREFIX + ref, {**result, **{k: run[k] for k in ("actor", "act_key", "_workspace", "_pid", "_birth", "_temp")
                                                   if k in run}} if pending_cleanup else result)
         conn.execute("UPDATE actions SET result_json=? WHERE actor=? AND op=? AND act_key=?",
                      (json.dumps(result), actor, ACTION, key))
@@ -708,7 +723,7 @@ class Assistant:
 
     def run(self, run, work, scope, workspace, executable, ctx, key):
         ref = run["work_ref"]
-        child = keepalive = cleanup = diagnostics = None
+        child = keepalive = cleanup = diagnostics = temp = None
         directory = once_hosts.scratch(self.core.home, run)
         output = directory / "output"
         reason, report = "host_failed", None
@@ -733,8 +748,10 @@ class Assistant:
             inputs = self.pinned_inputs(run, work, ctx)
             source, revision = source_input(work, workspace, directory / "inputs")
             prompt = prompt_for(work, inputs, source, directory / "inputs" / "index.jsonl", revision=revision)
-            args, driver, cleanup_run = once_hosts.command(executable, run, env, output, self.core.home)
-            args = once_hosts.isolate_writes(args, run["host"], directory)
+            temp = once_hosts.short_temp()
+            run = {**run, "_temp": str(temp)}
+            args, driver, cleanup_run = once_hosts.command(executable, run, env, output, self.core.home, temp=temp)
+            args = once_hosts.isolate_writes(args, run["host"], directory, temp)
             pulse, cancelled = threading.Event(), threading.Event()
 
             def cancel():
@@ -768,7 +785,7 @@ class Assistant:
                     if cycle is not None and not work_periodic.admit_host(conn, ref, cycle):
                         reason = "work_changed"
                         return
-                    identity = {"_pid": child.pid, "_birth": started}
+                    identity = {"_pid": child.pid, "_birth": started, "_temp": str(temp)}
                     run = {**run, **identity}
                     save(conn, RUN_PREFIX + ref, {**active, **identity})
                 child.stdin.write("start\n")
@@ -830,6 +847,8 @@ class Assistant:
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         reason = "host_cleanup_pending"
                 if reason != "host_cleanup_pending":
+                    if temp:
+                        shutil.rmtree(temp, ignore_errors=True)
                     shutil.rmtree(directory, ignore_errors=True)
                 with self.core._txn() as conn:
                     if self.stopping and reason != "host_cleanup_pending":

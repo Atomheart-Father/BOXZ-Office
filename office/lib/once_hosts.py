@@ -4,6 +4,7 @@ import functools
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import threading
@@ -75,15 +76,27 @@ def scratch(home, run):
     return Path(home) / "assistant-runs" / run["run_id"]
 
 
-def isolate_writes(args, host, directory):
+def short_temp():
+    base = Path("/tmp").resolve()
+    while True:
+        directory = base / ("o" + secrets.token_hex(3))
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        return directory
+
+
+def isolate_writes(args, host, directory, temp=None):
     if host == "codex":
         return args
     if sys.platform != "darwin":
         raise HostError("host_isolation_unavailable")
     root = json.dumps(str(directory.resolve()), ensure_ascii=False)
     inputs = json.dumps(str((directory / "inputs").resolve()), ensure_ascii=False)
+    temp_rule = f' (subpath {json.dumps(str(temp))})' if temp else ""
     profile = (f'(version 1) (allow default) (deny file-write*)'
-               f' (allow file-write* (subpath {root}) (literal "/dev/null"))'
+               f' (allow file-write* (subpath {root}){temp_rule} (literal "/dev/null"))'
                f' (deny file-write* (subpath {inputs}))')
     return ["/usr/bin/sandbox-exec", "-p", profile, *args]
 
@@ -104,11 +117,13 @@ def cleanup_run(executable, run, env, workspace):
             raise HostError("host_cleanup_pending")
 
 
-def command(executable, run, env, workspace, home):
+def command(executable, run, env, workspace, home, *, temp=None):
     host, model = run["host"], run["model"]
     directory = scratch(home, run)
     cleanup = functools.partial(cleanup_run, executable, run, env, workspace)
-    if host != "codex":
+    if temp:
+        env.update(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+    elif host != "codex":
         temp = directory / "tmp"
         temp.mkdir(mode=0o700)
         env["TMPDIR"] = str(temp)
@@ -126,7 +141,8 @@ def command(executable, run, env, workspace, home):
         flags = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "workspace-write",
                  "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                  "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-                 "-c", "sandbox_workspace_write.writable_roots=[]", "-m", model, "-"]
+                 "-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(temp)] if temp else [])}",
+                 "-m", model, "-"]
         reader = functools.partial(print_result, host=host)
     elif host == "claude":
         config = directory / "claude"

@@ -1567,7 +1567,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                            unverified_count=len(unverified), content_unverified=unverified[:10])
         return receipt
 
-    def _notify_unblocked(self, conn, unblocked, *, upstream_ref, now_ts=None):
+    def _notify_unblocked(self, conn, unblocked, *, upstream_ref, sub_ref=None, now_ts=None):
         """解锁时：**同一事务**里给刚解锁的下游写**唯一一封**系统信（§1.4）。两种来路一封信 ——
         上游交付完成（`publish`/`review` 的 `unblocked`）、最后一项阻塞被撤（`work.update` 撤
         `waits_for` 时那项带 `because="dependency_withdrawn"`）——只差一句人话。
@@ -1608,7 +1608,8 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                 letter_id="unlock-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16],
                 boxes=[unit], subject=copy["subject"] % work_ref,
                 body=copy["body"] % work_ref, need=copy["need"],
-                kind="work.unblocked", fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now)
+                kind="work.unblocked", fact_key=fact, work_ref=work_ref,
+                sub_ref=None if why else sub_ref, conn=conn, now_ts=now)
 
     def work_publish(self, actor, *, work_ref, change_set=None, act_key, note="", replaces=None,
                      expected_version=None, final=False, now_ts=None, prepare=None, files=None,
@@ -1737,7 +1738,8 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
             return self._work_action_receipt(conn, actor, result, now_ts)
 
     def _notify_submission_result(self, conn, actor, result, now_ts, *, reason=None):
-        self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=result["work_ref"], now_ts=now_ts)
+        self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=result["work_ref"],
+                               sub_ref=result["sub_ref"], now_ts=now_ts)
         if result["state"] == work_flow.WORK_SUBMITTED:
             return self._notify_work(conn, result, "review_requested", None, now_ts), "work.review_requested"
         elif result.get("decision") == "return":

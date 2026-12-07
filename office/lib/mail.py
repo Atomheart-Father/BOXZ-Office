@@ -672,10 +672,17 @@ class MailOperations:
                 _life = self._letter_lifecycle(row, st, facts=facts)
                 from delivery.selection import unresolved_refs
                 unresolved = letter_id in unresolved_refs(conn, box, only=(letter_id,))
+                prerequisite = {}
+                if (not cursor and row["from_actor"] == self.SYSTEM_MAIL_SENDER
+                        and self._system_kind(row["meta_json"]) == "work.unblocked"):
+                    meta = json.loads(row["meta_json"] or "{}")
+                    if meta.get("sub_ref"):
+                        from lib.work_once import prerequisite_result
+                        prerequisite = prerequisite_result(self, conn, actor, box, meta, now_ts)
                 return {"ok": True, "box": box, "state": st["state"], "letter": {
                     "letter_id": row["letter_id"], "from": row["from_actor"],
                     "created_at": row["created_at"], "subject": c["subject"], "need": c["need"],
-                    **page, "body_sha256": c["body_sha256"],
+                    **page, **prerequisite, "body_sha256": c["body_sha256"],
                     "content_version": c["content_version"], "category": st["category"] or "to",
                     "logical_address": st["logical_address"],
                     "headers": heads,

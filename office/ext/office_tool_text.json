@@ -25,8 +25,8 @@
 	},
 	"_shared": {
 		"WORKFLOW": {
-			"en": "Track agreed deliverables in Work. Reuse a known Work. Check office_work_list if you need to find it; use planned=true for later commitments. Quick exploration and routine edits can use the host tools directly. Follow assignment and revision notices on the same Work. Delegate independent, high-volume checks and research to an Assist while keeping core decisions and implementation with the manager. Use the short result, inspect decisive evidence as needed, and use waits_for only when the next step depends on it.",
-			"zh": "用 Work 记录说定的交付。已知原单就沿用，需要找时再查 office_work_list；以后做用 planned=true。快速摸底和日常小改直接用宿主工具。收到派工直接打开信里的 Work，在原单交付和返工。独立且材料多的检查或调研交给助理，经理保留核心判断和实现。先用短回执，需要时再查证据；下一步确实依赖成果才用 waits_for。"
+			"en": "Record agreed deliverables in Work. Reuse the same Work for delivery and revisions; use planned=true for later. Managers own design, implementation and decisions. Do quick steps yourself. For multi-step routine work such as running tests, extracting evidence or sorting logs, call office_work_create with parent_work_ref, objective and temporary=true, or assign a standing Assist when role knowledge matters. Continue your work or end the turn and use the completion receipt when it arrives. Use waits_for only for a hard dependency. Pause recurring checks while waiting for a decision.",
+			"zh": "说定的交付记在 Work，交付和返工沿用原单，以后做用 planned=true。经理负责设计、实现和判断。顺手一两步自己做，多步骤的杂活如跑回归、找出处、整理日志，用 office_work_create 填 parent_work_ref、objective、temporary=true；需要岗位经验就派常驻助理。派完继续主线或结束本轮，收到回执直接用。下一步确实依赖才用 waits_for。周期检查等人决定时可以暂停。"
 		},
 		"REQUEST_REF": { "zh": "申请编号。", "en": "Request reference." },
 		"REQUEST_QUOTES": { "zh": "旧版兼容字段，不参与审批；需要保留的话写在决定理由中。", "en": "Legacy field, not used for approval; include any relevant wording in the decision reason." },

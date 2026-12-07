@@ -179,7 +179,7 @@ export const OFFICE_TOOLS = [
 	{
 		name: "office_whoami", op: "office.context", write: false,
 		label: textPair("office_whoami/label"),
-		description: textPair("office_whoami/description").map((description, i) => `${WORKFLOW[i]} ${description}`),
+		description: textPair("office_whoami/description"),
 		parameters: { type: "object", additionalProperties: false,
 			properties: { include_todo: B("office_whoami/include_todo") } },
 	},

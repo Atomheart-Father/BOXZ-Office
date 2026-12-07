@@ -331,8 +331,7 @@ class RoundOperations:
                     "owner_gen": row["owner_gen"], "created_at": row["created_at"],
                     "revoked": row["revoked_at"] is not None}
 
-    @staticmethod
-    def _release_round_refs(conn, token, *, only=None):
+    def _release_round_refs(self, conn, token, *, only=None):
         """退掉这一轮还占着的 active refs。**唯一实现**，三个调用方共用。
 
         "释放"只是"这些 ref 不再占着这个箱"，不是作废这一轮：`settle` 取的是本轮**全部** refs
@@ -345,6 +344,9 @@ class RoundOperations:
             args += (json.dumps(only),)
         released = [r["ref"] for r in conn.execute("SELECT ref FROM round_ref" + where, args)]
         conn.execute("UPDATE round_ref SET ref_state='released'" + where, args)
+        if released:
+            from lib.work_periodic import restore_pending_digests
+            restore_pending_digests(self, conn, time.time(), released)
         return released
 
     def _round_not_in_unit(self, token):
@@ -737,6 +739,9 @@ class RoundOperations:
         if status != "unknown":
             from lib.work_once import upgrade_delivery_receipts
             reopened.extend(upgrade_delivery_receipts(conn, refs, accepted_unit=unit if status == "accepted" else None))
+            if status == "accepted" and refs:
+                from lib.work_periodic import restore_pending_digests
+                restore_pending_digests(self, conn, now, refs)
             if reopened:
                 from delivery.due import arm_batch
                 self._release_round_refs(conn, token, only=reopened)
