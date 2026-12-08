@@ -277,7 +277,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
       s.queueAttempted = true;
       return client.serialState('write', s);
     });
-    if (collectUsage && ['SessionStart', 'UserPromptSubmit'].includes(event.hook_event_name)) await claude?.reportUsage(client, event);
+    if (collectUsage && (event.hook_event_name === 'SessionStart' || event.hook_event_name === 'UserPromptSubmit' && mode !== 'wait')) await claude?.reportUsage(client, event);
     if (codexNative && mode === 'seen') return await locked(client, async () => {
       const s = (await client.serialState('read')).state;
       if (s?.session !== session || !s.offer || s.offer !== expectedOffer || s.text?.split('\n', 1)[0] !== event.client_id) return;
@@ -307,7 +307,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
       return receiveCodexBatch(client, s, event);
     });
     if (mode === 'wait' || mode === 'prepare') {
-      if (!['SessionStart', 'Stop'].includes(event.hook_event_name)) return {status: 'unknown', reason: 'event'};
+      if (!['SessionStart', 'UserPromptSubmit', 'Stop'].includes(event.hook_event_name)) return {status: 'unknown', reason: 'event'};
       const waitWindow = mode === 'wait' ? windowOpen : undefined;
       let lastWaitError;
       const awaitFrames = options => reconnect(waitWindow, () => client.awaitFrames(options), got => {
@@ -408,8 +408,8 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
             return s;
           }
           if (s.frame.kind !== 'batch_round' || !nonempty(s.token)) return s;
-          // A different real batch can proceed while this round awaits a native receipt.
-          const frames = (await client.awaitFrames({waitMs:0}))?.frames;
+          // A different real batch can proceed while this round awaits a native receipt, unless its turn is just starting.
+          const frames = promptMatches(event.prompt, s.text) ? [] : (await client.awaitFrames({waitMs:0}))?.frames;
           if (frames?.some(f => f.kind === 'batch_round'
               && (f.unit !== s.unit || f.refs?.some(ref => !s.frame.refs.includes(ref))))) {
             const old = await client.settle(s.unit, s.token, 'unknown');
@@ -442,6 +442,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
         const waited = await awaitFrames({waitMs, skip});
         if (!windowOpen()) return {status: 'window_closed'};
         if (!good(waited) || !Array.isArray(waited.frames)) return {status: 'unknown', reason: 'await', error:waited?.code};
+        if (waited.frames.length) await sleep(1000);
       }
       while (true) {
       let frame;

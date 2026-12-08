@@ -7,7 +7,7 @@ import { createOfficeTools, validateArgs } from '../ext/office_tools.mjs';
 import { toolSpecs } from '../ext/office_tool_spec.mjs';
 import { renderToolResult } from '../ext/office_result.mjs';
 import { createRoundClient, releaseVersion } from '../ext/office_round.mjs';
-import { createWakeLoop, hostMonitorKey, hostMonitorStore } from '../ext/office_wake_loop.mjs';
+import { createWakeLoop, hostMonitorStore } from '../ext/office_wake_loop.mjs';
 import TOOL_TEXT from '../ext/office_tool_text.json' with { type: 'json' };
 
 const hintPath = (home: string, name: any) => typeof name === 'string' && /^(?:[A-Za-z0-9_.-]+|~[a-f0-9]{64})\.endpoint\.json$/.test(name)
@@ -17,24 +17,18 @@ export async function receiptPages(storage: any, prefix: string) {
   do { const page = await storage.scan({prefix, ...(after ? {after} : {})}); entries.push(...page.entries); after = page.next; } while (after);
   return entries;
 }
-async function monitorSessions(home: string) {
+async function joinedSessions(home: string) {
   const sock = join(home, 'sock');
-  const files = await readdir(join(sock, '.host-monitor')).catch(error => {
+  const names = await readdir(sock).catch(error => {
     if (error.code === 'ENOENT') return [];
     throw error;
   });
-  const keys = new Set(files.filter(name => name.endsWith('.json')).map(name => name.split('.', 1)[0]));
-  if (!keys.size) return [];
-  const sessions = [];
-  for (const name of await readdir(sock)) {
-    if (!name.startsWith('opencode-') && !name.startsWith('~')) continue;
+  return names.flatMap(name => {
+    if (!name.startsWith('opencode-') && !name.startsWith('~')) return [];
     const file = hintPath(home, name);
-    if (!file) continue;
-    const located = openControlledEndpoint({descriptor:file, envDescriptor:''});
-    const id = located.endpoint?.hostSessionRef;
-    if (located.ok && nativeDescriptor(home, 'opencode', id) === file && keys.has(hostMonitorKey(located.endpoint))) sessions.push(id);
-  }
-  return sessions;
+    const id = file && openControlledEndpoint({descriptor: file, envDescriptor: ''}).endpoint?.hostSessionRef;
+    return id && nativeDescriptor(home, 'opencode', id) === file ? [id] : [];
+  });
 }
 async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: AbortSignal) {
     if (!endpoint.ok || !endpoint.endpoint.hostSessionRef) return;
@@ -424,6 +418,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
               return {content: TOOL_TEXT._office_join.required[locale()]};
             }
             result = validateArgs(spec, args) || await requestJoin(home, {surface: 'opencode', ref: sessionID}, args.reason);
+            if (result?.ok) await attached(sessionID).catch(() => undefined);
           }
           return {content: renderToolResult(result, locale()).content.map((part: any) => part.text || '').join('\n')};
         },
@@ -433,27 +428,21 @@ export function createOfficePlugin(configuredHome?: string) { return {
       let delay = 250;
       while (!recovery.signal.aborted) {
         try { return await action(); }
-        catch (error) { console.error('OpenCode Office receipt restore:', error); }
+        catch (error) { console.error('OpenCode Office restore:', error); }
         try { await sleep(delay, undefined, {signal: recovery.signal, ref: false}); }
         catch { return; }
         delay = Math.min(delay * 2, 4000);
       }
     };
-    const recoverSession = (id: string) => retry(async () => {
-      if (await owns(id) && !recovery.signal.aborted) await attached(id);
-    });
-    void retry(() => monitorSessions(home)).then(ids => {
-      for (const id of ids || []) void recoverSession(id);
+    void retry(() => joinedSessions(home)).then(ids => {
+      // A session OpenCode no longer has is not worth retrying; an Office that is down is.
+      for (const id of ids || []) void owns(id).catch(() => false).then(own => own && retry(() => attached(id)));
     });
     void (async () => {
       remembered = hintPath(home, await retry(() => ctx.storage.get('office.endpoint')));
       if (recovery.signal.aborted) return;
       const initial = openControlledEndpoint({descriptor: configured || remembered});
       if (initial.ok && initial.endpoint.hostSessionRef) void retry(() => attached(initial.endpoint.hostSessionRef));
-      const entries = await retry(() => receiptPages(ctx.storage, 'office.receipt.'));
-      if (!entries || recovery.signal.aborted) return;
-      for (const id of new Set(entries.map((entry: any) => entry.value?.sessionFile).filter(Boolean)))
-        void recoverSession(id as string);
     })();
     return async () => {
       recovery.abort();

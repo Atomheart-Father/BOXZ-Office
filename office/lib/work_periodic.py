@@ -462,9 +462,9 @@ def check_result(conn, work, cycle, *, temporary, final, issue):
     active = (state or {}).get("active") or {}
     if type(issue) is not bool or (cycle is not None and
             (type(cycle) is not int or active.get("cycle") != cycle or
-             active.get("temporary") != temporary or active.get("assignee") != work["assignee_ref"] or final)):
-        raise ResultRefused("conflict", "本轮已结束、改派或不接受这次交付",
-                            en="This recurring run ended, changed assignee or cannot accept this result")
+             active.get("temporary") != temporary or active.get("assignee") != work["assignee_ref"])):
+        raise ResultRefused("conflict", "本轮还没开始、已结束或已改派",
+                            en="This recurring run has not started, has ended or changed assignee")
     if issue and cycle is None:
         raise _invalid()
     if final and active:

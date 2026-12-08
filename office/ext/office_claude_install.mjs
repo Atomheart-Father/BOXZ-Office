@@ -16,20 +16,18 @@ function isOfficeHook(h) {
 export function installClaudeHooks(config, executable = process.execPath, entry = hook) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('invalid settings');
   const hooks = {...(config.hooks || {})};
-  for (const [event, mode, asyncRewake, matcher] of [
-    ['SessionStart', 'wait', true], ['Stop', 'stop', true],
-    ['UserPromptSubmit', 'observe', false], ['PreToolUse', 'observe', false, 'Bash'],
-    ['PostToolUse', 'observe', false], ['PostToolUseFailure', 'observe', false, 'Bash'], ['PostToolBatch', 'observe', false],
-    ['MessageDisplay', 'observe', false], ['StopFailure', 'observe', false],
-    ['SessionEnd', 'observe', false],
+  for (const [event, modes, matcher] of [
+    // A wake ends its waiter, and a turn that fails or is interrupted has no Stop. So each turn starts one too.
+    ['SessionStart', ['wait']], ['UserPromptSubmit', ['observe', 'wait']], ['Stop', ['stop']],
+    ['PreToolUse', ['observe'], 'Bash'], ['PostToolUse', ['observe']], ['PostToolUseFailure', ['observe'], 'Bash'],
+    ['PostToolBatch', ['observe']], ['MessageDisplay', ['observe']], ['StopFailure', ['observe']], ['SessionEnd', ['observe']],
   ]) {
     const entries = Array.isArray(hooks[event]) ? hooks[event] : [];
     const remaining = entries.map(entry => ({...entry, hooks: (entry.hooks || []).filter(h =>
       !isOfficeHook(h))}))
       .filter(entry => entry.hooks.length);
-    const command = {type: 'command', command: executable, args: [entry, mode]};
-    if (asyncRewake) Object.assign(command, {asyncRewake: true, timeout: 604800});
-    hooks[event] = [...remaining, {...(matcher ? {matcher} : {}), hooks: [command]}];
+    hooks[event] = [...remaining, {...(matcher ? {matcher} : {}), hooks: modes.map(mode => ({type: 'command',
+      command: executable, args: [entry, mode], ...(mode === 'observe' ? {} : {asyncRewake: true, timeout: 604800})}))}];
   }
   return {...config, hooks};
 }

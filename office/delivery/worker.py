@@ -256,12 +256,14 @@ class ToolHandler(Handler):
                 " AND b.state='active' AND b.revoked_at IS NULL", (row['due_key'], row['version'])).fetchone()
             if not binding or not binding[0]:
                 return None
-            count = conn.execute(
-                "SELECT COUNT(*) FROM due d JOIN bindings b ON b.binding_id=d.binding_id AND b.generation=d.binding_gen"
-                " WHERE d.kind='tool_hang' AND d.state='armed' AND b.state='active' AND b.revoked_at IS NULL"
-                " AND json_valid(d.payload_json) AND (json_extract(d.payload_json,'$.process_pid')=? OR b.host_session_ref=?)",
-                (pid, binding[0])).fetchone()[0]
-        if count == 1:
+            calls = conn.execute(
+                "SELECT d.due_key, b.host_session_ref FROM due d"
+                " JOIN bindings b ON b.binding_id=d.binding_id AND b.generation=d.binding_gen"
+                " WHERE d.kind='tool_hang' AND d.state IN ('armed','fired') AND b.state='active' AND b.revoked_at IS NULL"
+                " AND json_valid(d.payload_json) AND json_extract(d.payload_json,'$.process_pid')=?"
+                " ORDER BY json_extract(d.payload_json,'$.tool_started'), d.due_key", (pid,)).fetchall()
+        # A session's oldest call speaks for all of them. Sessions sharing a process cannot be told apart.
+        if calls[0]["due_key"] == row["due_key"] and all(c["host_session_ref"] == binding[0] for c in calls):
             return observe(call, payload)
 
     def apply(self, conn, row, facts, at):

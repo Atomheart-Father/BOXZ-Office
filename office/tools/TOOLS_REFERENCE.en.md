@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 4.1 Tools & CLI Reference
+# BOXZ OFFICE 1.1 Preview 4.2 Tools & CLI Reference
 
 [中文](TOOLS_REFERENCE.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 

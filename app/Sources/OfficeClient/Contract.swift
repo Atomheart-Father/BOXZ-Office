@@ -29,7 +29,9 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
               let approvable = r["actionable_items"] as? [String] else { return nil }
         let params = r["params"] as? [String: Any] ?? [:]
         let summaryParams = params.filter { $0.key != "body" }
-        let proposed = (params["create"] as? [String: Any])?["position"] as? [String: Any]
+        let create = params["create"] as? [String: [String: Any]]
+        let proposed = create?["position"]
+        let newProject = create?["project"].map { [tr("新建项目 ", "New project ") + ($0["name"] as? String ?? "")] } ?? []
         let scope = params["scope"] as? [String] ?? (params["scope"] as? String).map { [$0] } ?? []
         let workspaceFields = kind == "workspace"
             ? [params["path"] as? String, params["project_ref"] as? String].compactMap { $0 }
@@ -38,7 +40,7 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
             ? [params["archived"] as? Bool == false ? tr("恢复项目", "Restore project") : tr("归档项目", "Archive project")]
             : []
         let details = [params["name"], params["action"], params["grant_ref"], proposed?["name"], proposed?["project_ref"]]
-            .compactMap { $0 as? String } + workspaceFields + projectAction + scope + (params["letter_ids"] as? [String] ?? [])
+            .compactMap { $0 as? String } + newProject + workspaceFields + projectAction + scope + (params["letter_ids"] as? [String] ?? [])
         let paramsText = summaryParams.isEmpty ? "" : ((try? JSONSerialization.data(withJSONObject: summaryParams, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])).flatMap { String(data: $0, encoding: .utf8) } ?? "")
         return PendingRequest(ref: ref, version: version, state: state, kind: kind, applicant: applicant,
                               target: r["target"] as? String, position: r["position"] as? String, reason: r["reason"] as? String ?? "",

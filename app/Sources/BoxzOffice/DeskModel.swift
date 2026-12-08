@@ -85,6 +85,9 @@ final class DeskModel: ObservableObject {
     @Published var drawer: Drawer? {
         didSet {
             guard drawer != oldValue else { return }
+            if drawer == .inbox, let rs = requests.value {    // 待办抽屉每次打开都落在有事要做的那一页
+                inboxTab = rs.items.contains(where: \.bossCanApprove) ? .requests : .letters
+            }
             if case .project = drawer {
                 queueProjectWork()
                 return
@@ -126,7 +129,6 @@ final class DeskModel: ObservableObject {
     @Published private(set) var requestCursor: String?
     @Published var hosts: Panel<HostPage> = .loading
     @Published var inboxTab: InboxTab = .letters
-    private var inboxTabChosen = false
     /// 决策入口的进行中状态，key = "decide:HR-2" / "reply:<信号>" / "review:<sub_ref>" / "unbind:<binding_id>"。
     @Published var book = ActionBook()
 
@@ -324,10 +326,6 @@ final class DeskModel: ObservableObject {
             assistantProfile = nil
             assistantHosts = []
             contextWorkspaces = []
-        }
-        if !inboxTabChosen, let rs = requests.value {         // 待办抽屉默认落在有事要做的那一页
-            inboxTabChosen = true
-            if rs.items.contains(where: { $0.bossCanApprove }) { inboxTab = .requests }
         }
         refreshedAt = Date()
         holders = PersonLabel.holders(projects.value ?? [])

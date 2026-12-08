@@ -1,6 +1,6 @@
-# BOXZ OFFICE 1.1 Preview 4.1 六宿主接入与行为差异
+# BOXZ OFFICE 1.1 Preview 4.2 六宿主接入与行为差异
 
-[English](HOSTS.en.md) · [返回 README](../../README.md) · [使用指南](USER_GUIDE.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)
+[English](HOSTS.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)
 
 BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿主的原生接入通道、空闲唤醒、忙时插入、授权边界与资源投影存在差异。所有宿主均通过 `office_request_create({ "kind": "join", "reason": "..." })` 开通个人信箱，身份由受控端点注入。
 
@@ -26,6 +26,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 ### Codex Desktop
 - **配置与升级**：安装器检测 `codex` 可执行文件后自动更新 MCP `office` 命令与参数，保留用户已有配置和工具开关，并在 `~/.codex/hooks.json` 安装只上报原生运行状态与用量的 Office 观测钩子（替换旧 Office 钩子、保留用户其他钩子；任意回合在 `Stop` 或 `Interrupt` 结束时都会上报用量）。升级后重连或开启新会话，用 `office_whoami` 核对 `loaded.version`。
 - **已知限制**：
+  - 用户按 Esc 打断 Codex 后，Codex 会暂停自己的队列。这之后的来信要等用户再发一句话才送到。
   - 从未接收过用户输入的新线程可能可入队但缺少回合历史，该情形下的自动唤醒未经验证。
   - 原生队列删除接口无法以“队列内容仍为原 Office 文本”为条件删项，已入队的过期续办仍可能运行一次；后续新信不受影响。
 

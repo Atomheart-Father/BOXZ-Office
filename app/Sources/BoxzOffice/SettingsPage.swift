@@ -65,6 +65,7 @@ struct SettingsPage: View {
                     ActionBox(desk: desk, key: batchAction)
                 }
                 .onChange(of: batchDraft?.text) { _, text in if text != nil { desk.cancelAction(batchAction) } }
+                .onChange(of: desk.batchWindowSeconds) { batchDraft = nil }
                 if let profile = desk.assistantProfile {
                     section(tr("临时工", "Temporary worker")) {
                         assistantSettings(profile)
@@ -154,7 +155,6 @@ struct SettingsPage: View {
                     guard let value else { return }
                     desk.beginAction(batchAction, .batchWindow(seconds: value, expected: batchDraft?.expected ?? current))
                     if desk.actions[batchAction]?.phase == .editing { desk.confirmAction(batchAction) }
-                    batchDraft = nil
                 }
             }
         }

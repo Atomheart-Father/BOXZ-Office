@@ -13,8 +13,8 @@ async function reportTurn(core, turn) {
   const failure = turn.error?.codexErrorInfo;
   const category = typeof failure === 'string' ? failure : Object.keys(failure || {})[0];
   const status = failure?.[category]?.httpStatusCode;
-  if (outcome === 'failed' && failure === 'usageLimitExceeded') {
-    const quota = await report('quota', turn.completedAt, {reason:'quota_exhausted', status:429});
+  if (outcome === 'failed' && (failure === 'usageLimitExceeded' || status === 402)) {
+    const quota = await report('quota', turn.completedAt, {reason:'quota_exhausted', status:status ?? 429});
     if (quota?.ok !== true) return false;
   }
   const ended = await report('turn_end', turn.completedAt, {outcome,

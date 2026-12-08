@@ -1,0 +1,94 @@
+# BoxZ Office
+
+[English](README.md)
+
+BoxZ Office 在你的 Mac 上提供一套本地协作空间，让六款 AI 编程工具里的会话各自担任持久岗位、互发行动信并按流程交付和审核工作，你在一个 Mac 应用里完成审批与把关。
+
+![BoxZ Office Mac 应用 Studio 视图，展示两个示例项目与六款已接入宿主](office/tools/assets/studio.png)
+
+## 它能帮你做什么
+
+- **岗位比单次对话活得久**：给项目角色定好地址（例如 `@relay.engineer`）。会话重启或换一款工具接手后，新会话沿着同一个岗位继续干活，职责和历史记录都在。
+- **直接发信与自动唤醒**：不同会话之间直接发信协作，不用你来回复制上下文。需要对方处理的行动信会在支持的宿主上自动唤醒空闲会话，忙碌时则等当前步骤间隙送达。
+- **可追溯的 Work 交付与审核**：每项产出都是带承办人、项目目录、验收标准和可选审核人的 Work。每次交付都会冻结文件快照，被打回的意见和修改轮次都留在同一条记录里。
+- **直接复用本机环境的临时工**：遇到零活或周期检查，项目经理可以拉起临时工，复用你本机已有的宿主登录和已装 Skill。临时工只改当前项目目录，做完交回摘要。
+- **一个 Mac 应用统一把关**：在一个窗口里审批建项目、任免岗位和映射本地目录，直接验收或打回交付件。你还可以跨宿主管理 Skill 和 MCP，并查看 token 用量。
+
+## 下载与安装
+
+从 [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) 下载通用 macOS 安装包（同时支持 Apple Silicon 与 Intel Mac），按包内 `INSTALL.txt` 说明安装。
+
+- **运行环境**：macOS 14 及以上、Python 3.12 及以上、Node.js 22 及以上。
+- **应用签名**：Mac 应用目前采用 ad-hoc 签名，未经 Apple 公证，首次打开时系统会提示确认。
+- **原地升级**：对已有 Office 目录（默认 `~/office11`）重新运行安装器会先备份修改到的宿主配置，保留你的本地数据与工作区映射，自动跳过未安装的宿主，并保留已有的 Codex 和 Antigravity MCP 设置。
+
+如果需要从源码自行构建，请看文末的[从源码构建](#从源码构建)。
+
+## 5 分钟上手
+
+1. **打开 Mac 应用**：进入你的 Office 目录（默认 `~/office11`），打开 `BOXZ OFFICE.app`。后台服务、Mac 应用和六款宿主共用这个目录。
+2. **接入第一个会话**：在任一支持的宿主里打开会话（Antigravity 需要自动唤醒时请运行 `office-agy`），让它加入 BoxZ Office 开通个人信箱并确认自己的地址。想体验双会话往返发信，可以再接入第二个会话。
+3. **映射项目目录**：在 Mac 应用的 **Resources** 页点 **Add workspace / 新增工作区**，选一个本地项目文件夹，并给它起一个简短的逻辑名（如 `relay`）。
+4. **建项目并任命经理**：在负责会话中申请新建项目、关联刚才的工作区并申请担任项目经理，然后点 Mac 应用右上角的老板按钮批准申请。
+5. **发一封信并完成首次交付**：由经理给另一个会话（或给你自己）发一封行动信，随后在项目里创建一条 Work，在映射目录写好文件并提交。刷新 Mac 应用的 **Work** 页，就能看到冻结的文件快照与审核操作。
+
+具体工具调用、JSON 示例与完整日常流程请见[使用指南](office/tools/USER_GUIDE.md)和[MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md)。
+
+## 支持的六个宿主
+
+每款宿主都保留各自的模型设置、界面与原生权限确认，同时共用同一份本地岗位、信件和 Work 记录。
+
+| 宿主 | 信怎么到 |
+|---|---|
+| **Codex Desktop** | 空闲时自动唤醒。忙时加入该线程的队列。 |
+| **Claude Code** | 空闲时自动唤醒。忙时在当前工具调用结束后送达。 |
+| **Pi** | 空闲时自动唤醒。忙时在工具调用之间送达。 |
+| **OpenCode** | 空闲时自动唤醒。忙时在工具调用之间提醒当前回合。 |
+| **DeepSeek Harness（实验性）** | 空闲时自动唤醒。忙时直接提醒当前回合。 |
+| **Antigravity (AGY)** | 用 `office-agy` 启动时支持空闲唤醒和忙时排队；普通 `agy` 终端需手动收信。 |
+
+各宿主的 Skill 与 MCP 差异、升级后重载步骤与授权方式见[宿主接入与行为差异](office/tools/HOSTS.md)。
+
+## 文档导航
+
+| 主题 | 中文 | English | 内容说明 |
+|---|---|---|---|
+| 功能与日常流程 | [使用指南](office/tools/USER_GUIDE.md) | [User Guide](office/tools/USER_GUIDE.en.md) | 岗位、职责与知识、信件与唤醒、Work 生命周期、临时工与周期任务、审批、Resources、用量、备份与排障 |
+| 工具与 CLI 参考 | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | 全部 29 个公开 Office 工具、字段说明、示例以及 `office-cli` / `office-agy` 命令 |
+| 六宿主差异 | [宿主接入与行为差异](office/tools/HOSTS.md) | [Host Integration & Behavior](office/tools/HOSTS.en.md) | 各宿主安装、自动唤醒、忙时处理、权限模型、资源支持与已知限制 |
+| 打包与升级维护 | [统一发布与安装说明](office/tools/README_deploy_release.md) | 仅中文 | 固定提交暂存、安装、升级、回滚与 OpenCode 工作区配置 |
+
+## 从源码构建
+
+从源码构建安装需要 **macOS 14+**、完整 **Xcode**、**Git**、**Node.js 22+**、**Bun** 与 **Python 3.12+**。
+
+在仓库根目录把目标提交暂存到一个尚不存在的新目录（`stage_release.py` 会拒绝写入已有目录），再运行安装器：
+
+```sh
+sha="$(git rev-parse HEAD)"
+release="$HOME/office-releases/office-${sha:0:8}"
+mkdir -p "$HOME/office-releases"
+python3 office/tools/stage_release.py "$sha" "$release"
+python3 "$release/office/tools/install_release.py" --home "${POSTOFFICE_HOME:-$HOME/office11}"
+```
+
+复用已暂存的发布目录重装或安装到另一个 `--home` 时，直接运行 `install_release.py` 即可：
+
+```sh
+python3 "$release/office/tools/install_release.py" --home "${POSTOFFICE_HOME:-$HOME/office11}"
+```
+
+首次接入 OpenCode 工作区时追加 `--opencode-workspace /absolute/path/to/workspace`，后续升级会自动沿用。升级完成后请打开对应 Office 目录里的 `BOXZ OFFICE.app`，并按各宿主原生方式重载或重启已有会话（Claude Code 需新开进程并使用 `--resume`）。
+
+## 已知限制
+
+- Mac 应用为 ad-hoc 签名，未经 Apple 公证。
+- Antigravity 需要通过安装好的 `~/.local/bin/office-agy` 启动才支持自动唤醒；普通 `agy` 终端需手动收信。
+- DeepSeek Harness 仅沿用全局 MCP 设置，不支持按项目覆盖。
+- 升级后，Claude Code 需要新开进程并用 `claude --resume` 恢复，不能只用进程内 `/restart`。
+- 在 Codex 里按 Esc 打断后，新来的信要等你再发一句话才会送到。
+- 六个宿主的自动唤醒和恢复仍在持续测试中。
+
+## 许可证
+
+MIT。

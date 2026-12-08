@@ -266,6 +266,12 @@ export async function apply(ctx, config) {
       completedTurn = !start && outcome === 'completed' ? turnId : undefined;
       await loop.reportMonitor(...events);
     }
+    function tool({type, data, time}) {
+      const start = type === 'tool/call';
+      void client.hostEvent(start ? 'tool_start' : 'tool_end', time / 1000, {turn_id:`${ref}:${data.turn}`,
+        native_id:start ? data.callId : data.message?.toolCallId,
+        ...(start ? {process_pid:process.pid, tool_name:data.name} : {outcome:data.message?.isError ? 'error' : 'ok'})});
+    }
     async function idle() {
       if (!completedTurn || ctx.agents.get(agent.id) !== agent ||
           agent.status !== 'idle' || agent.inbox.hasPending) return;
@@ -275,7 +281,7 @@ export async function apply(ctx, config) {
         {native_id:turn, process_pid:process.pid, act_key:`dsh:idle:${turn}`}]);
     }
     const observeUsage = createDshUsageObserver((entries, key) => enqueue(() => loop.reportUsage(entries, key)));
-    active.set(ref, {agent, session, endpoint:endpoint.endpoint, loop, client, socket, office, enqueue, observe, observeUsage, idle, recoverSteers,
+    active.set(ref, {agent, session, endpoint:endpoint.endpoint, loop, client, socket, office, enqueue, observe, tool, observeUsage, idle, recoverSteers,
       claimed: async (message, turn) => {
         if (message?.source?.kind !== 'office-mail' || officeTurns.has(message.id)) return;
         const claim = {id:message.id, turn};
@@ -346,6 +352,7 @@ export async function apply(ctx, config) {
       if (event.type === 'turn/end') await item.ended(event);
       await item.observe(event);
     });
+    else if (event.type === 'tool/call' || event.type === 'tool/result') item.enqueue(() => item.tool(event));
   });
   function detach(agent) {
     const ref = String(agent.id), item = active.get(ref);
