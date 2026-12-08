@@ -34,7 +34,6 @@ struct SettingsPage: View {
                     row(tr("现任管理员", "Current admin"), sub: nil) { Text(adminHolderText).font(Theme.Font.body).foregroundStyle(Theme.ink2) }
                     row(tr("审批开关", "Approval switch"), sub: nil) {
                         HStack(spacing: 12) {
-                            if desk.isFixture { Chip(text: tr("模拟数据", "Sample data"), style: .dashed) }
                             Segmented(options: [("on", tr("在岗", "On duty")), ("off", tr("停用", "Off"))],
                                       selection: Binding(get: { desk.adminApproval.value?.switchKey ?? "" }, set: { key in
                                           guard key != desk.adminApproval.value?.switchKey else { return }
@@ -65,11 +64,13 @@ struct SettingsPage: View {
                     }
                     ActionBox(desk: desk, key: batchAction)
                 }
+                .onChange(of: batchDraft?.text) { _, text in if text != nil { desk.cancelAction(batchAction) } }
                 if let profile = desk.assistantProfile {
                     section(tr("临时工", "Temporary worker")) {
                         assistantSettings(profile)
                         ActionBox(desk: desk, key: assistantAction)
                     }
+                    .onChange(of: [assistantHostDraft, assistantDraft]) { desk.cancelAction(assistantAction) }
                 }
                 section(tr("界面", "Interface")) {
                     row(tr("语言", "Language"), sub: nil) {
@@ -94,27 +95,25 @@ struct SettingsPage: View {
         let model = host.isEmpty ? "" : (assistantDraft ?? profile.model).trimmingCharacters(in: .whitespacesAndNewlines)
         let waiting = desk.book.unresolved[assistantAction]
         row(tr("宿主", "Host"), sub: nil) {
-            Picker(tr("宿主", "Host"), selection: Binding(get: { host }, set: { value in
+            let missing = host.isEmpty || desk.assistantHosts.contains(host) ? [] : [host]
+            BoxPicker(title: tr("宿主", "Host"), selection: Binding(get: { host }, set: { value in
                 assistantHostDraft = value
                 assistantDraft = value == profile.host ? profile.model : ""
-            })) {
-                Text(tr("关闭", "Off")).tag("")
-                ForEach(desk.assistantHosts, id: \.self) { Text(assistantHostName($0)).tag($0) }
-                if !host.isEmpty, !desk.assistantHosts.contains(host) {
-                    Text(assistantHostName(host) + tr("（未安装）", " (uninstalled)")).tag(host)
-                }
-            }
-            .labelsHidden().disabled(waiting != nil)
+            }), options: [("", tr("关闭", "Off"))] + desk.assistantHosts.map { ($0, assistantHostName($0)) }
+                + missing.map { ($0, assistantHostName($0) + tr("（未安装）", " (uninstalled)")) })
+            .disabled(waiting != nil)
         }
         if !host.isEmpty {
             row(tr("模型", "Model"), sub: nil) {
                 TextField(["pi", "opencode", "dsh"].contains(host) ? "provider/model" : tr("模型 ID", "Model ID"), text: Binding(get: { assistantDraft ?? profile.model },
                                                          set: { assistantDraft = $0 }))
-                    .textFieldStyle(.roundedBorder).frame(width: 270).disabled(waiting != nil)
+                    .textFieldStyle(.plain).font(Theme.Font.mono).padding(8).frame(width: 270)
+                    .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
+                    .disabled(waiting != nil)
             }
         }
-        row(tr("本机执行", "Local execution"), sub: tr("项目经理可以用此模型委托自己承办的 Work。助理可运行本机命令。",
-                  "Project managers can delegate their own Work to this model. The assistant can run local commands.")) {
+        HStack {
+            Spacer()
             if desk.book.isHeld(assistantAction), let waiting {
                 BoxButton(title: tr("查看未决操作", "View unresolved save")) {
                     desk.beginAction(assistantAction, waiting.intent)
@@ -127,7 +126,7 @@ struct SettingsPage: View {
                     if desk.actions[assistantAction]?.phase == .editing { desk.confirmAction(assistantAction) }
                 }
             }
-        }
+        }.padding(.vertical, 10)
     }
 
     private func batchWindowField(_ current: Int) -> some View {
@@ -162,7 +161,7 @@ struct SettingsPage: View {
     }
 
     private var approvalButtonsDisabled: Set<String> {
-        if desk.isFixture || desk.adminApproval.value?.switchOn == nil || desk.actions["admin-approval"] != nil {
+        if desk.adminApproval.value?.switchOn == nil || desk.actions["admin-approval"] != nil {
             return ["on", "off"]
         }
         return desk.adminApproval.value?.hasApprover == true ? [] : ["on"]

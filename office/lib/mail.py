@@ -7,19 +7,16 @@ from work_flow import WORK_SUBMITTED
 from work_result import _chunks, current_submissions, responsible_people
 from work_runnable import (ASSIGNEE_NOTICE_EVENTS, _open_dependencies, assignee_ready,
                            can_review_submission, submitter_facts, submitter_state)
+from delivery.round import MESSAGES, delivery_messages
 from lib import host_discovery
 from lib.grant import GRANT_EXPIRY_JOIN
 
 SYSTEM_MAIL_SENDER = "postoffice"
 _WORK_NOTICE_SYSTEMS = {
     "work.blocked", "work.delegated", "work.assigned", "work.returned", "work.unblocked", "work.stage_accepted",
-    "work.review_requested", "work.unassigned", "work.review_unassigned", "work.cancelled",
+    "work.review_requested", "work.unassigned", "work.review_unassigned", "work.cancelled", "work.accepted",
 }
 _APPROVAL_NOTICES = {"request.pending": "request-pending", "request.to_user": "request-to_user"}
-_APPROVAL_OUTCOMES = {
-    "done": "已批准", "refused": "已拒绝", "withdrawn": "已撤回", "revoked": "已收回", "referred": "已转办",
-    "items_handled": "已处理你负责的审批项",
-}
 
 NEED_PURE_NEG = frozenset({"仅告知", "无需回复", "无需单独回复", "不用回复", "无需操作", "无需处理",
                            "回执默认不答复", "默认不答复", "fyi", "fyionly",
@@ -70,13 +67,7 @@ class MailOperations:
                              field="intent")
 
     def _arm_batch_due(self, conn, recipients, *, touched, now_ts, need, informational=None):
-        """Register or keep **one** `due(batch)` per logical unit, in this transaction (§1.3).
-
-        The selection of units is `delivery.due.batch_units_for` — it lives there because the due
-        table is that module's, and because it is then a judgement that can be exercised without a
-        Core. What is decided here is only which of this letter's recipients count and whether the
-        `need` asks for anything, using the module's one `informational_need`.
-        """
+        """Register or keep **one** `due(batch)` per logical unit, in this transaction."""
         from delivery import due as due_mod
         # A wrong type used to surface as `float("2026-11-19 07:57:48")` deep inside `due`, naming
         # neither the caller nor the argument. This seam is the one place that knows the answer, so it
@@ -122,17 +113,21 @@ class MailOperations:
         out["body_sha256"] = (hashlib.sha256(out["body"].encode("utf-8")).hexdigest()
                               if raw else row["body_sha256"])
         return out
+    def notice_text(self, box, key):
+        """Office's own wording for `key` (delivery/messages.json), in the language of the mailbox."""
+        return delivery_messages(self._locale_of(self._config(), box))[key]
+
+    def notice_letter(self, key, boxes, fields, **letter):
+        """Send the catalogue letter `key`."""
+        text = {part: value.format(**fields) for part, value in self.notice_text(boxes[0], key).items()}
+        return self.system_letter(boxes=boxes, **text, **letter)
+
     def system_letter(self, *, letter_id, boxes, subject, body, need="", kind, headers=None, now_ts=None,
                       fact_key=None, work_ref=None, sub_ref=None, conn=None, _observed_ctx=None, monitor_route=None,
                       approval_items=None, delivery_alert=None):
         """邮局自己的系统信（闹钟、广播汇总、交接、对外发送被拒）：由持有 Core 的进程内宿主（邮差）记入同一信件账，
         发信人固定为 postoffice。不是线路操作（不在 handle 里），会话无法以它的名义发信。
         幂等 = letter_id + 正文；不是普通信（meta 标 system），不能被改撤。
-
-        `conn=` writes on a connection the caller already has, without opening or committing a
-        transaction: a due worker must put the letter in the **same** transaction as the fire that
-        decided to send it, or a failure between them leaves a stall recorded as told. Callers that
-        pass no `conn` keep the old shape exactly (own transaction, own commit).
         """
         if not isinstance(letter_id, str) or not letter_id.strip():
             raise self.CoreError("invalid_request", "letter_id 必须是非空字符串", en="letter_id must be a non-empty string")
@@ -142,12 +137,7 @@ class MailOperations:
         if not boxes:
             raise self.CoreError("invalid_request", "boxes 必须是非空信箱列表", en="boxes must be a non-empty list of boxes")
         self._check_export_headers(headers)
-        # ★ W223：系统信也要把**每一箱的导出信头**记下来（没给就记空列表）。
-        #   原来 `headers is None` ⇒ meta 里没有 `export_headers` ⇒ `letter_exports(box)` 永不列这封信
-        #   ⇒ 邮差 tick 的 `export_missing_letters()`（UC07 的既有补导出）**看不见**它：桥写的
-        #   idle-alert 只在 Core 里"state=delivered"，收件箱永远没有文件，也不会被补出来。
-        #   普通信走 `write_letter()` 时 `heads` 恒为 `{box: list(extra_headers)}`（可能是空列表），
-        #   所以只有"系统信不传 headers"这一条路掉队。这里是那唯一接缝。
+        # `letter_exports` lists a letter only when its meta holds `export_headers`, even an empty list.
         heads = {b: (list(headers) if headers is not None else []) for b in boxes}
         meta = {"system": kind, "export_headers": heads}
         if work_ref is not None:
@@ -161,9 +151,6 @@ class MailOperations:
         if approval_items:
             meta["approval_items"] = approval_items
         if fact_key is not None:
-            # §1.3 "`meta_json.fact_key` 按事实及责任去重": the fact, plus who must act on it, is
-            # what makes two sends the same send. Stored beside `system` so a reader can answer
-            # "was this fact already told to this unit" from the letter itself.
             if not isinstance(fact_key, str) or not fact_key.strip():
                 raise self.CoreError("invalid_request", "fact_key 必须是非空字符串",
                                      en="fact_key must be a non-empty string")
@@ -231,17 +218,7 @@ class MailOperations:
 
     @staticmethod
     def _imported_headers(raw):
-        """`meta_json` 里记录过的导出信头 —— **唯一**的读法（坏/陌生形状一律当没有）。
-
-        `export_headers` 是写信那一刻记下的「这一箱该有的那几行信头」（`键：值`）。读它的地方
-        原本有六处，各自决定"JSON 坏了算什么、不是对象算什么、不是数组算什么"：五处 `except
-        (ValueError, AttributeError)`、一处只接 `ValueError`（坏 JSON 在那一处被当成"有派生 meta"），
-        还有一处直接 `.get` 在解析结果上。于是同一份坏数据在不同读口得到不同答案，而
-        `meta_json` 是**非空 JSON 数组**时，列表读口会抛 `AttributeError` 把整次读取打断。
-
-        这里只回答一个问题：这份 meta 里那份按箱分组的状态是什么。返回 dict（没有/坏 ⇒ `{}`），
-        由调用方决定"没有这一箱的信头"对它意味着什么（导出跳过 / 列表给 None / 判派生信）。
-        """
+        """`meta_json` 里记录过的导出信头 —— **唯一**的读法（坏/陌生形状一律当没有）。"""
         if not raw:
             return {}
         try:
@@ -284,18 +261,7 @@ class MailOperations:
                      (json.dumps(meta, ensure_ascii=False), letter_id))
 
     def _letter_not_found(self, letter_id):
-        """"There is no such letter" — the one frame for it.
-
-        Three entries answer this question (read one, accept one, archive one) and each used to
-        spell the frame out in full. They agreed, which is the dangerous kind: the frame an employee
-        sees would start depending on which entry they used, as soon as one copy gained a
-        `reason_code` or its wording was tightened. The reads themselves stay separate — accept
-        needs existence only, the other two need the row, and folding them together would make
-        accept load a letter body it never uses. One frame, three queries.
-
-        The revise/retract path deliberately keeps a **wider** frame ("no such letter, or it is not
-        in that inbox") because there the ambiguity is real; it is not merged here.
-        """
+        """"There is no such letter" — the one frame for it."""
         return self.CoreError("not_found", f"信件 {letter_id!r} 不存在",
                               en=f"Letter {letter_id!r} does not exist", letter_id=letter_id)
 
@@ -389,30 +355,13 @@ class MailOperations:
         return verdict(False, None, needs_reply=True)
 
     def _refuse_unit_not_carried(self, unit):
-        """The refusal that goes with `_may_accept_for`: this session does not carry `unit`.
-
-        ★ W436: this frame was written twice, character for character — here in `letter.archive` and in
-          `lib/round.round_begin`. The judgement behind it was already one function (`_may_accept_for`,
-          which both modules call), so the two copies could only ever drift apart in wording while
-          claiming the same `unit_not_carried`. A refusal that says a different thing depending on which
-          entry point refused it makes callers switch on prose.
-
-        Not shared with the *other* two `unit_not_carried` frames (`round_owner_register`,
-        `_record_round_letter_accept`): those say "no longer carries" / "the accepting unit", which are
-        different answers about a different moment. Same code, different sentence — deliberately.
-        """
+        """The refusal that goes with `_may_accept_for`: this session does not carry `unit`."""
         return self.CoreError("unauthorized_attempt", "当前受控会话未承载请求的岗位单元",
                               en="The current trusted session does not carry the requested position unit",
                               reason_code="unit_not_carried", unit=unit)
 
     def _holder_boxes_for_letter(self, conn, letter_id, actor):
-        """这封信投进的所有箱里，**本会话此刻能替它们记受理**的那些（只认 Core 绑定事实）。
-
-        返回**列表**（升序）。为什么是列表：一封信可以同时投进个人箱与若干岗位，"本会话能替
-        哪几个记"天然可能多于一个 —— 那种情况下**选取权属于调用方**（`unit`），Core 不替他挑。
-        B 在 `e5c9ddfd` 上的反例正是这个缺陷：旧实现 `ORDER BY ls.box` 取第一个，于是 dev 同时
-        承载 `app.dev`/`app.qa` 时两次受理都落到 `app.dev`。
-        """
+        """这封信投进的所有箱里，**本会话此刻能替它们记受理**的那些（只认 Core 绑定事实）。"""
         rows = conn.execute(
             "SELECT ls.box AS box FROM letter_states ls WHERE ls.letter_id=? ORDER BY ls.box",
             (letter_id,)).fetchall()
@@ -453,13 +402,9 @@ class MailOperations:
 
     @classmethod
     def _terminal_report(cls, conn, rows, *, box):
-        """★ W406：`letters_terminal` 的**判定本体**抽成类方法 —— 建轮/留箱检查这些
+        """`letters_terminal` 的**判定本体**抽成类方法 —— 建轮/留箱检查这些
         "只有只读连接、没有 Core 实例"的调用方（`_round_core_facts`）读同一份判据，
         不再各自实现一遍"哪些算结清"。
-
-        输入 `rows` = 上面的 select 形状（l.* + letter_states 派生列）；返回
-        `(terminal_ids, reason_map, class_map, state_map, needs_reply_map)`，其中后两张
-        覆盖**全部**行（不只是终结的）—— 提醒侧需要"还没终结、但本来就不用动手"的那一档。
         """
         _facts = cls._mail_facts(conn, rows, box=box)
         done, why, kind = [], {}, {}
@@ -662,7 +607,7 @@ class MailOperations:
                 facts = self._mail_facts(conn, [{**row, "state_reason": st["state_reason"]}], box=box,
                                          operator=operator)
                 c = self._letter_content(row, st)
-                c.update(self._request_notice_content(facts, letter_id, body=True))
+                c.update(self._request_notice_content(facts, letter_id, box, body=True))
                 page = self._body_page(c["body"], cursor, limit)
                 if (receipt and st["state"] == "delivered" and st["accepted_at"] is None
                         and st["category"] != "cc" and self._may_accept_for(conn, box, actor)):
@@ -672,14 +617,20 @@ class MailOperations:
                 _life = self._letter_lifecycle(row, st, facts=facts)
                 from delivery.selection import unresolved_refs
                 unresolved = letter_id in unresolved_refs(conn, box, only=(letter_id,))
+                prerequisite = {}
+                if (not cursor and row["from_actor"] == self.SYSTEM_MAIL_SENDER
+                        and self._system_kind(row["meta_json"]) == "work.unblocked"):
+                    meta = json.loads(row["meta_json"] or "{}")
+                    if meta.get("sub_ref"):
+                        from lib.work_once import prerequisite_result
+                        prerequisite = prerequisite_result(self, conn, actor, box, meta, now_ts)
                 return {"ok": True, "box": box, "state": st["state"], "letter": {
                     "letter_id": row["letter_id"], "from": row["from_actor"],
                     "created_at": row["created_at"], "subject": c["subject"], "need": c["need"],
-                    **page, "body_sha256": c["body_sha256"],
+                    **page, **prerequisite, "body_sha256": c["body_sha256"],
                     "content_version": c["content_version"], "category": st["category"] or "to",
                     "logical_address": st["logical_address"],
                     "headers": heads,
-                    # ★ W362：这封信对收件人还要不要动作（派生值；事实仍是 state/state_reason）
                     **_life,
                     "delivery_unresolved": unresolved,
                     "delivery_takeover": self._delivery_takeover_fact(row, facts, box, operator, st),
@@ -743,14 +694,13 @@ class MailOperations:
                 else:
                     c = {**letter_fields(r, r, ("subject", "need")), "body_sha256": r["body_sha256"],
                          "content_version": r["content_version"] or 1}
-                c.update(self._request_notice_content(_facts, r["letter_id"]))
+                c.update(self._request_notice_content(_facts, r["letter_id"], box))
                 heads = self._imported_header_lines(r["meta_json"], box)
                 out.append({"letter_id": r["letter_id"], "from": r["from_actor"], "created_at": r["created_at"],
                             "subject": c["subject"], "body_sha256": c["body_sha256"],
                             "content_version": c["content_version"], "state": r["state"],
                             "category": r["category"] or "to", "need": c["need"],
                             "headers": heads,
-                            # ★ W362：待办/计数只认这个派生值，不再让每个消费者自己拿 kind+need 推。
                             **self._letter_lifecycle(r, r, facts=_facts, box=box),
                             "delivery_unresolved": r["letter_id"] in unresolved,
                             "delivery_takeover": self._delivery_takeover_fact(r, _facts, box, operator),
@@ -1341,22 +1291,21 @@ class MailOperations:
                     moved = {key for key, tier in items.items() if escalated.get(key, 0) > tier}
                     if all(item in approved or item in moved for item in items):
                         state = "referred" if moved else "items_handled"
-                if state in _APPROVAL_OUTCOMES:
-                    settled[letter] = (ref, _APPROVAL_OUTCOMES[state])
+                if state in MESSAGES["en"]["request_outcomes"]:
+                    settled[letter] = (ref, state)
             facts["_settled_request_notices"] = settled
         return facts
 
-    @staticmethod
-    def _request_notice_content(facts, letter_id, *, body=False):
+    def _request_notice_content(self, facts, letter_id, box, *, body=False):
         outcome = facts.get("_settled_request_notices", {}).get(letter_id)
         if outcome is None:
             return {}
-        ref, status = outcome
-        text = f"申请 {ref} {status}。你无需再次处理。"
-        content = {"subject": f"申请{status}：{ref}", "need": "无需处理",
-                   "body_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
-        if body:
-            content["body"] = text
+        ref, state = outcome
+        fields = {"ref": ref, "outcome": self.notice_text(box, "request_outcomes")[state]}
+        content = {part: value.format(**fields) for part, value in self.notice_text(box, "request_settled").items()}
+        content["body_sha256"] = hashlib.sha256(content["body"].encode("utf-8")).hexdigest()
+        if not body:
+            del content["body"]
         return content
 
     def _archive_work_notices(self, conn, work_ref, *systems, box=None,
@@ -1434,7 +1383,7 @@ class MailOperations:
             wait_key = str(click.get("fact_key") or "").partition(":delegated")[0]
             if not f or f.get("state") != cls.WORK_ACTIVE or f.get("assignee") != box or f.get("wait_key") != wait_key:
                 return verdict(True, "work_obsolete")
-        if notice in ("cancelled", "unassigned", "review_unassigned"):
+        if notice in ("accepted", "cancelled", "unassigned", "review_unassigned"):
             if (notice == "unassigned" and f.get("assignee") == box
                     or notice == "review_unassigned" and f.get("state") == "Submitted" and f.get("reviewer") == box):
                 return verdict(True, "work_obsolete")
@@ -1446,13 +1395,13 @@ class MailOperations:
             if state in (cls.WORK_DONE, cls.WORK_CANCELLED) or notice == "assigned" and f.get("periodic"):
                 return verdict(True, "work_obsolete")
             if system == "work.blocked":
-                from delivery.coord import SUPERVISION_NEED, block_key
+                from delivery.coord import block_key, is_unmanaged
                 route = f.get("block_route")
                 if state != cls.WORK_ACTIVE or f["wait_key"] != block_key(click.get("fact_key")):
                     return verdict(True, "work_obsolete")
                 if route is not None and box:
                     recipients, fallback = route
-                    if box not in recipients or (row["need"] == SUPERVISION_NEED) != fallback:
+                    if box not in recipients or is_unmanaged(row["need"]) != fallback:
                         return verdict(True, "work_obsolete")
             if notice in ASSIGNEE_NOTICE_EVENTS or notice == "invalidated":
                 if (not assignee_ready(state, f.get("waiting"), f.get("dependency_open"))
@@ -1531,7 +1480,7 @@ class MailOperations:
             raise self.CoreError("invalid_request",
                                  "unit 显式给了就必须是非空字符串",
                                  en="unit, when given, must be a non-empty string", field="unit")
-        # ★ 幂等参数包含 unit：同一 act_key 不能用来给**不同单元**表态（两个业务动作）。
+        # 幂等参数包含 unit：同一 act_key 不能给不同单元表态。
         params = {"letter_id": letter_id, "channel": channel, "unit": unit}
         with self._txn() as conn:
             replay, digest = self.storage.action_replay(conn, actor, "letter.accept", act_key, params)
@@ -1572,56 +1521,6 @@ class MailOperations:
         binding_id = (self._pending_ctx_ctx() or {}).get("binding_id")
         return box == actor or box in self._carried_position_units(conn, binding_id)
 
-    def letters_terminal(self, box, *, unit=None, limit=500, only=None, now_ts=None):
-        """Pure lifecycle projection for one mailbox unit.
-
-        Direct host callers may continue to query their selected `box`. On the controlled
-        `letter.terminal` endpoint, `box` is supplied from the trusted actor and optional `unit`
-        selects a carried position unit. When `unit` differs from the trusted actor, current carry
-        is checked inside the same read transaction as the requested-ref query. `only` is a narrow
-        projection: every requested ref is either projected for this unit or reported missing.
-        """
-        self._check_actor(box)
-        target_box = box if unit is None else unit
-        if not isinstance(target_box, str) or not target_box:
-            raise self.CoreError("invalid_request", "unit 必须是非空字符串", en="unit must be a non-empty string", field="unit")
-        select = ("SELECT l.*, s.state, s.logical_address, s.category, s.content_override_json,"
-                  " s.content_version, s.state_reason, s.accepted_at, s.accepted_channel"
-                  " FROM letters l"
-                  " JOIN letter_states s ON s.letter_id=l.letter_id WHERE s.box=?")
-        wanted = None
-        if only is not None:
-            wanted = [str(x) for x in only if x]
-            limit = max(int(limit), len(wanted))
-        with self._txn(read_only=True) as conn:
-            storage_box = target_box
-            if target_box != box:
-                if not self._may_accept_for(conn, target_box, box):
-                    raise self._refuse_unit_not_carried(target_box)
-            if wanted == []:
-                return {"ok": True, "box": target_box, "status": "complete", "requested": [],
-                        "missing": [], "terminal": [], "terminal_by_ref": {}, "reason": {},
-                        "class": {}, "state": {}, "needs_reply": {}, "truncated": False}
-            if wanted is None:
-                rows = conn.execute(select + " ORDER BY l.created_at", (storage_box,)).fetchall()
-            else:
-                rows = []
-                for i in range(0, len(wanted), 500):
-                    chunk = wanted[i:i + 500]
-                    rows.extend(conn.execute(
-                        select + " AND l.letter_id IN (%s) ORDER BY l.created_at"
-                        % ",".join("?" * len(chunk)), [storage_box] + chunk).fetchall())
-            done, why, cls, state, needs_reply = self._terminal_report(conn, rows, box=storage_box)
-            truncated = len(done) > limit
-            terminal_set = set(done)
-            missing = [lid for lid in wanted if lid not in state] if wanted is not None else []
-            done = done[:limit]
-            return {"ok": True, "box": target_box,
-                    "status": "partial" if (missing or truncated) else "complete",
-                    "requested": wanted, "missing": missing, "terminal": done,
-                    "terminal_by_ref": {k: k in terminal_set for k in state},
-                    "reason": {k: why[k] for k in done}, "class": cls,
-                    "state": state, "needs_reply": needs_reply, "truncated": truncated}
     def _letter_mutation_target(self, conn, actor, letter_id, box, content_version):
         """改撤的同一组业务判据（发信人本人 · 普通直发 · 主送项 · 未被读/归档/撤回 · 版本相符）。"""
         row = conn.execute("SELECT * FROM letters WHERE letter_id=?", (letter_id,)).fetchone()
@@ -1641,9 +1540,6 @@ class MailOperations:
         if st["retracted_at"] is not None:
             raise self.CoreError("conflict", "这封信已撤回", en="This letter has already been retracted", reason_code="retracted", letter_id=letter_id)
         if st["state"] != "delivered":
-            # ★ W353：措辞只说**能证到的事实**。`delivered` = 已入账（见 schema 注释），所以只有
-            #   "已经不是入账态"这一条；"已读"不是 Core 写过的状态（`read` 无写入口），不能拿它
-            #   当理由——收件方是否真处理过在 `acks.jsonl`/归档里，由读侧如实呈现。
             raise self.CoreError("conflict", "收件方已归档（或这封信已不在待投状态：%s），不能再改撤；要更正请另发一封更正信" % st["state"],
                                  en="The recipient has archived it (or it is no longer in a deliverable state: %s), so it can no longer be revised or retracted. Send a correction letter instead" % st["state"],
                                  reason_code="already_received", letter_id=letter_id, state=st["state"])

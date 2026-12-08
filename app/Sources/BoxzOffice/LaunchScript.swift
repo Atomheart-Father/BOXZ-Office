@@ -4,7 +4,6 @@ import OfficeClient
 /// 启动参数：整个 App 唯一读环境变量的地方，只读一次。给隔离测试 / 截图 / 实测读取次数用，OfficeClient 不碰环境。
 ///   BOXZ_OFFICE_HOME   指向别的 home（缺省 = 正式 ~/office11）
 ///   BOXZ_READ_LOG      每次读 op 追加一行到这个文件
-///   BOXZ_FIXTURES      夹具目录（requests / hosts / threads / admin .json；缺哪个用内置的）
 ///   BOXZ_SNAPSHOT      <路径>[@宽x高]：首轮读完摆好视图后，把窗口自己存成 PNG（默认 1440x900）
 ///   BOXZ_PAGE          org | host | work | resources | usage | settings；可带参数 work:<项目> / resources:<项目> / org:unassigned / host:<绑定>
 ///   BOXZ_DRAWER        inbox | requests | project:<ref> | work:<ref> | seat:<地址>
@@ -12,7 +11,6 @@ import OfficeClient
 /// 外观 / 语言不在这里：走 UserDefaults 的命令行参数域，`--args -appearance dark -uiLanguage en`。
 struct LaunchScript {
     let socket: OfficeSocket
-    let fixtures: URL?
     private let env = Self.launchEnv()
 
     init() {
@@ -24,7 +22,6 @@ struct LaunchScript {
         socket = (e["BOXZ_OFFICE_HOME"] ?? e["POSTOFFICE_HOME"] ?? installedHome).map {
             OfficeSocket(home: URL(fileURLWithPath: $0), readLog: log)
         } ?? OfficeSocket(readLog: log)
-        fixtures = e["BOXZ_FIXTURES"].map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 
     /// 空串当没设（脚本里常写 `--env BOXZ_DRAWER=""`）。
@@ -69,10 +66,11 @@ struct LaunchScript {
         desk.page = page
         guard p.count == 2 else { return }
         switch page {
-        case .work:       // work:<项目>[+model=<模型>][+pick=<ref>,<ref>]
+        case .work:       // work:<项目>[+current][+model=<模型>][+pick=<ref>,<ref>]
             let parts = p[1].components(separatedBy: "+")
             desk.workTab = parts[0]
             for x in parts.dropFirst() {
+                if x == "current" { desk.workPageMode = .current }
                 if x.hasPrefix("model=") { desk.workModels = [String(x.dropFirst(6))] }
                 if x.hasPrefix("pick=") { desk.workPicked = x.dropFirst(5).split(separator: ",").map(String.init) }
             }
@@ -89,7 +87,9 @@ struct LaunchScript {
         case ("inbox", _): desk.inboxTab = .letters; desk.drawer = .inbox
         case ("requests", _): desk.inboxTab = .requests; desk.drawer = .inbox
         case ("project", let r): desk.drawer = .project(r)
-        case ("work", let r): desk.openWork(r)
+        case ("work", let r):
+            let parts = r.split(separator: "+", maxSplits: 1)
+            if let ref = parts.first { desk.openWork(String(ref), collaboration: parts.last == "collaboration") }
         case ("seat", let a): desk.openSeat(a)
         default: break
         }
@@ -120,7 +120,7 @@ struct LaunchScript {
         case "review":
             guard p.count >= 3, let sub = desk.workDetails[p[1]]?.value?.current?.ref else { return }
             let ret = p[2] == "return"
-            desk.beginAction("review:" + p[1], .review(workRef: p[1], subRef: sub, decision: ret ? .return : .accept), text: ret ? tr("需要补一页说明", "Needs one more page of explanation") : "")
+            desk.beginAction("review:" + sub, .review(workRef: p[1], subRef: sub, decision: ret ? .return : .accept), text: ret ? tr("需要补一页说明", "Needs one more page of explanation") : "")
         case "offline-host":              // 走真路径：和宿主页"全部下线"同一份清单
             let items = groupedByHost(desk.hosts.value?.threads ?? [], harness: \.harness).first { $0.name.lowercased() == p[1].lowercased() }?.items.flatMap(\.bindings) ?? []
             desk.askOffline(title: tr("全部下线 · ", "Take all offline · ") + p[1], bindings: items)

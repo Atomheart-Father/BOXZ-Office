@@ -1,30 +1,15 @@
-"""Office 托管的共享 Skill 原件：一份原件，靠宿主原生的 Skill 根目录链接供五个宿主发现。
-
-共享原件来自 Office 共享目录或已知本机工作目录。启用时维护两个宿主原生 Skill 根目录的链接：
-
-  · `.agents/skills/<name>` —— Codex、Pi、OpenCode、DeepSeek Harness 的原生扫描根；
-  · `.claude/skills/<name>` —— Claude、OpenCode 的原生扫描根。
-
-项目页把链接建在映射工作区里；全局页（`workspace is None`）复用 `native_resources` 的宿主目录解析，
-把链接建在真实的用户级原生入口（含 `CLAUDE_CONFIG_DIR` 覆盖），因此两页与宿主发现共用同一套规则。
-禁用只删 Office 自己建的链接，宿主目录本身保留；同名既有条目一律不动、原样保留并报冲突。
-项目页还要求父路径留在工作区内，父目录若是指向全局或其他项目的链接则拒绝写入。
-
-所有权靠 `shared-resources/managed-links.json` 里 Office 自己记的链接清单，而不是“目标恰好指向原件”
-的推断：每条记录连同创建时的系统文件身份（`st_dev` + `st_ino`）一起保存，删掉重建的同目标链接是
-另一个 inode，同样算既有条目，启用/禁用都不动它。启用前先确认原生目录可写。先登记暂存链接的 inode，再发布到宿主可见路径，
-中断时已发布的链接仍可验证归属。
-"""
+"""Office 托管的共享 Skill 原件：一份原件，靠宿主原生的 Skill 根目录链接供五个宿主发现。"""
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 from lib import host_discovery, native_resources
 from storage import _atomic_config_write
@@ -57,6 +42,11 @@ class NameConflict(Exception):
 
 def _shared_root(office_home):
     return Path(office_home) / "shared-resources" / "skills"
+
+
+def versions_root(office_home):
+    """换版本时由邮局保管的各份内容：<随机目录>/<Skill 名>。"""
+    return Path(office_home) / "shared-resources" / "skill-versions"
 
 
 def _skill_name(original):
@@ -246,6 +236,8 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
     originals = {directory.resolve(): (directory, None) for directory in root.iterdir()
                  if (not directory.name.startswith(".") and directory.is_dir()
                      and not _host_link(directory))} if root.is_dir() else {}
+    originals.update({directory.resolve(): (directory, None)
+                      for directory in versions_root(office_home).glob("*/*") if directory.is_dir()})
     for directory, origin in sources:
         if origin != base:
             originals.setdefault(directory, (directory, origin))
@@ -304,54 +296,19 @@ class ManagedControl:
     """一个共享原件在某个范围（项目工作区或全局用户根）的链接开关；重复执行幂等。"""
 
     def __init__(self, office_home, scope, base, name, source, targets, cleanup_targets=None,
-                 *, conflicts=(), inherited=False, stable=None, ignore_ids=()):
+                 *, conflicts=(), inherited=False, ignore_ids=()):
         self.office_home = Path(office_home)
         self.scope = scope
         self.base = base
         self.name = name
         self.source = source.resolve()
-        self.stable = None if stable is None else Path(stable)
         self.ignore_ids = frozenset(ignore_ids)
         self.targets = targets                    # applicable (installed hosts) dirs
         self.cleanup_targets = tuple(cleanup_targets or targets)
         self.conflicts = tuple(conflicts)
         self.inherited = inherited
-        self.cleanup_only = False
-        self.warnings = {}
-
-    def _stable_ready(self):
-        """The Office-owned stable entry, created on first assignment."""
-        if self.stable is None:
-            return None
-        if not os.path.lexists(self.stable):
-            return "absent"
-        try:
-            if self.stable.is_symlink() and (self.stable / "SKILL.md").is_file():
-                # A readable symlink is not enough: it must still point at the
-                # selected original.  A user-replaced link to another version
-                # is a conflict, never an Office-owned entry to overwrite.
-                return "ours" if self.stable.resolve() == self.source else "conflict"
-        except OSError:
-            pass
-        return "conflict"
-
-    def _ensure_stable(self):
-        state = self._stable_ready()
-        if state == "conflict":
-            raise NameConflict(self.name, [self.stable])
-        if state == "ours":
-            return
-        self.stable.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            # Never replace an entry that appeared after the precheck.  The
-            # directory creation is the atomic claim; a race is a conflict.
-            os.symlink(self.source, self.stable, target_is_directory=True)
-        except FileExistsError:
-            if self._stable_ready() != "ours":
-                raise NameConflict(self.name, [self.stable])
-            return
-        if self._stable_ready() != "ours":
-            raise NameConflict(self.name, [self.stable])
+        self.natives = ()  # 宿主自己那份的开关，跟着一起开关
+        self.versions = None  # 设了它，启用就是换成这个版本：别的同名条目先由邮局保管起来
 
     def _owned(self, links):
         return dict(links.get(self.scope, {}).get(self.name, {}))
@@ -360,7 +317,7 @@ class ManagedControl:
         owned = self._owned(_owned_map(self.office_home))
         states = _link_states(self.source, self.name, self.cleanup_targets, owned, self.base)
         return _switch_state(self.targets, states, available=_skill_name(self.source / "SKILL.md") == self.name,
-                             inherited=self.inherited, conflict=self.cleanup_only or bool(self.conflicts))[0]
+                             inherited=self.inherited, conflict=bool(self.conflicts))[0]
 
     def _target(self, directory):
         return Path(directory) / self.name
@@ -378,7 +335,14 @@ class ManagedControl:
         if conflicts:
             raise NameConflict(self.name, sorted(conflicts))
 
+    def _switching(self, enabled):
+        # 换版本时宿主那份是另一个版本：只帮着打开，不跟着关
+        return [native for native in self.natives
+                if (not native.current() if enabled else self.versions is None)]
+
     def precheck(self, enabled):
+        for native in self._switching(enabled):
+            native.precheck(enabled)
         owned = self._owned(_owned_map(self.office_home))
         states = _link_states(self.source, self.name, self.cleanup_targets, owned, self.base)
         if not enabled:
@@ -390,18 +354,66 @@ class ManagedControl:
             return
         if self.inherited or _skill_name(self.source / "SKILL.md") != self.name:
             raise NameConflict(self.name, [self.source])
-        if self.stable is not None and self._stable_ready() == "conflict":
-            raise NameConflict(self.name, [self.stable])
         conflicts = set(self.conflicts)
+        if self.versions is not None:
+            conflicts.update(entry for entry in self._replaced() if not os.access(entry.parent, os.W_OK | os.X_OK))
         for directory, _ in self.targets:
             state = states[directory]
-            if state == "conflict" or (state == "absent" and not _parent_writable(Path(directory))):
+            if ((state == "conflict" and self.versions is None)
+                    or (state != "ours" and not _parent_writable(Path(directory)))):
                 conflicts.add(self._target(directory))
         if conflicts:
             raise NameConflict(self.name, sorted(conflicts))
 
+    def _replaced(self):
+        """全局各宿主 Skill 根里，会和这个版本抢名字的条目。"""
+        roots = [directory for _, _, directories in native_resources.home_configs().values()
+                 for directory in directories]
+        roots += [native_resources.dsh_home() / "skills", *(Path(directory) for directory, _ in self.cleanup_targets)]
+        owned = self._owned(_owned_map(self.office_home))
+        entries = {root.resolve(): root / self.name for root in roots}.values()
+        return [entry for entry in entries
+                if os.path.lexists(entry) and _link_state(self.source, entry, owned, self.base) != "ours"]
+
+    @contextmanager
+    def _replacing(self):
+        """选中的版本存一份在邮局，原来的同名条目挪过来保管；链接没建成就全部放回原处。"""
+        self.versions.mkdir(parents=True, exist_ok=True)
+        versions, source = self.versions.resolve(), self.source
+        made, moved = [], []
+
+        def slot():
+            made.append(mkdtemp(dir=versions))
+            return Path(made[-1]) / self.name
+
+        with TemporaryDirectory(prefix=".links-", dir=versions) as links:
+            try:
+                if versions not in source.parents:
+                    self.source = Path(shutil.copytree(source, slot(), ignore_dangling_symlinks=True))
+                entries = self._replaced()
+                originals = {entry.resolve() for entry in entries if not entry.is_symlink()}
+                for entry in entries:
+                    if entry.is_symlink():
+                        aside, target = Path(links, str(len(moved))), entry.resolve()
+                        if target.is_dir() and target not in originals and versions not in target.parents:
+                            slot().symlink_to(target, target_is_directory=True)  # 原件在别处，留个入口好换回
+                    else:
+                        aside = slot()
+                    entry.rename(aside)
+                    moved.append((aside, entry))
+                yield
+            except BaseException:
+                self.source = source
+                for aside, entry in reversed(moved):
+                    aside.rename(entry)
+                for folder in made:  # 原件都已放回，剩下的只有空目录、副本和入口
+                    shutil.rmtree(folder, ignore_errors=True)
+                raise
+
     def write(self, enabled):
         self.precheck(enabled)
+        for native in self._switching(enabled):
+            native.write(enabled)
         links = _owned_map(self.office_home)
         before = links.get(self.scope, {}).get(self.name, {})
         owned = dict(before)
@@ -428,10 +440,10 @@ class ManagedControl:
                 save(owned)
             return
 
-        if self.stable is not None:
-            self._ensure_stable()
-        link_source = self.stable or self.source
         with ExitStack() as stack:
+            states = _link_states(self.source, self.name, self.targets, owned, self.base)
+            if self.versions is not None and set(states.values()) != {"ours"}:
+                stack.enter_context(self._replacing())
             pending, published = [], []
             for directory, _ in self.targets:
                 target = self._target(directory)
@@ -443,7 +455,7 @@ class ManagedControl:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 temp = stack.enter_context(TemporaryDirectory(prefix=".office-skill-", dir=target.parent))
                 staged = Path(temp) / "link"
-                os.symlink(link_source, staged, target_is_directory=True)
+                os.symlink(self.source, staged, target_is_directory=True)
                 owned[str(target)] = _identity(staged)
                 pending.append((staged, target))
             if not pending:

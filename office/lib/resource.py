@@ -1,12 +1,4 @@
-"""Resources 只有一条真实能力路径：读本机 Skills/MCP 清单、显式扫描登记 MCP、按全局或项目工作区切换宿主配置。
-
-  · 清单：`resource.inventory` 把原生发现与托管条目合成一行一项，开关写回真实宿主配置；
-  · 扫描：`resource.mcp_scan` 由 App 顶栏 Refresh 显式触发，只登记可移植的 stdio 定义；
-  · 开关：`resource.visibility` 复用原生 CAS/回执，全局或项目工作区各写各的作用域。
-
-历史 `resources` / `resource_links` 表不再提供登记、分配或状态入口；旧记录原样保留，不做迁移或兼容层。
-权限一律复用：全局 = operator 或在任管理员；项目 = 本项目 `project.manage`。本类只依赖 Core 的显式契约（同 position.py）。
-"""
+"""Resources 只有一条真实能力路径：读本机 Skills/MCP 清单、显式扫描登记 MCP、按全局或项目工作区切换宿主配置。"""
 import hashlib
 import json
 import os
@@ -75,6 +67,11 @@ def _skill_source(row):
     return None
 
 
+def _spare(row):
+    """邮局能启用、但这个范围里还没用上的 Skill 副本（宿主自己发现的行没有 linked）。"""
+    return all(host.get("linked") is False for host in row["hosts"])
+
+
 def _fingerprint(root):
     """One full-directory fingerprint; symlinks and unreadable files never merge."""
     digest, size, files = hashlib.sha256(), 0, 0
@@ -128,17 +125,17 @@ class SharedNativeSkillControl:
 
     def __init__(self, name, hosts, members):
         self.name = name
-        self._hosts = tuple((host["enabled"], members[host["host"]])
+        self.members = tuple((host["enabled"], members[host["host"]])
                             for host in hosts)
         self._snapshot = None
         self._target = None
 
     def current(self):
-        return all(enabled is True for enabled, _control in self._hosts)
+        return all(enabled is True for enabled, _control in self.members)
 
     def precheck(self, enabled):
-        snapshot = native_resources.ConfigSnapshot(control.path for _, control in self._hosts)
-        blocked = [str(control.path) for _enabled, control in self._hosts
+        snapshot = native_resources.ConfigSnapshot(control.path for _, control in self.members)
+        blocked = [str(control.path) for _enabled, control in self.members
                    if not control.writable(enabled, native_resources._read(control.path))]
         if blocked:
             raise SharedNativeSkillConflict(self.name, blocked)
@@ -149,7 +146,7 @@ class SharedNativeSkillControl:
             self.precheck(enabled)
         try:
             with self._snapshot.writing(self.name):
-                for _, control in self._hosts:
+                for _, control in self.members:
                     control.write(enabled)
         finally:
             self._snapshot = self._target = None
@@ -278,26 +275,11 @@ class ResourceOperations:
                     and not any(_inside(path, root) for path in blocked))
         return root, refs, selected, writable
 
-    def _merge_managed_skill_group(self, name, measured, controls, *, home, workspace,
+    def _merge_managed_skill_group(self, name, measured, controls, natives, *, home, workspace,
                                    writable, installed):
-        source = _skill_source(measured[0])
-        if source is None:
-            return None
-        # Only a genuinely global assignment may create an Office stable entry.
-        # Project scopes reuse the existing direct-link/manifest mechanism.
-        stable_root = Path(home) / "shared-resources/skills"
-        stable = stable_root / name if workspace is None else None
-        stable_sha = _fingerprint(stable)[0] if stable is not None and stable.is_symlink() else ""
-        if stable is not None and stable.is_symlink():
-            stable_target = stable.resolve()
-            same_source = any(_skill_source(item) is not None
-                              and _skill_source(item).resolve() == stable_target
-                              for item in measured)
-            if stable_sha and stable_sha == measured[0].get("content_sha") and same_source:
-                # A previously created Office entry is the same resource only
-                # when its full content and selected source both match. An
-                # entry pointing at another version remains untouched.
-                source = stable_target
+        # Codex lists same-name copies twice unless they are one file, so link the copy it already has.
+        codex = (native_resources.home_configs()["codex"][2][-1] / name).resolve()
+        source = _skill_source(min(measured, key=lambda row: _skill_source(row).resolve() != codex))
         scope, all_targets = managed_skills._targets(workspace)
         base = None if workspace is None else Path(workspace).resolve()
         ownership = managed_skills._owned_map(home)
@@ -338,7 +320,7 @@ class ResourceOperations:
         row["id"] = hashlib.sha256(
             f"skill\0{name}\0{measured[0]['content_sha']}".encode()).hexdigest()
         row["group_id"] = row["id"]
-        row["source_path"] = str(((stable if stable is not None else source) / "SKILL.md").resolve())
+        row["source_path"] = str((source / "SKILL.md").resolve())
         row["sources"] = sorted({str(_skill_source(item).resolve())
                                  for item in measured if _skill_source(item) is not None})
         row["versions"] = [{"id": row["id"], "content_sha": measured[0]["content_sha"],
@@ -349,14 +331,13 @@ class ResourceOperations:
         host_map = {host["host"]: host for host in row["hosts"]}
         for old in measured:
             for host in old.get("hosts", ()):
-                host_map.setdefault(host["host"], host)
+                # A host that already reads its own copy is on, whether or not Office links one.
+                shown = host_map.setdefault(host["host"], host)
+                if shown["enabled"] is not True and host["enabled"] is not False:
+                    shown.update(enabled=host["enabled"], source=host["source"])
         for host in host_map.values():
             host["can_toggle"] = False
-            if host["host"] not in target_hosts:
-                host["enabled"] = False
-                host["native_available"] = True
-                host["reason"] = "native source remains outside Office"
-        row["hosts"] = [host_map[host] for host in host_map]
+        row["hosts"] = list(host_map.values())
         enabled, can_toggle = managed_skills._switch_state(
             safe_targets, states, available=True, inherited=False, conflict=False)
         row["managed_control"] = {"enabled": enabled,
@@ -365,19 +346,20 @@ class ResourceOperations:
             control = managed_skills.ManagedControl(
                 home, scope, base, name, source, safe_targets,
                 cleanup_targets=all_targets, conflicts=(), inherited=False,
-                stable=stable, ignore_ids=[item["id"] for item in measured])
-            remaining = sorted(name for name, host in host_map.items() if host.get("native_available"))
-            if remaining:
-                control.warnings = {host: "native source remains outside Office" for host in remaining}
+                ignore_ids=[item["id"] for item in measured])
+            copies = [native for item in measured if (native := natives.get(item["id"]))]
+            if copies:  # 宿主自己的那几份跟着同一个开关走，关就是真关
+                copies[0].members = sum((native.members for native in copies), ())
+                control.natives = copies[:1]
             controls[(row["id"], "shared")] = (enabled, control)
         return row
 
-    def _group_skill_rows(self, rows, controls, *, home, workspace, writable, installed):
+    def _group_skill_rows(self, rows, controls, natives, *, home, workspace, writable, installed):
         """Deduplicate only comparable identical same-name Skills.
 
-        Different or non-comparable content stays a separate safe identity with an
-        explicit version list.  The merged case is backed by one managed source and
-        one ManagedControl snapshot; it does not chain native controls.
+        Different or non-comparable content stays a separate version of one group;
+        on the global page, enabling a version replaces the one in use. The merged
+        case is one managed source whose switch also covers the hosts' own copies.
         """
         started = time.monotonic()
         by_name = {}
@@ -419,7 +401,7 @@ class ResourceOperations:
             scan["groups"].append({"name": name, "versions": len(measured),
                                    "identical": identical})
             merged = (self._merge_managed_skill_group(
-                name, measured, controls, home=home, workspace=workspace,
+                name, measured, controls, natives, home=home, workspace=workspace,
                 writable=writable, installed=installed) if identical else None)
             if merged is not None:
                 merged_sources = {_skill_source(row).resolve() for row in measured
@@ -433,6 +415,49 @@ class ResourceOperations:
                             controls.pop((row["id"], host["host"]), None)
                 live.append(merged)
                 continue
+            # 内容相同又没在用的副本不算另一个版本；优先留在用的，其次邮局保管的。
+            kept, spares = {}, []
+            kept_root = managed_skills.versions_root(home)
+            ids = {row["id"] for row in candidates}
+            for row in sorted(measured, key=lambda row: (
+                    _spare(row), not _inside(_skill_source(row), kept_root))):
+                same = kept.setdefault(row["content_sha"] if row["content_comparable"] else row["id"], [])
+                if same and _spare(row):
+                    same[0]["sources"] += row["sources"]
+                    spares.append(row)
+                else:
+                    same.append(row)
+            measured = [row for rows in kept.values() for row in rows]
+            in_use = [row for row in measured if "source_path" not in row]
+            writers = [controls.get((row["id"], "shared"), (False, None))[1] for row in in_use]
+            if workspace is not None and len(measured) > 1:
+                for row in in_use:  # 项目里的同名条目互相遮挡，单独开关哪份都说不准
+                    row["managed_control"]["can_toggle"] = False
+                    controls.pop((row["id"], "shared"), None)
+            elif workspace is None and len(in_use) > 1:
+                # 宿主多按名字开关，一关就是全部同名：在用的几份合成一行、一个开关。
+                first, *rest = in_use
+                for row in rest:
+                    seen = {host["host"] for host in first["hosts"]}
+                    first["hosts"] += [host for host in row["hosts"] if host["host"] not in seen]
+                    first["sources"] += row["sources"]
+                    spares.append(row)
+                    measured.remove(row)
+                controls.pop((first["id"], "shared"), None)
+                first["managed_control"] = {"enabled": all(row["managed_control"]["enabled"] for row in in_use),
+                                            "can_toggle": all(writers)}
+                for host in first["hosts"]:
+                    host["can_toggle"] = False
+                    controls.pop((first["id"], host["host"]), None)
+                if all(writers):
+                    writers[0].members = sum((writer.members for writer in writers), ())
+                    controls[first["id"], "shared"] = first["managed_control"]["enabled"], writers[0]
+            for row in spares:
+                live.remove(row)
+                for host in ("shared", *native_resources.HOSTS):
+                    controls.pop((row["id"], host), None)
+            if len(measured) < 2:
+                continue
             group_id = hashlib.sha256(("skill-group\0" + name).encode()).hexdigest()
             versions = [{"id": row["id"], "content_sha": row.get("content_sha"),
                          "content_bytes": row.get("content_bytes"), "sources": row.get("sources", []),
@@ -444,38 +469,32 @@ class ResourceOperations:
                 row["versions"] = versions
                 row["version_selection_required"] = True
                 row["sources"] = sorted({source for item in versions for source in item["sources"]})
-                key = row["id"], "shared"
-                _, writer = controls.get(key, (False, None))
-                managed = isinstance(writer, managed_skills.ManagedControl)
-                if (managed and workspace is not None
-                        or _inside(row.get("source_path", ""), Path(home) / "shared-resources/skills")):
-                    continue
-                if managed:
-                    # A version collision blocks new links, but never strands owned links.
-                    writer.cleanup_only = True
-                    linked = writer.current()
-                    row["managed_control"] = {"enabled": linked, "can_toggle": linked}
-                    controls[key] = linked, writer
-                else:
-                    row["managed_control"]["can_toggle"] = False
-                    controls.pop(key, None)
+                _, writer = controls.get((row["id"], "shared"), (False, None))
+                if (workspace is None and isinstance(writer, managed_skills.ManagedControl)
+                        and not row.get("skill_source_unavailable")):
+                    writer.versions, writer.conflicts, writer.ignore_ids = kept_root, (), ids
+                    writer.natives = [native for native in writers if native]
+                    row.pop("skill_conflict", None)
+                    enabled = writer.current()
+                    row["managed_control"] = {"enabled": enabled, "can_toggle": True}
+                    controls[row["id"], "shared"] = enabled, writer
         scan["elapsed_ms"] = int((time.monotonic() - started) * 1000)
         return live, scan
 
-    def _attach_shared_native_control(self, row, controls, writable):
+    def _shared_native_control(self, row, controls, writable):
         """Give one native Skill identity a single switch over its installed hosts."""
         # DSH publishes discovery facts only. The native switch still controls the hosts
         # whose settings Office knows how to write. Managed links retain their own switch.
         hosts = [host for host in row["hosts"] if host["host"] != "dsh"]
+        # A host whose setting cannot be written stays out; the others still switch together.
         members = {host["host"]: controls[(row["id"], host["host"])][1]
                    for host in hosts
                    if host.get("enabled") is not None and (row["id"], host["host"]) in controls}
+        can_toggle = bool(writable and members)
+        hosts = [host for host in hosts if host["host"] in members] or hosts
         enabled = all(host.get("enabled") is True for host in hosts)
-        can_toggle = bool(writable and hosts and not row.get("skill_conflict") and len(members) == len(hosts))
         row["managed_control"] = {"enabled": enabled, "can_toggle": can_toggle}
-        if can_toggle:
-            controls[(row["id"], "shared")] = (
-                enabled, SharedNativeSkillControl(row["name"], hosts, members))
+        return SharedNativeSkillControl(row["name"], hosts, members) if can_toggle else None
 
     def _resource_catalog(self, workspace, writable, *, discover_sources=False, scan_out=None):
         home = Path(self.home)
@@ -507,19 +526,26 @@ class ResourceOperations:
                     host["enabled"] = False if not host["linked"] else None
         # 只有规范身份相同才去重；同名不同原件保留原生行与控制。
         owned = {row["id"] for row in managed}
-        merged = []
+        links = {link for paths in managed_skills._owned_map(home).get(managed_skills._targets(workspace)[0], {}).values()
+                 for link in paths}
+        merged, natives = [], {}
         for row in rows:
+            # 邮局自己建的链接由链接开关管，宿主装的那份才有原生开关。
+            row["hosts"] = [host for host in row["hosts"]
+                            if row["id"] not in owned or str(Path(host["source"]).parent) not in links]
+            natives[row["id"]] = native = self._shared_native_control(row, controls, writable)
             if row["id"] in owned:
                 for host in native_resources.HOSTS:
                     controls.pop((row["id"], host), None)
             else:
-                self._attach_shared_native_control(row, controls, writable)
+                if native:
+                    controls[row["id"], "shared"] = row["managed_control"]["enabled"], native
                 merged.append(row)
         merged.extend(managed)
         merged.extend(mcp)
         controls.update(mcp_controls)
         merged, skill_scan = self._group_skill_rows(
-            merged, controls, home=home, workspace=workspace, writable=writable, installed=installed)
+            merged, controls, natives, home=home, workspace=workspace, writable=writable, installed=installed)
         if scan_out is not None:
             scan_out.update(skill_scan)
         return sorted(merged, key=lambda row: (row["kind"], row["name"].lower(), row["id"])), controls
@@ -660,10 +686,6 @@ class ResourceOperations:
             except managed_skills.NameConflict as exc:
                 raise self.CoreError("conflict", exc.message("zh"), en=exc.message("en"),
                                      reason_code=exc.reason_code, paths=exc.paths) from exc
-            if (isinstance(control, managed_skills.ManagedControl)
-                    and control.cleanup_only and (enabled or (not current and replay is None))):
-                raise self.CoreError("capability_missing", "当前范围没有可写的原生开关",
-                                     en="No supported native control in this scope")
             must_apply = current != enabled or host == "shared"
             receipt = {"outcome_unknown": True} if must_apply else result
             workspaces = None

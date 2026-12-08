@@ -1,23 +1,4 @@
-"""发版事实 —— 只写一行 `releases` 记录，不铺读面、不建第二份发布史。
-
-规格（后端规格 §4.2 / §op 表）给 W3 两件事：`release.record`（版本、源提交、包含的
-Work → `release_ref`）与 `bindings.loaded_version`（宿主/runtime 侧）。本模块只做前者。
-
-三条边界：
-
-  · **判权只吃调用方在同一事务里给的权威答案**（`may_release`：涉及的每个项目都有 `project.manage`）。
-    不传就不办 —— 授权活性条件只有一处实现，这里不写第二套 SQL。
-  · **只写不读**：正式唯一写口是 Core 的 `release.record`（`_HANDLE_OPS` → 本模块）。
-    没有 `release.get` / `release.list` 这类查询 op，也不先铺一份"看发版历史"的读面：
-    "现在跑的是哪一版"是宿主事实（`bindings.loaded_version`），不是从记录里猜出来的；
-    真正的加载展示要用那个事实，届时另开 op，而不是把一份猜测放在这里等着被接。
-  · **非法引用零写**：`work_refs` 有一个不存在，整批拒绝、不落半份发布。
-    幂等走 storage 的 `action_replay`，与 `work.publish` 同一本账。
-
-`releases` 表在 `storage.SCHEMA` 里（与全部其它表同一处声明），建表与旧库补齐都归 storage；
-本模块不自建表、也不留"表还没落"的过渡探测 —— 那是净段缺位时的临时话术，净段落完就没有第二个
-真相可说了。
-"""
+"""发版事实 —— 只写一行 `releases` 记录，不铺读面、不建第二份发布史。"""
 import json
 import re
 
@@ -45,16 +26,7 @@ def not_releaser(actor):
 
 def record(storage, conn, actor, *, version, source_commit, work_refs,
            act_key, now_ts=None, may_release=None):
-    """记一次发版：版本、源提交、包含的 Work → `release_ref`。**调用方的事务里**执行。
-
-    `may_release(conn, actor) -> bool`：调用方在同一事务里给的权威判权（Core 的
-    治理/授权判据）。**必传** —— 授权的活性条件只有一处实现，本模块不再带第二套 SQL；
-    当前使用方给不出判权时，这个入口不接公开 op。
-
-    其余按惯例：`source_commit` 是 git sha（7–40 位十六进制）或 None；`work_refs`
-    每一个都必须真实存在，有一个不认识整批拒绝、零写。重放同 `act_key` 同参返回首次
-    结果，异参由 storage 的账拒 `conflict`。
-    """
+    """记一次发版：版本、源提交、包含的 Work → `release_ref`。**调用方的事务里**执行。"""
     require_actor(actor)
     if may_release is None:
         raise ResultRefused("invalid_request",

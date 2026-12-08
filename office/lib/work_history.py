@@ -1,21 +1,4 @@
-"""Work 的完整履历：事件流水、已决定的审核轮次、材料与关系的每一次变化。
-
-三件东西都只有**一个事实来源**，这里只做投影，不另存状态：
-
-  · **事件**（`work_events`）—— 每一次受控动作写一条，payload 里就是那一次的原样字段
-    （`sub_ref` / `review_ref` / `change_set` / `reason` / `evidence` / `from` / `to`）。这是
-    "谁、几点、做了什么、引用什么"的唯一出处。
-  · **审核轮次**（`reviews`）—— 每一轮是一条已作出的决定。它和事件不是两份：事件说"那一步
-    发生了什么"，轮次说"这一份提交被怎么判的"。履历要回答后者，所以按提交归一次组。
-  · **材料与关系**（`inputs` / `work_relations`）—— 当前还在的那些由 `work_business.get` 给；
-    这里额外给"哪些被改过、被谁、在什么时候"，因为它只写在事件 payload 里，读当前行是看不到的。
-
-`history=true` 才给这份完整履历。默认的 `work.get` 只给现状 —— 履历随历史线性增长，
-而日常处理靠的是当前状态、准确提交和最近一次退回（§7 第 13 条：看清最新决定、按引用找回原文）。
-
-`todo` 不在这里：它就是"现在能动手的 Work"，唯一实现是 `work_runnable.runnable_work`。
-同一个人在两处得到不同答案，比少一个读口糟得多。
-"""
+"""Work 的完整履历：事件流水、已决定的审核轮次、材料与关系的每一次变化。"""
 import json
 
 from work_result import _chunks
@@ -278,6 +261,27 @@ def combine_usage(groups):
             "estimated_events": sum(g["estimated_events"] for g in groups),
             "tokens": {k: sum(g["tokens"][k] for g in groups)
                        if groups and all(g["tokens"][k] is not None for g in groups) else None for k in USAGE_KEYS}}
+
+
+def attribute_usage(conn, actor=None, since=""):
+    """Estimate the Work behind calls that carry no receipt.
+
+    A delivery, wait or review claims its author's calls back to the previous step of that Work. When spells
+    overlap, the one that ended first claims the call. A temporary worker reports its own usage, so a delivery
+    in its manager's name claims nothing.
+    """
+    for spell in conn.execute(
+            "SELECT work_ref, actor, iif(op='work.review','reviewer','assignee') AS role,"
+            " CAST(strftime('%s',acted_at,'utc') AS INTEGER) AS ended,"
+            " (SELECT CAST(strftime('%s',p.acted_at,'utc') AS INTEGER) FROM work_events p WHERE p.work_ref=e.work_ref"
+            " AND p.seq<e.seq AND p.op NOT IN ('work.edit','work.references','work.reviewer','work.schedule')"
+            " ORDER BY p.seq DESC LIMIT 1) AS began FROM work_events e"
+            " WHERE op IN ('work.publish','work.wait','work.review') AND (? IS NULL OR actor=?) AND acted_at>=?"
+            " AND (op='work.review' OR NOT EXISTS (SELECT 1 FROM meta WHERE k='work.once:'||e.work_ref)) ORDER BY ended, seq",
+            (actor, actor, since)).fetchall():
+        conn.execute("UPDATE usage SET work_ref=?, role_in_work=?, attribution='estimated'"
+                     " WHERE actor=? AND work_ref IS NULL AND at>? AND at<=?",
+                     (spell["work_ref"], spell["role"], spell["actor"], spell["began"], spell["ended"]))
 
 
 def usage(conn, work_ref):

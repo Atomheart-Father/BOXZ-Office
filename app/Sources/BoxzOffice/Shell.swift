@@ -22,6 +22,7 @@ struct Shell: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
+            .accessibilityHidden(desk.drawer != nil)
             if desk.drawer != nil {
                 Theme.scrim.onTapGesture { desk.drawer = nil }.transition(.opacity)
                 HStack(spacing: 0) {
@@ -112,7 +113,7 @@ private struct BossButton: View {
                 }
                 if !desk.book.unresolved.isEmpty { Text(tr("未决", "Unresolved")).font(Theme.Font.sub).foregroundStyle(Theme.bad) }
                 if let box = desk.inbox.value, let requests = desk.requests.value {
-                    let approvals = requests.items.filter { $0.bossCanApprove == true }.count
+                    let approvals = requests.items.filter { $0.bossCanApprove }.count
                     CountBlock(n: box.waiting + approvals, lowerBound: !box.waitingIsExact || !requests.complete || desk.requestCursor != nil)
                 } else { Text(tr("未知", "Unknown")).font(Theme.Font.sub) }
             }

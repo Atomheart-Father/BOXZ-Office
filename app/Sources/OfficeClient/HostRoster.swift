@@ -47,10 +47,6 @@ public struct HostThread: Sendable, Equatable, Identifiable {
         bindings.contains { $0.mailbox == address }
     }
 
-    public func managedProjects(in projects: [ProjectDetail]) -> [ProjectDetail] {
-        projects.filter { project in project.managers.contains { carries($0.to) } }
-    }
-
     public var positionAddresses: [String] {
         Set(bindings.compactMap(\.position)).sorted()
     }
@@ -72,26 +68,5 @@ public struct HostThread: Sendable, Equatable, Identifiable {
         }
         return sessionRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? tr("会话未知", "Session unknown") + " · " + primary.bindingID : sessionRef
-    }
-}
-
-public enum Unassigned {
-    /// 缺项目明细时不能把读不到席位的线程算成未分配。
-    public static func derive(hosts: Outcome<HostPage>, projects: Outcome<[ProjectDetail]>) -> Outcome<[HostBinding]> {
-        hosts.flatMap { h in
-            projects.map { ps in
-                var roster = Set<String>()
-                for p in ps {
-                    roster.formUnion(p.managers.map(\.to)); roster.formUnion(p.participants.map(\.to))
-                    roster.formUnion(p.positions.map(\.to)); roster.formUnion(p.positions.compactMap(\.holder))
-                }
-                let assigned = Set(h.threads.filter { thread in
-                    thread.bindings.contains { binding in
-                        binding.position != nil || roster.contains(binding.actor) || roster.contains("@" + binding.actor)
-                    }
-                }.flatMap(\.bindings).map(\.bindingID))
-                return h.bindings.filter { !assigned.contains($0.bindingID) }
-            }
-        }
     }
 }

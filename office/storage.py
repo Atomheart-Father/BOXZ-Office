@@ -10,7 +10,6 @@ import json
 import math
 import errno
 import os
-import random
 import re
 import shutil
 import tempfile
@@ -24,16 +23,11 @@ from pathlib import Path
 SCHEMA_VERSION = "office-core/5"
 _ROUND_CONTENT_VERSION = "ALTER TABLE round_ref ADD COLUMN content_version INTEGER"
 PROJECT_ARCHIVE_PREFIX = "project.archived:"
-HOST_PROGRESS_KINDS = ("model_progress", "tool_progress")
-HOST_PROGRESS_RETENTION = 7 * 24 * 60 * 60
-_PROGRESS_FLOOR_KEY = "host_progress_floor"
-_PROGRESS_AT_SQL = "CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$._progress_at') END"
-_PROGRESS_KIND_SQL = "CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.kind') END"
-_PROGRESS_ACTIONS_SQL = (f"op='host.event' AND {_PROGRESS_KIND_SQL} IN ({', '.join(map(repr, HOST_PROGRESS_KINDS))})"
-                         f" AND typeof({_PROGRESS_AT_SQL}) IN ('integer','real')")
+HOST_EVENT_RETENTION = 7 * 24 * 60 * 60
+_HOST_EVENT_FLOOR_KEY = "host_progress_floor"
 _CONFIG_COMMIT_LOCK_STATE = threading.local()
-_CONFIG_BACKUP_KEEP = 20
-_CONFIG_ROLE_BACKUP_RE = re.compile(r"^config\.role\.\d{20,}-[0-9a-f]+\.bak$")
+
+
 
 
 def prune_backups(newest, *, pattern, marker):
@@ -53,12 +47,6 @@ def prune_backups(newest, *, pattern, marker):
     except OSError:
         failures.append(newest.parent.name)
     return {"pruned": pruned, "retention_errors": failures}
-
-
-def _config_lock_depth(home):
-    held = getattr(_CONFIG_COMMIT_LOCK_STATE, "held", {})
-    entry = held.get(str(Path(home).resolve()))
-    return int(entry.get("depth") or 0) if isinstance(entry, dict) else 0
 
 
 @contextlib.contextmanager
@@ -132,52 +120,6 @@ def config_commit_lock(home, *, blocking=True, timeout=None):
         raise
 
 
-def _reject_duplicate_config_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("重复 JSON 键: %s" % key)
-        result[key] = value
-    return result
-
-
-def _backup_config_locked(root, raw_bytes):
-    logs = root / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    backup = None
-    for _ in range(5):
-        stamp = "%020d-%s" % (time.time_ns(), "".join(
-            random.choice("0123456789abcdef") for _ in range(6)))
-        candidate = logs / ("config.role.%s.bak" % stamp)
-        try:
-            fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            continue
-        except OSError:
-            break
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                fd = None
-                stream.write(raw_bytes)
-            backup = candidate
-        except OSError:
-            if fd is not None:
-                os.close(fd)
-            try:
-                candidate.unlink()
-            except OSError:
-                pass
-        break
-    try:
-        owned = sorted(path for path in logs.glob("config.role.*.bak")
-                       if _CONFIG_ROLE_BACKUP_RE.match(path.name))
-        for path in owned[:-_CONFIG_BACKUP_KEEP]:
-            path.unlink()
-    except OSError:
-        pass
-    return backup
-
-
 def _atomic_config_write(path, payload, *, exclusive=False):
     """Publish config bytes atomically while retaining the current target mode."""
     path = Path(path)
@@ -207,70 +149,6 @@ def _atomic_config_write(path, payload, *, exclusive=False):
         except OSError:
             pass
         raise
-
-
-def _config_write_locked(root, expected_version, mutate, authorize):
-    config = root / "config.json"
-    if not config.exists():
-        return (False, 404, {"ok": False, "saved": False, "projection": "not_applicable",
-                             "error": "还没有配置文件"})
-    raw_bytes = config.read_bytes()
-    current = hashlib.sha256(raw_bytes).hexdigest()
-    if current != expected_version:
-        return (False, 409, {"ok": False, "stale": True, "saved": False,
-                             "projection": "not_applicable",
-                             "error": "配置已被外部修改，页面差异已过期；请重新查看差异后再确认",
-                             "detail_obj": {"expected": expected_version, "current": current}})
-    if authorize is not None:
-        authorize()
-    try:
-        cfg = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_reject_duplicate_config_keys)
-    except ValueError as exc:
-        return (False, 400, {"ok": False, "saved": False, "projection": "not_applicable",
-                             "error": "现有配置不是合法 JSON：%s" % exc})
-    result = mutate(cfg, raw_bytes)
-    if not isinstance(result, (tuple, list)) or len(result) < 2:
-        raise TypeError("mutate must return (new_config, errors[, http_status, message])")
-    new_cfg, errors = result[0], result[1]
-    http_override = result[2] if len(result) > 2 else None
-    raw_message = result[3] if len(result) > 3 else None
-    if errors or new_cfg is None:
-        return (False, http_override or 400,
-                {"ok": False, "saved": False, "projection": "not_applicable",
-                 "error": raw_message or ("校验不通过，未落盘：" + "；".join((errors or ["未知错误"])[:4]))})
-    payload = (json.dumps(new_cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    try:
-        backup = _backup_config_locked(root, raw_bytes)
-    except OSError:
-        backup = None
-    if backup is None:
-        return (False, 500, {"ok": False, "saved": False, "projection": "not_applicable",
-                             "error": "无法创建配置备份（回滚点），已中止本次提交；配置保持原样"})
-    _atomic_config_write(config, payload)
-    return {"ok": True, "saved": True, "new_version": hashlib.sha256(payload).hexdigest(),
-            "bytes": len(payload), "backup": backup.name}
-
-
-def config_write_under_lock(home, expected_version, mutate, *, authorize=None, locked=False):
-    """CAS-update ``config.json`` with the shared lock, bounded backup, and atomic replace.
-
-    The ``mutate(cfg, raw_bytes)`` callback returns ``(new_cfg, errors[, http, message])``. If
-    ``locked=True``, the current thread must already hold ``config_commit_lock`` for this exact
-    resolved home; otherwise this function acquires the blocking shared lock itself. The callback,
-    filesystem state, and authorization remain caller-owned; no Core/CLI imports are made here.
-    """
-    if not isinstance(expected_version, str) or not callable(mutate):
-        raise TypeError("expected_version must be str and mutate must be callable")
-    root = Path(home).resolve()
-    if locked:
-        if _config_lock_depth(root) <= 0:
-            raise RuntimeError("locked=True without this home\'s config_commit_lock")
-        return _config_write_locked(root, expected_version, mutate, authorize)
-    with config_commit_lock(root) as acquired:
-        if not acquired:
-            raise RuntimeError("blocking config_commit_lock was not acquired")
-        return _config_write_locked(root, expected_version, mutate, authorize)
-
 
 
 _SCHEMA_LOCKS = {}
@@ -399,11 +277,7 @@ def _schema_is_current_readonly(db_path, *, verify_definitions=False):
 
 
 def _iter_schema_statements(sql):
-    """按顶层 `;` 切 `SCHEMA`，**逐字节保留原文**（含注释/缩进）。
-
-    ★ 不用 `str.split(";")`：将来有人在字符串里写 `';'` 就会切错；
-      `sqlite3.complete_statement` 是 SQLite 自己的判断。
-    """
+    """按顶层 `;` 切 `SCHEMA`，**逐字节保留原文**（含注释/缩进）。"""
     buf = []
     for line in sql.splitlines(keepends=True):
         buf.append(line)
@@ -663,7 +537,7 @@ CREATE TABLE IF NOT EXISTS releases(
 --   分项上报的宿主，tokens_in 计未缓存输入及已知缓存写，tokens_cache 单存缓存读。
 --   cost 保留用于兼容旧数据库，当前用量不读写。
 --   `role_in_work` NULL = 归属不到承办/审核（照实留着，不挑一个安上）。
---   `attribution` = measured | estimated | unassigned：仅在可信记录明确关联 Work 时才是 measured。
+--   `attribution` = measured | estimated | unassigned：仅在可信记录明确关联 Work 时才是 measured，按接手到交付的时段推的是 estimated。
 CREATE TABLE IF NOT EXISTS usage(
   entry_id TEXT PRIMARY KEY, harness TEXT NOT NULL, binding_id TEXT, actor TEXT NOT NULL,
   position TEXT, work_ref TEXT, role_in_work TEXT,
@@ -705,8 +579,7 @@ def required_columns_from_schema(schema_ddl):
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(schema_ddl)
-        # ★ 排除 `sqlite_sequence`：它由 AUTOINCREMENT 自动创建，**不是我们的表**，
-        #   不该出现在"必需列"清单里（否则自检会去要求它）。
+        # `sqlite_sequence` is created by AUTOINCREMENT, not by this schema.
         tables = [r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
             " AND name NOT LIKE 'sqlite_%'")]
@@ -722,11 +595,12 @@ _SYSTEM_FACT_INDEX = ("CREATE INDEX IF NOT EXISTS ix_letters_system_fact ON lett
                       "CASE WHEN json_valid(meta_json) THEN json_extract(meta_json,'$.fact_key') END)")
 _DERIVED_INDEXES = {
     "work_events_work_seq": "CREATE INDEX IF NOT EXISTS work_events_work_seq ON work_events(work_ref, seq)",
+    "usage_unassigned": "CREATE INDEX IF NOT EXISTS usage_unassigned ON usage(actor, at) WHERE work_ref IS NULL",
     "ix_letters_system_fact": _SYSTEM_FACT_INDEX,
     "ix_letter_states_box": "CREATE INDEX IF NOT EXISTS ix_letter_states_box ON letter_states(box, state, letter_id)",
-    "ix_actions_progress_age": (f"CREATE INDEX IF NOT EXISTS ix_actions_progress_age ON actions({_PROGRESS_AT_SQL})"
-                                f" WHERE {_PROGRESS_ACTIONS_SQL}"),
 }
+#: Dropped on open; a snapshot taken earlier may still carry it.
+_RETIRED_INDEX = "ix_actions_progress_age"
 
 
 
@@ -788,6 +662,7 @@ def _schema_definitions_match(conn):
             expected.execute(_ROUND_CONTENT_VERSION)
         wanted = {row[0]: row[1:] for row in expected.execute(query)}
     found = {row[0]: row[1:] for row in conn.execute(query)}
+    found.pop(_RETIRED_INDEX, None)
     for name in _DERIVED_INDEXES.keys() - found.keys():
         del wanted[name]
     if any(found.get(name) != definition for name, definition in wanted.items()):
@@ -978,6 +853,7 @@ class Storage:
                 conn.execute(_ROUND_CONTENT_VERSION)
             for definition in _DERIVED_INDEXES.values():
                 conn.execute(definition)
+            conn.execute("DROP INDEX IF EXISTS " + _RETIRED_INDEX)
         finally:
             conn.close()
 
@@ -990,9 +866,7 @@ class Storage:
         if dest.exists() and any(dest.iterdir()):
             raise StorageError("invalid_request", "备份目标不是空目录：%s" % dest,
                                en="the backup destination is not empty")
-        # ★ 先在**暂存目录**里做完、校验过再落位：校验放在拷贝之后会让一次拒绝留下半成品把 dest 占住
-        #   （修好源也不能重试）。也不用 `?mode=ro` 开源库 —— 只读连接在 WAL 上可能漏掉最新提交。
-        # 暂存名唯一：两个进程同时备份同一个 DEST 互不踩（确定性名字会被后起的 rmtree 掉）。
+        # 先在唯一的暂存目录里做完并校验再落位，失败不占住 dest。源库不用 mode=ro 打开，否则可能漏掉 WAL 里的最新提交。
         staging = Path(tempfile.mkdtemp(dir=dest.parent, prefix=dest.name + ".partial-"))
         try:
             with directory_lock(self.db_path.parent, exclusive=False):
@@ -1144,24 +1018,33 @@ class Storage:
                 conn.close()
 
     @staticmethod
-    def progress_is_expired(conn, event_ts):
-        row = conn.execute("SELECT v FROM meta WHERE k=?", (_PROGRESS_FLOOR_KEY,)).fetchone()
+    def host_event_is_expired(conn, event_ts):
+        row = conn.execute("SELECT v FROM meta WHERE k=?", (_HOST_EVENT_FLOOR_KEY,)).fetchone()
         return row is not None and event_ts <= float(row[0])
 
-    PROGRESS_PRUNE_LIMIT = 1000
+    HOST_EVENT_PRUNE_LIMIT = 5000
 
-    def expire_progress_actions(self, *, now_ts=None):
-        cutoff = (time.time() if now_ts is None else now_ts) - HOST_PROGRESS_RETENTION
+    def expire_host_events(self, *, now_ts=None):
+        """Drop old host-event receipts and settled tool deadlines; True while more remain.
+
+        Events older than the floor are refused, so a late replay cannot run again without its receipt.
+        """
+        cutoff = (time.time() if now_ts is None else now_ts) - HOST_EVENT_RETENTION
+        limit = self.HOST_EVENT_PRUNE_LIMIT
         with self.transaction() as conn:
-            # Retire the event time in the same transaction as its receipts. Never move
-            # the floor backward after pruning, even if the service clock moves backward.
-            cutoff = conn.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET"
-                                  " v=max(CAST(meta.v AS REAL),CAST(excluded.v AS REAL)) RETURNING v",
-                                  (_PROGRESS_FLOOR_KEY, cutoff)).fetchone()[0]
-            return conn.execute(f"DELETE FROM actions WHERE rowid IN (SELECT rowid FROM actions"
-                                f" WHERE {_PROGRESS_ACTIONS_SQL} AND ({_PROGRESS_AT_SQL})<=?"
-                                f" ORDER BY {_PROGRESS_AT_SQL} LIMIT ?)",
-                                (float(cutoff), self.PROGRESS_PRUNE_LIMIT)).rowcount
+            # The floor never moves backward, even if the service clock does.
+            cutoff = float(conn.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET"
+                                        " v=max(CAST(meta.v AS REAL),CAST(excluded.v AS REAL)) RETURNING v",
+                                        (_HOST_EVENT_FLOOR_KEY, cutoff)).fetchone()[0])
+            before = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cutoff))
+            # Receipts are appended in time order, so the oldest ones come first without an index.
+            old = [(row["rowid"],) for row in conn.execute(
+                "SELECT rowid, created_at FROM actions WHERE op='host.event' ORDER BY rowid LIMIT ?", (limit,))
+                if row["created_at"] <= before]
+            conn.executemany("DELETE FROM actions WHERE rowid=?", old)
+            tools = conn.execute("DELETE FROM due WHERE rowid IN (SELECT rowid FROM due WHERE kind='tool_hang'"
+                                 " AND state='cleared' AND updated_at<=? LIMIT ?)", (cutoff, limit)).rowcount
+        return len(old) == limit or tools == limit
 
     @staticmethod
     def action_replay(conn, actor, op, act_key, params):

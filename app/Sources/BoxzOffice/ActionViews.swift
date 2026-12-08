@@ -98,7 +98,6 @@ struct PhaseLine: View {
             line(tr("版本已变", "Version changed") + (v.map { tr("（当前版本 \($0)）", "(current version \($0))") } ?? "") + tr("  这一笔没有发生", "  This one did not happen"), tone: Theme.bad)
         case .unknown(let d): line(tr("结果未知  \(d)", "Result unknown  \(d)"))
         case .notConnected(let d): line(tr("未连接  \(d)  没有发出", "Not connected  \(d)  Not sent"))
-        case .disabled(let reason): line(reason)
         }
     }
     private func line(_ s: String, tone: Color = Theme.ink2) -> some View {
@@ -123,11 +122,10 @@ struct RequestList: View {
     var body: some View {
         VStack(alignment: .leading) {
         if desk.requestCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadRequests(cursor: nil) } } }
-        BoxButton(title: tr("重试本页", "Retry page")) { Task { await desk.loadRequests(cursor: desk.requestCursor) } }
+        if case .done = desk.requests, desk.requests.value == nil { BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadRequests(cursor: desk.requestCursor) } } }
         PanelBody(panel: desk.requests) { page in
             VStack(alignment: .leading, spacing: 0) {
-                if desk.isFixture { Chip(text: tr("模拟数据", "Sample data"), style: .dashed).padding(.bottom, 12) }
-                if page.items.isEmpty { Text(tr("0 条", "0 items")).font(Theme.Font.body).foregroundStyle(Theme.ink3) }
+                if page.items.isEmpty { Text(tr("无", "None")).font(Theme.Font.body).foregroundStyle(Theme.ink3) }
                 ForEach(page.items) { RequestRow(desk: desk, request: $0) }
                 if let next = page.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadRequests(cursor: next) } } }
             }
@@ -143,7 +141,7 @@ enum Labels {
     }
     /// 提交状态：认得的才译，不认得的原样显示。
     static func submissionState(_ s: String) -> String {
-        switch s { case "effective": tr("生效", "Effective"); default: s }
+        switch s { case "effective": tr("生效", "Effective"); case "accepted": tr("已通过", "Accepted"); case "returned": tr("已退回", "Returned"); case "replaced": tr("已替换", "Replaced"); default: s }
     }
     /// 申请项码（后端：`project:create`、`grant:<范围>`、`holder:@岗位`）→ 一句话；认不得的原样。
     static func requestItem(_ code: String) -> String {
@@ -155,9 +153,6 @@ enum Labels {
         case "holder": return tr("岗位持有人 ", "Position holder ") + parts[1]
         default: return code
         }
-    }
-    static func quota(_ q: String) -> String {
-        switch q { case "exhausted": tr("额度用完", "Quota exhausted"); default: q }
     }
 }
 
@@ -177,8 +172,7 @@ private struct RequestRow: View {
     var body: some View {
         let r = request
         let key = "decide:" + r.ref
-        let canApprove = r.bossCanApprove == true           // nil = 后端没说：不画按钮，也不写"批不了"
-        let blocked = desk.fixtureBlocksWrite(.decide(ref: r.ref, version: r.version, decision: .approve))
+        let canApprove = r.bossCanApprove
         let finished: Bool = { if case .done? = desk.actions[key]?.phase { return true }; return false }()
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -199,29 +193,19 @@ private struct RequestRow: View {
                     Text(body).font(Theme.Font.f14).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            // 多项申请：已批的和还差的分开写；后端没给 approved = 不写"已批"，也不猜还差哪几项。
-            let items = r.items ?? [], done = r.approved ?? []
-            let waiting = items.filter { !done.contains($0) }
-            if !items.isEmpty {
-                if done.isEmpty { Text(items.map(Labels.requestItem).joined(separator: "、") + (r.bossCanApprove == false ? tr("（你批不了）", "(you cannot approve)") : "")).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(2) }
-                else {
-                    Text(tr("已批 ", "Approved ") + done.map(Labels.requestItem).joined(separator: "、")).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(2)
-                    if !waiting.isEmpty { Text(tr("还差 ", "Waiting ") + waiting.map(Labels.requestItem).joined(separator: "、") + (r.bossCanApprove == false ? tr("（你批不了）", "(you cannot approve)") : "")).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink2).lineLimit(2) }
-                }
-            } else if !done.isEmpty {
-                Text(tr("已批 ", "Approved ") + done.map(Labels.requestItem).joined(separator: "、")).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(2)
+            if canApprove {
+                Text(r.approvable.map(Labels.requestItem).joined(separator: tr("、", ", "))).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(2)
             }
             if canApprove && desk.actions[key] == nil {
                 HStack(spacing: 8) {
-                    BoxButton(title: tr("同意", "Approve"), disabled: blocked) {
+                    BoxButton(title: tr("同意", "Approve")) {
                         desk.beginAction(key, .decide(ref: r.ref, version: r.version, decision: .approve))
                     }
-                    BoxButton(title: tr("拒绝", "Refuse"), disabled: blocked) {
+                    BoxButton(title: tr("拒绝", "Refuse")) {
                         desk.beginAction(key, .decide(ref: r.ref, version: r.version, decision: .refuse))
                     }
                     HeldMark(desk: desk, key: key)
                 }
-                .help(blocked ? tr("模拟数据，不能写", "Sample data: cannot write") : "")
                 .padding(.top, 4)
             }
             ActionBox(desk: desk, key: key, request: r)

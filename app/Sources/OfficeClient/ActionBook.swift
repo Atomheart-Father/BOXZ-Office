@@ -1,7 +1,7 @@
 import Foundation
 
 /// 决策入口的状态机（纯逻辑，不碰界面和网络，单测直接测）。
-/// key = "decide:HR-2" / "reply:<信号>" / "review:<work_ref>"：一个意图一个 key。
+/// key = "decide:HR-2" / "reply:<信号>" / "review:<sub_ref>"：一个意图一个 key。
 
 /// 一次决策意图：发出去的内容在这里定死，重试时一个字都不改（幂等键对应的就是这一份内容）。
 public enum Intent: Equatable, Sendable, Codable {
@@ -18,8 +18,6 @@ public enum Intent: Equatable, Sendable, Codable {
     case startWork(workRef: String, version: Int)
     case periodic(PeriodicMutation)
     // Retained to decode pending launches from older App builds.
-    case runAssistant(workRef: String, version: Int)
-    case createAssistant(project: String, objective: String, acceptance: String, scope: String, reviewer: String)
     case review(workRef: String, subRef: String, decision: ReviewDecision)
     /// 给一个地址写信（不是回信）。
     case compose(to: String)
@@ -39,7 +37,7 @@ public enum Intent: Equatable, Sendable, Codable {
     public var needsText: Bool {
         switch self {
         case .compose, .positionDuties: true
-        case .unbind, .startWork, .runAssistant, .createAssistant, .periodic: false
+        case .unbind, .startWork, .periodic: false
         case .adminApproval, .batchWindow, .assistantProfile, .archive, .archiveCompleted, .takeover: false
         case .decide(_, _, let d): d == .refuse            // 拒绝可以不写原因，但给框
         case .reply: true
@@ -48,7 +46,7 @@ public enum Intent: Equatable, Sendable, Codable {
     }
     public var textRequired: Bool {
         switch self {
-        case .decide, .unbind, .startWork, .runAssistant, .createAssistant, .periodic, .adminApproval, .batchWindow, .assistantProfile,
+        case .decide, .unbind, .startWork, .periodic, .adminApproval, .batchWindow, .assistantProfile,
              .archive, .archiveCompleted, .positionDuties, .takeover: false
         case .reply, .compose: true
         case .review(_, _, let d): d == .return
@@ -59,7 +57,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .decide(_, _, let d): d == .approve ? tr("同意", "Approve") : tr("拒绝", "Refuse")
         case .adminApproval(let enabled): enabled ? tr("开启管理员审批", "Enable admin approval") : tr("停用管理员审批", "Disable admin approval")
         case .batchWindow(let seconds, _): tr("合批时间 \(seconds) 秒", "Batch window: \(seconds) seconds")
-        case .assistantProfile: tr("保存一次性助理设置", "Save one-shot assistant settings")
+        case .assistantProfile: tr("保存临时工设置", "Save temporary worker settings")
         case .reply: tr("回信", "Reply")
         case .archive: tr("归档", "Archive")
         case .archiveCompleted: tr("归档已结清", "Archive completed")
@@ -69,7 +67,6 @@ public enum Intent: Equatable, Sendable, Codable {
         case .unbind: tr("下线", "Take offline")
         case .startWork: tr("开始 Work", "Start Work")
         case .periodic: tr("保存周期 Work", "Save recurring Work")
-        case .runAssistant, .createAssistant: tr("启动临时工", "Start temporary worker")
         case .review(_, _, let d): d == .accept ? tr("通过", "Accept") : tr("退回", "Return")
         }
     }
@@ -86,8 +83,6 @@ public enum ActionPhase: Equatable, Sendable {
     /// 结果未知：可能已提交。只允许"用同一个键再发"，不允许改内容。
     case unknown(detail: String)
     case notConnected(detail: String)
-    /// 这一笔没有发：夹具页上的申请 / 绑定是假的，不能写。
-    case disabled(reason: String)
 }
 
 public struct ActionState: Equatable, Sendable {
@@ -101,21 +96,20 @@ public struct ActionState: Equatable, Sendable {
     }
     /// 一个意图一个键；重试沿用，被明确拒绝后改后重发才换新键。
     public var actKey: String
-    public var retryRef: String?
     public var mayHaveCommitted = false
     public var phase: ActionPhase = .editing
 
     public init(intent: Intent, subject: String = "", text: String = "", need: String = "", actKey: String,
-                retryRef: String? = nil, phase: ActionPhase = .editing) {
+                phase: ActionPhase = .editing) {
         self.intent = intent; self.subject = subject; self.text = text; self.need = need
-        self.actKey = actKey; self.retryRef = retryRef; self.phase = phase
+        self.actKey = actKey; self.phase = phase
     }
 }
 
 public struct ActionBook: Equatable, Sendable {
     /// 界面上正在显示的。
     public var actions: [String: ActionState] = [:]
-    /// 结果未知、被"关闭"收起来的：键 / retry_ref / 内容都原样留着，直到这一笔有了确切结果。
+    /// 结果未知、被"关闭"收起来的：键 / 内容都原样留着，直到这一笔有了确切结果。
     public private(set) var held: [String: ActionState] = [:]
 
     public init() {}
@@ -137,12 +131,9 @@ public struct ActionBook: Equatable, Sendable {
 
     /// 开始一个意图。该 key 下有"结果未知"的旧笔：不管点的是哪个按钮，都回到那一笔（同一个键、同一份内容）。
     public mutating func begin(_ key: String, _ intent: Intent, subject: String = "", text: String = "",
-                               allowed: Bool, deniedReason: String, newKey: () -> String) {
+                               newKey: () -> String) {
         if let h = held[key] { actions[key] = h; held[key] = nil; return }
         if let a = actions[key], a.phase == .sending || a.mayHaveCommitted { return }
-        guard allowed else {
-            actions[key] = ActionState(intent: intent, actKey: "-", phase: .disabled(reason: deniedReason)); return
-        }
         actions[key] = ActionState(intent: intent, subject: subject, text: text, actKey: newKey())
     }
 
@@ -158,7 +149,7 @@ public struct ActionBook: Equatable, Sendable {
     /// 被明确拒绝（不是版本冲突）之后改一改再发：回到编辑，换新键（旧键对应的是被拒的那一份内容）。
     public mutating func reedit(_ key: String, newKey: () -> String) {
         guard var a = actions[key], case .refused = a.phase else { return }
-        a.phase = .editing; a.actKey = newKey(); a.retryRef = nil
+        a.phase = .editing; a.actKey = newKey()
         actions[key] = a
     }
 
@@ -187,7 +178,7 @@ public struct ActionBook: Equatable, Sendable {
             a.mayHaveCommitted = false; held[key] = nil; refresh = true
             if reason == "version_conflict" || reason == "sub_not_current" || (c == "conflict" && v != nil) { a.phase = .versionChanged(currentVersion: v) }
             else { a.phase = .refused(code: c, message: m) }
-        case .unknown(let d, let r): a.mayHaveCommitted = true; a.phase = .unknown(detail: d); if let r { a.retryRef = r }; refresh = true
+        case .unknown(let d): a.mayHaveCommitted = true; a.phase = .unknown(detail: d); refresh = true
         case .notConnected(let d): a.phase = a.mayHaveCommitted ? .unknown(detail: d) : .notConnected(detail: d)
         }
         if wasHeld {

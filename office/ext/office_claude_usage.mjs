@@ -1,5 +1,5 @@
-import {closeSync, fstatSync, openSync, readSync} from 'node:fs';
-import {basename} from 'node:path';
+import {closeSync, fstatSync, openSync, readSync, readdirSync, statSync} from 'node:fs';
+import {basename, dirname, join} from 'node:path';
 import {createHash} from 'node:crypto';
 
 // W4 Claude Code usage: the hook event hands us the session's own transcript. Only what the host already
@@ -10,8 +10,8 @@ import {createHash} from 'node:crypto';
 // a later event, because Core keeps the first row it sees. The receipt is whatever renderToolResult leaves in
 // the model-side text (compact JSON, `ok` stripped); a refusal renders as prose and simply is not JSON.
 // Called from SessionStart and UserPromptSubmit only: by the next prompt every earlier tool result is on disk.
-const WINDOW = 4 * 1024 * 1024;
-const RECEIPT = {office_work_publish: 'sub_ref', office_work_review: 'review_ref'};
+const WINDOW = 64 * 1024 * 1024;     // one turn of screenshots or tool output can run past ten
+export const RECEIPT = {office_work_publish: 'sub_ref', office_work_review: 'review_ref'};
 
 export function tail(path) {
   let fd; try { fd = openSync(path, 'r'); } catch { return []; }
@@ -24,8 +24,14 @@ export function tail(path) {
 
 export function claudeUsageEntries(path, session) {
   if (typeof path !== 'string' || basename(path) !== `${session}.jsonl`) return [];
-  const msgs = new Map(), results = new Map();
-  for (const line of tail(path)) {
+  const msgs = new Map(), results = new Map(), files = [path], dir = join(dirname(path), session, 'subagents');
+  try {
+    for (const name of readdirSync(dir, {recursive: true})) {
+      const file = join(dir, name);
+      if (name.endsWith('.jsonl') && Date.now() - statSync(file).mtimeMs < 86400e3) files.push(file);
+    }
+  } catch { /* this session has used no subagent */ }
+  for (const line of files.flatMap(file => tail(file))) {
     let r; try { r = JSON.parse(line); } catch { continue; }
     const m = r?.message;
     if (r?.type === 'assistant' && m?.id && Array.isArray(m.content)) {
@@ -58,7 +64,7 @@ export function claudeUsageEntries(path, session) {
     if (Date.parse(at)) entry.at = Date.parse(at) / 1000;
     out.push(entry);
   }
-  return out.slice(-200);
+  return out.sort((a, b) => (a.at ?? 0) - (b.at ?? 0)).slice(-500);
 }
 
 export async function reportClaudeUsage(client, event) {

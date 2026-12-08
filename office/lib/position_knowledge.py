@@ -8,7 +8,7 @@ LIMIT = 6000                 # 每岗正文字数上限（渲染后的整版）
 ENTRY_LIMIT = 400            # 每条上限
 WHEN_MAX = 8                 # 每条最多几个 when
 WHEN_ITEM_MAX = 120
-DEFAULT_SECTION = "实践"
+DEFAULT_SECTION = "Practice"
 OPS = ("add", "replace", "remove", "restore")
 HISTORY_SHOWN = 50           # 读口最多列几条快照索引
 USE_FOR = ("general", "plan", "execute", "review")
@@ -40,7 +40,7 @@ def render(position, entries):
             by_sec[sec] = []
             order.append(sec)
         by_sec[sec].append((e.get("text") or "").strip())
-    lines = ["# " + TEXT["title"]["zh"].format(role=position)]
+    lines = ["# " + position]
     for sec in order:
         lines += ["", "## " + sec]
         # 续行保持缩进，旧版本读取快照也能区分条目和子项。
@@ -228,14 +228,7 @@ def apply(conn, position, actor, now, **kw):
 
 def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, why=None, when=None, use_for=None,
           expected_version=None, to_version=None):
-    """在**调用方事务**里做一次写；返回结果事实。合并全由代码做，模型只给增量。
-
-    · add：id 由本模块分配；不需要 expected_version。
-    · replace / remove：`expected_version` = 这一条自己的版本（只校验这一条，别人改别条不冲突）。
-    · restore：`to_version` = 岗位快照号，`expected_version` = 岗位当前快照号；旧 id 全部退役、新 id 继续递增。
-    上限：操作后总长 > LIMIT 且比操作前长 ⇒ 拒（超限的岗位只能变短）；restore 越限放行；
-    replace 超 ENTRY_LIMIT 但不比原条长 ⇒ 放行。不截断、不自动压缩。
-    """
+    """在**调用方事务**里做一次写；返回结果事实。合并全由代码做，模型只给增量。"""
     if not isinstance(position, str) or not position.strip():
         raise Refused("invalid_request", "position_required")
     if op not in OPS:

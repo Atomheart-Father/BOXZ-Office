@@ -1,8 +1,8 @@
-# BOXZ OFFICE 六宿主接入与行为差异
+# BOXZ OFFICE 1.1 Preview 4.1 六宿主接入与行为差异
 
 [English](HOSTS.en.md) · [返回 README](../../README.md) · [使用指南](USER_GUIDE.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)
 
-BOXZ OFFICE 在六个 AI 宿主上暴露同一套 **41 个对外 `office_*` 工具**，但各宿主的原生接入通道、空闲唤醒、忙时插入、授权边界与资源投影存在差异。所有宿主均通过 `office_request_create({ "kind": "join", "reason": "..." })` 开通个人信箱，身份由受控端点注入。
+BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿主的原生接入通道、空闲唤醒、忙时插入、授权边界与资源投影存在差异。所有宿主均通过 `office_request_create({ "kind": "join", "reason": "..." })` 开通个人信箱，身份由受控端点注入。
 
 > **工具说明刷新**：MCP 协议为 `listChanged=false`，运行中的客户端不会自动收到新工具说明；**说明文字在重连或重载后更新，工具返回与系统信即时生效**。工作区映射用 `office_request_create(kind="workspace")`：新增留空 `params.expected_path`（撞名拒绝），确认改指已有映射时传原路径 `params.expected_path`（并发改动以 `workspace_changed` 拒绝）。
 
@@ -12,26 +12,26 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 **41 个对外 `office_*` 工�
 
 | 宿主 | 安装与接入方式 | 空闲自动唤醒 | 忙时收到行动信 | 授权与信任模型 | 工具暴露与本地资源（Skills / MCP） |
 |---|---|---|---|---|---|
-| **Codex Desktop** | 安装器自动通过 `codex mcp add` 登记 `office` MCP（`--codex-native`），并在 `~/.codex/hooks.json` 安装只上报原生运行状态的观测钩子（替换旧 Office 钩子、保留用户钩子） | 支持（原生队列 `thread/queue/add`） | `thread/queue/add` 入队，后续行动信经 `thread/queue/update` 追加到同一待处理项 | 保留 Codex 原生授权与工作区信任；项目 MCP 依赖工作区信任 | MCP 暴露 41 工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${CODEX_HOME:-~/.codex}/skills`（用户级）；托管 MCP：全局 + 项目 |
-| **Claude Code** | 安装器自动写入 `office-plugin`（MCP `--claude-native`）与原生 hooks（`settings.json`） | 支持 | `PostToolBatch` 钩子在当前工具批次返回后并入执行 | 保留 Claude Code 原生权限与信任流程 | 插件 MCP 暴露 41 工具；Skills 共享链接投影与扫描：`${CLAUDE_CONFIG_DIR:-~/.claude}/skills` 与 `<ws>/.claude/skills`；托管 MCP：全局 + 项目 |
-| **Pi** | 安装器自动安装原生扩展 `extensions/office-tools.ts` 并更新 `settings.json` | 支持 | 扩展在工具返回后的下一个安全边界并入当前执行 | 保留 Pi 原生信任；项目 MCP 依赖工作区信任 | 扩展原生暴露 41 工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills`、`<ws>/.pi/skills` 及配置路径；托管 MCP：全局 + 项目 |
-| **OpenCode** | 安装器自动写入全局插件 `plugins/office-postoffice/index.ts`；首次可配 `--opencode-workspace` 关闭该工作区空闲回收 | 支持 | 插件在工具边界通过原生 `steer` 并入当前执行 | 保留 OpenCode 原生权限 | 插件原生暴露 41 工具；Skills 共享链接投影：`.agents/skills` 与 `.claude/skills`，原生同时扫描 `${XDG_CONFIG_HOME:-~/.config}/opencode/skills`、`<ws>/.opencode/skills` 及配置路径；托管 MCP：全局 + 项目 |
-| **DeepSeek Harness (DSH)** | 安装器自动在 `~/.dsh/profiles/desktop/cordis.patch.yml` 写入带标记的 `office-dsh` 插件（保留其他插件，升级自动更新） | 支持（空闲时 `agent.followup`） | 回合运行中通过 `agent.steer` 注入 | 保留 DSH 原生权限 | 插件原生暴露 41 工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${DSH_HOME:-~/.dsh}/skills` 与 `<ws>/.dsh/skills`；托管 MCP：**仅全局**（不支持项目级覆盖） |
-| **Antigravity (AGY)** | 安装器自动登记 `~/.gemini/config/mcp_config.json`（`--agy-native`），并安装 `~/.local/bin/office-agy` | **`office-agy` 支持**；普通 `agy` 终端**不支持** | `office-agy` 忙时自动排队，待当前回合结束后自动续办 | `office-agy` 可记住它自己接入的 Office MCP，其他工具沿用 AGY 原生审批；其会话配置覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留 | MCP 暴露 41 工具；托管 MCP：全局（`~/.gemini/config/mcp_config.json`）+ 项目（`.agents/mcp_config.json`）；托管 Skills 暂不扫描也不投影到 AGY |
+| **Codex Desktop** | 安装器自动通过 `codex mcp add` 登记 `office` MCP（`--codex-native`），并在 `~/.codex/hooks.json` 安装只上报原生运行状态与用量的观测钩子（替换旧 Office 钩子、保留用户钩子） | 支持（原生队列 `thread/queue/add`） | `thread/queue/add` 入队，后续行动信经 `thread/queue/update` 追加到同一待处理项 | 保留 Codex 原生授权与工作区信任；项目 MCP 依赖工作区信任 | MCP 暴露工具；Skills 共享链接投影：`.agents/skills`（同名同内容优先直链 `${CODEX_HOME:-~/.codex}/skills` 副本，避免重复列出），原生同时扫描 `${CODEX_HOME:-~/.codex}/skills`（用户级）；托管 MCP：全局 + 项目 |
+| **Claude Code** | 安装器自动写入 `office-plugin`（MCP `--claude-native`）与原生 hooks（`settings.json`） | 支持 | `PostToolBatch` 钩子在当前工具批次返回后并入执行 | 保留 Claude Code 原生权限与信任流程 | 插件 MCP 暴露工具；Skills 共享链接投影与扫描：`${CLAUDE_CONFIG_DIR:-~/.claude}/skills` 与 `<ws>/.claude/skills`；托管 MCP：全局 + 项目 |
+| **Pi** | 安装器自动安装原生扩展 `extensions/office-tools.ts` 并更新 `settings.json` | 支持 | 扩展在工具返回后的下一个安全边界并入当前执行 | 保留 Pi 原生信任；项目 MCP 依赖工作区信任 | 扩展原生暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills`、`<ws>/.pi/skills` 及配置路径；托管 MCP：全局 + 项目 |
+| **OpenCode** | 安装器自动写入全局插件 `plugins/office-postoffice/index.ts`；首次可配 `--opencode-workspace` 关闭该工作区空闲回收 | 支持 | 插件在工具边界通过原生 `steer` 并入当前执行 | 保留 OpenCode 原生权限 | 插件原生暴露工具；Skills 共享链接投影：`.agents/skills` 与 `.claude/skills`，原生同时扫描 `${XDG_CONFIG_HOME:-~/.config}/opencode/skills`、`<ws>/.opencode/skills` 及配置路径；托管 MCP：全局 + 项目 |
+| **DeepSeek Harness (DSH)** | 安装器自动在 `~/.dsh/profiles/desktop/cordis.patch.yml` 写入带标记的 `office-dsh` 插件（保留其他插件，升级自动更新） | 支持（空闲时 `agent.followup`） | 回合运行中通过 `agent.steer` 注入 | 保留 DSH 原生权限 | 插件原生暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${DSH_HOME:-~/.dsh}/skills` 与 `<ws>/.dsh/skills`；托管 MCP：**仅全局**（不支持项目级覆盖） |
+| **Antigravity (AGY)** | 安装器自动登记 `~/.gemini/config/mcp_config.json`（`--agy-native`），并安装 `~/.local/bin/office-agy` | **`office-agy` 支持**；普通 `agy` 终端**不支持** | `office-agy` 忙时自动排队，待当前回合结束后自动续办 | `office-agy` 可记住它自己接入的 Office MCP，其他工具沿用 AGY 原生审批；其会话配置覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留 | MCP 暴露工具；托管 MCP：全局（`~/.gemini/config/mcp_config.json`）+ 项目（`.agents/mcp_config.json`）；托管 Skills 暂不扫描也不投影到 AGY |
 
 ---
 
 ## 各宿主实操与已知限制
 
 ### Codex Desktop
-- **配置与升级**：安装器检测 `codex` 可执行文件后自动更新 MCP `office` 命令与参数，保留用户已有配置和工具开关，并在 `~/.codex/hooks.json` 安装只上报原生运行状态的 Office 观测钩子（替换旧 Office 钩子、保留用户其他钩子）。升级后重连或开启新会话，用 `office_whoami` 核对 `loaded.version`。
+- **配置与升级**：安装器检测 `codex` 可执行文件后自动更新 MCP `office` 命令与参数，保留用户已有配置和工具开关，并在 `~/.codex/hooks.json` 安装只上报原生运行状态与用量的 Office 观测钩子（替换旧 Office 钩子、保留用户其他钩子；任意回合在 `Stop` 或 `Interrupt` 结束时都会上报用量）。升级后重连或开启新会话，用 `office_whoami` 核对 `loaded.version`。
 - **已知限制**：
   - 从未接收过用户输入的新线程可能可入队但缺少回合历史，该情形下的自动唤醒未经验证。
   - 原生队列删除接口无法以“队列内容仍为原 Office 文本”为条件删项，已入队的过期续办仍可能运行一次；后续新信不受影响。
 
 ### Claude Code
 - **配置与升级**：安装器检测 `claude` 后在 `$CLAUDE_CONFIG_DIR`（默认 `~/.claude`）写入 `office-plugin` 与 `settings.json` 钩子。升级后请**关闭窗口并以新进程 `claude --resume` 重开会话**（不要使用同进程 `/restart`，它不会重新触发 `SessionStart` 唤醒等待钩子），再用 `office_whoami` 核对版本。
-- **行为说明**：空闲时自动唤醒原会话；忙时通过 `PostToolBatch` 钩子在当前工具批次返回后注入合批信件。
+- **行为说明**：空闲时自动唤醒原会话；忙时通过 `PostToolBatch` 钩子在当前工具批次返回后注入合批信件。Claude Desktop 回退对话后自动沿用原 Office 绑定；用量统计覆盖 64 MB 尾部窗口及最近 24 小时内的子代理记录。
 
 ### Pi
 - **配置与升级**：安装器检测 `pi` 后在 `$PI_CODING_AGENT_DIR`（默认 `~/.pi/agent`）安装 `extensions/office-tools.ts`。升级后可在**原会话直接执行 `/reload`** 加载新版扩展，再用 `office_whoami` 确认 `loaded.version`。

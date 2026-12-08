@@ -75,7 +75,6 @@ enum Theme {
     enum Line {
         static let hair: CGFloat = 1                  // 分隔、描边徽标
         static let outline: CGFloat = 1.5             // 锁定 / 空心描边、连线
-        static let strong: CGFloat = 2.25             // 强关系连线
     }
 
     private static func dyn(_ light: UInt32, _ dark: UInt32, alpha: CGFloat = 1, darkAlpha: CGFloat? = nil) -> Color {

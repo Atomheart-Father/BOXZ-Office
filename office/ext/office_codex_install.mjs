@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {accessSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {isAbsolute, join, resolve} from 'node:path';
+import {officeHome} from './office_socket.mjs';
 
 const observed = new Map([['UserPromptSubmit', null], ['Stop', null], ['Interrupt', null], ['SessionEnd', null],
   ['PreToolUse', 'Bash'], ['PostToolUse', 'Bash']]);
@@ -10,7 +11,7 @@ const word = String.raw`(?:'[^']*'|\\'|[\w/.-])+`;
 const installedHook = new RegExp('^(?:/usr/bin/env POSTOFFICE_HOME=' + word + ' )?(' + word + ') (' + word + ') (?:observe|monitor)$');
 
 export function installCodexMonitor(home) {
-  home ||= process.env.POSTOFFICE_HOME || join(homedir(), 'office11');
+  home = officeHome(home);
   if (!isAbsolute(home)) throw Error('Office home must be absolute');
   const entry = join(home, 'runtime/office/ext/office_codex_delivery.mjs');
   accessSync(entry);

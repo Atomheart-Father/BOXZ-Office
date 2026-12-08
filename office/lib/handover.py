@@ -10,9 +10,6 @@ from pathlib import Path
 import storage
 from delivery import due
 
-with open(__file__[:-3] + "_text.json", encoding="utf-8") as _f:      # 系统信的文字在文字文件里
-    TEXT = json.load(_f)
-
 
 class HandoverOperations:
     """交还与岗位绑定事实（在 Core 的显式契约上）；申请/审批本体已退役。"""
@@ -126,8 +123,6 @@ class HandoverOperations:
             return actor == applicant or bool(current and current == self._request_person(conn, applicant))
         return current == applicant
 
-    _TEXT_NO_OPERATOR = TEXT["no_operator"]
-
     def _request_user(self):
         """用户 = 服务端 `config.panel.operator`（老板的个人主体，也是老板信箱的名字）；没配置 ⇒ None。"""
         panel = self._config().get("panel")
@@ -156,10 +151,10 @@ class HandoverOperations:
     def request_admin_set(self, actor, *, enabled, act_key, now_ts=None):
         self._check_actor(actor)
         if type(enabled) is not bool:
-            raise self.CoreError("invalid_request", "enabled 必须是布尔值", field="enabled")
+            raise self.CoreError("invalid_request", "enabled 必须是布尔值", en="enabled must be a boolean", field="enabled")
         with self._txn() as conn:
             if actor != self._request_user():
-                raise self.CoreError("forbidden", "只有老板可以设置管理员审批")
+                raise self.CoreError("forbidden", "只有老板可以设置管理员审批", en="Only the Boss can set admin approval")
             replay, digest = self.storage.action_replay(conn, actor, "request.admin_set", act_key, {"enabled": enabled})
             if replay is not None:
                 return replay
@@ -230,8 +225,8 @@ class HandoverOperations:
             ("cursor", cursor is None or (type(cursor) is int and 1 <= cursor < 2**63)),
         ):
             if not valid:
-                raise self.CoreError("invalid_request", TEXT["list_invalid"]["zh"],
-                                     en=TEXT["list_invalid"]["en"], field=field)
+                raise self.CoreError("invalid_request", "申请列表筛选或分页参数无效",
+                                     en="Invalid request-list filter or page parameter", field=field)
         requests, next_cursor = [], None
         with self._txn(read_only=True) as conn:
             authority = self._approval_authority(conn)
@@ -281,7 +276,7 @@ class HandoverOperations:
         return {"ok": True, "requests": requests, "next_cursor": next_cursor}
 
     def _request_as_op(self, actor, op, kind, target, params, act_key, now_ts):
-        """公开的 `project.create` / `grant.create` / `grant.revoke`（第 3 档）只提申请：管理员直办等于批了自己的申请（§3 硬规则）。
+        """公开的 `project.create` / `grant.create` / `grant.revoke`（第 3 档）只提申请：管理员直办等于批了自己的申请。
         用户自己提的由他自己批、当场办；别人的待批由管理员独立判断，拿不准转用户。真正执行只在申请批准的事务里。
         返回：办成 ⇒ 执行结果的字段加上申请号；待批 ⇒ 申请本身。"""
         got = self.request_create(actor, kind=kind, target=target, reason=op, params=params, act_key=act_key, now_ts=now_ts)
@@ -355,7 +350,7 @@ class HandoverOperations:
         return self._holder_execute(conn, actor, position, target, rparams, now, now_ts)
 
     def _request_prepare(self, conn, actor, kind, target, rparams):
-        """提交时的核对与锁定。unbind：目标是别人的、仍有效的绑定，锁定它的代次（批准时再核）；自己的绑定本人直接撤（第 0 档）。
+        """提交时的核对与锁定。unbind：目标仍有效，锁定它的代次（批准时再核）。
         broadcast：正文必填（`target` 是标题）；需要具体行动的部分不放进广播，另外发给责任人。"""
         if kind == "workspace":
             self._workspace_check(conn, target, rparams)
@@ -400,9 +395,6 @@ class HandoverOperations:
         expected = rparams.get("target_generation")
         if expected is not None and (type(expected) is not int or expected != row["generation"]):
             raise self.CoreError("conflict", "绑定已换代，请刷新后重新确认", en="Binding generation changed; refresh and confirm again", reason_code="binding_changed", expected=expected, current=row["generation"])
-        if row["actor"] == actor:
-            raise self.CoreError("invalid_request", "自己的绑定直接撤（binding.revoke），不用申请",
-                                 en="revoke your own binding directly (binding.revoke); no request needed", reason_code="own_binding")
         rparams["target_generation"] = row["generation"]
         rparams["target_binding_event"] = self._last_binding_event(conn, target)
 
@@ -540,14 +532,14 @@ class HandoverOperations:
              or re.fullmatch(r"(dsh)-((?:session-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", binding_id)
              or re.fullmatch(r"(opencode)-(ses_[A-Za-z0-9]+)", binding_id))
         if not (m and binding_id == applicant):
-            raise self.CoreError("invalid_request", "加入申请只能指向自己的候选会话", reason_code="join_self_only", field="target")
+            raise self.CoreError("invalid_request", "加入申请只能指向自己的候选会话", en="A join request can only name your own session", reason_code="join_self_only", field="target")
         surface, ref = m.groups()
         if surface == "pi":
             try:
                 ref, _ = self._pi_session_ref(rparams["session_ref"], ref)
                 rparams["session_ref"] = ref
             except (KeyError, OSError, ValueError, TypeError, AttributeError):
-                raise self.CoreError("invalid_request", "Pi 会话文件与申请身份不符", reason_code="join_session_mismatch")
+                raise self.CoreError("invalid_request", "Pi 会话文件与申请身份不符", en="The Pi session file does not match the requesting session", reason_code="join_session_mismatch")
         locked_actor, locked_generation = rparams.get("rejoin_actor"), rparams.get("rejoin_prev_generation")
         if locked_actor is not None or locked_generation is not None:
             current = conn.execute(
@@ -581,7 +573,7 @@ class HandoverOperations:
         return surface, ref
 
     def _unbind_apply(self, conn, binding_id, rparams, now, now_ts):
-        """撤别人的绑定：执行时对照申请锁定的绑定事实，变了就指出冲突、申请留在原地；真正撤销复用 `_binding_revoke_apply`。"""
+        """撤绑定：执行时对照申请锁定的绑定事实，变了就指出冲突、申请留在原地；真正撤销复用 `_binding_revoke_apply`。"""
         row = conn.execute("SELECT generation FROM bindings WHERE binding_id=? AND state='active' AND revoked_at IS NULL",
                            (binding_id,)).fetchone()
         now_gen = row["generation"] if row is not None else None
@@ -595,7 +587,7 @@ class HandoverOperations:
                                           vacate=vacate)
 
     def _broadcast_apply(self, conn, subject, rparams, act_key, now_ts):
-        """全员广播：同一事务里经受控的系统信发给每个有绑定的人和每个岗位。用 FYI 标明无需行动（产品 §7）。"""
+        """全员广播：同一事务里经受控的系统信发给每个有绑定的人和每个岗位。用 FYI 标明无需行动。"""
         boxes = [r[0] for r in conn.execute("SELECT actor FROM bindings WHERE state='active' AND revoked_at IS NULL"
                                             " UNION SELECT position FROM position_holders"
                                             " EXCEPT SELECT box FROM box_archive ORDER BY 1")]
@@ -609,18 +601,15 @@ class HandoverOperations:
         return {"letter_id": sent["letter_id"], "recipients": len(boxes)}
 
     def _request_letter(self, conn, to, ref, what, now_ts, *, approval_items=None, **fields):
-        """申请相关的系统信（同一事务；按 种类 + 申请号 + 收件人 去重）。`what` 是文字文件里的键。"""
+        """申请相关的系统信（同一事务；按 种类 + 申请号 + 收件人 去重）。`what` 是 messages.json 里 request_ 后的键。"""
         if fields.get("kind") == "read_mail" and fields["target"] in self._principals(to, conn):
             return
         if conn.execute("SELECT 1 FROM handover_requests WHERE request_ref=? AND kind='join' AND applicant=?", (ref, to)).fetchone():
             return                                           # 新人还没有信箱：批复不写给他
-        t = TEXT[what]
         fact, letter = self._request_notice_id(what, ref, to, fields.get("version", 1))
-        self.system_letter(
-            letter_id=letter, boxes=[to],
-            subject=t["subject"].format(ref=ref, **fields), body=t["body"].format(ref=ref, **fields),
-            need=t.get("need", ""), kind="request." + what, fact_key=fact, conn=conn, now_ts=now_ts,
-            approval_items=approval_items)
+        self.notice_letter("request_" + what, [to], {"ref": ref, **fields}, letter_id=letter,
+                           kind="request." + what, fact_key=fact, conn=conn, now_ts=now_ts,
+                           approval_items=approval_items)
 
     @staticmethod
     def _request_notice_id(what, ref, recipient, version):
@@ -687,8 +676,9 @@ class HandoverOperations:
     def _request_notify(self, conn, ref, applicant, kind, target, reason, groups, now_ts, *, version=1):
         for name, mine in sorted(groups.items()):
             if name != applicant:
+                names = self.notice_text(name, "request_items")
                 self._request_letter(conn, name, ref, "pending", now_ts, applicant=applicant, kind=kind,
-                                     target=target, reason=reason, items="、".join(TEXT["items"][i] for i in mine),
+                                     target=target, reason=reason, items=", ".join(names[i] for i in mine),
                                      version=version, approval_items=mine)
 
     def _pending_position_approval_routes(self, conn, now_ts, roles):
@@ -827,8 +817,7 @@ class HandoverOperations:
                                  reason_code="not_holder", tier=2, ask="现任")
         now = self._now(now_ts)
         self._binding_revoke_apply(conn, position, now_ms=self._now_ms(now_ts), now=now, vacate=True)
-        out = {"ok": True, "position": position, "vacated": True,
-               "note": "岗位空缺：信、Work、待办和岗位授权仍在岗位上，新任到岗后接着办"}
+        out = {"ok": True, "position": position, "vacated": True}
         self.storage.record_action(conn, actor, "handover.return", act_key, digest, out, now_ts)
         return out
 

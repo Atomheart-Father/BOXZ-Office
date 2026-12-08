@@ -586,7 +586,7 @@ def _install(package, home, journal, opencode_workspace=None):
             if binary:
                 launch_paths.append(str(Path(binary).expanduser().absolute().parent))
         cfg["EnvironmentVariables"] = {**host_env, "POSTOFFICE_HOME": str(home), "PATH": os.pathsep.join(
-            dict.fromkeys([*launch_paths, os.environ["PATH"]]))}
+            dict.fromkeys([*launch_paths, *os.environ["PATH"].split(os.pathsep)]))}
         cfg["StandardOutPath"] = cfg["StandardErrorPath"] = str(home / "logs/officed.log")
         staged(launch).write_bytes(plistlib.dumps(cfg))
         cli.parent.mkdir(parents=True, exist_ok=True)

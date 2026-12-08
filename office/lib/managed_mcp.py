@@ -47,10 +47,10 @@ def _host_relative_launch(definition):
 def _string_map(raw, name, field):
     value = raw.get(field, {})
     if not isinstance(value, dict):
-        raise DefinitionError(f"{name}: {field} 必须是字符串映射")
+        raise DefinitionError(f"{name}: {field} must be a string map")
     mapped = {key: item for key, item in value.items() if isinstance(key, str) and isinstance(item, str)}
     if set(mapped) != set(value):
-        raise DefinitionError(f"{name}: {field} 必须映射到字符串")
+        raise DefinitionError(f"{name}: {field} must map to strings")
     return mapped
 
 
@@ -95,24 +95,24 @@ def scan_is_portable(*, command="", args=(), env=None, headers=(), url=""):
 
 def _normalize(raw, name):
     if not NAME.fullmatch(name):
-        raise DefinitionError(f"非法 MCP 名称：{name!r}")
+        raise DefinitionError(f"invalid MCP name: {name!r}")
     if not isinstance(raw, dict):
-        raise DefinitionError(f"{name}: 定义必须是 JSON 对象")
+        raise DefinitionError(f"{name}: the definition must be a JSON object")
     unknown = set(raw) - {"name", "description", "transport", "command", "args", "cwd",
                           "env", "url", "headers", "enabled", "discovered"}
     if unknown:
-        raise DefinitionError(f"{name}: 不认识的字段 {sorted(unknown)}")
+        raise DefinitionError(f"{name}: unknown fields {sorted(unknown)}")
     if raw.get("name") not in (None, name):
-        raise DefinitionError(f"{name}: name 必须与文件名一致")
+        raise DefinitionError(f"{name}: name must match the file name")
     transport = raw.get("transport")
     if transport not in ("stdio", "streamable-http"):
-        raise DefinitionError(f"{name}: transport 必须是 stdio 或 streamable-http")
+        raise DefinitionError(f"{name}: transport must be stdio or streamable-http")
     enabled = raw.get("enabled", True)
     if type(enabled) is not bool:
-        raise DefinitionError(f"{name}: enabled 必须是布尔值")
+        raise DefinitionError(f"{name}: enabled must be a boolean")
     description = raw.get("description")
     if description is not None and not isinstance(description, str):
-        raise DefinitionError(f"{name}: description 必须是字符串")
+        raise DefinitionError(f"{name}: description must be a string")
     definition = {"name": name, "transport": transport, "enabled": enabled}
     if raw.get("discovered") is True:
         definition["discovered"] = True
@@ -120,26 +120,26 @@ def _normalize(raw, name):
         definition["description"] = description
     if transport == "stdio":
         if set(raw) & {"url", "headers"}:
-            raise DefinitionError(f"{name}: stdio 定义不能带 url/headers")
+            raise DefinitionError(f"{name}: a stdio definition cannot have url/headers")
         command = raw.get("command")
         if not isinstance(command, str) or not command.strip():
-            raise DefinitionError(f"{name}: stdio 需要非空 command")
+            raise DefinitionError(f"{name}: stdio needs a command")
         args = raw.get("args", [])
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-            raise DefinitionError(f"{name}: args 必须是字符串数组")
+            raise DefinitionError(f"{name}: args must be an array of strings")
         env = _string_map(raw, name, "env")
         cwd = raw.get("cwd")
         if cwd is not None and not isinstance(cwd, str):
-            raise DefinitionError(f"{name}: cwd 必须是字符串")
+            raise DefinitionError(f"{name}: cwd must be a string")
         definition.update(command=command, args=list(args), env=env)
         if cwd:
             definition["cwd"] = cwd
     else:
         if set(raw) & {"command", "args", "cwd", "env"}:
-            raise DefinitionError(f"{name}: Streamable HTTP 定义不能带 command/args/cwd/env")
+            raise DefinitionError(f"{name}: a Streamable HTTP definition cannot have command/args/cwd/env")
         url = raw.get("url")
         if not isinstance(url, str) or not re.match(r"^https?://", url):
-            raise DefinitionError(f"{name}: 需要 http(s) URL")
+            raise DefinitionError(f"{name}: an http(s) URL is required")
         headers = _string_map(raw, name, "headers")
         definition.update(url=url, headers=headers)
     if definition.get("discovered") and not scan_is_portable(
@@ -239,7 +239,7 @@ def register_scanned(office_home, definition, *, workspace=None):
     same name is rejected as a conflict instead of overwriting.
     """
     if not isinstance(definition, dict) or not isinstance(definition.get("name"), str):
-        raise DefinitionError("扫描结果缺少 MCP 名称")
+        raise DefinitionError("the scan result has no MCP name")
     normalized = _normalize({**definition, "discovered": True}, definition["name"])
     name = normalized["name"]
     existing = _load_existing(office_home, name, workspace)
@@ -365,10 +365,10 @@ def _sync_scopes(office_home, workspace, names, workspaces=()):
 def register(office_home, definition, *, apply=False, workspace=None, workspaces=()):
     """Register one global definition, or attach a project exception to it."""
     if not isinstance(definition, dict):
-        raise DefinitionError("定义必须是 JSON 对象")
+        raise DefinitionError("the definition must be a JSON object")
     name = definition.get("name")
     if not isinstance(name, str):
-        raise DefinitionError("定义需要 name")
+        raise DefinitionError("the definition needs a name")
     explicit_enabled = "enabled" in definition
     normalized = _normalize(definition, name)
     path = _definition_path(office_home, name)
@@ -427,6 +427,8 @@ def sync_pending(definition, workspace, cache, *, inherited=False):
                 if default.conflict and default.enabled is None:
                     return True
                 inherited_state = _inherited_enabled(host, state, default)
+                if host == "agy" and inherited_state:
+                    continue  # A project cannot switch it off.
                 if inherited_state is not None:
                     effective = inherited_state
         except (OSError, mcp_native.HostError, native_resources.ConfigConflict):
@@ -462,72 +464,51 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
         blocked_by_global = project_inherits and not registered["enabled"]
         base = bool(writable and not blocked_by_global and not host_relative)
         hosts, applied = [], []
-        writable_native = False
-        writable_dsh = False
-        all_native_writable = True
         unknown_hosts = []
-        agy_project_global_only = False
         for host in HOSTS:
             if installed.get(host) is None:
                 hosts.append({"host": host, "enabled": None, "can_toggle": False,
                               "source": "", "installed": False, "configured": False,
-                              "pending_reload": False, "reason": "not_installed"})
+                              "reason": "not_installed"})
                 continue
             state = mcp_native.read(host, definition, ws, cache=cache)
             if not state.supported:
                 unknown_hosts.append({"host": host, "reason": state.conflict or "unsupported"})
                 hosts.append({"host": host, "enabled": None, "can_toggle": False, "source": "",
-                              "installed": True, "configured": False, "pending_reload": False,
+                              "installed": True, "configured": False,
                               "reason": state.conflict or "unsupported"})
-                if host != "dsh":
-                    all_native_writable = False
                 continue
             global_state = mcp_native.read(host, registered, None, cache=cache) if project_inherits else state
             inherited = _inherited_enabled(host, state, global_state) if project_inherits else None
             agy_global_effective = host == "agy" and inherited is True
-            agy_project_global_only |= agy_global_effective
-            available = bool(base and state.can_toggle
+            available = bool(base and state.can_toggle and not agy_global_effective
                              and (not state.exists or state.matches)
                              and (not global_state.exists or global_state.matches)
                              and not state.conflict and not global_state.conflict
                              and mcp_native._read_once(mcp_native.writable, cache, state.source))
-            if host == "dsh":
-                writable_dsh = writable_dsh or available
-            else:
-                all_native_writable = all_native_writable and available
-                writable_native = writable_native or available
             host_enabled = (inherited if inherited is not None else
                             False if not state.exists and not state.conflict else state.enabled)
             source_state = global_state if project_inherits and (not state.exists or agy_global_effective) else state
-            applied.append((host, host_enabled))
+            if available or not base:
+                applied.append(host_enabled)
             configured = bool(source_state.exists and source_state.matches and not source_state.conflict)
-            # A config write is not runtime evidence. Never turn a definition
-            # mismatch into "pending reload" without a host readback.
-            pending_reload = None
-            reason = source_state.conflict or ("config_mismatch" if source_state.exists
+            reason = "global_only" if agy_global_effective else source_state.conflict or ("config_mismatch" if source_state.exists
                                                and not source_state.matches else "")
             if host == "dsh" and source_state.conflict:
                 host_enabled = None
                 configured = None
                 reason = "external manager state unverified"
-            # DSH can be blocked by an external manager; that is a per-host fact
-            # and must not hide the controls for the other independent hosts.
+            # A host that cannot be switched is marked; the others stay switchable.
             hosts.append({"host": host, "enabled": host_enabled, "can_toggle": available,
                           "source": source_state.source, "managed_match": source_state.matches,
                           "installed": True, "configured": configured,
-                          "pending_reload": pending_reload, "reason": reason})
-        can_toggle = bool(base and all_native_writable and (writable_native or writable_dsh) and applied)
-        # AGY 的原生 MCP 控制面只有全局作用域：项目配置即使写了 disabled，继承的全局条目仍可调用。
-        agy_project_global_only = can_toggle and agy_project_global_only
-        if agy_project_global_only:
-            can_toggle = False
+                          "reason": reason})
+        can_toggle = any(host["can_toggle"] for host in hosts)
         desired = definition["enabled"]
-        mismatch = any(value is not desired for host, value in applied if host != "dsh")
+        mismatch = any(value is not desired for value in applied)
         applicable = [host["host"] for host in hosts
                       if host.get("installed") and host.get("enabled") is not None]
         host_specific = bool(host_relative)
-        if host_specific:
-            can_toggle = False
         row = {"id": item_id, "kind": "mcp", "name": name, "hosts": hosts,
                "managed_control": {"enabled": desired, "can_toggle": can_toggle},
                "applicable_hosts": applicable,
@@ -535,8 +516,6 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
                "unknown_hosts": unknown_hosts,
                "capability": ("host_specific" if host_specific else
                               "unknown" if unknown_hosts and not applicable else "assignable")}
-        if agy_project_global_only:
-            row["managed_control"]["project_control"] = "agy_global_only"
         if registered.get("discovered"):
             row["managed_control"]["discovered"] = True
         if host_relative:
@@ -564,7 +543,7 @@ class _Control:
     def _local_definition(self):
         definition = _load_scoped(self.office_home, self.workspace).get(self.name)
         if definition is None:
-            raise DefinitionError(f"未登记本机 MCP：{self.name}")
+            raise DefinitionError(f"MCP not registered on this computer: {self.name}")
         return definition
 
     def current(self):
@@ -572,7 +551,7 @@ class _Control:
             return self._local_definition()["enabled"]
         definition = _load_existing(self.office_home, self.name)
         if definition is None:
-            raise DefinitionError(f"未登记共享 MCP：{self.name}")
+            raise DefinitionError(f"shared MCP not registered: {self.name}")
         return _effective(self.office_home, definition, self.workspace)["enabled"]
 
     def pending(self, workspace, cache):
@@ -600,7 +579,7 @@ class _Control:
         else:
             definition = _load(self.office_home).get(self.name)
             if definition is None:
-                raise DefinitionError(f"未登记共享 MCP：{self.name}")
+                raise DefinitionError(f"shared MCP not registered: {self.name}")
             if definition.get("discovered") and _host_relative_launch(definition):
                 raise ConflictError(f"{self.name}: the launch path depends on the original host")
             if self.workspace is not None and enabled and not definition["enabled"]:
@@ -623,16 +602,19 @@ class _Control:
                     _save_definition(self.office_home, {**definition, "enabled": enabled})
                 results = _sync_scopes(self.office_home, self.workspace, [self.name], workspaces)
             self.results = dict(results.get(self.name, {}))
-            failures = {host: result for host, result in self.results.items() if _failed(result)}
-            # A foreign DSH mcp-manager is a known per-host boundary: keep the
-            # other native hosts writable and report DSH in the receipt. Other
-            # DSH failures still use the normal rollback path.
-            self.warnings = {host: result for host, result in failures.items()
-                             if host == "dsh" and "foreign mcp-manager" in result}
-            failures = {host: result for host, result in failures.items()
-                        if host not in self.warnings}
-            if failures:
-                raise ConflictError(f"{self.name}: {failures}")
+            if (self.workspace is not None and not self.scoped and not enabled and self.results.get("agy") in ("written", "unchanged")
+                    and _inherited_enabled("agy", None, mcp_native.read("agy", definition, None))):
+                self.results["agy"] = "unsupported: can only be switched off globally"
+            # Apply to every host that can take it and name the others. A write that broke midway still rolls back.
+            self.warnings = {host: result for host, result in self.results.items() if _failed(result)}
+            if (any(result.startswith("error:") for result in self.warnings.values())
+                    or self.warnings and not {"written", "unchanged"} & set(self.results.values())):
+                raise ConflictError(f"{self.name}: {self.warnings}")
+
+
+def _host_error(exc):
+    text = str(exc)
+    return text if text.startswith("conflict:") else f"{'conflict' if 'conflict' in text.lower() else 'error'}: {text}"
 
 
 def _sync_host(host, definition, workspace, existing_only=False, global_enabled=None, scoped=False):
@@ -712,7 +694,7 @@ def sync(office_home, *, workspace=None, names=None, existing_only=False, scoped
         try:
             dsh_result = mcp_native.sync_dsh(list(definitions.values()), names=selected)
         except (OSError, mcp_native.HostError) as exc:
-            dsh_result = f"conflict: {exc}"
+            dsh_result = _host_error(exc)
         # A DSH external-manager conflict is a per-host readback fact, not a reason
         # to skip native hosts that are independently writable.
     for name in selected:
@@ -729,10 +711,10 @@ def sync(office_home, *, workspace=None, names=None, existing_only=False, scoped
                 result[host] = (_sync_host(host, definition, ws, keep_inherited, definitions[name]["enabled"], scoped=scoped)
                                 if existing_only else _sync_host(host, definition, ws, scoped=scoped))
             except mcp_native.HostError as exc:
-                result[host] = f"conflict: {exc}" if "conflict" in str(exc).lower() else f"error: {exc}"
+                result[host] = _host_error(exc)
             except (OSError, ValueError, TypeError) as exc:
                 result[host] = f"error: {exc}"
-            if _failed(result[host]) and action is not None:
+            if result[host].startswith("error:") and action is not None:
                 break
         results[name] = result
     return results

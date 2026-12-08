@@ -16,7 +16,7 @@ struct ResourceToggle: Sendable, Equatable {
     }
 
     func complete(in item: NativeResource) -> Bool {
-        guard item.managedControl?.enabled == action.enabled, !item.hasHostConflict else { return false }
+        guard item.managedControl?.enabled == action.enabled else { return false }
         // `apply` is the same-direction reconciliation: the intent does not
         // change, so completion also requires every installed host to match it.
         return action.kind != .apply || item.managedControl?.needsReconcile != true
@@ -69,6 +69,7 @@ struct ResourcesPage: View {
     init(desk: DeskModel) {
         self.desk = desk
         _project = State(initialValue: desk.resourcesProject)
+        if let known = desk.resourceInventories[[desk.resourcesProject, nil]] { _inventory = State(initialValue: .done(.ok(known))) }
     }
 
     var body: some View {
@@ -85,16 +86,16 @@ struct ResourcesPage: View {
             .padding(.vertical, 20)
             .disabled(editing)
             if let result = inventory.value, result.workspaceRefs.count > 1 {
-                Picker(tr("工作区", "Workspace"), selection: Binding(get: {
-                    workspace ?? result.workspaceRef ?? ""
-                }, set: { selected in
-                    workspace = selected
-                    unfinished.removeAll()
-                    reload()
-                })) {
-                    ForEach(result.workspaceRefs, id: \.self) { Text($0).tag($0) }
+                HStack(spacing: 12) {
+                    Text(tr("工作区", "Workspace")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                    BoxPicker(title: tr("工作区", "Workspace"), selection: Binding(get: {
+                        workspace ?? result.workspaceRef ?? ""
+                    }, set: { selected in
+                        workspace = selected
+                        unfinished.removeAll()
+                        reload()
+                    }), options: result.workspaceRefs.map { ($0, $0) })
                 }
-                .fixedSize()
                 .disabled(editing)
                 .padding(.bottom, 12)
             }
@@ -128,12 +129,6 @@ struct ResourcesPage: View {
                         Text(tr("这个项目没有已映射的本机工作区。", "This project has no mapped local workspace."))
                             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
                     }
-                    if let scan = result.skillScan, (scan.compared ?? 0) > 0 {
-                        Text(tr("同名 Skill 已比对 \(scan.compared ?? 0) 份，读取 \(scan.bytes ?? 0) 字节，用时 \(scan.elapsedMs ?? 0) ms。",
-                                "Compared \(scan.compared ?? 0) same-name Skill copies, read \(scan.bytes ?? 0) bytes in \(scan.elapsedMs ?? 0) ms."))
-                            .font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                            .padding(.bottom, 8)
-                    }
                     let readOnly = result.sharedWorkspace || (project != nil && result.workspaceRef == nil)
                     resourceList("Skills", items: result.items(ofKind: "skill"),
                                  workspace: result.workspaceRef, expanded: $skillsOpen, readOnly: readOnly)
@@ -145,9 +140,7 @@ struct ResourcesPage: View {
         .task(id: inventoryRefresh) {
             let reads = desk.reads, project = project, workspace = workspace
             let result = await Task.detached { reads.nativeResources(project: project, workspace: workspace) }.value
-            if !Task.isCancelled {
-                inventory = .done(result)
-            }
+            if !Task.isCancelled { show(result, project: project, workspace: workspace) }
         }
         // Header refresh is a pure re-read: no host config write and no extra
         // scan button. Explicit MCP registration stays a separate explicit action.
@@ -297,15 +290,13 @@ struct ResourcesPage: View {
                     .lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
-            if !desk.isFixture {
-                if let workspace = selectedWorkspace {
-                    BoxButton(title: tr("修改目录", "Change folder"), disabled: editing) {
-                        chooseWorkspaceFolder(change: workspace, expectedPath: mappedPath)
-                    }
+            if let workspace = selectedWorkspace {
+                BoxButton(title: tr("修改目录", "Change folder"), disabled: editing) {
+                    chooseWorkspaceFolder(change: workspace, expectedPath: mappedPath)
                 }
-                BoxButton(title: tr("新增工作区", "Add workspace"), disabled: editing) {
-                    chooseWorkspaceFolder(change: nil, expectedPath: nil)
-                }
+            }
+            BoxButton(title: tr("新增工作区", "Add workspace"), disabled: editing) {
+                chooseWorkspaceFolder(change: nil, expectedPath: nil)
             }
         }
         .padding(.bottom, 8)
@@ -411,7 +402,7 @@ struct ResourcesPage: View {
             case .refused(_, let message, _, _), .notConnected(let message):
                 unknownWorkspace = nil
                 error = message
-            case .unknown(let message, _):
+            case .unknown(let message):
                 unknownWorkspace = (ref, path, expectedPath, project, actKey)
                 error = message + tr("；请用相同名称和目录重试。", "; retry with the same name and folder.")
             }
@@ -423,7 +414,7 @@ struct ResourcesPage: View {
         guard !scanning else { return }
         // 顶栏刷新就是用户重新检查配置的动作；旧的写入提示不再代表当前状态。
         reloadNotice = nil
-        guard !desk.isFixture, canScan else {
+        guard canScan else {
             // 顶栏 Refresh 在不可扫描的范围（只读/共享工作区、无映射、夹具）里仍重读现有清单。
             refreshInventory()
             return
@@ -448,7 +439,7 @@ struct ResourcesPage: View {
                 if scanSummary == nil {
                     scanNotice = tr("扫描完成，清单已刷新。", "Scan complete; the list has been refreshed.")
                 }
-            case .refused(_, let message, _, _), .notConnected(let message), .unknown(let message, _):
+            case .refused(_, let message, _, _), .notConnected(let message), .unknown(let message):
                 error = message
             }
             editing = false
@@ -471,12 +462,17 @@ struct ResourcesPage: View {
         scanReport = nil
         scanNotice = nil
         reloadNotice = nil
-        inventory = .loading
+        inventory = desk.resourceInventories[[project, workspace]].map { .done(.ok($0)) } ?? .loading
         inventoryRefresh += 1
     }
 
+    private func show(_ result: Outcome<NativeResourceInventory>, project: String?, workspace: String?) {
+        if case .ok(let read) = result { desk.resourceInventories[[project, workspace]] = read }
+        inventory = .done(result)
+    }
+
     private func refreshInventory() {
-        inventory = .loading
+        inventory = desk.resourceInventories[[project, workspace]].map { .done(.ok($0)) } ?? .loading
         inventoryRefresh += 1
     }
 
@@ -494,7 +490,7 @@ struct ResourcesPage: View {
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(title).font(Theme.Font.sectionTitle)
-                Text(items.count.formatted()).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                Text(Set(items.map(\.groupKey)).count.formatted()).font(Theme.Font.small).foregroundStyle(Theme.ink3)
             }
             .padding(.vertical, 8)
         }
@@ -513,15 +509,13 @@ struct ResourcesPage: View {
         return LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(order, id: \.self) { key in
                 let candidates = groups[key] ?? []
-                if let item = chosen(candidates, key: key) {
+                if let item = Self.chosen(candidates, selected: selectedVersions[key]) {
                     Rule(color: Theme.ink)
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
                                 Text(item.name).font(Theme.Font.body.weight(.semibold)).textSelection(.enabled)
-                                if candidates.count > 1 || (item.versions?.count ?? 0) > 1 {
-                                    versionPicker(candidates, key: key)
-                                }
+                                if candidates.count > 1 { versionPicker(candidates, selected: item.id, key: key) }
                             }
                             Text(resourceStatus(item, readOnly: readOnly)).font(Theme.Font.sub).foregroundStyle(Theme.ink3)
                             ResourceDetails(item: item)
@@ -530,11 +524,8 @@ struct ResourcesPage: View {
                         let retry = unfinished[item.id].flatMap {
                             $0.retry(for: item, project: project, workspace: workspace)
                         }
-                        if candidates.count > 1 && !validSelection(candidates, key: key) {
-                            Text(tr("先选择版本", "Choose a version first"))
-                                .font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                        } else if let action = retry?.action ?? item.action, !desk.isFixture {
-                            BoxButton(title: actionTitle(action, item: item), primary: action.enabled) {
+                        if let action = retry?.action ?? item.action {
+                            BoxButton(title: actionTitle(action, item: item, versions: candidates.count), primary: action.enabled) {
                                 set(item.id, intent: retry ?? ResourceToggle(action: action, project: project, workspace: workspace))
                             }
                             .disabled(editing)
@@ -545,69 +536,46 @@ struct ResourcesPage: View {
                         } else {
                             Text(tr("只读", "Read-only")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
                         }
-                    }.frame(minHeight: 44)
+                    }.padding(.vertical, 8).frame(minHeight: 44)
                 }
             }
         }
     }
 
-    static func validSelection(_ id: String?, in ids: [String]) -> Bool {
-        guard let id else { return false }
-        return ids.contains(id)
+    /// 没选过（或选的版本已不在）就显示正在用的那份。
+    static func chosen(_ candidates: [NativeResource], selected: String?) -> NativeResource? {
+        candidates.first { $0.id == selected }
+            ?? candidates.first { $0.hosts.contains { $0.enabled == true || $0.linked == true } }
+            ?? candidates.first
     }
 
-    private func validSelection(_ candidates: [NativeResource], key: String) -> Bool {
-        Self.validSelection(selectedVersions[key], in: candidates.map(\.id))
+    private func versionPicker(_ candidates: [NativeResource], selected: String, key: String) -> some View {
+        BoxPicker(title: tr("版本", "Version"),
+                  selection: Binding(get: { selected }, set: { selectedVersions[key] = $0 }),
+                  options: candidates.map { ($0.id, versionLabel($0)) })
     }
 
-    private func chosen(_ candidates: [NativeResource], key: String) -> NativeResource? {
-        guard let first = candidates.first else { return nil }
-        guard let selected = selectedVersions[key] else { return first }
-        return candidates.first { $0.id == selected } ?? first
-    }
-
-    @ViewBuilder private func versionPicker(_ candidates: [NativeResource], key: String) -> some View {
-        let versions = candidates.first?.versions ?? candidates.map {
-            NativeResourceVersion(id: $0.id, contentSha: $0.contentSha,
-                                  contentBytes: nil, sources: $0.sources,
-                                  sourceWorkspace: $0.sourceWorkspace)
-        }
-        if versions.count > 1 {
-            Picker(tr("版本", "Version"), selection: Binding(get: {
-                ResourcesPage.validSelection(selectedVersions[key], in: candidates.map(\.id))
-                    ? selectedVersions[key]! : ""
-            }, set: { selectedVersions[key] = $0.isEmpty ? nil : $0 })) {
-                Text(tr("选择版本", "Choose version")).tag("")
-                ForEach(versions) { version in
-                    Text(versionLabel(version)).tag(version.id)
-                }
+    /// 同名不同份：写清来自哪个项目或哪个目录，再带内容指纹。
+    private func versionLabel(_ item: NativeResource) -> String {
+        let own = item.versions?.first { $0.id == item.id }
+        let folder = item.sourceWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent }
+            ?? own?.sources?.first.map {
+                $0.contains("/shared-resources/skill-versions/") ? tr("邮局保管", "Kept by Office") :
+                (URL(fileURLWithPath: $0).deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
             }
-            .labelsHidden()
-            .fixedSize()
-            .controlSize(.small)
-        }
+        return [folder, (own?.contentSha ?? item.id).prefix(8).description].compactMap { $0 }.joined(separator: " · ")
     }
 
-    private func versionLabel(_ version: NativeResourceVersion) -> String {
-        let folder = version.sourceWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent }
-            ?? version.sources?.first.map { URL(fileURLWithPath: $0).lastPathComponent }
-        let digest = version.contentSha.map { String($0.prefix(8)) } ?? String(version.id.prefix(8))
-        // Same-name different content often uses the same folder name; the
-        // content digest keeps the choices distinguishable.
-        return folder.map { "\($0) · \(digest)" } ?? digest
-    }
-
-    private func actionTitle(_ action: NativeResourceAction, item: NativeResource) -> String {
+    private func actionTitle(_ action: NativeResourceAction, item: NativeResource, versions: Int) -> String {
         switch action.kind {
         case .apply: action.enabled ? tr("应用", "Apply") : tr("同步停用", "Apply off")
-        case .enable: tr("启用", "Enable")
+        case .enable: versions > 1 && item.hosts.contains { $0.linked != nil } ? tr("使用此版本", "Use this version") : tr("启用", "Enable")
         case .disable: item.skillInherited == true || item.skillSourceUnavailable == true || item.skillConflict == true
             ? tr("移除链接", "Remove links") : tr("禁用", "Disable")
         }
     }
 
-    /// 只写清单能证明的事实：登记、已应用/待应用/冲突。
-    /// absent host 的 managed_match 也是 false；只读范围不把它误报成冲突。
+    /// 只写清单能证明的事实：登记、已应用/待应用，以及哪些宿主不受这个开关控制。
     private func resourceStatus(_ item: NativeResource, readOnly: Bool) -> String {
         if item.kind == "skill" {
             var parts: [String] = []
@@ -634,27 +602,23 @@ struct ResourcesPage: View {
         }
         var parts = [tr("已登记", "Registered")]
         if let applicable = item.applicableHosts, !applicable.isEmpty {
-            parts.append(tr("适用 \(applicable.joined(separator: ", "))", "Applicable \(applicable.joined(separator: ", "))"))
-        }
-        if let unknown = item.unknownHosts, !unknown.isEmpty {
-            parts.append(tr("待验证 \(unknown.count) 个宿主", "\(unknown.count) host(s) unverified"))
+            let names = applicable.map(hostName).joined(separator: ", ")
+            parts.append(tr("适用 \(names)", "Applicable \(names)"))
         }
         var pending = item.managedControl?.pendingWorkspaces ?? []
         if item.managedControl?.pendingGlobal == true { pending.insert(tr("全局", "Global"), at: 0) }
         if !pending.isEmpty {
             let names = pending.joined(separator: ", ")
             parts.append(tr("待同步：\(names)", "Pending sync: \(names)"))
-        } else if !readOnly, item.hasHostConflict {
-            parts.append(tr("冲突", "Conflict"))
         } else if item.managedControl?.needsReconcile == true {
             parts.append(tr("待应用", "Not applied"))
         } else if item.hasMatchedHost || item.managedControl?.canToggle == true {
             // 可写且不需要同步，说明清单已经接受了当前意图；不再只凭缺省字段猜。
             parts.append(tr("已应用", "Applied"))
         }
-        if item.isAGYGlobalOnly {
-            // AGY 的项目配置不覆盖继承的全局条目；这一行只能从全局开关处理。
-            parts.append(tr("AGY 仅支持全局禁用", "AGY can only be disabled globally"))
+        if !readOnly, item.action != nil, !item.unavailableHosts.isEmpty {
+            let names = item.unavailableHosts.map(hostName).joined(separator: ", ")
+            parts.append(tr("不受此开关控制：\(names)", "Not switched here: \(names)"))
         }
         return parts.joined(separator: " · ")
     }
@@ -680,11 +644,12 @@ struct ResourcesPage: View {
                                                 project: project, workspace: workspace, actKey: intent.key) {
                 case .done(let done):
                     let detail = done.warnings.sorted { $0.key < $1.key }
-                        .map { "\($0.key): \($0.value)" }.joined(separator: "\n")
-                    return (nil, false, done.partial ? (detail.isEmpty ? tr("部分宿主未完成", "Some hosts were not updated") : detail) : nil)
+                        .map { "\(hostName($0.key)): \($0.value)" }.joined(separator: "\n")
+                    return (nil, false, done.partial ? (detail.isEmpty ? tr("部分宿主未完成", "Some hosts were not updated")
+                        : tr("已更新。未更新的：\n", "Updated. Not updated:\n") + detail) : nil)
                 case .refused(_, let message, _, _), .notConnected(let message):
                     return (message, false, nil)
-                case .unknown(let message, _):
+                case .unknown(let message):
                     return (message, true, nil)
                 }
             }.value
@@ -699,7 +664,9 @@ struct ResourcesPage: View {
                 return
             }
             let panel = Panel.done(result)
+            // 换版本后，在用的是邮局保管的那份，编号会变；同组里正在用的就是它。
             let updated = panel.value?.items.first { $0.id == id }
+                ?? panel.value?.items.first { $0.groupKey == current.groupKey && $0.hosts.contains { $0.linked == true } }
             let removedMissing = current.skillSourceUnavailable == true && !intent.action.enabled
                 && panel.value != nil && updated == nil
             let complete = removedMissing || updated.map(intent.complete(in:)) == true
@@ -710,7 +677,7 @@ struct ResourcesPage: View {
             if let partial { reloadNotice = partial }
             else if !unknown && complete { reloadNotice = notice }
             error = message
-            inventory = panel
+            show(result, project: project, workspace: workspaceSelection)
             editing = false
         }
     }
@@ -743,7 +710,8 @@ private struct ResourceDetails: View {
                             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                     }
                     if let versions = item.versions, versions.count > 1 {
-                        Text(tr("同名内容不同，先选择版本再切换。", "Same name, different content; choose a version before switching."))
+                        Text(tr("同名，内容不同。换版本后，原来那份由邮局保管，随时可以换回。",
+                                "Same name, different content. The version you replace is kept by Office and can be chosen again."))
                             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
                     }
                     ForEach(item.hosts) { host in
@@ -766,7 +734,6 @@ private struct ResourceDetails: View {
         var parts = [host.host]
         if let enabled = host.enabled { parts.append(enabled ? tr("已配置", "configured") : tr("未启用", "off")) }
         if host.configured == true { parts.append(tr("回读一致", "read back")) }
-        if host.pendingReload == true { parts.append(tr("待重载", "reload pending")) }
         if let reason = host.reason, !reason.isEmpty { parts.append(reason) }
         return parts.joined(separator: " · ")
     }

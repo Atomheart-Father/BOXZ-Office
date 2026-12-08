@@ -1,19 +1,8 @@
-"""Work 的两个写动作：交付（publish）与判定（review），以及完成后的自动续。
-
-这一层只决定**业务事实**：谁能动、动完 Work 变成什么、哪些下游因此被解开。字节怎么落库
-（内容寻址、摘要、临时文件）归 `r/publish.py`；提交行怎么记、内容怎么核归 `work_result.py`；
-"现在谁还能动手"归 `work_runnable.py`。这里不复制它们任何一条判据。
-
-一次调用 = 一个业务动作，在**调用方的事务里**完成，返回可直接当结果用的事实。幂等键由调用方
-给出（`act_key`），同一个键同参数重放返回首次的结果，异参数拒 `conflict` —— 用的是 storage 的
-`action_replay` / `record_action`，不另写一份幂等账。
-
-`release_dependents` 是"续"的那一段：一件 Work 完成时，把**所有前置都已满足**的下游挑出来。
-它只给事实（哪些 Work 现在可以动了），发不发信是投递的事 —— Work 不写信。
-"""
+"""Work 的两个写动作：交付（publish）与判定（review），以及完成后的自动续。"""
 import hashlib
 import json
 
+from work_history import attribute_usage
 from work_result import (ResultRefused, _work_row, record_result, now_text,
                          require_actor, require_version, _positions_held, current_submission,
                          require_registered_scopes, scope_covers)
@@ -74,6 +63,7 @@ def _bump(conn, row, op, payload, actor, now, act_key, sets):
         (row["work_ref"], op, json.dumps(payload, ensure_ascii=False, sort_keys=True,
                                          separators=(",", ":")),
          version, row["epoch"], actor, now, act_key))
+    attribute_usage(conn, actor, now)
     return version
 
 
@@ -140,7 +130,7 @@ def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=N
     _require_open(row, work_ref, "交付")
     if once and row["state"] != WORK_PLANNED and (final or row["state"] != WORK_ACTIVE):
         raise ResultRefused("conflict", "只能委托尚未开始的 Work",
-                            en="Only Planned Work can be delegated to a one-shot assistant")
+                            en="Only Planned Work can be delegated to a temporary worker")
     if once and assist_parent_cancelled(conn, work_ref):
         raise ResultRefused("conflict", "主 Work 已取消，且没有其他未结事项需要这次助理执行",
                             en="The parent Work was cancelled and no open Work still needs this assistant run",
@@ -218,7 +208,7 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
 
     recorded = record_result(conn, actor, work_ref=work_ref, change_set=change_set,
                              store_root=store_root, staged_bytes=staged_bytes, epoch=row["epoch"], act_key=act_key,
-                             note=note, final=final, now_ts=now_ts, note_only=cycle is not None)
+                             note=note, final=final, now_ts=now_ts)
     verified = [c["ref"] for c in recorded["change_set"] if c.get("content_verified")]
     unverified = [{"ref": c["ref"], "reason": (c.get("content_check") or {}).get("reason")}
                   for c in recorded["change_set"] if not c.get("content_verified")]
@@ -260,12 +250,7 @@ def knowledge_position(conn, recipient):
 
 def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, evidence=None,
            act_key, now_ts=None, operator=None):
-    """对当前那一份提交作出判断（accept / return）。返回判定后的事实。
-
-    accept **最终版**让 Work 完成并把下游解开；accept 中间版（`subs.final=0`）只把那一份记为通过，
-    Work 回到 Active 等下一份（规格 §6 W1：中途提交和审核不关闭 Work）；return 同样回 Active。
-    在调用方的事务里执行。返回结果和本次是否写入，重放无需发信。
-    """
+    """对当前那一份提交作出判断（accept / return）。返回判定后的事实。"""
     require_actor(actor)
     if decision not in DECISIONS:
         raise ResultRefused("invalid_request", "decision 必须是 accept 或 return",

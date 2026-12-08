@@ -284,7 +284,7 @@ private struct PositionDuties: View {
                     ExpandableText(text: role.duties.joined(separator: "\n"))
                 }
                 if let reportsTo = role.reportsTo { KV(k: tr("汇报给", "Reports to"), v: "@" + reportsTo) }
-                if role.canEdit, !desk.isFixture, desk.actions[key] == nil {
+                if role.canEdit, desk.actions[key] == nil {
                     HStack(spacing: 8) {
                         BoxButton(title: tr("编辑职责", "Edit duties")) {
                             desk.beginAction(key, .positionDuties(position: address, expected: role.duties),
@@ -334,7 +334,7 @@ private struct MailboxContents: View {
                     if !archived { archived = true; cursors = []; loadPage() }
                 }
                 Spacer(minLength: 0)
-                if !archived, !desk.isFixture, let box = inbox.value, !box.letters.isEmpty, desk.actions[key] == nil {
+                if !archived, let box = inbox.value, !box.letters.isEmpty, desk.actions[key] == nil {
                     BoxButton(title: tr("归档已结清", "Archive completed")) {
                         desk.beginAction(key, .archiveCompleted(target: target))
                         if desk.actions[key]?.phase == .editing { desk.confirmAction(key) }
@@ -415,7 +415,7 @@ private struct ProjectDetailView: View {
         if project.workVisibility == .none {
             Sec(title: "Work", count: project.workVisibility.note)
         } else {
-            group(tr("经理", "Managers"), project.managers)
+            group(tr("经理", "Managers"), project.managers, manager: true)
             group(tr("岗位", "Positions"), project.positions)
             group(tr("参与人", "Participants"), project.participants)
             projectWork
@@ -451,12 +451,12 @@ private struct ProjectDetailView: View {
         }
     }
 
-    @ViewBuilder private func group(_ title: String, _ rows: [Party]) -> some View {
+    @ViewBuilder private func group(_ title: String, _ rows: [Party], manager: Bool = false) -> some View {
         Sec(title: title, count: "\(rows.count)")
         ForEach(rows) { p in
             VStack(alignment: .leading, spacing: 4) {
                 if p.to.hasPrefix("employee-") {     // 个人：标题是岗位名 / 项目经理 / 个人身份，完整 id 只在这里出现
-                    PersonName(id: p.to, holders: desk.holders, context: title == tr("经理", "Managers") ? .manager : .person, full: true)
+                    PersonName(id: p.to, holders: desk.holders, context: manager ? .manager : .person, full: true)
                 } else {
                     Text(p.to).font(Theme.Font.bodyBold).lineLimit(2)
                 }
@@ -472,18 +472,48 @@ private struct WorkDetailView: View {
     let detail: WorkDetail
     var body: some View {
         let w = detail.row
+        let children = detail.collaboration?.map(\.ref)
+            ?? (detail.reversed ?? []).filter { $0.kind == "belongs_to" && $0.target != w.ref }.map(\.target)
+        if let parent = detail.relations?.first(where: { $0.kind == "belongs_to" }) {
+            Button { desk.openWork(parent.target, collaboration: true) } label: {
+                Label(tr("返回 \(parent.target)", "Back to \(parent.target)"), systemImage: "chevron.left")
+                    .font(Theme.Font.small).foregroundStyle(Theme.ink2)
+            }
+            .buttonStyle(.plain).focusRing().padding(.bottom, 8)
+        }
         Text(w.objective).font(Theme.Font.h3Small).tracking(-0.4).padding(.top, 4).padding(.bottom, 10)
             .lineLimit(6).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        if !children.isEmpty {
+            Picker(tr("Work 详情页签", "Work details tabs"), selection: $desk.workCollaborationSelected) {
+                Text(tr("详情", "Details")).tag(false)
+                Text(tr("协作（\(children.count)）", "Collaboration (\(children.count))")).tag(true)
+            }
+            .pickerStyle(.segmented).controlSize(.large).labelsHidden().padding(.bottom, 14)
+        }
+        if desk.workCollaborationSelected && !children.isEmpty {
+            FlowLayout(spacing: 8) {
+                ForEach(children, id: \.self) { ref in
+                    WorkRefButton(ref: ref, project: w.projectRef) { desk.openWork(ref) }
+                }
+            }
+        } else {
+            details
+        }
+    }
+
+    @ViewBuilder private var details: some View {
+        let w = detail.row
         KV(k: tr("状态", "State"), v: "\(w.state.number) \(w.state.displayName)")
-        KV(k: tr("承办", "Assignee"), v: w.temporaryWorker || w.recurrence?.settings.temporary == true ? tr("临时工", "Temporary worker") : w.assignee)
-        KV(k: tr("审核", "Reviewer"), v: w.reviewer + (detail.reviewRounds.map { tr(" · \($0) 轮", " · \($0) \(pl($0, "round"))") } ?? ""))
+        KV(k: tr("承办", "Assignee"), v: w.temporaryWorker || w.recurrence?.settings.temporary == true
+           ? [tr("临时工", "Temporary worker"), detail.assistantHost.map(hostName), detail.assistantModel].compactMap { $0 }.joined(separator: " · ")
+           : desk.seatName(w.assignee))
+        KV(k: tr("审核", "Reviewer"), v: w.reviewer.isEmpty ? tr("无", "None") : desk.seatName(w.reviewer) + (detail.reviewRounds.map { tr(" · \($0) 轮", " · \($0) \(pl($0, "round"))") } ?? ""))
         KV(k: tr("创建", "Created"), v: shortTime(detail.createdAt))
         if !detail.acceptance.trimmingCharacters(in: .whitespaces).isEmpty {
             Sec(title: tr("验收", "Acceptance"))
             ExpandableText(text: detail.acceptance)
         }
         if let recurring = w.recurrence { RecurringWorkDetails(desk: desk, detail: detail, recurrence: recurring) }
-        collaboration
         let startKey = "start:" + w.ref
         if let status = detail.assistantStatus {
             KV(k: tr("临时工状态", "Temporary worker status"), v: assistantStatus(status, reason: detail.assistantReason))
@@ -515,54 +545,13 @@ private struct WorkDetailView: View {
         usageSection
     }
 
-    @ViewBuilder private var collaboration: some View {
-        if let children = detail.collaboration, !children.isEmpty {
-            Rule(color: Theme.ink).padding(.top, 18)
-            DisclosureGroup(isExpanded: $desk.workCollaborationExpanded) {
-                ForEach(children) { child in
-                    let row = child.row
-                    let activeStatus = child.assistantStatus.flatMap { ["running", "blocked", "returned"].contains($0) ? $0 : nil }
-                    let state = row.state == .cancelled ? row.state.displayName : activeStatus.map {
-                        assistantStatus($0, reason: child.assistantReason)
-                    } ?? row.state.displayName
-                    Button { desk.openWork(row.ref) } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(row.objective).font(Theme.Font.f14Bold).lineLimit(2)
-                            Text("\(row.ref) · \(workAssigneeName(row, desk: desk)) · \(state)")
-                                .font(Theme.Font.small).foregroundStyle(Theme.ink2)
-                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                    }.buttonStyle(.plain).focusRing()
-                    if !child.resultPreview.isEmpty {
-                        Text(child.resultPreview).font(Theme.Font.small).fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let source = child.sourceVersion {
-                        Text(executionSourceLabel(source))
-                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).textSelection(.enabled)
-                    } else if let source = child.reportedSourceVersion {
-                        Text(tr("提交者注明的来源：\(source)", "Reported source: \(source)"))
-                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).textSelection(.enabled)
-                    }
-                    if let usage = child.usage, usage.covered, let cell = usage.assignee?.cell {
-                        let input = NodeFacts.n(cell.tokensIn), output = NodeFacts.n(cell.tokensOut)
-                        Text(tr("入 \(input) · 出 \(output)", "In \(input) · Out \(output)"))
-                            .font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                    }
-                    ForEach(child.relations, id: \.self) { relationRow($0.forwardLabel, $0.target) }
-                    ForEach(child.reversed, id: \.self) { relationRow($0.reverseLabel, $0.target) }
-                    Rule().padding(.vertical, 7)
-                }
-            } label: {
-                Text(tr("协作 \(children.count) 件", "Collaboration · \(children.count)")).font(Theme.Font.f14Bold)
-            }.padding(.vertical, 8)
-        }
-    }
-
     private func assistantStatus(_ status: String, reason: String?) -> String {
         if status == "blocked" {
             if reason == "host_unresponsive" { return tr("宿主超时无响应", "Host stopped responding") }
             if reason == "upstream_unavailable" || reason == "upstream_changed" {
                 return tr("上游固定成果无法读取", "Pinned upstream result unavailable")
             }
+            if reason == "model_failed" { return tr("模型报错", "The model returned an error") }
             if reason == "quota_exhausted" { return tr("模型额度用尽", "Model quota exhausted") }
             if reason == "model_unavailable" { return tr("所选模型不可用", "Selected model unavailable") }
             if reason == "host_cleanup_pending" { return tr("等待清理会话", "Session cleanup pending") }
@@ -582,14 +571,16 @@ private struct WorkDetailView: View {
 
     /// 接续：我指向谁（等待 / 依据 / …）+ 谁指向我（谁在等我）。后端没给 = 未知，不写"没有"。点编号打开那一件。
     @ViewBuilder private var relationsSection: some View {
+        // 下属协作件已在「协作」页签里。
+        let reversed = detail.reversed?.filter { detail.collaboration == nil || $0.kind != "belongs_to" }
         Sec(title: tr("接续", "Relations"))
         if detail.relations == nil && detail.reversed == nil { Text(tr("未知", "Unknown")).font(Theme.Font.f14).foregroundStyle(Theme.ink2) }
-        else if (detail.relations ?? []).isEmpty && (detail.reversed ?? []).isEmpty
+        else if (detail.relations ?? []).isEmpty && (reversed ?? []).isEmpty
                     && detail.relationsComplete && detail.reversedComplete {
             Text(tr("无", "None")).font(Theme.Font.f14).foregroundStyle(Theme.ink3)
         }
         ForEach(detail.relations ?? [], id: \.self) { r in relationRow(r.forwardLabel, r.target) }
-        ForEach((detail.reversed ?? []).filter { detail.collaboration == nil || $0.kind != "belongs_to" }, id: \.self) { r in
+        ForEach(reversed ?? [], id: \.self) { r in
             relationRow(r.reverseLabel, r.target)
         }
         if !detail.relationsComplete || !detail.reversedComplete {
@@ -611,23 +602,23 @@ private struct WorkDetailView: View {
 
     /// 这件活的用量：work.get 的用量卡（承办 / 审核各一行，下面按模型拆）。没给卡 = 未知；covered=false = 无记录。
     @ViewBuilder private var usageSection: some View {
-        let (card, simulated) = desk.usageCard(detail.row.ref, detail.usage)
+        let card = detail.usage
         Sec(title: tr("用量", "Usage"))
-        if simulated { Chip(text: tr("模拟数据", "Sample data"), style: .dashed).padding(.bottom, 6) }
         if card == nil { Text(tr("未知", "Unknown")).font(Theme.Font.f14).foregroundStyle(Theme.ink2) }
         else if card?.covered == false { Text(tr("无记录", "No records")).font(Theme.Font.f14).foregroundStyle(Theme.ink3) }
         else if let c = card {
             roleUsage(tr("承办", "Assignee"), c.assignee)
             roleUsage(tr("审核", "Reviewer"), c.reviewer)
-            if let t = c.total { UsageLine(label: tr("合计", "Total"), cell: t) }
+            if let t = c.total { UsageLine(label: tr("合计", "Total"), cell: t, caption: c.estimated ? tr("含估算", "Incl. estimate") : nil) }
         }
     }
     @ViewBuilder private func roleUsage(_ label: String, _ r: RoleUsage?) -> some View {
-        UsageLine(label: label, cell: r?.cell)
+        let only = r?.byModel?.count == 1 ? r?.byModel?.first : nil
+        UsageLine(label: label, cell: r?.cell, caption: only.map { $0.model ?? tr("模型未知", "Model unknown") })
         if let ms = r?.byModel {
-            ForEach(Array(ms.enumerated()), id: \.offset) { _, m in
+            if only == nil { ForEach(Array(ms.enumerated()), id: \.offset) { _, m in
                 UsageLine(label: "", cell: m.cell, caption: m.model ?? tr("模型未知", "Model unknown"))
-            }
+            } }
         } else if r != nil {
             Text(tr("模型未知（后端没按模型拆）", "Model unknown (not split by model)")).font(Theme.Font.sub).foregroundStyle(Theme.ink3).padding(.leading, 106)
         }
@@ -636,8 +627,7 @@ private struct WorkDetailView: View {
     /// 来历链：这件依据 / 修改了谁，那些又依据 / 修改了谁……（用页上已经读到的详情往上走；没读到的就停在那一件）。点编号打开。
     @ViewBuilder private var provenance: some View {
         let rows = chain(from: detail.row.ref)
-        Sec(title: tr("来历链", "Provenance"), count: "\(rows.count)")
-        if rows.isEmpty { Text(detail.relations == nil ? tr("未知", "Unknown") : tr("无来源", "No source")).font(Theme.Font.f14).foregroundStyle(Theme.ink3) }
+        if !rows.isEmpty { Sec(title: tr("来历链", "Provenance"), count: "\(rows.count)") }
         ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
             Button { desk.openWork(r.ref) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -672,7 +662,7 @@ private struct WorkDetailView: View {
     /// 审核入口：只有后端对当前身份说 available_actions 含 review、Work 在待审、且有当前提交时才出现。
     @ViewBuilder private var review: some View {
         if let sub = detail.reviewable {
-            let key = "review:" + detail.row.ref
+            let key = "review:" + sub.ref
             if desk.actions[key] == nil {
                 HStack(spacing: 8) {
                     BoxButton(title: tr("通过", "Accept")) {

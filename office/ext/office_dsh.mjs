@@ -3,11 +3,11 @@
 import {randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
-import {nativeDescriptor, openControlledEndpoint, createOfficeSocket, resolveLocale} from './office_socket.mjs';
+import {nativeDescriptor, openControlledEndpoint, createOfficeSocket, isReconnectRefusal, requestJoin, resolveLocale} from './office_socket.mjs';
 import {toolSpecs} from './office_tool_spec.mjs';
 import {createOfficeTools, validateArgs} from './office_tools.mjs';
 import {renderToolResult} from './office_result.mjs';
-import {createPiRoundClient, releaseVersion} from './office_pi_round.mjs';
+import {createRoundClient, releaseVersion} from './office_round.mjs';
 import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
 
 export const name = 'office-dsh';
@@ -15,8 +15,6 @@ export const inject = ['agents', 'sessions', 'sessionPersistence', 'tools'];
 const workReceipts = new Map([['office_work_publish', 'sub_ref'], ['office_work_review', 'review_ref']]);
 const tokenCount = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 const recordType = 'plugin:office/receipt';
-const RECONNECT_REFUSALS = new Set(['forbidden', 'unauthorized_attempt', 'stale']);
-const reconnectRefusal = result => result?.ok === false && RECONNECT_REFUSALS.has(result.error ?? result.code);
 
 export function dshMissingReceiptCandidates(events) {
   const saved = new Set(), missing = new Map();
@@ -68,7 +66,7 @@ export function createDshUsageObserver(report) {
       if (surfaceOp !== 'append' || message?.source?.kind !== 'model' || !message.id || !Number.isFinite(time)) return;
       const input = tokenCount(usage?.inputTokens);
       const tokens = {in: input === undefined ? undefined : input + (tokenCount(usage?.cacheWriteTokens) ?? 0),
-        out: tokenCount(usage?.outputTokens), cache: tokenCount(usage?.cacheReadTokens)};
+        out: tokenCount(usage?.outputTokens), cache: usage && tokenCount(usage.cacheReadTokens ?? 0)};  // DSH omits it when nothing was cached
       if (!Object.values(tokens).some(Boolean)) return;
       const calls = new Map();
       for (const block of message.content) {
@@ -115,7 +113,6 @@ export async function apply(ctx, config) {
   const active = new Map(), newcomers = new Map(), retiring = new Set(), watchers = new Map();
   let unloading = false;
   const locale = () => resolveLocale(config.home);
-  // 工具定义按当前语言取；每次挂载/接入都重读，长会话切换语言后新回合拿到新文案。
   const specs = () => toolSpecs(locale());
   const joinTool = toolSpecs('en').find(spec => spec.name === 'office_request_create');
   const joinSpec = () => specs().find(spec => spec.name === 'office_request_create');
@@ -145,20 +142,16 @@ export async function apply(ctx, config) {
       const office = active.get(ref)?.office;
       if (office) {
         const result = await office.callTool(joinTool.name, args);
-        if (!reconnectRefusal(result)) return result;
+        if (!isReconnectRefusal(result)) return result;
         await detach(agent);
       }
       const invalid = validateArgs(joinTool, args);
       if (invalid) return invalid;
       if (args.kind !== 'join' || Object.keys(args).some(key => key !== 'kind' && key !== 'reason'))
         throw new Error(locale() === 'zh' ? '请先提交 Office 接入申请：kind 填 join，并填写 reason。' : 'Join Office first with kind: join and a reason.');
-      const socket = createOfficeSocket({socketPath:join(config.home, 'sock', 'officed.sock')});
-      try {
-        const result = await socket.handle({op:'request.create', kind:'join', reason:args.reason,
-          native_session:{surface:'dsh', ref}, act_key:'join:' + randomUUID()});
-        if (result?.ok && ctx.agents.get(agent.id) === agent) attach(agent);
-        return result;
-      } finally { await socket.close(); }
+      const result = await requestJoin(config.home, {surface:'dsh', ref}, args.reason);
+      if (result?.ok && ctx.agents.get(agent.id) === agent) attach(agent);
+      return result;
     });
     newcomers.set(ref, {agent, remove});
     attach(agent);
@@ -172,7 +165,7 @@ export async function apply(ctx, config) {
     if (!endpoint.ok || endpoint.endpoint.hostSessionRef !== ref || endpoint.endpoint.bindingId !== `dsh-${ref}`) return;
     const session = ctx.sessions.get(agent.id);
     if (!session) return;
-    const client = createPiRoundClient({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
+    const client = createRoundClient({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
     const socket = createOfficeSocket({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
     const office = createOfficeTools({endpoint:endpoint.endpoint, core:socket, locale});
     for (const spec of specs()) if (spec.name !== joinTool.name) register(agent, spec, args => office.callTool(spec.name,args));

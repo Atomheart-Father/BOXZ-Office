@@ -4,16 +4,13 @@ import OfficeClient
 enum InboxTab: Equatable { case letters, requests }
 
 extension DeskModel {
-    func fixtureBlocksWrite(_ intent: Intent) -> Bool { isFixture }
-
     var actions: [String: ActionState] {
         get { book.actions }
         set { book.actions = newValue }
     }
 
     func beginAction(_ key: String, _ intent: Intent, subject: String = "", text: String = "") {
-        book.begin(key, intent, subject: subject, text: text, allowed: !fixtureBlocksWrite(intent),
-                   deniedReason: tr("模拟数据，不能写", "Sample data: cannot write"), newKey: DeskModel.newActKey)
+        book.begin(key, intent, subject: subject, text: text, newKey: DeskModel.newActKey)
     }
     private static func newActKey() -> String { "boxz-" + UUID().uuidString.lowercased() }
 
@@ -59,11 +56,11 @@ extension DeskModel {
         }
     }
 
-    /// 发送（或对"未知"重试：键、内容、retry_ref 都不变）。
+    /// 发送（或对"未知"重试：键、内容都不变）。
     func confirmAction(_ key: String) { Task { await performAction(key) } }
 
     private func performAction(_ key: String) async {
-        guard !isFixture, book.canSend(key), var a = book.actions[key] else { return }
+        guard book.canSend(key), var a = book.actions[key] else { return }
         guard let journal, let identity = journalIdentity, let actor = journalActor,
               whoami.value == actor, socket.identity() == identity else {
             let detail = tr("身份或未决记录不可用，请刷新", "Identity or unresolved records unavailable; refresh")
@@ -101,16 +98,14 @@ extension DeskModel {
                                                         expected: expected, actKey: snapshot.actKey)
                     case .reply(let to, let replyTo):
                         return writes.letter(to: to, subject: snapshot.subject, body: snapshot.text, replyTo: replyTo,
-                                             actKey: snapshot.actKey, retryRef: snapshot.retryRef, need: snapshot.outgoingNeed)
+                                             actKey: snapshot.actKey, need: snapshot.outgoingNeed)
                     case .compose(let to):
                         return writes.letter(to: to, subject: snapshot.subject, body: snapshot.text,
-                                             actKey: snapshot.actKey, retryRef: snapshot.retryRef, need: snapshot.need)
+                                             actKey: snapshot.actKey, need: snapshot.need)
                     case .startWork(let work, let version):
                         return writes.startWork(work, expectedVersion: version, actKey: snapshot.actKey)
                     case .periodic(let operation):
                         return writes.periodic(operation, actKey: snapshot.actKey)
-                    case .createAssistant, .runAssistant:
-                        return .refused(code: "invalid_request", message: tr("请由项目经理从 Work 启动临时工", "The project manager launches temporary workers from Work"), reasonCode: nil, currentVersion: nil)
                     case .review(let w, let s, let d):
                         return writes.review(workRef: w, subRef: s, decision: d, reason: snapshot.text, actKey: snapshot.actKey)
                     case .unbind(let id, _, let generation):
@@ -142,7 +137,7 @@ extension DeskModel {
         else if again { await refresh() }
     }
 
-    // MARK: 宿主页：下线（单个 / 一组）。老板自己的绑定在 `ContractSource.hosts(boss:)` 里已经去掉，传进来的都能下线。
+    // MARK: 宿主页：下线（单个 / 一组）。老板自己的绑定在 `OfficeReads.hosts(boss:)` 里已经去掉，传进来的都能下线。
 
     func askOffline(title: String, bindings: [HostBinding]) {
         guard !bindings.isEmpty else { return }
@@ -188,7 +183,7 @@ extension Intent {
             let saved = d.facts["batch_window_seconds"].flatMap(Int.init) ?? seconds
             return tr("已保存 · \(saved) 秒", "Saved · \(saved) seconds")
         case .assistantProfile:
-            return tr("已保存一次性助理设置", "One-shot assistant settings saved")
+            return tr("已保存临时工设置", "Temporary worker settings saved")
         case .decide:
             let v = d.version.map { tr(" · 版本 \($0)", " · version \($0)") } ?? ""
             if d.facts["already_decided"] == "true" {
@@ -225,8 +220,6 @@ extension Intent {
             return tr("已开始 Work", "Work started")
         case .periodic:
             return tr("周期 Work 已保存", "Recurring Work saved") + (d.facts["work_ref"].map { " · \($0)" } ?? "")
-        case .runAssistant, .createAssistant:
-            return tr("旧版启动记录", "Previous launch record")
         case .review(_, _, let dec):
             let v = d.version.map { tr(" · 版本 \($0)", " · version \($0)") } ?? ""
             if dec == .return { return tr("已退回，Work 回到进行中", "Returned; Work is Active again") + v }

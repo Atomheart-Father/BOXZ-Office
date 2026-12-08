@@ -9,8 +9,7 @@ struct BoxzOfficeApp: App {
     init() {
         Fonts.ensureRegistered()
         let l = LaunchScript()
-        let source = l.fixtures.map { ContractSource(dir: $0) } ?? ContractSource(socket: l.socket)
-        _desk = StateObject(wrappedValue: DeskModel(socket: l.socket, contract: source, alwaysForeground: l.capturing))
+        _desk = StateObject(wrappedValue: DeskModel(socket: l.socket, alwaysForeground: l.capturing))
     }
 
     var body: some Scene {

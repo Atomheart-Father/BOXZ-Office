@@ -183,7 +183,7 @@ private struct SeatRow: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Button { desk.openSeat(party.to) } label: {
-                    Text(party.to).font(Theme.Font.rowTitle).tracking(-0.17).lineLimit(1).help(party.to)
+                    Text(party.to).font(Theme.Font.rowTitle).tracking(-0.17).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle).help(party.to)
                 }
                 .buttonStyle(.plain).focusRing()
                 if entry.isManager { Text(tr("经理", "Manager")).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
@@ -235,18 +235,17 @@ private struct SeatRow: View {
 }
 
 
-/// 未关联组织岗位或项目成员的宿主绑定。
+/// 和宿主页同一条规则：没任岗位就是未分配。
 private struct UnassignedBlock: View {
     @ObservedObject var desk: DeskModel
     var body: some View {
-        let panel = desk.unassigned
+        let panel: Panel = if case .done(let hosts) = desk.hosts { .done(hosts.map(\.unassigned)) } else { .loading }
         VStack(alignment: .leading, spacing: 0) {
             Button { desk.unassignedOpen.toggle() } label: {
                 HStack(spacing: 12) {
                     Text(desk.unassignedOpen ? "−" : "+").font(Theme.Font.mono.weight(.bold)).frame(width: 14)
                     Text(tr("未分配绑定", "Unassigned bindings")).font(Theme.Font.rowTitle)
                     Text(panel.text { "\($0.count)" }).font(Theme.Font.count).foregroundStyle(Theme.ink2)
-                    if desk.isFixture { Chip(text: tr("模拟数据", "Sample data"), style: .dashed) }
                 }
                 .contentShape(Rectangle())
             }

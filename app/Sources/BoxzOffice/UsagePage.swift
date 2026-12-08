@@ -7,7 +7,7 @@ struct UsagePage: View {
 
     var body: some View {
         PageScaffold {
-            PageTitle(title: Page.usage.title, fixture: desk.isFixture) { stats }
+            PageTitle(title: Page.usage.title) { stats }
             PanelBody(panel: desk.threads) { page in
                 VStack(alignment: .leading, spacing: 0) {
                     if page.threads.isEmpty { Text(tr("0 个线程", "0 threads")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40) }
@@ -53,6 +53,7 @@ struct UsagePage: View {
 
     /// "n 个线程"只数带 binding_id 的行；没有绑定的用量记录单独写，不算线程。
     static func countText(_ items: [ThreadUsage]) -> String {
+        if items.allSatisfy(\.isTemporary) { return tr("合计", "Total") }
         let n = items.filter(\.isThread).count, u = items.count - n
         let t = tr("\(n) 个线程", "\(n) \(pl(n, "thread"))")
         return u == 0 ? t : (n == 0 ? tr("\(u) 条无绑定记录", "\(u) unbound \(pl(u, "record"))") : t + tr(" · \(u) 条无绑定记录", " · \(u) unbound"))
@@ -69,12 +70,13 @@ struct UsagePage: View {
 // MARK: - 数字
 
 enum TokenFmt {
-    /// 1,234 → 1.2K；1,234,567 → 1.23M。
+    /// 1,234 → 1.2K；1,234,567 → 1.23M；11,762,310,000 → 11.76B。
     static func short(_ n: Int) -> String {
         switch n {
         case ..<1_000: "\(n)"
         case ..<1_000_000: String(format: "%.1fK", Double(n) / 1_000)
-        default: String(format: "%.2fM", Double(n) / 1_000_000)
+        case ..<1_000_000_000: String(format: "%.2fM", Double(n) / 1_000_000)
+        default: String(format: "%.2fB", Double(n) / 1_000_000_000)
         }
     }
 }
@@ -92,7 +94,7 @@ enum Sum {
 private struct ThreadTable: View {
     let threads: [ThreadUsage]
     let hosts: [HostThread]
-    private static let wNum: CGFloat = 70, wHost: CGFloat = 84, wAddress: CGFloat = 140
+    private static let wNum: CGFloat = 104, wHost: CGFloat = 138, wAddress: CGFloat = 190
 
     var body: some View {
         VStack(spacing: 0) {
@@ -109,20 +111,17 @@ private struct ThreadTable: View {
             .overlay(alignment: .bottom) { Rectangle().fill(Theme.ink).frame(height: Theme.Line.hair) }
             ForEach(threads) { t in
                 HStack(spacing: 0) {
-                    Text(t.bindingID == nil ? tr("来源未知", "Unknown source") + " · " + t.actor : t.actor)
-                        .font(Theme.Font.body).lineLimit(1).help(t.actor)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    let name = t.isTemporary ? hostName(t.harness) : t.isThread ? t.actor : tr("来源未知", "Unknown source") + " · " + t.actor
+                    Text(name).font(Theme.Font.body).lineLimit(1).help(name)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 12)
                     let address = HostThread.currentAddress(for: t, in: hosts)
-                    Text(address ?? "—").font(Theme.Font.body).lineLimit(1).help(address ?? "")
+                    Text(address ?? "—").font(Theme.Font.body).lineLimit(1).help(address ?? "").padding(.trailing, 12)
                         .frame(width: Self.wAddress, alignment: .leading)
-                    Text(hostName(t.harness)).font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(1).frame(width: Self.wHost, alignment: .leading)
+                    Text(t.isTemporary ? "—" : hostName(t.harness)).font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(1).frame(width: Self.wHost, alignment: .leading)
                     num(t.cell.tokensIn); num(t.cell.tokensOut)
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(t.cell.inOut.map(TokenFmt.short) ?? tr("未知", "Unknown")).font(Theme.Font.bodyBold).monospacedDigit()
-                            .foregroundStyle(t.cell.inOut == nil ? Theme.ink2 : Theme.ink)
-                        if t.estimated { Text(tr("含估算", "incl. estimate")).font(Theme.Font.sub).foregroundStyle(Theme.ink3) }
-                    }
-                    .frame(width: Self.wNum, alignment: .trailing)
+                    Text(t.cell.inOut.map(TokenFmt.short) ?? tr("未知", "Unknown")).font(Theme.Font.bodyBold).monospacedDigit()
+                        .foregroundStyle(t.cell.inOut == nil ? Theme.ink2 : Theme.ink)
+                        .frame(width: Self.wNum, alignment: .trailing)
                     num(t.cell.tokensCache)
 
                 }

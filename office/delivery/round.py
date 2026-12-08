@@ -6,7 +6,7 @@ MESSAGES = json.loads(Path(__file__).with_name("messages.json").read_text(encodi
 
 
 def delivery_messages(locale):
-    return MESSAGES["en"] if locale == "en" else MESSAGES
+    return MESSAGES["en" if locale == "en" else "zh"]
 
 
 def batch_text(conn, unit: str, refs, *, locale="zh") -> str:

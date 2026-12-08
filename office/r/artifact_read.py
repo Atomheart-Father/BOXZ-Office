@@ -1,13 +1,4 @@
-"""R package: controlled artifact read. Core decides access; this module renders the verified stream.
-
-One source: a submitted artifact -- the exact bytes snapshotted at publish time under their digest (never the
-mutable working copy). Loading those bytes and verifying their digest live in ONE place,
-`lib/work_result.read_version` (what `work.read` runs); this module only renders them.
-
-Views (all bounded; a partial answer says so and how to continue):
-  lines=[start,end] (1-based, inclusive) · search="text"
-  cursor=<line number or returned long-line continuation>. Text is UTF-8; anything else is reported as binary with its size -- never decoded
-  as if it were text, never claimed to be previewable."""
+"""R package: controlled artifact read. Core decides access; this module renders the verified stream."""
 import re
 from codecs import getincrementaldecoder
 from difflib import unified_diff

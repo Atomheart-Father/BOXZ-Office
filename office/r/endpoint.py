@@ -1,21 +1,5 @@
-"""The controlled wire: three frame shapes, and nothing else.
-
-One JSON object in, one JSON object out. Identity is never read from the body: the entry fixes it
-when it registers the binding, and `Core.handle` re-reads that fact inside the business transaction.
-
-The three answers are deliberately distinct, because they ask the caller to do three different
-things:
-
-* ``{"ok": true, "result": {...}}`` — the business action happened. Read the result.
-* ``{"ok": false, "code": ..., "message": ...}`` — the business action was refused. Read the
-  reason and the next step; retrying the same request unchanged will be refused again.
-* ``{"ok": false, "code": "unknown", "retry_ref": ...}`` — the transport does not know whether it
-  was carried. Retry with **the same** `retry_ref`; the action ledger decides whether the original
-  attempt already committed.
-
-Folding the third into the second is how a caller ends up blindly re-sending a write that already
-happened, so the shapes are kept apart here even though two of them share `ok: false`.
-"""
+"""The controlled wire: three frame shapes, and nothing else."""
+import traceback
 import hashlib
 import importlib.util
 import json
@@ -70,12 +54,11 @@ class Endpoints:
     # ---------------------------------------------------------------- 受控入口
     def bind_and_open(self, binding_id, actor, generation, instance, *,
                       host_session_ref=None, channel_lifetime_ref=None,
-                      source=None, surface=None):
+                      surface=None):
         """Record the binding fact and return the trusted context the daemon will dispatch with.
 
         The caller passes no identity per request: this is the only place a connection becomes a
-        person. `source`/`surface` are fixed here by the deployment side, never by the wire — a
-        body that claims a source is refused by `Core.handle` as an identity field.
+        person.
         """
         channel = channel_lifetime_ref or ("ch-" + binding_id)
         self.core.binding_register(binding_id, actor, generation, instance,
@@ -85,8 +68,6 @@ class Endpoints:
                "instance": instance, "channel_lifetime_ref": channel}
         if host_session_ref:
             ctx["host_session_ref"] = host_session_ref
-        if source is not None:
-            ctx["source"] = source
         if surface is not None:
             ctx["surface"] = surface
         return dict(ctx)
@@ -124,9 +105,6 @@ class Endpoints:
         return "L" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     # ---------------------------------------------------------------- 一帧
-    #: 线路只接受 spec public 的字段；内部形状（`recipients`/`letter_id`）不由外部给。
-    #: 交付时 `files` → `change_set`；读回时把流传给展示视图。
-    #: 它们都在 `r/` 里，Core 不认识"文件"也不认识"视图"。
     @property
     def _artifacts(self):
         if getattr(self, "_artifact_mod", None) is None:
@@ -143,14 +121,10 @@ class Endpoints:
 
     _WIRE_ONLY = {
         "letter.send": {"op", "act_key", "to", "cc", "subject", "intent", "need", "body",
-                        "reply_to", "keep_open", "retry_ref"},
+                        "reply_to", "keep_open"},
         "letter.archive": {"op", "act_key", "letter_id", "unit"},
         "work.publish": {"op", "act_key", "work_ref", "files", "note", "replaces", "expected_version", "final", "cycle", "issue"},
-        # `work.read` 的展示字段：读权与字节鉴别全在 Core 的 `work.read`（唯一判据），
-        # 分页/搜看形状全在 `r/artifact_read.stream_view`（唯一投影器）。两者都不认这四个字段 ——
-        # 原样透传只会被 Core 的签名校验拒掉（“请求含未知字段”），于是线路永远拿不到分页。
-        # 分流在端点：先扣下来，Core 只收身份与定位（work_ref/sub_ref/path），
-        # 展示参数留给本模块交给 Core 的流式投影，不进 Core 业务签名。
+        # 分页和搜索参数留在端点给 `stream_view`，Core 只收 work_ref/sub_ref/path 并判读权。
         "work.read": {"op", "work_ref", "sub_ref", "compare_to", "path", "lines", "search", "cursor", "limit"},
     }
 
@@ -162,7 +136,7 @@ class Endpoints:
 
         def groups_for():
             if workspace is None:
-                if req.get("cycle") is not None and files == [] and isinstance(req.get("note"), str) and req["note"].strip():
+                if files == [] and isinstance(req.get("note"), str) and req["note"].strip():
                     return []
                 return self._groups_for(work_ref, files)
             scope, expected, output = workspace
@@ -199,11 +173,7 @@ class Endpoints:
         out["prepare"] = prepare
         return out
 
-    #: 轮 op 在线上带 `box`（投递单元），Core 的形参叫 `unit`；`box == actor` 时不传
-    #: （那是"自己的箱"，Core 的默认就是 actor）。这不是第二套轮次规则，是**同一条换算**：
-    #: 旧 `RoundRPC._core_call` 就是这一句，别处不再重复。
-    #: 轮 op：**不在这里再抄一份名单** —— 判据是 `round.` 前缀，源在 Core 的 `_HANDLE_OPS`
-    #: （`core_mod._ROUND_OPS`）。抄一份的代价是两边只能一处放宽、一处没改。
+    #: 轮 op 在线上带 `box`，Core 的形参叫 `unit`；自己的箱不传。
     @property
     def _ROUND_OPS(self):
         return self.mod._ROUND_OPS
@@ -211,14 +181,7 @@ class Endpoints:
     _ROUND_CLAIMS = ("instance", "pi_instance", "binding_id", "binding_gen")
 
     def translate_round(self, req, trusted_ctx):
-        """轮 op 的线上形状 → Core 的参数。唯一的一处换算。
-
-        - `box` → `unit`（`box == actor` 时不传）；
-        - `act_key` 丢弃（轮靠令牌/所有权判权，它不是事实的一部分）；
-        - `round.consume` 的 `reported_instance` **只**取自可信 ctx，不从正文自报；
-        - `round.record_payload` 的 `reported_*` 是把正文里的**声称**交给 Core 去和冻结事实比，
-          所以它们保留为 `reported_*`；与 ctx 冲突的声称按旧口径直接拒。
-        """
+        """轮 op 的线上形状 → Core 的参数。唯一的一处换算。"""
         actor = trusted_ctx["actor"]
         out = dict(req)
         box = out.pop("box", None)
@@ -377,7 +340,6 @@ class Endpoints:
                     req = dict(req)
                     req.pop("to", None)
                     req.pop("cc", None)
-                    req.pop("retry_ref", None)
                     req["recipients"] = recipients
                     req["letter_id"] = letter_id
             if op in ("work.update", "work.publish"):
@@ -404,23 +366,16 @@ class Endpoints:
             code = exc.code if exc.code in getattr(self.mod, "CODES", ()) else "busy"
             return self.refused(self.mod.CoreError(code, exc.message, en=exc.message_en, **exc.detail))
         except Exception as exc:                                   # noqa: BLE001
-            # 投递/成果/发布三层的拒绝同样是业务拒绝：它们带 `code`、`message`、`en`/`detail`，
-            # 折成"内部错误"会把一个可复核的拒绝变成不可复核的故障。
+            # 投递、成果、发布的拒绝也是业务拒绝。
             if exc.__class__.__name__ in ("DueRefused", "ResultRefused", "PublishRefused",
                                         "ArtifactReadRefused"):
-                # 四家的分工不变：`ResultRefused` 带自己的机器码（forbidden/not_found/…）；
-                # `PublishRefused` 与 `ArtifactReadRefused` 只有两种语言的一句话（没有机器码）——
-                # 那是"这份文件不能发 / 这页读不了"，属于请求本身不成立，给 `invalid_request`，
-                # 不冒充内部故障。读权拒绝永远轮不到这一条：它在 Core 的 `work.read` 里就
-                # 已经是 `ResultRefused(forbidden)`；视图只接展示参数（越界页、坏 lines）。
+                # `ResultRefused` 带机器码；`PublishRefused` / `ArtifactReadRefused` 没有，按 `invalid_request` 给。
                 if not getattr(exc, "code", None):
                     exc.code = "invalid_request"
                 return self.refused(exc)
-            # 其余才是内部错误：不泄漏细节。
-            return self.refused(self.mod.CoreError(
-                "internal" if "internal" in self.mod.CODES else "busy",
-                "内部错误：%s" % type(exc).__name__,
-                en="internal error: %s" % type(exc).__name__))
+            traceback.print_exc()           # 细节进邮局日志，不进回复
+            return self.refused(self.mod.CoreError("internal", "内部错误：%s" % type(exc).__name__,
+                                                   en="internal error: %s" % type(exc).__name__))
         return {"ok": True, "result": result}
 
     # ---------------------------------------------------------------- 三种帧
@@ -446,11 +401,3 @@ class Endpoints:
         if rest:
             frame["detail"] = rest
         return frame
-
-    @staticmethod
-    def unknown(retry_ref, message=None):
-        """传输未知：**原样**带回 `retry_ref`，由调用方用它查同一笔动作的回执。"""
-        return {"ok": False, "code": "unknown",
-                "message": message or "结果未知：带同一个 retry_ref 重试，动作账本会给出是否已提交",
-                "retry_ref": retry_ref}
-

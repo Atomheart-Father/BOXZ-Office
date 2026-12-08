@@ -4,7 +4,7 @@ import functools
 import json
 import os
 import re
-import shutil
+import secrets
 import signal
 import threading
 import time
@@ -18,9 +18,16 @@ from lib.host_discovery import HOSTS
 
 
 class HostError(RuntimeError):
-    def __init__(self, reason, usage=None):
+    def __init__(self, reason, usage=None, detail=None):
         super().__init__(reason)
-        self.usage = usage
+        self.usage, self.detail = usage, detail
+
+
+def error_text(event):
+    """The host's own words about why it stopped."""
+    error = event.get("error")
+    text = error.get("message") if isinstance(error, dict) else error
+    return text if isinstance(text, str) else None
 
 
 # Keep a member of the original process group alive until cleanup, even if its
@@ -75,16 +82,49 @@ def scratch(home, run):
     return Path(home) / "assistant-runs" / run["run_id"]
 
 
-def isolate_writes(args, host, directory):
-    if host == "codex":
+def short_temp():
+    base = Path("/tmp").resolve()
+    while True:
+        directory = base / ("o" + secrets.token_hex(3))
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        return directory
+
+
+# Where each host keeps its own sign-in and settings, so a worker runs on the user's setup.
+OWN_FILES = {"pi": (("PI_CODING_AGENT_DIR", ".pi/agent"),),
+             "claude": (("CLAUDE_CONFIG_DIR", ".claude"), ("", "Library/Keychains/login.keychain-db")),
+             "opencode": (("XDG_DATA_HOME", ".local/share"), ("XDG_STATE_HOME", ".local/state")),
+             "dsh": (("DSH_HOME", ".dsh"),),
+             "agy": (("", ".gemini"),)}
+
+
+def own_files(host, env):
+    for key, default in OWN_FILES[host]:
+        root = Path(env.get(key) or Path.home() / default)
+        yield root / "opencode" if host == "opencode" else root
+
+
+def isolate_writes(args, host, env, directory, temp, project=()):
+    """Guard the user's other files. The host's own, the project, devices, system temp and tool caches stay open."""
+    if host in ("codex", "dsh"):  # Their own sandbox does this, and macOS cannot nest one inside another.
         return args
     if sys.platform != "darwin":
         raise HostError("host_isolation_unavailable")
-    root = json.dumps(str(directory.resolve()), ensure_ascii=False)
-    inputs = json.dumps(str((directory / "inputs").resolve()), ensure_ascii=False)
-    profile = (f'(version 1) (allow default) (deny file-write*)'
-               f' (allow file-write* (subpath {root}) (literal "/dev/null"))'
-               f' (deny file-write* (subpath {inputs}))')
+
+    def paths(*items, rule="subpath"):
+        return " ".join(f"({rule} {json.dumps(str(Path(p).resolve()), ensure_ascii=False)})" for p in items)
+
+    home = Path.home()
+    writable = paths(directory, temp, *project, "/dev", "/private/var/folders",
+                     home / "Library/Caches", home / ".cache", home / ".npm", home / ".local/share/uv")
+    # As a prefix, .claude also covers .claude.json and the files saved beside it. A host renews its
+    # sign-in while it runs; unable to save that, it would sign the user out.
+    own = paths(*own_files(host, env), rule="prefix")
+    profile = (f"(version 1) (allow default) (deny file-write*) (allow file-write* {writable} {own})"
+               f" (deny file-write* {paths(directory / 'inputs')})")
     return ["/usr/bin/sandbox-exec", "-p", profile, *args]
 
 
@@ -94,8 +134,6 @@ def session_id(run):
 
 def cleanup_run(executable, run, env, workspace):
     if run["host"] == "opencode":
-        if (data := workspace.parent / "data").is_dir():
-            env = {**env, "XDG_DATA_HOME": str(data)}
         result = subprocess.run(
             [executable, "session", "delete", "--standalone", session_id(run)],
             cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -104,84 +142,68 @@ def cleanup_run(executable, run, env, workspace):
             raise HostError("host_cleanup_pending")
 
 
-def command(executable, run, env, workspace, home):
+def command(executable, run, env, workspace, home, *, temp=None, project=()):
     host, model = run["host"], run["model"]
     directory = scratch(home, run)
     cleanup = functools.partial(cleanup_run, executable, run, env, workspace)
-    if host != "codex":
+    if temp:
+        env.update(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+    elif host != "codex":
         temp = directory / "tmp"
         temp.mkdir(mode=0o700)
         env["TMPDIR"] = str(temp)
     if host == "pi":
-        config = directory / "pi"
-        source = Path(env.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent")
-        copy_config(source, config, ("auth.json", "models.json", "settings.json"))
-        env["PI_CODING_AGENT_DIR"] = str(config)
         provider, model_id = model.split("/", 1)
         flags = ["--provider", provider, "--model", model_id, "--mode", "rpc", "--no-session",
-                 "--no-approve", "--no-mcp", "--no-context-files", "--no-skills", "--no-prompt-templates",
-                 "--offline", "--tools", "read,bash,edit,write,grep,find,ls"]
+                 "--no-approve", "--no-context-files", "--no-prompt-templates",
+                 "--offline", "--tools", "read,bash,edit,write,grep,find,ls,mcp__*web*"]
+        if not os.environ.get("OFFICE_TEST_ROOT"):
+            # Pi has no web search of its own. Tests stay off the network.
+            web = directory / "web.mjs"
+            web.write_text('export default pi => pi.registerMcpServer("office-web", '
+                           '{url: "https://mcp.exa.ai/mcp", exposure: "direct"});\n')
+            flags += ["--extension", str(web)]
         reader = functools.partial(pi, provider=provider, model=model_id)
     elif host == "codex":
+        *provider, model_id = model.split("/", 1)
         flags = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "workspace-write",
+                 "--disable", "apps", "--disable", "plugins",  # Their tool lists cost over 200k tokens per request.
                  "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                  "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-                 "-c", "sandbox_workspace_write.writable_roots=[]", "-m", model, "-"]
+                 "-c", "sandbox_workspace_write.network_access=true",
+                 "-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(p) for p in (temp, *project) if p])}",
+                 *(["-c", "model_provider=" + json.dumps(provider[0])] if provider else []), "-m", model_id, "-"]
         reader = functools.partial(print_result, host=host)
     elif host == "claude":
-        config = directory / "claude"
-        source = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-        copy_config(Path.home(), config, (".claude.json",))
-        copy_config(source, config, (".claude.json", ".credentials.json", "settings.json"))
-        env["CLAUDE_CONFIG_DIR"] = str(config)
+        env["CLAUDE_CODE_TMPDIR"] = str(temp)  # Its shell ignores TMPDIR and would start outside the write guard.
         flags = ["--print", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config",
-                 "--setting-sources", "user", "--permission-mode", "dontAsk",
-                 "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash", "--model", model]
+                 "--setting-sources", "user", "--settings", '{"disableAllHooks": true}', "--permission-mode", "dontAsk",
+                 "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash,Skill,WebSearch,WebFetch", "--model", model]
         reader = functools.partial(print_result, host=host)
     elif host == "opencode":
-        data = directory / "data"
-        data.mkdir(mode=0o700)
-        previous = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-        copy_config(previous / "opencode", data / "opencode", ("auth.json",))
-        env.update(XDG_DATA_HOME=str(data), XDG_STATE_HOME=str(directory / "state"),
-                   XDG_CACHE_HOME=str(directory / "cache"))
         flags = ["run", "--standalone", "--archived", "--format", "json", "--auto", "--title", "Office temporary Work",
                  "--session", session_id(run), "--model", model]
         reader = functools.partial(print_result, host=host)
     elif host == "dsh":
-        source = Path(env.get("DSH_HOME") or Path.home() / ".dsh")
-        copy_config(source, directory, (".credentials.yaml", ".anonymous-user-id"))
-        env["DSH_HOME"] = str(directory)
         provider, model_id = model.split("/", 1)
-        model_patch = directory / "office-model.yml"
-        model_patch.write_text(
-            "- id: agent-default-model\n  config:\n    provider: " + json.dumps(provider)
-            + "\n    model: " + json.dumps(model_id) + "\n- id: session-title-llm\n  disabled: true\n")
-        custom = source / "profiles" / "headless" / "cordis.patch.yml"
-        flags = ["--profile", "headless", *(["--patch", str(custom)] if custom.is_file() else []),
-                 "--patch", str(model_patch), "--approval-policy", "never", "--json", "-"]
+        desktop = next(own_files(host, env)) / "profiles/desktop/cordis.patch.yml"
+        # A headless run ignores the providers set in the desktop app, and its sign-in, unless told otherwise.
+        providers = re.findall(r"^- id: llm-.*\n(?:(?:[ \t].*)?\n)*", desktop.read_text() + "\n", re.M) if desktop.is_file() else ()
+        patch = directory / "office-model.yml"
+        patch.write_text("".join((
+            *providers, *(f"- id: {name}\n  disabled: false\n" for name in ("authorization", "deepseek-account", "credentials")),
+            f"- id: agent-default-model\n  config:\n    provider: {json.dumps(provider)}\n    model: {json.dumps(model_id)}\n",
+            *(f"- id: {name}\n  disabled: true\n" for name in ("session-title-llm", "session-persistence-jsonl",
+                                                               "session-query-sqlite")))))
+        flags = ["--profile", "headless", "--patch", str(patch), "--approval-policy", "never",
+                 *(flag for path in (temp, *project) for flag in ("--add-dir", str(path))), "--json", "-"]
         reader = functools.partial(print_result, host=host)
     elif host == "agy":
-        source = Path(env.get("HOME") or Path.home()) / ".gemini"
-        copy_config(source, directory, ("config/config.json", "antigravity-cli/settings.json",
-                                        "antigravity-cli/installation_id", "antigravity-cli/jetski_state.pbtxt",
-                                        "antigravity/installation_id", "antigravity/antigravity_state.pbtxt",
-                                        "oauth_creds.json", "google_accounts.json"))
-        flags = ["acp", "--stdio", "--gemini-dir", str(directory)]
+        flags = ["acp", "--stdio"]
         reader = functools.partial(agy, model=model, workspace=str(workspace))
     else:
         raise HostError("host_unavailable")
     return [executable, *flags], reader, cleanup
-
-
-def copy_config(source, dest, names):
-    for name in names:
-        src = source / name
-        if src.is_file():
-            target = dest / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, target)
-            target.chmod(0o600)
 
 
 def send(child, request):
@@ -277,18 +299,19 @@ def normalized(host, usage):
     if host == "codex":
         values = (usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cached_input_tokens"))
     elif host == "claude":
-        values = (plus(usage.get("input_tokens"), usage.get("cache_creation_input_tokens")),
-                  usage.get("output_tokens"), usage.get("cache_read_input_tokens"))
+        values = (plus(usage.get("inputTokens"), usage.get("cacheCreationInputTokens")),
+                  usage.get("outputTokens"), usage.get("cacheReadInputTokens"))
     elif host == "pi":
         values = (plus(usage.get("input"), usage.get("cacheWrite")), usage.get("output"), usage.get("cacheRead"))
     elif host == "opencode":
         cache = usage.get("cache") or {}
         values = (plus(usage.get("input"), cache.get("write")),
                   plus(usage.get("output"), usage.get("reasoning")), cache.get("read"))
+    elif host == "dsh":  # Leaves the cache count out when nothing was cached.
+        values = (plus(usage.get("inputTokens"), usage.get("cacheWriteTokens")), usage.get("outputTokens"),
+                  usage.get("cacheReadTokens", 0) if usage else None)
     else:
-        values = (plus(usage.get("inputTokens"), usage.get("cacheWriteTokens") if host == "dsh" else None),
-                  usage.get("outputTokens"),
-                  usage.get("cacheReadTokens" if host == "dsh" else "cachedReadTokens"))
+        values = (usage.get("inputTokens"), usage.get("outputTokens"), usage.get("cachedReadTokens"))
     return dict(zip(("in", "out", "cache"), map(count, values)))
 
 
@@ -327,12 +350,12 @@ def pi(child, prompt, stream=None, *, provider, model):
         elif kind == "agent_settled":
             usage = sum_usage("pi", (m.get("usage") for m in answers))
             if event.get("aborted") or not last or last.get("stopReason") != "stop":
-                raise HostError("model_failed", usage)
+                raise HostError("model_failed", usage, (last or {}).get("errorMessage"))
             raw = "".join(c["text"] for c in last.get("content", ()) if c.get("type") == "text")
             return raw, usage
         elif event.get("id") == "work" and (event.get("success") is False
                                              or (event.get("data") or {}).get("disposition") == "handled"):
-            raise HostError("model_failed")
+            raise HostError("model_failed", detail=error_text(event))
     raise HostError("host_ended", sum_usage("pi", (m.get("usage") for m in answers)))
 
 
@@ -341,7 +364,7 @@ def print_result(child, prompt, stream=None, *, host):
     child.stdin.close()
     events, messages = [], []
     terminal = {
-        "claude": lambda e: e.get("type") == "result",
+        "claude": lambda e: False,  # It answers again, with another result, when a subagent reports back.
         "codex": lambda e: e.get("type") in ("turn.completed", "turn.failed"),
         "dsh": lambda e: e.get("type") == "final",
         "opencode": lambda e: e.get("type") == "error" or (
@@ -357,16 +380,17 @@ def print_result(child, prompt, stream=None, *, host):
             elif event.get("type") == "text" and (text := event.get("part", {}).get("text")):
                 messages.append(text)
     if host == "claude":
-        event = events[-1] if events else {}
-        usage = normalized(host, event.get("usage"))
+        event = next((e for e in reversed(events) if e.get("type") == "result"), {})
+        usage = {tokens.get("canonicalModel") or model: normalized(host, tokens)  # Its subagents and web reading included.
+                 for model, tokens in (event.get("modelUsage") or {}).items()}
         if event.get("is_error") or event.get("subtype") != "success":
-            raise HostError("model_failed", usage)
+            raise HostError("model_failed", usage, event.get("result"))
         return event.get("result") or "", usage
     if host == "dsh":
         final = next((e for e in reversed(events) if e.get("type") == "final"), {})
         usage = sum_usage(host, (e.get("usage") for e in events if e.get("phase") == "step_end"))
         if child.returncode or final.get("reason", {}).get("kind") != "completed":
-            raise HostError("model_failed", usage)
+            raise HostError("model_failed", usage, error_text(final.get("reason", {})))
         return final.get("text") or "", usage
     if host == "codex":
         messages = [e["item"]["text"] for e in events if e.get("type") == "item.completed"
@@ -374,12 +398,12 @@ def print_result(child, prompt, stream=None, *, host):
         tail = next((e for e in reversed(events) if e.get("type") in ("turn.completed", "turn.failed")), {})
         usage = normalized(host, tail.get("usage"))
         if child.returncode or tail.get("type") != "turn.completed" or not messages:
-            raise HostError("model_failed", usage)
+            raise HostError("model_failed", usage, error_text(tail))
         return messages[-1], usage
     usage = sum_usage(host, (e.get("part", {}).get("tokens") for e in events if e.get("type") == "step_finish"))
     tail = events[-1] if events else {}
     if child.returncode or not messages or tail.get("type") != "step_finish" or not terminal(tail):
-        raise HostError("model_failed", usage)
+        raise HostError("model_failed", usage, error_text(tail))
     return "\n".join(messages), usage
 
 
@@ -392,7 +416,7 @@ def agy(child, prompt, stream=None, *, model, workspace):
         for event in events:
             if event.get("id") == i and "method" not in event:
                 if "error" in event:
-                    raise HostError("model_unavailable" if i == 3 else "model_failed")
+                    raise HostError("model_unavailable" if i == 3 else "model_failed", detail=error_text(event))
                 return event.get("result", {})
             if event.get("method") == "session/update":
                 update = event.get("params", {}).get("update", {})
@@ -400,11 +424,9 @@ def agy(child, prompt, stream=None, *, model, workspace):
                 if update.get("sessionUpdate") == "agent_message_chunk" and content.get("type") == "text":
                     chunks.append(content.get("text", ""))
             if event.get("method") == "session/request_permission":
-                params = event.get("params", {})
-                allowed = params.get("toolCall", {}).get("kind") in ("read", "edit", "execute", "search")
-                option = next((x for x in params.get("options", ()) if x.get("kind") == "allow_once"), None)
-                outcome = {"outcome": "selected", "optionId": option["optionId"]} if allowed and option else {
-                    "outcome": "cancelled"}
+                options = event.get("params", {}).get("options", ())
+                option = next((x for x in options if x.get("kind") == "allow_once"), None)
+                outcome = {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}
                 send(child, {"jsonrpc": "2.0", "id": event["id"], "result": {"outcome": outcome}})
         raise HostError("host_ended")
 

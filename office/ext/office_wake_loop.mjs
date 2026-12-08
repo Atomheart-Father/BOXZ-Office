@@ -2,22 +2,15 @@ import {createHash, randomUUID} from "node:crypto";
 import {closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeSync} from "node:fs";
 import {dirname, join} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
-// ★ W439 首切片：本树只保留 Pi 原生片段，`office_daemon.mjs` 不在保留集里。这里改用
-//   **既有 socket 模块**之上的 Pi 侧投影（`office_pi_round.mjs`）：同一条受控 socket、一份方法表，
-//   不造第二入口、不轮询。客户端仍由调用方注入（夹具可以传自己的）。
-import {isCreated, hasCreatedFact, hostEventFrame} from "./office_pi_round.mjs";
+import {isCreated, hasCreatedFact} from "./office_round.mjs";
 
 // Core selects and owns each batch. The native adapter only chooses a safe
 // point to hand it over, reports receipt, and separately reports execution end.
 
-/** 默认参数（都可由调用方覆盖，便于夹具里把时间压到毫秒级）。 */
 const DEFAULTS = {
-  /** 单次 `round.await` 的有界等待；到点无 wake 就再挂一次（持续等待靠这个循环）。 */
   waitMs: 30_000,
-  /** 失败退避：从 base 起翻倍，封顶 max。 */
   backoffBaseMs: 500,
   backoffMaxMs: 30_000,
-  /** `model_progress` 的传输节流（每回合第一条不受限）。它是流量旋钮，不进静默判据。 */
   modelProgressMinMs: 1000,
 };
 
@@ -46,7 +39,7 @@ export function hostMonitorKey(endpoint) {
   ])).digest("hex");
 }
 
-export function hostMonitorStore({path, endpoint}, diagFailure) {
+export function hostMonitorStore({path, endpoint}, diagFailure = () => {}) {
   const binding = [endpoint.bindingId, endpoint.generation, endpoint.instance];
   const key = hostMonitorKey(endpoint), directory = join(dirname(path), ".host-monitor");
   const events = [], written = new Set(), files = new Map();
@@ -101,17 +94,6 @@ export function hostMonitorStore({path, endpoint}, diagFailure) {
   }};
 }
 
-/**
- * 建一条会话级等待（**未启动**）。
- *
- * @param {object} opts
- * @param {object} opts.client       `createDaemonClient(...)` 的产物
- * @param {string} opts.box          本箱（身份由连接决定，这里只做定位）
- * @param {object} opts.host         宿主端口：`{sessionRef(), instanceId(), triggerTurn(batchText, details)}`
- * @param {(s:string, ctx?:any)=>void} [opts.diag]
- * @param {(s:string, ctx?:any)=>void} [opts.diagFailure]
- * @param {object} [opts.tuning]     覆盖 `DEFAULTS`
- */
 export function createWakeLoop({
   client,
   box,
@@ -125,34 +107,20 @@ export function createWakeLoop({
     running: false,
     stopped: false,
     awaitingFrames: false,
-    /** 主循环睡眠的关闭信号。 */
     stopController: new AbortController(),
-    /** 连续 empty wake 次数（用于把间隔放长）。 */
     awaitFailures: 0,
     frameFailures: 0,
-    /** Pi 正在执行时收到、尚未交给工具边界的邮件帧。 */
     pending: null,
-    /** ★ Core batch 已 begun；native wake 的 admission/consume 仍未知时保留此槽。 */
     inflightRound: null,
     runningBatches: [],
     restoredReceipts: false,
     unavailableReceiptUnits: new Set(),
     receiptRefresh: 0,
-    //: 本趟已看过、但**不能回执**的帧（在飞 / 拒帧）：它们仍在盘上，服务端每趟都会再给一遍。
-    //  `skip`（服务端不存状态，由宿主给）就是为这个存在的；不清空它，循环会空转（实测 4 连发）。
-    //  一轮落定（agentSettled）后清空：那时它们才该被重新看待。
+    /** Frames seen but not acknowledged: the server returns them every time until this round settles. */
     awaitSkip: new Set(),
-    //: 已经交给原生、等**原生受理**（`agentStart` 里 run-begin + accepted settle 成功）之后才回执的帧。
-    //  取到帧就 ack 是另一条会真丢信的路：Pi 那一步失败时 due 已 clear，投递永久消失。
-    //: 每个**投递单元**各一份通道 ownership：`channel_owner` 是按 `box=unit` 记的，
-    //  只给个人箱注册 ⇒ 岗位单元（人承岗、unit 是岗位）会在 `record_payload` 处被
-    //  `unauthorized_attempt/owner_unregistered` 拒掉（真打实撞）。
     ownerTokens: new Map(),
-    /** triggerTurn 请求数（仅诊断/夹具，不是 Pi run 或 Core admission 证据）。 */
-    turnRequests: 0,
     /** The module owns the current Pi busy/idle projection from native lifecycle events. */
     busy: false,
-    /** 原生回合关门标识与本端在跑的尝试：模型增量靠这两件关联与节流（D2）。 */
     closedTurn: "",
     activeAttempt: "",
     modelProgress: {attemptId: "", turn: "", lastMs: 0},
@@ -272,16 +240,12 @@ export function createWakeLoop({
     });
   }
 
-  /** 处理一次 wake：问 Core 拿批次 → 请求 Pi custom-message。
-   *  两条路径共用：① 新帧（tick 里）；② 忙时欠下的 pending（空闲后补做）。 */
   const sha256Text = (text) => createHash("sha256").update(text, "utf8").digest("hex");
   const hasRecorded = (result) => result &&
     (result.recorded === true || (typeof result.recorded === "number" && result.recorded > 0));
   const staleOwner = (result) => ["owner_token_mismatch", "owner_binding_stale", "owner_unregistered"].includes(result?.reason_code);
   const staleRun = (result) => staleOwner(result) || result?.reason_code === "run_owner_mismatch";
   const frameBackoff = () => Math.min(cfg.backoffMaxMs, cfg.backoffBaseMs * 2 ** Math.min(state.frameFailures++, 6));
-  // `created` 的形状与"个人箱先问"的顺序都只有一份，在 `office_daemon.mjs`（与 OC2 插件共用）；
-  // 这一层不各写一遍，否则同一个 Core 契约要改两处。
   const sameStrings = (left, right) => Array.isArray(left) && Array.isArray(right) &&
     left.length === right.length && left.every((value, i) => value === right[i]);
 
@@ -343,8 +307,6 @@ export function createWakeLoop({
     try { instanceId = typeof host.instanceId === "function" ? String(host.instanceId(ctx) || "") : ""; }
     catch { instanceId = ""; }
     const {binding_id: bindingId, binding_gen: bindingGen} = owner;
-    // ★ W439：这条硬门的原句只说"投影不全"，**不说是哪一项** —— 真机上就是这么盲了半小时。
-    //   同一个判断改成逐项点名（行为不变，只是让失败可读）。
     const gaps = [];
     if (!Array.isArray(deliver) || !deliver.length || typeof deliver[0] !== "string" || !deliver[0]) gaps.push("deliver");
     if (!Array.isArray(carry)) gaps.push("carry");
@@ -418,7 +380,6 @@ export function createWakeLoop({
         return 0;
       }
       await host.triggerTurn(text, messageDetails);
-      state.turnRequests += 1;
     } catch (e) {
       if (state.inflightRound !== current) return 0;
       if (e?.notSent) { state.inflightRound = null; await settleUnsent(unit, token, "host stopped before dispatch", ctx); return 0; }
@@ -429,17 +390,8 @@ export function createWakeLoop({
     return 0;
   }
 
-  /**
-   * 一次处理：问受控通知入口要**本单元**的帧（单元由服务端自己算，不由宿主自报），逐帧判定，
-   * 然后**只有真的受理/起轮之后才回执**。
-   *
-   * ★ W439（fe_work `Lb8500b193e30`）两条会真丢信的时序规则，就是这段的全部理由：
-   *   ① 拒帧 **绝不** ack：`wake.ack` 就是结清到期项的那一步；取到帧、发现不该发、却又 ack，
-   *      等于让这封信既不在队列里、也不在任何人的轮里，只剩一条日志。拒帧 ⇒ 留痕 + 不 ack，
-   *      行仍是 `armed`，daemon 下一拍重发。
-   *   ② ack 在**原生受理之后**（`batch_handled` 内部已等到 `agent_start`），不是取到之后。
-   *      否则 Pi 那一步失败时 due 已 clear，这次投递永久消失。
-   */
+  // `wake.ack` settles the delivery, so a frame is acknowledged only after the host has accepted it. A refused
+  // frame is never acknowledged: it stays armed and comes back.
   async function tick(ctx, waitMs = cfg.waitMs) {
     if (state.stopped) return 0;
     let got, failure;
@@ -464,7 +416,6 @@ export function createWakeLoop({
     for (const unit of Array.isArray(got.units) ? got.units : [])
       if (state.unavailableReceiptUnits.delete(unit)) state.restoredReceipts = false;
     const frames = Array.isArray(got.frames) ? got.frames : [];
-    // 到点没有帧是正常的一次等待（`round.await` 本身就阻塞），立刻再挂一次即可，不空转。
     if (!frames.length) return 0;
     let backoff = 0;
     for (const frame of frames) {
@@ -493,7 +444,6 @@ export function createWakeLoop({
     return backoff;
   }
 
-  /** Pi 的原生 pre-start 事件（形状严格；不匹配就什么都不记）。 */
   async function beforeAgentStart(event, ctx) {
     const message = event?.message, details = message?.details;
     if (piLate && piLate.token === details?.officeRoundToken) return false;
@@ -578,10 +528,6 @@ export function createWakeLoop({
     return result?.unknown || result?.credential_changed || ["busy", "outcome_unknown", "internal"].includes(result?.code);
   }
 
-  /**
-   * 没有 pre-start 原生事件的宿主自报的那一次提交（Codex：`turn/start`/`turn/steer` 的答复之后）。
-   * 判据只有"正文逐字相同 + 同一会话"。
-   */
   async function submittedExact(text, ctx, nativeMessageId) {
     return admitExact({text, nativeMessageId}, ctx);
   }
@@ -611,7 +557,6 @@ export function createWakeLoop({
     }
   }
 
-  /** 持续等待的主循环（**只在 start() 里跑**，stop() 立刻退）。 */
   async function run(ctx) {
     let ownerRetryMs = cfg.backoffBaseMs;
     try {
@@ -637,11 +582,9 @@ export function createWakeLoop({
           next = blocked ? waitMs : await tick(ctx, waitMs);
           if (retrying) next = Math.max(next, cfg.backoffBaseMs);
         } catch (e) {
-          // 任何未预期异常都不许把循环打死（否则"关闭可退出"变成"静默死掉"）
           diagFailure(`wake loop error: ${String(e?.message || e)}`, ctx);
         }
         if (state.stopped) break;
-        // ★ 等待本身是阻塞的（`round.await`）；这里只保证 `next` 不合法时不至于负值。
         const wait = next | 0;
         await waitForNextTick(wait);
       }
@@ -700,14 +643,6 @@ export function createWakeLoop({
       && message.content === cur.text);
   }
 
-  /**
-   * 精确受理的唯一一个体：**正文逐字相同 + 同一会话**才记 admission。
-   *
-   * 两个入口进的是同一个体，只是"谁说自己提交了"不同：
-   *  - `beforeAgentStart`：Pi 的原生 `before_agent_start`（自定义消息形状，`matchesBeforeStart` 严格校验）；
-   *  - `submittedExact`：OpenCode 在原生入队前报出同一会话和正文，
-   *    只认正文逐字相同 + 同一会话 —— 不伪造 Pi 的事件形状，也不多一个判据。
-   */
   async function admitExact({text, event = null, viaPiEvent = false, nativeMessageId, beforeEnqueue = Boolean(nativeMessageId)}, ctx, cur = state.inflightRound) {
     if (!cur) return false;
     const matches = viaPiEvent
@@ -755,7 +690,6 @@ export function createWakeLoop({
       return true;
     }
   }
-
 
   async function agentStart(ctx, info) {
     state.busy = true;
@@ -816,11 +750,10 @@ export function createWakeLoop({
     }
   }
 
-
   async function ackFrame({unit, dueKey, dueVersion}, ctx) {
     if (!dueKey) return true;
     try {
-      const ack = await client.wakeAck(unit, dueKey, undefined, dueVersion);
+      const ack = await client.wakeAck(unit, dueKey, dueVersion);
       if (ack?.code === "not_found" || (ack?.result ?? ack)?.taken === true) return true;
       diagFailure(`wake.ack did not take the frame: ${ack?.code || "pending"} due_key=${dueKey}`, ctx);
     } catch (e) {
@@ -829,21 +762,6 @@ export function createWakeLoop({
     return false;
   }
 
-  /**
-   * 发一条「尝试类」事实（`round.started` / `model_progress`）：字段表走同一处门，缺失/退休就在
-   * 本地给出理由，一个字节不发。
-   */
-  async function sendAttemptEvent(kind, attemptId, ts) {
-    const shaped = hostEventFrame(kind, {attemptId, ts});
-    if (shaped.ok === false) return shaped;
-    return await client.hostEvent(kind, shaped.ts, shaped.frame);
-  }
-
-  /**
-   * 报一次**原生用量**（`usage.record`）。`entry_id` 是宿主持久消息的 id，`act_key` 也由它组成
-   * ⇒ 重发是同一条动作（回读原记录），同一个原生请求不会被算两次——**本端不留用量缓存**。
-   * 没有真实用量就不调这里（调用方判）：记一条 0 不是"没有用量"，是伪造。
-   */
   async function reportUsage(entries, actKey) {
     try {
       const out = await client.usageRecord(entries, actKey);
@@ -855,10 +773,9 @@ export function createWakeLoop({
     }
   }
 
-  /** 报「这一次业务尝试真的起轮了」。 */
   async function reportAttemptStarted(attemptKey, ctx) {
     try {
-      const ev = await sendAttemptEvent("round.started", attemptKey, Math.floor(Date.now() / 1000));
+      const ev = await client.hostEvent("round.started", Math.floor(Date.now() / 1000), {attempt_id: attemptKey});
       if (ev && ev.ok === false) diagFailure(`round.started refused: ${ev.code || "?"}`, ctx);
       else diag("native attempt started (round.started)", ctx);
     } catch (e) {
@@ -866,30 +783,14 @@ export function createWakeLoop({
     }
   }
 
-  /**
-   * 宿主回合关门（Pi `turn_end` / Codex `turn/completed`）：这个回合的增量到此为止。
-   *
-   * 关闭后的迟到增量不能用作额度恢复证据。
-   */
   function turnClosed(turnId) {
     state.closedTurn = String(turnId || "");
-    // `turn_end` 携带确切的原生尝试标识。
     return { ok: true, closed_turn: state.closedTurn, attempt_id: state.activeAttempt };
   }
 
-  /**
-   * 模型产出的原生事实（D2 心跳）：`text_delta` / `thinking_delta` 一次一条。
-   *
-   * ① 只在这两条上发：工具块（`toolcall_*`）走 `tool_start` 的既有通道，不算模型产出。
-   * ② 关联不是"增量 id"（取证 `5e05476a`：增量只有 `{type, contentIndex, delta}`）：用本端手里
-   *    **这次尝试**的 `attempt_id`，与 `round.started` 同键。没在跑的尝试就不发（Core 无处记它）。
-   * ③ 节流是**传输策略**，不是静默判据：每回合第一条必发，之后至多 `modelProgressMinMs` 一条。
-   * ④ 已 `turn_end` 的回合不再报（见 `turnClosed`）。
-   */
   function modelProgress(ev = {}) {
     const attemptId = state.activeAttempt;
-    if (!attemptId) return { ok: false, code: "no_active_attempt",
-      message: "本端没有在跑的原生尝试：这条增量不属于任何尝试，不发" };
+    if (!attemptId) return { ok: false, code: "no_active_attempt" };
     const turn = typeof ev.turnId === "string" ? ev.turnId : "";
     if (turn && state.closedTurn === turn) {
       return { ok: true, skipped: "turn_closed", attempt_id: attemptId };
@@ -903,7 +804,7 @@ export function createWakeLoop({
     slot.attemptId = attemptId;
     slot.turn = turn;
     slot.lastMs = nowMs;
-    return sendAttemptEvent("model_progress", attemptId, Math.floor(nowMs / 1000));
+    return client.hostEvent("model_progress", Math.floor(nowMs / 1000), {attempt_id: attemptId});
   }
 
   async function insertAtToolBoundary(ctx) {
@@ -1084,8 +985,6 @@ export function createWakeLoop({
     if (frame.kind === "batch_round") {
       if (state.stopped || !state.running) return "not_running";
       if (state.inflightRound) return "already_inflight";
-      // ★ 先给**这一帧的单元**登记通道 ownership：`channel_owner` 按 `box=unit` 记，
-      //   岗位单元没登记就会被 `record_payload` 以 `owner_unregistered` 拒掉（独核真例）。
       if (!(await registerOwner(ctx, unit))) {
         diagFailure(`no channel ownership for unit=${unit}; frame left unacked`, ctx);
         return "no_owner";
@@ -1096,13 +995,11 @@ export function createWakeLoop({
   }
 
   return {
-    /** 起（幂等：已在跑就什么都不做）。返回一个可 await 的 promise（调用方**不该** await）。 */
     start(ctx) {
       if (state.running || state.stopped) return null;
       state.running = true;
       return run(ctx);
     },
-    /** 宿主在"刚把这一份正文原样交出去"时调用（Codex 这类没有 pre-start 事件的宿主用）。 */
     submittedExact: (text, ctx, nativeMessageId) => lifecycleBoundary(
       "before_agent_start_submitted", ctx, () => submittedExact(text, ctx, nativeMessageId)),
     beforeAgentStart: (event, ctx) => lifecycleBoundary(
@@ -1118,21 +1015,16 @@ export function createWakeLoop({
       "agent_settled", ctx, () => agentSettled(event, ctx)),
     insertAtToolBoundary,
     confirmToolBoundary,
-    /** 宿主回合结束（Pi `turn_end`）：这一回合的增量到此为止。 */
     turnClosed: (turnId) => turnClosed(turnId),
     retryReceipts() {
       state.receiptRefresh += 1;
       state.restoredReceipts = false;
       requestPendingWake();
     },
-    /** 模型增量（`text_delta`/`thinking_delta`）：关联本端在跑的尝试，节流后上行。 */
     modelProgress: (ev) => modelProgress(ev),
-    /** 原生用量（`usage.record`）：只发宿主从持久消息里读到的那一份，不推算、不留缓存。 */
     reportUsage: (entries, actKey) => reportUsage(entries, actKey),
     reportMonitor,
-    /** 受控通知入口（`round.await`）取回的一帧 —— 形状由投递层定，宿主不自造。 */
     onWakeFrame: (frame, ctx) => onWakeFrame(frame, ctx),
-    /** 停（幂等）：中断本地等待并关掉长轮询 socket；run finally 随后用新连接撤销 owner。 */
     stop() {
       if (state.stopped) return;
       state.stopped = true;
@@ -1142,17 +1034,8 @@ export function createWakeLoop({
         try {
           const closed = client.close?.();
           if (closed && typeof closed.catch === "function") closed.catch(() => {});
-        } catch { /* close 失败不改变 unknown round 状态 */ }
+        } catch { }
       }
-    },
-    /** Diagnostic snapshot for host tests. */
-    stats() {
-      return {
-        running: state.running,
-        busy: state.busy,
-        turnRequests: state.turnRequests,
-        pendingBatch: Boolean(state.inflightRound),
-      };
     },
   };
 }

@@ -1,27 +1,12 @@
 #!/usr/bin/env node
-// The MCP server: one transport for hosts that only have MCP tools (Claude Desktop, Codex, ...).
-//
-// It is a *host* of the same protocol the thin CLI uses, not a second implementation of it:
-//   * the tool table is `ext/office_tool_spec.mjs` (the one definition every adapter reads);
-//   * a call goes through `ext/office_tools.mjs` (one validator, one act_key rule, one retry_ref);
-//   * the three outcomes are decided in `ext/office_result.mjs` (one classifier, one exit table);
-//   * the wire is `ext/office_socket.mjs` (the one frame writer) and the endpoint is found by
-//     `openControlledEndpoint` (the one discovery), both shared with the CLI.
-//
-// What is NOT here: a local write path. This server used to run `office_join` itself by spawning the
-// installed CLI -- a second way to write the same fact, with its own argv and its own preflight. A
-// join is an op like any other (`office.join` in the spec), so it travels the same channel and Core
-// decides it; if the op is not served, the refusal is Core's own sentence rather than a guess here.
-//
-// Identity is never asserted by this process. The actor/binding/generation/instance live in the
-// descriptor the endpoint host wrote and the listener fixed to the socket; a tool argument that
-// claimed one would be an unknown field and would be refused.
+// The MCP server for hosts that only take MCP tools (Claude, Codex, AGY). Tools, calls, results and the wire
+// are the shared modules; identity comes from the endpoint Office issued to this session.
 
-import { OFFICE_TOOLS, TOOL_NAMES, toolSpecs, workInstructions } from "../ext/office_tool_spec.mjs";
+import { OFFICE_TOOLS, toolSpecs, workInstructions } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
 import { renderToolResult } from "../ext/office_result.mjs";
-import { createOfficeSocket, openSession, resolveLocale, splitFlags } from "../ext/office_socket.mjs";
-import { releaseVersion } from "../ext/office_pi_round.mjs";
+import { claudeSessionRef, isReconnectRefusal, openSession, requestJoin, resolveLocale, splitFlags } from "../ext/office_socket.mjs";
+import { releaseVersion } from "../ext/office_round.mjs";
 import { randomUUID } from "node:crypto";
 
 // Same flags, same reader as the CLI: a valueless `--home` is refused here too, instead of silently
@@ -40,10 +25,8 @@ const joinTool = OFFICE_TOOLS.find(({ op }) => op === "request.create");
 const IDENTITY_FIELDS = ["actor", "bindingId", "generation", "instance", "hostSessionRef", "authorityRef", "socketPath", "tokenFile"];
 const CODEX_READ_RETRY_DELAYS_MS = [100, 200, 300, 400, 500, 500];
 const UNSENT_CONNECT_ERRORS = new Set(["ENOENT", "ECONNREFUSED"]);
-const RECONNECT_REFUSALS = new Set(["forbidden", "unauthorized_attempt", "stale"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sameIdentity = (a, b) => Boolean(a && b && IDENTITY_FIELDS.every((k) => a[k] === b[k]));
-const isReconnectRefusal = (res) => res?.ok === false && RECONNECT_REFUSALS.has(res.error ?? res.code);
 const isUnsentConnectError = (res) => Boolean(
 	res && res.ok === false && res.sent === false && res.error === "socket_error"
 	&& UNSENT_CONNECT_ERRORS.has(res.message)
@@ -69,14 +52,9 @@ function connect(ref) {
 	return session;
 }
 
-async function joinEntry(args, home, ref) {
+function joinEntry(args, home, ref) {
 	const invalid = validateArgs(joinTool, args);
-	if (invalid) return { ...invalid, message: locale() === "en" ? invalid.message_en : invalid.message_zh, sent: false };
-	const core = createOfficeSocket({ socketPath: `${home}/sock/officed.sock` });
-	try {
-		return await core.handle({ op: "request.create", kind: args.kind, reason: args.reason, native_session: { surface, ref },
-			act_key: "join:" + randomUUID() });      // fresh key: a resubmit sees Core's current record, not a replay
-	} finally { await core.close(); }
+	return invalid || requestJoin(home, { surface, ref }, args.reason);
 }
 
 /** MCP protocol mapping (backend spec §3.1): business refusal is `isError`, malformed input is not. */
@@ -90,7 +68,20 @@ function toolResult(res) {
 }
 
 function mcpTool(spec) {
-	return { name: spec.name, description: spec.description, inputSchema: spec.parameters };
+	const tool = { name: spec.name, description: spec.description, inputSchema: spec.parameters };
+	// Claude hides MCP tools until searched. The to-do list has to be in view when the user speaks.
+	if (surface === "claude" && spec.op === "work.create") tool._meta = { "anthropic/alwaysLoad": true };
+	return tool;
+}
+
+const claudeRef = () => claudeSessionRef(CFG.home, process.env.CLAUDE_CODE_SESSION_ID);
+
+/** Claude names its session at startup, so a manager hears so at once. Anything slow or absent is skipped. */
+async function startupContext() {
+	const core = surface === "claude" && connect(claudeRef()).core;
+	if (!core) return;
+	const read = core.handle({ op: "office.context", include_todo: false }).then((res) => res?.result ?? res, () => {});
+	return Promise.race([read, sleep(1500)]);
 }
 
 async function handle(msg) {
@@ -101,7 +92,7 @@ async function handle(msg) {
 				protocolVersion: "2024-11-05",
 				capabilities: { tools: { listChanged: false } },
 				serverInfo: { name: "office-tools", version: "1.1.0" },
-				instructions: workInstructions(locale()),
+				instructions: workInstructions(locale(), await startupContext()),
 			};
 		case "tools/list": {
 			// Capabilities are unknown before the first whoami, so the table is the honest full set:
@@ -111,11 +102,7 @@ async function handle(msg) {
 		}
 		case "tools/call": {
 			const name = params?.name;
-			if (!TOOL_NAMES.includes(name)) {
-				return toolResult({ ok: false, error: "unknown_tool",
-					message: `未知工具 ${name}`, sent: false });
-			}
-			const ref = surface === "claude" ? process.env.CLAUDE_CODE_SESSION_ID
+			const ref = surface === "claude" ? claudeRef()
 				: surface === "agy" ? params?._meta?.["antigravity.google/conversation_id"]
 				: params?._meta?.threadId;
 			const session = connect(ref);
@@ -124,7 +111,7 @@ async function handle(msg) {
 				&& params?.arguments?.kind === "join") return toolResult(await joinEntry(params.arguments, home, ref));
 			if (!o) return toolResult(p);
 			let activeSession = session;
-			let res = await activeSession.office.callTool(name, params?.arguments ?? {});
+			let res = await activeSession.office.callTool(name, params?.arguments);
 			let joinFallback = false;
 			if (surface && name === "office_request_create" && params?.arguments?.kind === "join"
 				&& isReconnectRefusal(res)) {
@@ -138,7 +125,7 @@ async function handle(msg) {
 					const next = connect(ref);
 					if (!next.office || !sameIdentity(next.endpoint, initial)) break;
 					activeSession = next;
-					res = await activeSession.office.callTool(name, params?.arguments ?? {});
+					res = await activeSession.office.callTool(name, params?.arguments);
 					if (!isUnsentConnectError(res)) break;
 				}
 			}

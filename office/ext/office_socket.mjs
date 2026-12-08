@@ -15,7 +15,7 @@
 // gets its own connection so responses can never interleave out of order.
 
 import net from "node:net";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -34,18 +34,9 @@ const positiveMs = (value) => {
 	return Number.isFinite(n) && n > 0 ? n : undefined;
 };
 
-// ★ W74-credential（T0 合批裁定 `20261026-062805`，owner=I，Lab 先在候选树验证）：
-// descriptor 出现后首个 whoami 被 R 的 token 门拒（`unauthorized_attempt — 线路持有凭据缺失或不符`），
-// 原因是本传输只传了 socketPath、没有交付**本宿主自己那只端点**的 session_token。最小接缝：
-//   · descriptor 里给的是 token **文件路径**（不是 token 值），凭据仍由客户端从文件读 ⇒ 不由脚本抄 token
-//   · 每帧现读一次（不缓存）：轮换后下一帧即生效，不把旧凭据留在内存里
-//   · 只补自己的凭据字段，**不写身份**（identity 仍由 listener 的 trusted_ctx 定）、不削弱 R 的 token 门、
-//     不做第二客户端（仍走同一条受控 socket）
 export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
-	const replyTimeoutMs = positiveMs(timeouts?.replyMs)
-		?? positiveMs(process.env.OFFICE_SOCKET_REPLY_TIMEOUT_MS) ?? REPLY_TIMEOUT_MS;
-	const slowReplyTimeoutMs = positiveMs(timeouts?.slowReplyMs)
-		?? positiveMs(process.env.OFFICE_SOCKET_SLOW_TIMEOUT_MS) ?? SLOW_REPLY_TIMEOUT_MS;
+	const replyTimeoutMs = positiveMs(timeouts?.replyMs) ?? REPLY_TIMEOUT_MS;
+	const slowReplyTimeoutMs = positiveMs(timeouts?.slowReplyMs) ?? SLOW_REPLY_TIMEOUT_MS;
 	let tokenPath = typeof tokenFile === "string" && tokenFile ? tokenFile : "";
 	// One pooled connection for sequential calls.
 	let pooled = null;
@@ -59,7 +50,7 @@ export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
 	async function exchange(request) {
 		if (finalClosed) return {ok:false, error:"socket_closed", message:"controlled client closed", sent:false};
 		if (!socketPath) {
-			return { ok: false, error: "no_socket_path", message: "无受控 socket，未发出任何请求", sent: false };
+			return { ok: false, error: "no_socket_path", message: "No Office socket; nothing was sent.", sent: false };
 		}
 		if (process.env.OFFICE_TEST_ROOT) {
 			try {
@@ -183,12 +174,8 @@ export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
 			const onClose = () => {
 				sock.__ifxConnected = false;
 				if (pooled === sock) pooled = null;
-				done({ ok: false, error: "socket_closed", message: "端点在回复前关闭", sent: wrote });
+				done({ ok: false, error: "socket_closed", message: "The Office connection closed before it answered.", sent: wrote });
 			};
-			// ★ W436 实测（真实 pi + officed）：`round.await` 是**有界长等待**（`wait_ms` 由调用方给，
-			//   等待循环用 30000）。固定 15s 的普通请求超时会把它自己打断 —— 客户端先判超时，
-			//   于是每一帧都"失败"，看起来像端点不会叫醒。这里按请求自带的 `wait_ms` 放行：
-			//   只有明确是长等待时才延长，普通请求仍是 15s（不把整条线路都放宽成慢失败）。
 			const asked = Number(request && request.wait_ms);
 			const budget = Number.isFinite(asked) && asked > 0
 				? Math.max(replyTimeoutMs, asked + 5000) // round.await keeps its own bounded-wait rule
@@ -200,7 +187,6 @@ export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
 					const tok = readFileSync(tokenPath, "utf8").trim();
 					if (tok) frame = { ...request, session_token: tok };
 				} catch {
-					// 读不到凭据 ≠ 伪造：不发 token，让 R 的 token 门如实拒绝（不降级、不合成）
 				}
 			}
 			const line = JSON.stringify(frame) + "\n";
@@ -258,6 +244,22 @@ export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
 	};
 }
 
+/** The Office home: named, inherited, or the default. */
+export const officeHome = (home) => home || process.env.POSTOFFICE_HOME || join(homedir(), "office11");
+
+/** Ask to join as this native session. Each submission has its own key, so it sees the current record. */
+export async function requestJoin(home, nativeSession, reason) {
+	const core = createOfficeSocket({ socketPath: join(officeHome(home), "sock", "officed.sock") });
+	try {
+		return await core.handle({ op: "request.create", kind: "join", reason,
+			native_session: nativeSession, act_key: "join:" + randomUUID() });
+	} finally { await core.close(); }
+}
+
+/** This session's connection has been replaced or revoked, so a join request starts over. */
+export const isReconnectRefusal = (result) => result?.ok === false
+	&& ["forbidden", "unauthorized_attempt", "stale"].includes(result.error ?? result.code);
+
 /**
  * Where the one controlled line for this client is, and nothing else.
  *
@@ -278,25 +280,25 @@ export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
 export function openControlledEndpoint({ home, box, descriptor, envDescriptor } = {}) {
 	const inherited = envDescriptor === undefined ? (process.env.OFFICE_ENDPOINT_FILE || "") : envDescriptor;
 	const wanted = typeof descriptor === "string" && descriptor ? descriptor : inherited;
-	const path = wanted || (home && box ? join(home, box, "endpoint.json") : "");
+	const path = wanted || (home && box ? join(home, "sock", `${box}.endpoint.json`) : "");
 	if (!path) {
 		return { ok: false, error: "no_controlled_endpoint", state: "not_connected", sent: false,
-			message: "本会话没有受控 Office 连接：既没有交付的描述文件，也不知道是哪个信箱（--box）。" };
+			message: "This session is not connected to Office: no endpoint file was delivered and no --box was given." };
 	}
 	if (!existsSync(path)) {
 		return { ok: false, error: "no_controlled_endpoint", state: "registered_pending", sent: false,
-			message: `受控端点还没就绪（${path} 不存在）。稍后再调用一次；一直不就绪请报告给负责人。` };
+			message: `The Office endpoint ${path} does not exist yet.` };
 	}
 	let d;
 	try {
 		d = JSON.parse(readFileSync(path, "utf8"));
 	} catch (e) {
 		return { ok: false, error: "endpoint_untrusted", sent: false,
-			message: `端点描述读不了或不是 JSON（${path}）：${e?.message ?? e}` };
+			message: `Cannot read the Office endpoint ${path}: ${e?.message ?? e}` };
 	}
 	if (!d || typeof d !== "object" || typeof d.socketPath !== "string" || !d.socketPath) {
 		return { ok: false, error: "endpoint_untrusted", sent: false,
-			message: `端点描述里没有 socketPath（${path}）：不猜另一条线路。` };
+			message: `The Office endpoint ${path} has no socketPath.` };
 	}
 	// The four fields the listener fixed are the identity. A descriptor missing any of them is not
 	// "almost a binding"; it is a file we cannot attribute, so it is refused rather than half-used.
@@ -304,20 +306,17 @@ export function openControlledEndpoint({ home, box, descriptor, envDescriptor } 
 	if (!Number.isInteger(d.generation)) missing.push("generation");
 	if (missing.length) {
 		return { ok: false, error: "endpoint_untrusted", sent: false,
-			message: `端点描述缺少受信字段 ${missing.join("、")}（${path}）：不把不完整的描述当身份。` };
+			message: `The Office endpoint ${path} is missing ${missing.join(", ")}.` };
 	}
 	if (box && d.actor !== box) {
 		return { ok: false, error: "endpoint_actor_mismatch", sent: false,
-			message: `端点描述里的 actor=${d.actor} 与 --box ${box} 不一致：拒绝在别人的连接上执行。` };
+			message: `The Office endpoint belongs to ${d.actor}, not ${box}.` };
 	}
 	const tokenFile = typeof d.tokenFile === "string" && d.tokenFile ? d.tokenFile : "";
 	return { ok: true, path, socketPath: d.socketPath, tokenFile, endpoint: d };
 }
-/**
- * The four connection flags both entries take, read one way (`--k v` == `--k=v`; no value = refused).
- * One reader because the two had drifted: the CLI refused a valueless `--home`, the MCP server dropped
- * it and carried on with the *default* home (measured). Anything else returns in `rest`.
- */
+
+/** The four connection flags the CLI and the MCP server take (`--k v` or `--k=v`); the rest is returned in `rest`. */
 export function splitFlags(argv) {
 	const names = new Set(["--home", "--box", "--descriptor", "--locale"]);
 	const values = {}, rest = [];
@@ -327,7 +326,7 @@ export function splitFlags(argv) {
 		// value, not a home called "--json" — the next token being an option says nothing was given.
 		if (!head.startsWith("--") || !names.has(head)) { rest.push(a); continue; }
 		const v = eq > 0 ? a.slice(eq + 1) : argv[i + 1];
-		if (v === undefined || (eq < 0 && v.startsWith("--"))) throw new Error(`${head} 需要一个值`);
+		if (v === undefined || (eq < 0 && v.startsWith("--"))) throw new Error(`${head} needs a value`);
 		if (eq < 0) i += 1;
 		values[head.slice(2)] = v;
 	}
@@ -340,7 +339,7 @@ export function nativeDescriptor(home, surface, ref) {
 		/^(?:session-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/ :
 		["codex", "claude", "agy"].includes(surface) && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 	if (!native || !native.test(ref)) return "";
-	const root = home || process.env.POSTOFFICE_HOME || join(homedir(), "agent-postoffice");
+	const root = officeHome(home);
 	const id = `${surface}-${ref}`;
 	// Match officed's private filename namespace.
 	const stem = /^[a-z0-9][a-z0-9_.-]{0,199}$/.test(id) ? id : "~" + createHash("sha256").update(id).digest("hex");
@@ -348,18 +347,27 @@ export function nativeDescriptor(home, surface, ref) {
 }
 
 /**
- * Everything both entries need before the first call: the home, the language, and the one line.
+ * The session ID Office knows this Claude conversation by.
  *
- * The CLI and the MCP server each spelled these three steps out — default the home, default the
- * locale, locate the endpoint — and they had already drifted in wording (one said "the box this
- * server was started for", the other "no endpoint is a real answer"). The four lines are the same
- * four lines; only what the caller does with a refusal differs, so this returns the refusal as a
- * value and lets the caller decide how to say it.
- *
- * @param {{home?: string, box?: string, descriptor?: string, locale?: string, nativeSession?: {surface: string, ref?: string}}} input
+ * Rewinding a conversation in Claude Desktop gives it a new session ID. Desktop's own record of the
+ * conversation lists the IDs it had before, so the binding made under one of them still applies. Only the
+ * session that record names as current may use them: a `claude` started inside it inherits the same
+ * environment but is another conversation.
  */
+export function claudeSessionRef(home, id, env = process.env) {
+	const bound = (ref) => { const file = nativeDescriptor(home, "claude", ref); return file && existsSync(file); };
+	const { CLAUDE_CODE_HOST_SESSION_ID: host, CLAUDE_CODE_ACCOUNT_UUID: account, CLAUDE_CODE_ORGANIZATION_UUID: org } = env;
+	if (bound(id) || ![host, account, org].every((part) => /^[\w-]+$/.test(part ?? ""))) return id;
+	try {
+		const record = JSON.parse(readFileSync(join(homedir(), "Library/Application Support/Claude/claude-code-sessions",
+			account, org, `${host}.json`), "utf8"));
+		if (record.cliSessionId === id) return [...record.priorCliSessionIds].reverse().find(bound) ?? id;
+	} catch { /* no usable Desktop record: the conversation keeps its own ID */ }
+	return id;
+}
+
 export function resolveLocale(home, explicit = "") {
-	const root = home || process.env.POSTOFFICE_HOME || join(homedir(), "agent-postoffice");
+	const root = officeHome(home);
 	if (explicit) return normLocale(explicit);
 	if (process.env.OFFICE_LOCALE) return normLocale(process.env.OFFICE_LOCALE);
 	try {
@@ -370,7 +378,7 @@ export function resolveLocale(home, explicit = "") {
 }
 
 export function openSession({ home, box, descriptor, locale, nativeSession } = {}) {
-	const root = home || process.env.POSTOFFICE_HOME || join(homedir(), "agent-postoffice");
+	const root = officeHome(home);
 	const lang = resolveLocale(root, locale);
 	// A named home and an inherited descriptor must agree: measured before this rule, `--home /other`
 	// on a session carrying OFFICE_ENDPOINT_FILE answered from the *inherited* home with no word. A
@@ -383,7 +391,7 @@ export function openSession({ home, box, descriptor, locale, nativeSession } = {
 		const { surface, ref } = nativeSession;
 		located = openControlledEndpoint({ descriptor: nativeDescriptor(root, surface, ref), envDescriptor: "" });
 		if (located.ok && (located.endpoint.hostSessionRef !== ref || located.endpoint.bindingId !== `${surface}-${ref}`))
-			located = { ok: false, error: "endpoint_untrusted", message: "原生端点与当前会话不符", sent: false };
+			located = { ok: false, error: "endpoint_untrusted", message: "The Office endpoint belongs to another session.", sent: false };
 	} else {
 		located = openControlledEndpoint({ home: root, box, descriptor, envDescriptor: outside ? "" : inherited });
 	}

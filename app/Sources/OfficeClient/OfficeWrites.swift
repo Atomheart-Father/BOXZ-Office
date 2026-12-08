@@ -5,13 +5,13 @@ import Foundation
 public enum RequestDecision: String, Sendable, Codable { case approve, refuse }
 public enum ReviewDecision: String, Sendable, Codable { case accept, `return` }
 
-/// 写的结果，比读多一件事：结果未知（要用同一个 act_key / retry_ref 重试）。
+/// 写的结果，比读多一件事：结果未知（要用同一个 act_key 重试）。
 public enum WriteOutcome: Sendable, Equatable {
     case done(WriteDone)
     /// 本次尝试被拒；不能据此判断先前未决尝试。`currentVersion` 是后端报告的当前版本。
     case refused(code: String, message: String, reasonCode: String?, currentVersion: Int?)
     /// 没拿到可信答复：这一笔可能已经提交。**不是失败**——用同一个 act_key 再发，账本会给出是否已提交。
-    case unknown(detail: String, retryRef: String?)
+    case unknown(detail: String)
     case notConnected(detail: String)
 }
 
@@ -26,11 +26,10 @@ public struct WriteDone: Sendable, Equatable {
     /// 部分成功与逐宿主结果；后端未给出时保持空，不猜成功。
     public let partial: Bool
     public let warnings: [String: String]
-    public let hostResults: [String: String]
 
     public init(op: String, state: String?, version: Int?, facts: [String: String],
                 scanReport: MCPScanReport? = nil, partial: Bool = false,
-                warnings: [String: String] = [:], hostResults: [String: String] = [:]) {
+                warnings: [String: String] = [:]) {
         self.op = op
         self.state = state
         self.version = version
@@ -38,7 +37,6 @@ public struct WriteDone: Sendable, Equatable {
         self.scanReport = scanReport
         self.partial = partial
         self.warnings = warnings
-        self.hostResults = hostResults
     }
 
     /// 本机 MCP 扫描的四个计数。缺一个就不猜：扫描可能成功，但界面不把缺失当 0。
@@ -204,13 +202,12 @@ public struct OfficeWrites: Sendable {
         send("position.duties.set", ["position": position, "duties": duties, "expected_duties": expected, "act_key": actKey])
     }
 
-    /// 写信（letter.send）。`replyTo` 给了就是回信，指向被回的那封。`retryRef` 只对 letter.send 有意义（线路只在这个 op 收它）。
+    /// 写信（letter.send）。`replyTo` 给了就是回信，指向被回的那封。
     /// `need` 是单行字符串（后端校验）：换行压成空格，空的不带。
     public func letter(to: String, subject: String, body: String, replyTo: String? = nil, actKey: String,
-                       retryRef: String? = nil, need: String? = nil) -> WriteOutcome {
+                       need: String? = nil) -> WriteOutcome {
         var p: [String: Any] = ["to": to, "subject": subject, "body": body, "act_key": actKey]
         if let replyTo { p["reply_to"] = replyTo }
-        if let retryRef { p["retry_ref"] = retryRef }
         let n = (need ?? "").components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespaces)
         if !n.isEmpty { p["need"] = n }
         return send("letter.send", p)
@@ -266,20 +263,20 @@ public struct OfficeWrites: Sendable {
         var frame = params; frame["op"] = op
         switch socket.exchange(frame, isolatedOnly: mode == .isolated, timeout: timeout) {
         case .notConnected(let d): return .notConnected(detail: d)
-        case .unknown(let d): return .unknown(detail: d, retryRef: nil)
+        case .unknown(let d): return .unknown(detail: d)
         case .refused(let c, let m, _):
-            if ["unknown", "outcome_unknown", "internal"].contains(c) { return .unknown(detail: "\(c): \(m)", retryRef: nil) }
+            if ["unknown", "outcome_unknown", "internal"].contains(c) { return .unknown(detail: "\(c): \(m)") }
             return .refused(code: c, message: m, reasonCode: nil, currentVersion: nil)
         case .ok(let f):
             if f["ok"] as? Bool == true {
-                guard let r = f["result"] as? [String: Any] else { return .unknown(detail: tr("答复缺少 result", "Reply is missing result"), retryRef: nil) }
+                guard let r = f["result"] as? [String: Any] else { return .unknown(detail: tr("答复缺少 result", "Reply is missing result")) }
                 return .done(Self.done(op, r))
             }
             let code = f["code"] as? String ?? ""
             if ["unknown", "outcome_unknown", "internal"].contains(code) {
-                return .unknown(detail: code + ": " + (officeMessage(f) ?? tr("后端报告结果未知", "The office reports the result as unknown")), retryRef: f["retry_ref"] as? String)
+                return .unknown(detail: code + ": " + (officeMessage(f) ?? tr("后端报告结果未知", "The office reports the result as unknown")))
             }
-            guard !code.isEmpty else { return .unknown(detail: tr("答复既不是成功也不是拒绝", "Reply is neither success nor refusal"), retryRef: nil) }
+            guard !code.isEmpty else { return .unknown(detail: tr("答复既不是成功也不是拒绝", "Reply is neither success nor refusal")) }
             let detail = f["detail"] as? [String: Any]
             return .refused(code: code, message: officeMessage(f) ?? "",
                             reasonCode: f["reason_code"] as? String ?? detail?["reason_code"] as? String,
@@ -301,6 +298,6 @@ public struct OfficeWrites: Sendable {
                          version: r["version"] as? Int, facts: facts,
                          scanReport: op == "resource.mcp_scan" ? MCPScanReport(result: r) : nil,
                          partial: r["partial"] as? Bool ?? false,
-                         warnings: strings(r["warnings"]), hostResults: strings(r["hosts"]))
+                         warnings: strings(r["warnings"]))
     }
 }

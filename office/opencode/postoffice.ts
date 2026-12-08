@@ -1,21 +1,17 @@
-import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
-import { openControlledEndpoint, createOfficeSocket, nativeDescriptor, resolveLocale } from '../ext/office_socket.mjs';
+import { openControlledEndpoint, createOfficeSocket, isReconnectRefusal, nativeDescriptor, officeHome, requestJoin, resolveLocale } from '../ext/office_socket.mjs';
 import { createOfficeTools, validateArgs } from '../ext/office_tools.mjs';
 import { toolSpecs } from '../ext/office_tool_spec.mjs';
 import { renderToolResult } from '../ext/office_result.mjs';
-import { createPiRoundClient, releaseVersion } from '../ext/office_pi_round.mjs';
+import { createRoundClient, releaseVersion } from '../ext/office_round.mjs';
 import { createWakeLoop, hostMonitorKey, hostMonitorStore } from '../ext/office_wake_loop.mjs';
 import TOOL_TEXT from '../ext/office_tool_text.json' with { type: 'json' };
 
 const hintPath = (home: string, name: any) => typeof name === 'string' && /^(?:[A-Za-z0-9_.-]+|~[a-f0-9]{64})\.endpoint\.json$/.test(name)
   ? join(home, 'sock', name) : '';
-const RECONNECT_REFUSALS = new Set(['forbidden', 'unauthorized_attempt', 'stale']);
-const reconnectRefusal = (result: any) => result?.ok === false
-  && RECONNECT_REFUSALS.has(result.error ?? result.code);
 export async function receiptPages(storage: any, prefix: string) {
   const entries: any[] = []; let after: string | undefined;
   do { const page = await storage.scan({prefix, ...(after ? {after} : {})}); entries.push(...page.entries); after = page.next; } while (after);
@@ -48,7 +44,7 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
     const ownsSession = async () => typeof directory === "string" && Boolean(directory)
       && (await ctx.session.get({sessionID}))?.location?.directory === directory;
     if (!await ownsSession() || signal?.aborted) return;
-    const client = createPiRoundClient({socketPath: endpoint.socketPath, tokenFile: endpoint.tokenFile});
+    const client = createRoundClient({socketPath: endpoint.socketPath, tokenFile: endpoint.tokenFile});
     let who: any;
     try { who = await client.context(); } finally { client.close(); }
     if (who?.unknown) throw new Error('endpoint temporarily unavailable');
@@ -347,7 +343,7 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
 export function createOfficePlugin(configuredHome?: string) { return {
   id: 'postoffice-delivery',
   async setup(ctx: any) {
-    const home = configuredHome || process.env.POSTOFFICE_HOME || join(homedir(), 'office11');
+    const home = officeHome(configuredHome);
     const sessions = new Map<string, Promise<Awaited<ReturnType<typeof bind>>>>();
     const configured = !configuredHome && process.env.OFFICE_ENDPOINT_FILE;
     let remembered = '';
@@ -417,7 +413,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
           let result;
           if (linked) {
             result = await linked.office.callTool(spec.name, args);
-            if (spec.name === 'office_request_create' && args?.kind === 'join' && reconnectRefusal(result)) {
+            if (spec.name === 'office_request_create' && args?.kind === 'join' && isReconnectRefusal(result)) {
               sessions.delete(sessionID);
               await linked.close().catch(() => {});
               linked = undefined;
@@ -427,13 +423,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
             if (spec.name !== 'office_request_create' || args?.kind !== 'join') {
               return {content: TOOL_TEXT._office_join.required[locale()]};
             }
-            result = validateArgs(spec, args);
-            if (!result) {
-              const socket = createOfficeSocket({socketPath: join(home, 'sock', 'officed.sock')});
-              try { result = await socket.handle({op: 'request.create', kind: 'join', reason: args.reason,
-                native_session: {surface: 'opencode', ref: sessionID}, act_key: 'join:' + randomUUID()}); }
-              finally { socket.close(); }
-            }
+            result = validateArgs(spec, args) || await requestJoin(home, {surface: 'opencode', ref: sessionID}, args.reason);
           }
           return {content: renderToolResult(result, locale()).content.map((part: any) => part.text || '').join('\n')};
         },

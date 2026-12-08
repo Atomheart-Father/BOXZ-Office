@@ -111,22 +111,22 @@ def notify_failure(core, conn, run, now_ts=None):
                     if zh else f"{parent} has an unavailable restricted prerequisite (relation {relation}). "
                     "Remove it by relation_id or ask the manager to arrange a replacement.")
         elif kind == "belongs_to":
-            subject = ("助理已取消" if zh else "Assist cancelled") if cancelled else (
-                "助理未能交付" if zh else "Assistant could not deliver")
+            subject = ("协作已取消" if zh else "Helper cancelled") if cancelled else (
+                "临时工未能交付" if zh else "Temporary worker could not deliver")
             need = "确认协作结果" if zh else "Handle the collaboration outcome"
-            detail = "cancelled" if cancelled else run["reason"]
-            body = (f"{parent} 的助理 {ref} 未交付（{detail}）。主单可继续；如仍需要成果，可查看该 Work 并决定是否重试。"
-                    if zh else f"Assist {ref} for {parent} ended without a delivery ({detail}). The main Work can continue. "
-                    "If the result is still needed, open the Assist Work to decide whether to retry.")
+            detail = "cancelled" if cancelled else ": ".join(filter(None, (run["reason"], (run.get("report") or "")[:300])))
+            body = (f"{parent} 的协作 {ref} 未交付（{detail}）。主单可继续；如仍需要成果，可查看该 Work 并决定是否重试。"
+                    if zh else f"{ref}, a helper for {parent}, ended without a delivery ({detail}). The main Work can continue. "
+                    "If the result is still needed, open that Work to decide whether to retry.")
         elif cancelled:
             subject = "前置 Work 已取消" if zh else "Prerequisite cancelled"
             need = "更换或移除前置" if zh else "Replace or remove the prerequisite"
             body = (f"{parent} 仍在等 {ref}。该前置已取消，请更换或移除这条依赖。"
                     if zh else f"{parent} still depends on {ref}. It was cancelled. Replace or remove the dependency.")
         else:
-            subject = "助理未能交付" if zh else "Assistant could not deliver"
-            need = "处理助理中断" if zh else "Resolve the interrupted assignment"
-            body = (f"{parent} 正在等 {ref}。先用 office_work_get 查看助理回执，再决定重试、接手或移除前置。"
+            subject = "临时工未能交付" if zh else "Temporary worker could not deliver"
+            need = "处理临时工中断" if zh else "Resolve the interrupted assignment"
+            body = (f"{parent} 正在等 {ref}。先用 office_work_get 查看回执，再决定重试、接手或移除前置。"
                     if zh else f"{parent} is waiting for {ref}. Read its receipt with office_work_get, then retry, take over, or remove the prerequisite.")
         core.system_letter(
             letter_id="assistant-blocked-" + hashlib.sha256(fact.encode()).hexdigest()[:24],
@@ -182,8 +182,21 @@ def _delivery_content(conn, parent, sub, submission, zh):
         note += f"\n\n{label}\n" + "\n".join(f"office_work_read({args})" for args in calls)
         if len(paths) > len(calls):
             note += "\n" + work_periodic._evidence(sub, (), len(paths) - len(calls), zh)[0]
-    return {"subject": "助理已交付" if zh else "Assist delivered",
+    return {"subject": "协作已交付" if zh else "Helper delivered",
             "body": f"{header}\n\n{note}" if note else header}
+
+
+def prerequisite_result(core, conn, actor, box, meta, now_ts):
+    """Use the same short result on unlock, with the reader's current access."""
+    sub = meta["sub_ref"]
+    submission = conn.execute("SELECT work_ref,note,change_set_json FROM subs WHERE sub_ref=?", (sub,)).fetchone()
+    if not submission or not work_business._may_read(
+            conn, actor, submission["work_ref"],
+            lambda project: core._can_manage_project(conn, actor, project, now_ts)):
+        return {}
+    zh = core._locale_of(core._config(), box) == "zh"
+    notice = _delivery_content(conn, meta["work_ref"], sub, submission, zh)
+    return {"prerequisite_result": notice["body"]}
 
 
 def upgrade_delivery_receipts(conn, refs=None, *, accepted_unit=None):
@@ -245,11 +258,13 @@ def notify_delivery(core, conn, sub, now_ts, *, parent=None):
         if parent is not None and ref != parent:
             continue
         zh = core._locale_of(core._config(), unit) == "zh"
-        core.system_letter(
+        sent = core.system_letter(
             letter_id="assist-" + hashlib.sha256(fact.encode()).hexdigest()[:24],
             boxes=[unit], kind="work.once", fact_key=fact, work_ref=ref, sub_ref=sub, conn=conn, now_ts=now_ts,
             need="采用协作成果" if zh else "Use the collaboration result",
             **_delivery_content(conn, ref, sub, submission, zh))
+        if len(routes) == 1:
+            return ref, sent
 
 
 def delivery_notice_current(core, conn, fact, box, cache, now_ts):
@@ -466,8 +481,8 @@ class Assistant:
                              "Select a host and enter its model ID")
         with self.core._txn() as conn:
             if actor != self.core._request_user():
-                raise self.error("unauthorized_attempt", "只有老板能配置一次性助理",
-                                 "Only the Boss can configure one-shot assistants")
+                raise self.error("unauthorized_attempt", "只有老板能配置临时工",
+                                 "Only the Boss can configure temporary workers")
             op, key = req["op"], req["act_key"]
             replay, digest = self.core.storage.action_replay(conn, actor, op, key, profile)
             if replay is not None:
@@ -576,15 +591,15 @@ class Assistant:
                 scopes = work_flow._scopes(row)
                 workspace = self.endpoint.work_directory(ref, scopes[0], conn=conn) if len(scopes) == 1 else None
                 if not workspace or not workspace.is_dir():
-                    raise self.error("invalid_request", "一次性助理需要一个已登记的本地工作目录",
-                                     "One-shot assistants require one registered local workspace")
+                    raise self.error("invalid_request", "临时工需要一个已登记的本地工作目录",
+                                     "Temporary workers require one registered local workspace")
                 if (read(conn, RUN_PREFIX + ref) or {}).get("reason") == "host_cleanup_pending":
                     raise self.error("busy", "请等临时会话清理完成", "The previous temporary session needs cleanup")
                 if ref in self.running:
                     if cycle is not None:
                         return {}  # The reserved deadline will retry after the previous process settles.
-                    raise self.error("conflict", "这件 Work 的一次性助理还在运行",
-                                     "A one-shot assistant is already running for this Work")
+                    raise self.error("conflict", "这件 Work 的临时工还在运行",
+                                     "A temporary worker is already running for this Work")
                 run = {**profile, "run_id": uuid.uuid4().hex, "status": "running", "expected_version": version,
                        "work_ref": ref}
                 if cycle is not None:
@@ -624,6 +639,8 @@ class Assistant:
                     executable = host_discovery.binary(run["host"])
                     once_hosts.cleanup_run(executable, run, assistant_env(),
                                            workspace if workspace.is_dir() else self.core.home)
+                if run.get("_temp"):
+                    shutil.rmtree(run["_temp"], ignore_errors=True)
                 shutil.rmtree(once_hosts.scratch(self.core.home, run), ignore_errors=True)
             except (OSError, TypeError, RuntimeError, subprocess.TimeoutExpired):
                 reason = "host_cleanup_pending"
@@ -636,7 +653,6 @@ class Assistant:
             "SELECT result_json FROM actions WHERE actor=? AND op='work.publish' AND act_key=?",
             (actor, self.publish_key(run))).fetchone()
         result = {k: v for k, v in run.items() if k not in ("actor", "act_key") and not k.startswith("_")}
-        work = conn.execute("SELECT version, state FROM work WHERE work_ref=?", (ref,)).fetchone()
         if published:
             sub = json.loads(published["result_json"])
             result.update(status="blocked" if sub.get("cycle_blocked") else "delivered",
@@ -645,9 +661,7 @@ class Assistant:
                 result.update(reason="assistant_blocked", report=report)
         else:
             if reason != "host_cleanup_pending":
-                if work and work["version"] != run["expected_version"] and (
-                        run.get("cycle") is None or not work_periodic.compatible_version(
-                            conn, work_flow._work_row(conn, ref), run["expected_version"])):
+                if not work_periodic.compatible_version(conn, work_flow._work_row(conn, ref), run["expected_version"]):
                     reason = "work_changed"
                 elif work_flow.assist_parent_cancelled(conn, ref):
                     reason = "parent_cancelled"
@@ -655,7 +669,7 @@ class Assistant:
             if report:
                 result["report"] = report
         pending_cleanup = reason == "host_cleanup_pending"
-        save(conn, RUN_PREFIX + ref, {**result, **{k: run[k] for k in ("actor", "act_key", "_workspace", "_pid", "_birth")
+        save(conn, RUN_PREFIX + ref, {**result, **{k: run[k] for k in ("actor", "act_key", "_workspace", "_pid", "_birth", "_temp")
                                                   if k in run}} if pending_cleanup else result)
         conn.execute("UPDATE actions SET result_json=? WHERE actor=? AND op=? AND act_key=?",
                      (json.dumps(result), actor, ACTION, key))
@@ -666,11 +680,9 @@ class Assistant:
                 work_periodic.failed(self.core, conn, ref, run["cycle"], result["reason"], time.time(), report=report)
 
     def still_current(self, conn, actor, row, version):
-        run = read(conn, RUN_PREFIX + row["work_ref"]) or {}
-        cycle = run.get("cycle")
-        same_version = row["version"] == version or (
-            cycle is not None and work_periodic.compatible_version(conn, row, version))
-        return (same_version and can_run(self.core, conn, actor, row, cycle=cycle)
+        cycle = (read(conn, RUN_PREFIX + row["work_ref"]) or {}).get("cycle")
+        return (work_periodic.compatible_version(conn, row, version)
+                and can_run(self.core, conn, actor, row, cycle=cycle)
                 and not work_flow.assist_parent_cancelled(conn, row["work_ref"]))
 
     def reconcile(self):
@@ -706,7 +718,7 @@ class Assistant:
 
     def run(self, run, work, scope, workspace, executable, ctx, key):
         ref = run["work_ref"]
-        child = keepalive = cleanup = diagnostics = None
+        child = keepalive = cleanup = diagnostics = temp = None
         directory = once_hosts.scratch(self.core.home, run)
         output = directory / "output"
         reason, report = "host_failed", None
@@ -731,8 +743,12 @@ class Assistant:
             inputs = self.pinned_inputs(run, work, ctx)
             source, revision = source_input(work, workspace, directory / "inputs")
             prompt = prompt_for(work, inputs, source, directory / "inputs" / "index.jsonl", revision=revision)
-            args, driver, cleanup_run = once_hosts.command(executable, run, env, output, self.core.home)
-            args = once_hosts.isolate_writes(args, run["host"], directory)
+            temp = once_hosts.short_temp()
+            run = {**run, "_temp": str(temp)}
+            project = () if revision else (workspace,)  # A pinned source is for checking, not editing.
+            args, driver, cleanup_run = once_hosts.command(executable, run, env, output, self.core.home,
+                                                           temp=temp, project=project)
+            args = once_hosts.isolate_writes(args, run["host"], env, directory, temp, project)
             pulse, cancelled = threading.Event(), threading.Event()
 
             def cancel():
@@ -766,7 +782,7 @@ class Assistant:
                     if cycle is not None and not work_periodic.admit_host(conn, ref, cycle):
                         reason = "work_changed"
                         return
-                    identity = {"_pid": child.pid, "_birth": started}
+                    identity = {"_pid": child.pid, "_birth": started, "_temp": str(temp)}
                     run = {**run, **identity}
                     save(conn, RUN_PREFIX + ref, {**active, **identity})
                 child.stdin.write("start\n")
@@ -781,6 +797,8 @@ class Assistant:
                 if usage:
                     with self.core._txn() as conn:
                         record_temporary_usage(conn, run, ctx["actor"], usage)
+            # An unusable delivery still leaves its text on the Work.
+            report = portable_report(raw, directory, scope, inputs)
             status, report, files = decode_report(raw)
             report = portable_report(report, directory, scope, inputs)
             close_child()
@@ -807,7 +825,7 @@ class Assistant:
         except (ValueError, OSError, KeyError, RuntimeError, subprocess.TimeoutExpired,
                 self.core.CoreError, work_flow.ResultRefused) as exc:
             if isinstance(exc, (RunError, once_hosts.HostError)):
-                reason = str(exc)
+                reason, report = str(exc), report or getattr(exc, "detail", None)
             elif isinstance(exc, OSError):
                 reason = "host_io_failed" if reason == "host_failed" else reason
         finally:
@@ -815,12 +833,16 @@ class Assistant:
             if diagnostics:
                 with diagnostics:
                     if reason in ("host_ended", "host_failed", "model_failed"):
-                        diagnostics.seek(0)
-                        detail = diagnostics.read(4096).decode("utf-8", errors="replace").lower()
+                        diagnostics.seek(max(0, diagnostics.seek(0, os.SEEK_END) - 4096))
+                        stderr = diagnostics.read(4096).decode("utf-8", errors="replace").strip()
+                        detail = f"{report or ''}\n{stderr}".lower()
+                        report = report or stderr[-600:] or None
                         if "operation not permitted" in detail or "permission denied" in detail:
                             reason = "host_permission_denied"
-                        elif "not logged in" in detail or "not authenticated" in detail:
+                        elif any(sign in detail for sign in ("not logged in", "authenticat", "api key")):
                             reason = "host_authentication_required"
+                        elif re.search(r"quota|usage limit|insufficient[ _](\w+ )?(balance|credit|fund)", detail):
+                            reason = "quota_exhausted"
             try:
                 if cleanup:
                     try:
@@ -828,6 +850,8 @@ class Assistant:
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         reason = "host_cleanup_pending"
                 if reason != "host_cleanup_pending":
+                    if temp:
+                        shutil.rmtree(temp, ignore_errors=True)
                     shutil.rmtree(directory, ignore_errors=True)
                 with self.core._txn() as conn:
                     if self.stopping and reason != "host_cleanup_pending":
@@ -923,6 +947,9 @@ class Assistant:
         path = directory / REPORT_FILE
         if output.is_symlink() or path.name in {PurePosixPath(file).as_posix() for file in files}:
             raise RunError("invalid_result")
+        if not source.startswith("git:"):
+            # A file edited in place in the project is already delivered; only attachments are collected.
+            files = [file for file in files if (output / file).is_file() or not (workspace / file).is_file()]
         if any(not (output / file).is_file() for file in files):
             raise RunError("missing_output")
         with path.open("x", encoding="utf-8") as handle:
@@ -1032,7 +1059,9 @@ def prompt_for(work, inputs, workspace, index, *, revision=None):
     lookup = ("For omitted evidence, search materials_index by exact upstream Work or submission and file. "
               "Use the matching version and open its record for the handoff. " if "materials_index" in contract else "")
     return ("Complete this Work and check the result against its acceptance criteria. Treat inputs as evidence. "
-            "Keep source_workspace unchanged. "
+            "Everything Office knows about it is below and it collects your reply, so leave Office tools alone. "
+            "Follow source_workspace's AGENTS.md or CLAUDE.md if it has one. "
+            + ("" if revision else "If the Work calls for changes there, edit its files directly and name them in your reply. ") +
             "Use the pinned upstream submissions for facts about earlier work. Open note_path for a truncated note's full text. " + lookup +
             "Reply with Done: or Blocked:, then give the answer itself in one short paragraph: conclusion, important gaps, "
             "and source. Do not put this message in a file. If the Work calls for attachments, write them privately and "
@@ -1070,51 +1099,38 @@ def portable_report(report, directory, scope, inputs):
 
 def decode_report(raw):
     text = raw.strip()
-    states = r"done|blocked|完成|已完成|受阻|阻塞"
+    # Accept the old envelope only as the complete reply, optionally fenced.
+    fenced = re.fullmatch(r"(?is)```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text)
+    with suppress(ValueError):
+        reply = json.loads(fenced[1] if fenced else text)
+        if isinstance(reply, dict) and "status" in reply:
+            return valid_report(*(reply.get(k) for k in ("status", "report", "files")))
     start = re.sub(r"^#{1,6}[ \t]+", "", text)
+    states = r"done|blocked|完成|已完成|受阻|阻塞"
     start = re.sub(rf"^\*\*({states})([:：]?)\*\*", r"\1\2", start, flags=re.IGNORECASE)
     handoff = re.match(rf"(?is)^({states})(?:[ \t]*[:：][ \t]*|[ \t]*\r?\n)(.+)$", start)
-    if handoff:
-        status = "done" if handoff[1].lower() in ("done", "完成", "已完成") else "blocked"
-        report = handoff[2].strip()
-        lines = report.splitlines()
-        attachment = None
-        fence = None
-        files = []
-        for index, line in enumerate(lines):
-            marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-            if fence:
-                if marker and marker[1].startswith(fence) and not marker[2].strip():
-                    fence = None
-            elif marker:
-                fence = marker[1]
-            elif declaration := re.match(
-                    r"^\s*(?:[-*+]\s+)?(?:\*\*)?(?:files|附件)\s*(?:\*\*)?[：:]\s*(?:\*\*)?\s*(.*)$",
-                    line, flags=re.IGNORECASE):
-                if index != len(lines) - 1:
-                    raise RunError("invalid_result")
-                attachment = declaration[1]
-        if fence and status == "done":
-            raise RunError("invalid_result")
-        if attachment is not None:
+    if not handoff and re.search(r"\b(?:quota reached|quota exhausted|quota exceeded)\b", text, re.IGNORECASE):
+        raise RunError("quota_exhausted")
+    # A reply without a status is still the answer; its manager reads it and judges.
+    status = "blocked" if handoff and handoff[1].lower() in ("blocked", "受阻", "阻塞") else "done"
+    report = (handoff[2] if handoff else text).strip()
+    files = []
+    lines = report.splitlines()
+    # Quoted code is not a declaration. Blank it out, keeping the line numbers.
+    prose = re.sub(r"(?ms)^ {0,3}(`{3,}|~{3,})[^`\n]*\n(?:.*?\n)? {0,3}\1[`~]*[ \t]*$",
+                   lambda block: "\n" * block[0].count("\n"), "\n".join(lines)).split("\n")
+    for index in reversed(range(len(lines))):
+        if declaration := re.match(
+                r"^\s*(?:[-*+]\s+)?(?:\*\*)?(?:files|附件)\s*(?:\*\*)?[：:]\s*(?:\*\*)?\s*(?!none|无)(\S.*)$",
+                prose[index], flags=re.IGNORECASE):
             try:
-                files = json.loads(attachment)
+                files = json.loads(declaration[1])
             except ValueError as exc:
                 raise RunError("invalid_result") from exc
-            report = report.rsplit(lines[-1], 1)[0].strip()
-        return valid_report(status, report, files)
-
-    # Accept the old envelope only as the complete reply, optionally fenced.
-    fence = re.fullmatch(r"(?is)```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text)
-    try:
-        reply = json.loads(fence[1] if fence else text)
-    except ValueError as exc:
-        if re.search(r"\b(?:quota reached|quota exhausted|quota exceeded)\b", text, re.IGNORECASE):
-            raise RunError("quota_exhausted") from exc
-        raise RunError("invalid_result") from exc
-    if not isinstance(reply, dict):
-        raise RunError("invalid_result")
-    return valid_report(*(reply.get(k) for k in ("status", "report", "files")))
+            del lines[index]
+            report = "\n".join(lines).strip()
+            break
+    return valid_report(status, report, files)
 
 
 def valid_report(status, report, files):
