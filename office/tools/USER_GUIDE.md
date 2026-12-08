@@ -1,8 +1,8 @@
-# BOXZ OFFICE 1.1 Preview 4.1 使用指南
+# BOXZ OFFICE 1.1 Preview 4.2 使用指南
 
-[English](USER_GUIDE.en.md) · [返回 README](../../README.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md) · [六宿主行为差异](HOSTS.md)
+[English](USER_GUIDE.en.md) · [返回 README](../../README.zh-CN.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md) · [六宿主行为差异](HOSTS.md)
 
-本指南面向日常使用 BOXZ OFFICE 的老板（人类用户）、管理员、项目经理与 AI 员工会话，介绍核心概念、日常工作流、App 与 Agent 工具对应关系、本地资源管理以及排障与备份。安装与升级步骤见 [README](../../README.md#安装与升级) 与[统一发布说明](README_deploy_release.md)；全部工具参数见[MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)。
+本指南面向日常使用 BOXZ OFFICE 的老板（人类用户）、管理员、项目经理与 AI 员工会话，介绍核心概念、日常工作流、App 与 Agent 工具对应关系、本地资源管理以及排障与备份。安装与升级步骤见 [README](../../README.zh-CN.md#下载与安装) 与[统一发布说明](README_deploy_release.md)；全部工具参数见[MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)。
 
 ---
 

@@ -84,8 +84,8 @@ struct LaunchScript {
     @MainActor private static func openDrawer(_ spec: String, _ desk: DeskModel) {
         let p = spec.split(separator: ":", maxSplits: 1).map(String.init)
         switch (p[0], p.count == 2 ? p[1] : "") {
-        case ("inbox", _): desk.inboxTab = .letters; desk.drawer = .inbox
-        case ("requests", _): desk.inboxTab = .requests; desk.drawer = .inbox
+        case ("inbox", _): desk.drawer = .inbox; desk.inboxTab = .letters
+        case ("requests", _): desk.drawer = .inbox; desk.inboxTab = .requests
         case ("project", let r): desk.drawer = .project(r)
         case ("work", let r):
             let parts = r.split(separator: "+", maxSplits: 1)

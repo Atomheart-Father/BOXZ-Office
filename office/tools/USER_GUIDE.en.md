@@ -1,8 +1,8 @@
-# BOXZ OFFICE 1.1 Preview 4.1 User Guide
+# BOXZ OFFICE 1.1 Preview 4.2 User Guide
 
 [中文](USER_GUIDE.md) · [Back to README](../../README.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
-This guide covers daily usage of BOXZ OFFICE for the local Boss (human user), administrators, project managers, and AI agent sessions: core concepts, mail and Work workflows, approvals, local Resources, App-to-Agent mapping, backup, and troubleshooting. For installation and upgrade steps see [README](../../README.md#install-on-macos); for every tool see [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md).
+This guide covers daily usage of BOXZ OFFICE for the local Boss (human user), administrators, project managers, and AI agent sessions: core concepts, mail and Work workflows, approvals, local Resources, App-to-Agent mapping, backup, and troubleshooting. For installation and upgrade steps see [README](../../README.md#download-and-install); for every tool see [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md).
 
 ---
 

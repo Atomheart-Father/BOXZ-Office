@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 4.1 Six-Host Integration & Behavior
+# BOXZ OFFICE 1.1 Preview 4.2 Six-Host Integration & Behavior
 
 [中文](HOSTS.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md)
 
@@ -26,6 +26,7 @@ BOXZ OFFICE exposes the exact same `office_*` tools across all six AI hosts, whi
 ### Codex Desktop
 - **Setup & upgrades**: When `codex` is detected, `install_release.py` updates the `office` MCP command/args while preserving existing user MCP settings and tool toggles, and installs observation-only Office status and usage hooks in `~/.codex/hooks.json` (replacing legacy Office hooks while keeping user hooks intact; usage is recorded when any turn ends via `Stop` or `Interrupt`). Reconnect or open a fresh session after upgrading and verify `loaded.version` via `office_whoami`.
 - **Known limits**:
+  - After the user interrupts Codex with Esc, Codex pauses its own queue. Mail that arrives after that is delivered once the user sends another message.
   - A thread that has never received user input can accept a queue entry while turn history is unavailable; automatic wake in that state is unverified.
   - The native queue delete API cannot condition deletion on exact Office text, so an obsolete already-queued continuation can still run once; later eligible mail continues independently.
 

@@ -5,6 +5,13 @@ import time
 
 from lib.watchdog import ToolObservation
 
+#: Awake seconds without activity before a call counts as stuck.
+QUIET_SECONDS = 1500.0
+#: Share of one CPU that timers and idle loops use.
+QUIET_CPU = 0.0075
+#: A shell hands its process to a lone simple command, so what started with the call is also the call's command.
+START_SECONDS = 10.0
+
 
 def snapshot():
     try:
@@ -46,34 +53,35 @@ def tree(table, root):
         seen = expanded
 
 
-def active_shell(table, pid, started):
-    shells = [p for p in tree(table, pid) - {pid}
-              if os.path.basename(table[p][5]) in ('sh', 'bash', 'zsh', 'dash', 'fish')
-              and table[p][2] >= started - 1]
-    if len(shells) == 1 and not table[shells[0]][4].startswith(('T', 'Z')):
-        return shells[0]
-    return None
+def commands(table, pid, started):
+    """The commands a host has had running since one call began, oldest first."""
+    return sorted((p for p in tree(table, pid) - {pid}
+                   if (table[p][2] <= started + START_SECONDS
+                       or os.path.basename(table[p][5]) in ('sh', 'bash', 'zsh', 'dash', 'fish'))
+                   and table[p][2] >= started - 1 and not table[p][4].startswith(('T', 'Z'))),
+                  key=lambda p: (table[p][2], p))
 
 
-def observe(call, payload, delay=1.0):
+def observe(call, payload):
+    """Compare the host's commands with the sample its deadline keeps; busy ones return a new sample."""
     pid, started, expected = payload.get('process_pid'), payload.get('tool_started'), payload.get('process_birth')
     if type(pid) is not int or type(started) not in (int, float) or not expected:
         return None
-    first = snapshot()
-    if not first or pid not in first or first[pid][1] != expected:
+    table = snapshot()
+    if not table or pid not in table or table[pid][1] != expected:
         return None
-    shell = active_shell(first, pid, started)
-    if shell is None:
+    running = commands(table, pid, started)
+    if not running:
         return None
-    # UI rendering and unrelated host helpers are independent of this command's progress.
-    descendants = tree(first, shell)
-    time.sleep(delay)
-    second = snapshot()
-    if not second or pid not in second or second[pid][1] != expected:
-        return None
-    if active_shell(second, pid, started) != shell or tree(second, shell) != descendants:
-        return None
-    if any(first[p][1] != second[p][1] for p in descendants):
-        return None
-    stationary = all(second[p][3] == first[p][3] for p in descendants)
-    return ToolObservation(call, stationary, (shell, second[shell][1]))
+    # UI rendering and unrelated host helpers are independent of these commands' progress.
+    watched = set().union(*(tree(table, p) for p in running))
+    cpu = {'%s %s' % (p, table[p][1]): table[p][3] for p in watched}
+    root = (running[0], table[running[0]][1])
+    # On macOS this clock stops while the machine sleeps, so sleep is not mistaken for silence.
+    at = time.monotonic()
+    since, before = payload.get('quiet_since'), payload.get('quiet_cpu') or {}
+    if since is not None and at >= since:
+        used = sum(max(0, seconds - before.get(p, 0)) for p, seconds in cpu.items())
+        if used <= QUIET_CPU * (at - since):
+            return ToolObservation(call, at - since >= QUIET_SECONDS, root)
+    return ToolObservation(call, False, root, {'quiet_since': at, 'quiet_cpu': cpu})

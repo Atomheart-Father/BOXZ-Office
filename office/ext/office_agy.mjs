@@ -642,6 +642,17 @@ export function createAgyAdapter({
 		maybeReattach(session.id);
 	}
 
+	// A command's call stays open until the command ends, even one AGY moved to the background.
+	function reportTool(session, turnId, { sessionUpdate, toolCallId, status, kind, name }) {
+		const ended = status === "completed" || status === "failed";
+		if (typeof toolCallId !== "string" || !toolCallId || (!ended && sessionUpdate !== "tool_call")) return;
+		const at = eventSeconds();
+		enqueue(session, () => void session.attached?.client.hostEvent(ended ? "tool_end" : "tool_start", at, {
+			turn_id: turnId, native_id: toolCallId,
+			...(ended ? { outcome: status === "completed" ? "ok" : "error" } : { process_pid: acpPid(), tool_name: kind || name }),
+		}));
+	}
+
 	function handleAcpMessage(msg, pendingClientRequests) {
 		if (!msg || typeof msg !== "object") return { forward: true, message: msg };
 		// Only the response keyed to this ACP invocation can finish that Office batch.
@@ -709,6 +720,7 @@ export function createAgyAdapter({
 					if (kind === "tool_call" || kind === "tool_call_update") {
 						const ref = parseWorkReceiptRef(update);
 						if (ref) active.refs.add(ref);
+						reportTool(session, active.turnId, update);
 					}
 				}
 			}

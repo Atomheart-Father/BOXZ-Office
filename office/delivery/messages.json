@@ -89,8 +89,8 @@
       "need": "统筹"
     },
     "tool_stall": {
-      "subject": "工具疑似停滞：{actor}",
-      "body": "{actor} 的当前 shell 长时间没有进展，关联进程树采样也未见活动。请核查。",
+      "subject": "可能卡住了：{actor}",
+      "body": "{actor} 有命令一直没结束，约半小时没有动静，它也没在做别的事。请核查。",
       "need": "统筹"
     },
     "work_blocked": {
@@ -267,8 +267,8 @@
       "need": "Coordinate"
     },
     "tool_stall": {
-      "subject": "Tool may be stuck: {actor}",
-      "body": "The current shell of {actor} has made no progress for a long time and its process tree shows no activity. Check it.",
+      "subject": "May be stuck: {actor}",
+      "body": "{actor} has a command that has not ended and has been quiet for about half an hour, and nothing else is happening. Check it.",
       "need": "Coordinate"
     },
     "work_blocked": {

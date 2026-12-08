@@ -1,20 +1,15 @@
-import {appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, lstatSync, statSync, writeFileSync} from 'node:fs';
+import {appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
+import {setTimeout as sleep} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import {createInterface} from 'node:readline';
 import {claudeSessionRef, nativeDescriptor} from './office_socket.mjs';
 import {reportClaudeUsage} from './office_claude_usage.mjs';
-import {handleSerialDelivery, reconnect, captureBatch, authorizeBatch, good, nonempty} from './office_serial_delivery.mjs';
+import {handleSerialDelivery, captureBatch, authorizeBatch, good, nonempty} from './office_serial_delivery.mjs';
 import messages from '../delivery/messages.json' with {type: 'json'};
-function exactPrompt(prompt, text) {
-  if (!nonempty(prompt)) return false;
-  const prefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n';
-  const suffix = '\n\n</system-reminder>';
-  if (!prompt.startsWith(prefix) || !prompt.endsWith(suffix)) return false;
-  const body = prompt.slice(prefix.length, -suffix.length);
-  return /^Stop hook blocking error from command "[^"\n]+": /.test(body)
-    && body.slice(body.indexOf('": ') + 3) === text;
-}
+
+// Claude wraps a wake in text of its own, which can change with any update. The token line is ours.
+const carriesWake = (prompt, text) => nonempty(prompt) && prompt.includes(text.split('\n', 1)[0]);
 
 async function receiveLateClaudeWake(client, event, promptMatches) {
   if (event.hook_event_name !== 'UserPromptSubmit' || !nonempty(event.prompt_id)) return false;
@@ -91,13 +86,13 @@ async function toolMail(client, descriptor, event) {
 }
 
 const claude = {reportUsage: reportClaudeUsage, confirmToolMail, toolMail, receiveLateWake: receiveLateClaudeWake};
-export const handleClaudeHook = args => handleSerialDelivery({promptMatches: exactPrompt, ...args, claude});
+export const handleClaudeHook = args => handleSerialDelivery({promptMatches: carriesWake, ...args, claude});
 
 if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href)) {
-  const mode = process.argv[2];
+  const mode = process.argv[2], waits = ['wait', 'stop'].includes(mode);
   let descriptorPath;
   const logWait = reason => {
-    if (!descriptorPath || !['wait', 'stop'].includes(mode)) return;
+    if (!descriptorPath || !waits) return;
     const dir = join(dirname(descriptorPath), '..', 'logs');
     try {
       mkdirSync(dir, {recursive:true, mode:0o700});
@@ -111,7 +106,7 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(re
     descriptorPath = nativeDescriptor(null, 'claude', sessionRef);
     const parent = process.ppid;
     let newest = () => true;
-    if (['wait', 'stop'].includes(mode)) {
+    if (waits) {
       process.once('SIGTERM', () => { logWait('SIGTERM'); process.exit(143); });
       if (existsSync(descriptorPath)) {
         // Every SessionStart and Stop starts a waiter. The newest one replaces the others.
@@ -124,29 +119,32 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(re
     }
     const args = {event: input, descriptorPath, sessionRef, reportWaitError: logWait, hostPid: parent,
       windowOpen: () => parent > 1 && process.ppid === parent && newest()};
+    let ended = mode !== 'stop', logged;
+    const run = async () => {
+      if (!ended) {
+        // The same native Stop must keep the same action parameters across daemon recovery.
+        input.terminal_ts ??= Date.now() / 1000;
+        // An unsettled receipt must not stop this session from hearing about later mail.
+        const done = await handleClaudeHook({...args, mode: 'observe'}).catch(error => logWait('stop: ' + error.message));
+        if (done?.retryStop || done?.reason === 'session_or_descriptor') return done;
+        if (done && done.status !== 'finished' && done.reason !== 'no_pending') logWait('stop remains unknown: ' + done.reason);
+        ended = true;
+      }
+      return handleClaudeHook({...args, mode: mode === 'stop' ? 'wait' : mode});
+    };
     let result;
-    if (mode === 'stop') {
-      // The same native Stop must keep the same action parameters across daemon recovery.
-      input.terminal_ts ??= Date.now() / 1000;
-      let retrying = false;
-      const done = await reconnect(args.windowOpen, () => handleClaudeHook({...args, mode: 'observe'}), outcome => {
-        if (!outcome?.retryStop) return false;
-        if (!retrying) logWait('stop_retry: turn_end');
-        retrying = true;
-        return true;
-      });
-      if (!args.windowOpen()) result = {status:'window_closed'};
-      else if (done.reason === 'session_or_descriptor' && descriptorPath
-          && !lstatSync(descriptorPath, {throwIfNoEntry:false})) process.exit(0);
-      else if (done.reason === 'session_or_descriptor') throw Error('stop remains unknown: ' + done.reason);
-      // An unsettled receipt must not stop this session from hearing about later mail.
-      else if (done.status !== 'finished' && done.reason !== 'no_pending') logWait('stop remains unknown: ' + done.reason);
+    // A waiter ends when it wakes the session, the window closes or a newer waiter replaces it.
+    // Whatever else goes wrong, a session that stopped waiting would never hear of its mail.
+    for (let delay = 250; ; delay = Math.min(delay * 2, 30000)) {
+      try { result = await run(); }
+      catch (error) { if (!waits) throw error; result = {status: 'unknown', reason: error.message}; }
+      if (!waits || result.status !== 'unknown' || !args.windowOpen() || !existsSync(descriptorPath)) break;
+      const reason = [result.reason, result.error].filter(Boolean).join(':');
+      if (reason !== logged) logWait('retry: ' + reason);
+      logged = reason;
+      await sleep(delay);
     }
-    // `pending` here means a waiter this one replaces was mid-handoff. Wait for its outcome.
-    const run = () => handleClaudeHook({...args, mode: mode === 'stop' ? 'wait' : mode});
-    result ??= await run();
-    while (result.reason === 'pending' && args.windowOpen()) result = await run();
-    logWait(args.windowOpen() ? [result.reason || result.status, result.error].filter(Boolean).join(':') : 'window_closed');
+    if (existsSync(descriptorPath)) logWait(args.windowOpen() ? result.reason || result.status : 'window_closed');
     if (result.status === 'handoff') { process.stderr.write(result.text + '\n'); process.exitCode = 2; }
     if (result.status === 'context') console.log(JSON.stringify({hookSpecificOutput:
       {hookEventName: input.hook_event_name, additionalContext: result.text}}));

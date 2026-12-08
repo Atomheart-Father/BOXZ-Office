@@ -127,10 +127,8 @@ export function buildBody(tool, args) {
 		delete body.retract;
 		break;
 	case "request.decide":
-		if (body.decision === "withdraw" || body.decision === "revoke") {
-			body.op = `request.${body.decision}`;
-			delete body.decision;
-		}
+		if (body.decision === "withdraw" || body.decision === "revoke")
+			return { op: `request.${body.decision}`, request_ref: body.request_ref };
 		break;
 	case "work.create": {
 		const { parent_work_ref: parent, relations = [] } = body;

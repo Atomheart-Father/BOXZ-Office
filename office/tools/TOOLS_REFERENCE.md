@@ -1,6 +1,6 @@
-# BOXZ OFFICE 1.1 Preview 4.1 工具与 CLI 参考
+# BOXZ OFFICE 1.1 Preview 4.2 工具与 CLI 参考
 
-[English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.md) · [使用指南](USER_GUIDE.md) · [宿主接入与行为差异](HOSTS.md)
+[English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [宿主接入与行为差异](HOSTS.md)
 
 六个宿主使用同一套 29 个公开工具，定义在 [office_tool_spec.mjs](../ext/office_tool_spec.mjs)。下表的 `*` 表示必填，每个字段的说明随工具一起给到模型。
 

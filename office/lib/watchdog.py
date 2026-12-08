@@ -26,6 +26,8 @@ class ToolObservation:
     # Verified samples of the associated process tree, not inferred from missing output.
     process_tree_idle: bool | None = None
     process_tree_root: tuple[int, str] | None = None
+    # What the next look compares with.
+    sample: dict | None = None
 
 
 @dataclass(frozen=True)

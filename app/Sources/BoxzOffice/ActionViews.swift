@@ -137,22 +137,26 @@ struct RequestList: View {
 /// 后端码 → 中文；认得的才译，不认得的原样显示。
 enum Labels {
     static func requestKind(_ k: String) -> String {
-        switch k { case "grant": tr("授权", "Grant"); case "holder": tr("岗位持有人", "Position holder"); case "project": tr("项目", "Project"); case "project_archive": tr("项目归档或恢复", "Archive or restore project"); case "workspace": tr("工作区映射", "Workspace mapping"); case "join": tr("恢复上线 / 会话加入", "Rejoin / Session join"); case "deactivate": tr("归档个人信箱", "Archive personal mailbox"); default: k }
+        switch k {
+        case "grant": tr("授权", "Grant")
+        case "revoke": tr("收回授权", "Revoke grant")
+        case "holder": tr("岗位持有人", "Position holder")
+        case "position": tr("岗位", "Position")
+        case "retire": tr("撤销岗位", "Retire position")
+        case "project": tr("项目", "Project")
+        case "project_archive": tr("项目归档或恢复", "Archive or restore project")
+        case "workspace": tr("工作区映射", "Workspace mapping")
+        case "join": tr("恢复上线 / 会话加入", "Rejoin / Session join")
+        case "unbind": tr("解除会话绑定", "Release session")
+        case "deactivate": tr("归档个人信箱", "Archive personal mailbox")
+        case "read_mail": tr("读取信件", "Read mail")
+        case "broadcast": tr("全员广播", "Broadcast")
+        default: k
+        }
     }
     /// 提交状态：认得的才译，不认得的原样显示。
     static func submissionState(_ s: String) -> String {
         switch s { case "effective": tr("生效", "Effective"); case "accepted": tr("已通过", "Accepted"); case "returned": tr("已退回", "Returned"); case "replaced": tr("已替换", "Replaced"); default: s }
-    }
-    /// 申请项码（后端：`project:create`、`grant:<范围>`、`holder:@岗位`）→ 一句话；认不得的原样。
-    static func requestItem(_ code: String) -> String {
-        let parts = code.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return requestKind(code) }
-        switch parts[0] {
-        case "project": return parts[1] == "create" ? tr("创建项目", "Create project") : code
-        case "grant": return tr("授权 ", "Grant ") + parts[1]
-        case "holder": return tr("岗位持有人 ", "Position holder ") + parts[1]
-        default: return code
-        }
     }
 }
 
@@ -182,8 +186,9 @@ private struct RequestRow: View {
                 Spacer(minLength: 0)
                 Text(tr("版本 \(r.version)", "Version \(r.version)")).font(Theme.Font.small).foregroundStyle(Theme.ink3).monospacedDigit()
             }
+            let target = r.target == r.applicant ? nil : r.target
             let position = r.position == r.target ? nil : r.position
-            Text(desk.seatName(r.applicant) + (r.target.map { " → " + desk.seatName($0) } ?? "") + (position.map { "  " + $0 } ?? ""))
+            Text(desk.seatName(r.applicant) + (target.map { " → " + desk.seatName($0) } ?? "") + (position.map { "  " + $0 } ?? ""))
                 .font(Theme.Font.bodyBold).lineLimit(2)
             if !r.reason.isEmpty { Text(r.reason).font(Theme.Font.f14).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true) }
             if !r.details.isEmpty { Text(r.details.joined(separator: " · ")).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
@@ -194,7 +199,7 @@ private struct RequestRow: View {
                 }
             }
             if canApprove {
-                Text(r.approvable.map(Labels.requestItem).joined(separator: tr("、", ", "))).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(2)
+                Text(r.approvable.map(Labels.requestKind).joined(separator: tr("、", ", "))).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(2)
             }
             if canApprove && desk.actions[key] == nil {
                 HStack(spacing: 8) {

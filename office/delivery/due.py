@@ -9,6 +9,9 @@ from urllib.parse import quote
 KINDS = ("batch", "tool_hang", "wait_deadline", "idle_work", "address_expiry", "grant_expiry",
          "cooldown", "work_periodic", "work_digest")
 
+#: How long a running call goes before each look at its processes.
+TOOL_LOOK_SECONDS = 600.0
+
 #: `armed` waits; `fired` had its time come and was judged; `cleared` lost its reason.
 STATES = ("armed", "fired", "cleared")
 
@@ -334,20 +337,31 @@ def advance_tool(conn, row, due_at, *, progress_revision, now_ts=None):
     if row['state'] not in ('armed', 'fired'):
         return None
     at = now() if now_ts is None else float(now_ts)
-    payload = dict(row['payload'], progress_revision=progress_revision)
+    payload = {k: v for k, v in row['payload'].items() if k not in ('quiet_since', 'quiet_cpu')}
+    payload['progress_revision'] = progress_revision
     conn.execute("UPDATE due SET due_at=?, state='armed', version=version+1, fire_count=0, payload_json=?, updated_at=?"
                  " WHERE due_key=?", (_finite(due_at, "due_at"), json.dumps(payload, ensure_ascii=False, sort_keys=True),
                                        at, row['due_key']))
     return get(conn, row['due_key'])
 
 
+def turn_moved(conn, binding, at, *, own=None, now_ts=None):
+    """The host did something else, so it is not stuck on the commands it still has running."""
+    for raw in conn.execute("SELECT * FROM due WHERE state IN ('armed','fired') AND +kind='tool_hang'"
+                            " AND binding_id=? AND binding_gen=?", binding).fetchall():
+        row = _out(raw)
+        if row['due_key'] != own and row['payload'].get('process_birth'):
+            advance_tool(conn, row, at + TOOL_LOOK_SECONDS, now_ts=now_ts,
+                         progress_revision=row['payload'].get('progress_revision', 0))
+
+
 def settle_tool_deadline(conn, *, call, due_version: int, observation,
-                         now_ts: float | None = None, retry_seconds: float = 30.0, notify) -> dict:
+                         now_ts: float | None = None, notify) -> dict:
     """Settle one expired tool deadline in this transaction.
 
     `due_version` was read before the process was sampled: progress that arrived since then makes the sample
-    stale. Only a process tree seen idle counts as a stall; anything else is looked at again later. The first
-    stall calls `notify(conn, row)`, and later ones only count.
+    stale. Only a process tree seen idle counts as a stall; anything else is looked at again later, against
+    the sample kept here. The first stall calls `notify(conn, row)`, and later ones only count.
     """
     at = now() if now_ts is None else float(now_ts)
     subject = tool_key(call).split(":", 1)[1]
@@ -357,11 +371,13 @@ def settle_tool_deadline(conn, *, call, due_version: int, observation,
     if row["version"] != due_version:
         return {"decision": "stale"}
     if observation is None or observation.call != call or observation.process_tree_idle is not True:
-        push_back(conn, "tool_hang", subject, at + max(1.0, float(retry_seconds)), now_ts=at)
+        if observation is not None and observation.sample:
+            set_payload(conn, "tool_hang", subject, {**row["payload"], **observation.sample}, now_ts=at)
+        push_back(conn, "tool_hang", subject, at + TOOL_LOOK_SECONDS, now_ts=at)
         return {"decision": "unknown"}
     first, payload = not row["fire_count"], None
     if first:
-        payload = {k: v for k, v in row["payload"].items() if k not in ("tool_pid", "tool_birth")}
+        payload = {k: v for k, v in row["payload"].items() if k not in ("tool_pid", "tool_birth", "quiet_cpu")}
         if observation.process_tree_root:
             payload["tool_pid"], payload["tool_birth"] = observation.process_tree_root
     fired = fire(conn, "tool_hang", subject, expected_version=due_version, now_ts=at, payload=payload)

@@ -1487,6 +1487,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         self._check_actor(actor)
         if type(final) is not bool:
             raise CoreError("invalid_request", "final 必须是布尔值", en="final must be a boolean", field="final")
+        final = final and cycle is None  # A run's result never ends the recurring Work.
         request_digest = None
         if prepare is not None and not _once:
             inputs = {"work_ref": work_ref, "files": files, "note": note or "", "replaces": replaces,
@@ -2109,6 +2110,8 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
                         self._quota_activity(conn, binding, ts=ts, closed=True)
                 if isinstance(attempt_id, str) and attempt_id:
                     self._attempt_patch(conn, binding, attempt_id, turn_closed_at=float(ts))
+            if kind in ("tool_start", "tool_end", "model_progress") and not result.get("stale"):
+                delivery_due.turn_moved(conn, binding, float(ts), own=result.get("due_key"), now_ts=now_ts)
             self.storage.record_action(conn, actor, "host.event", act_key, digest, result, now_ts)
             return result
 
@@ -2187,9 +2190,6 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         """读一条原生尝试记录（**不写**）：心跳事实的只读面，与 `_attempt_patch` 同一张表。"""
         entry = self._attempt_book(conn, binding).get(str(attempt_id))
         return dict(entry) if isinstance(entry, dict) else None
-
-    #: Shell must have no progress for 30 minutes before a live process observation.
-    TOOL_HANG_SECONDS = 1800.0
 
     #: Valid native host events.
     HOST_EVENT_KINDS = ("tool_start", "tool_progress", "tool_end", "turn_start", "turn_end", "session_idle", "session_end", "quota", "loaded",
@@ -2523,7 +2523,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         """`tool_start`：登记这次原生调用的到期时刻（带它当时看到的进展版本）。
 
         为什么现在要真的登记：不登记就没有任何到期项会在工具卡住时醒来，"工具卡死"这条队列
-        永远没有输入。截止时刻 = 原生开始时刻 + `TOOL_HANG_SECONDS`（不是"收到事件的时刻"）。
+        永远没有输入。截止时刻 = 原生开始时刻 + `TOOL_LOOK_SECONDS`（不是"收到事件的时刻"）。
         """
         due_mod = delivery_due
         revision = self._revision_of(version) or 0
@@ -2531,7 +2531,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         observation = {'tool_started': float(ts)}
         if type(process_pid) is int and birth and watchdog.shell_tool(tool_name):
             observation.update(process_pid=process_pid, process_birth=birth)
-        row = due_mod.arm_tool(conn, call, ts + self.TOOL_HANG_SECONDS, progress_revision=revision,
+        row = due_mod.arm_tool(conn, call, ts + due_mod.TOOL_LOOK_SECONDS, progress_revision=revision,
                                owner_ref=call.binding_id, observation=observation, now_ts=now_ts)
         return {"due_key": row["due_key"], "due_at": row["due_at"], "state": row["state"],
                 "progress_revision": revision}
@@ -2554,7 +2554,7 @@ class Core(BindingOperations, GrantOperations, PositionOperations, MailOperation
         seen = ((current or {}).get("payload") or {}).get("progress_revision")
         if current is None or not isinstance(seen, int) or revision <= seen:
             return {"due_key": key, "progress_revision": seen, "advanced": False}
-        row = due_mod.advance_tool(conn, current, ts + self.TOOL_HANG_SECONDS,
+        row = due_mod.advance_tool(conn, current, ts + due_mod.TOOL_LOOK_SECONDS,
                                    progress_revision=revision, now_ts=now_ts)
         return {"due_key": key, "progress_revision": revision, "advanced": row is not None}
 
