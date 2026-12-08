@@ -4,42 +4,66 @@ import OfficeClient
 struct RecurringWorkSection: View {
     @ObservedObject var desk: DeskModel
     let project: String
-    @State private var page: Panel<WorkList> = .loading
-    @State private var showingHistory = false
+    @State private var historyOpen = false
     @State private var creating = false
-    @State private var cursor: String?
     private var actionKey: String { "periodic-create:" + project }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(tr("周期 Work", "Recurring Work")).font(Theme.Font.bodyBold)
-                Spacer()
-                BoxButton(title: showingHistory ? tr("仅运行中", "Active only") : tr("显示暂停和已结束", "Show paused and ended")) {
-                    cursor = nil
-                    showingHistory.toggle()
+            Rule(color: Theme.ink)
+            RecurringWorkList(desk: desk, project: project, showingHistory: false) { creating = true }
+            ForEach(desk.periodicKeys(actionKey), id: \.self) { key in
+                PeriodicAttempt(desk: desk, key: key)
+            }
+            DisclosureGroup(tr("已暂停和已结束", "Paused and ended"), isExpanded: $historyOpen) {
+                if historyOpen {
+                    RecurringWorkList(desk: desk, project: project, showingHistory: true)
+                        .padding(.top, 8)
                 }
-                if page.value?.canSchedule == true && !desk.isFixture {
-                    BoxButton(title: tr("新建周期 Work", "New recurring Work")) { creating = true }
+            }.font(Theme.Font.small)
+        }
+        .sheet(isPresented: $creating) {
+            RecurringWorkEditor(project: project) { operation in
+                desk.submitPeriodic(actionKey + ":" + UUID().uuidString, operation)
+            }
+        }
+    }
+}
+
+private struct RecurringWorkList: View {
+    @ObservedObject var desk: DeskModel
+    let project: String
+    let showingHistory: Bool
+    var create: (() -> Void)? = nil
+    @State private var page: Panel<WorkList> = .loading
+    @State private var cursor: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !showingHistory {
+                HStack {
+                    Text(tr("定时任务", "Scheduled Work")).font(Theme.Font.bodyBold)
+                    Spacer()
+                    if let create, page.value?.canSchedule == true {
+                        BoxButton(title: tr("新建周期 Work", "New recurring Work"), action: create)
+                    }
                 }
             }
             PanelBody(panel: page) { result in
                 if result.items.isEmpty {
-                    Text(showingHistory ? tr("没有周期 Work", "No recurring Work") : tr("没有运行中的周期 Work", "No active recurring Work"))
+                    Text(showingHistory ? tr("没有已暂停或已结束的任务", "No paused or ended tasks")
+                         : tr("没有运行中的定时任务", "No active scheduled Work"))
                         .font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                }
-                ForEach(result.items) { row in
-                    Button { desk.openWork(row.ref) } label: {
-                        HStack(spacing: 10) {
-                            Text(row.ref).font(Theme.Font.mono)
-                            Text(row.objective).lineLimit(2)
-                            Spacer()
-                            if let recurrence = row.recurrence {
-                                Text(periodicStatus(row, recurrence)).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-                            }
-                        }.frame(maxWidth: .infinity).padding(.vertical, 8).contentShape(Rectangle())
-                    }.buttonStyle(.plain).focusRing()
-                    Rule()
+                } else {
+                    FlowLayout(spacing: 8) {
+                        ForEach(result.items) { row in
+                            let tooltip = row.recurrence.map { recurrence in
+                                row.objective + "\n" + periodicStatus(row, recurrence)
+                            } ?? row.objective
+                            WorkRefButton(ref: row.ref, project: project) { desk.openWork(row.ref) }
+                                .help(tooltip)
+                        }
+                    }
                 }
                 if cursor != nil || result.nextCursor != nil {
                     HStack {
@@ -48,22 +72,12 @@ struct RecurringWorkSection: View {
                     }
                 }
             }
-            ForEach(desk.periodicKeys(actionKey), id: \.self) { key in
-                PeriodicAttempt(desk: desk, key: key)
-            }
         }
-        .padding(.vertical, 14)
-        .overlay(alignment: .bottom) { Rule() }
-        .task(id: "\(showingHistory)/\(cursor ?? "")/\(desk.periodicRevision)") {
+        .task(id: "\(cursor ?? "")/\(desk.periodicRevision)") {
             let reads = desk.reads, project = project, cursor = cursor
-            let filter = showingHistory ? "all" : "active"
+            let filter = showingHistory ? "inactive" : "active"
             let result = await Task.detached { reads.workList(projectRef: project, cursor: cursor, limit: 30, periodic: filter) }.value
             if !Task.isCancelled { page = .done(result) }
-        }
-        .sheet(isPresented: $creating) {
-            RecurringWorkEditor(project: project) { operation in
-                desk.submitPeriodic(actionKey + ":" + UUID().uuidString, operation)
-            }
         }
     }
 }
@@ -116,7 +130,7 @@ struct RecurringWorkDetails: View {
             Text(tr("当前异常证据 \(evidence)", "Current issue evidence \(evidence)"))
                 .font(Theme.Font.small).textSelection(.enabled)
         }
-        if detail.availableActions?.contains("update:schedule") == true && !desk.isFixture {
+        if detail.availableActions?.contains("update:schedule") == true {
             HStack {
                 if !desk.periodicActionBlocks(key, workVersion: row.version) {
                     BoxButton(title: tr("编辑设置", "Edit schedule")) { editing = true }
@@ -218,35 +232,23 @@ private struct RecurringWorkEditor: View {
                     TextField(tr("每轮要做什么", "What to do each run"), text: $objective, axis: .vertical)
                         .lineLimit(2...4)
                 }
-                Picker(tr("承办", "Assignee"), selection: $temporary) {
-                    Text(tr("常驻助理", "Standing assistant")).tag(false)
-                    Text(tr("临时工", "Temporary worker")).tag(true)
-                }
+                picker(tr("承办", "Assignee"), $temporary,
+                       [(false, tr("常驻助理", "Standing assistant")), (true, tr("临时工", "Temporary worker"))])
                 if !temporary {
                     TextField(tr("岗位地址", "Position address"), text: $assignee, prompt: Text("@team.assist"))
                 } else {
                     TextField(tr("工作区（项目有多个时填写）", "Workspace (for projects with multiple workspaces)"), text: $scope)
                 }
-                Picker(tr("执行频率", "Run cadence"), selection: $cadence) {
-                    Text(tr("每天", "Daily")).tag(Cadence.daily)
-                    Text(tr("工作日", "Weekdays")).tag(Cadence.weekdays)
-                    Text(tr("每周", "Weekly")).tag(Cadence.weekly)
-                    Text(tr("固定间隔", "Interval")).tag(Cadence.interval)
-                    if let days = row?.recurrence?.settings.at?.days, ![1, 7].contains(days.count), days != Array(0...4) {
-                        Text(dayNames(days)).tag(Cadence.existing)
-                    }
-                }
+                picker(tr("执行频率", "Run cadence"), $cadence, cadences)
                 if cadence == .interval {
                     TextField(tr("每隔多少秒", "Seconds between runs"), text: $seconds)
                 } else {
                     if cadence == .weekly { dayPicker(tr("执行日", "Run day"), selection: $runDay) }
                     TextField(tr("执行时间", "Run time"), text: $runTime, prompt: Text("09:00"))
                 }
-                Picker(tr("汇报频率", "Report cadence"), selection: $reporting) {
-                    Text(tr("每完成若干轮", "After a number of runs")).tag(Reporting.count)
-                    Text(tr("在指定时间", "At a scheduled time")).tag(Reporting.clock)
-                    Text(tr("仅报异常", "Exceptions only")).tag(Reporting.exceptions)
-                }
+                picker(tr("汇报频率", "Report cadence"), $reporting,
+                       [(.count, tr("每完成若干轮", "After a number of runs")), (.clock, tr("在指定时间", "At a scheduled time")),
+                        (.exceptions, tr("仅报异常", "Exceptions only"))])
                 if reporting == .count {
                     TextField(tr("每完成多少轮", "Completed runs per digest"), text: $count)
                 } else if reporting == .clock {
@@ -268,17 +270,29 @@ private struct RecurringWorkEditor: View {
         }.padding(22).frame(width: 550, height: 520)
     }
 
+    private var cadences: [(value: Cadence, title: String)] {
+        var all: [(value: Cadence, title: String)] = [(.daily, tr("每天", "Daily")), (.weekdays, tr("工作日", "Weekdays")),
+                                                      (.weekly, tr("每周", "Weekly")), (.interval, tr("固定间隔", "Interval"))]
+        if let days = row?.recurrence?.settings.at?.days, ![1, 7].contains(days.count), days != Array(0...4) {
+            all.append((.existing, dayNames(days)))
+        }
+        return all
+    }
+
     private func dayPicker(_ label: String, selection: Binding<Int>, daily: Bool = false) -> some View {
         let names = Calendar.current.weekdaySymbols
-        return Picker(label, selection: selection) {
-            if daily {
-                Text(tr("每天", "Every day")).tag(7)
-                if let days = row?.recurrence?.settings.reportAt?.days, ![1, 7].contains(days.count) {
-                    Text(dayNames(days)).tag(8)
-                }
+        var options: [(value: Int, title: String)] = (0..<7).map { ($0, names[($0 + 1) % 7]) }
+        if daily {
+            if let days = row?.recurrence?.settings.reportAt?.days, ![1, 7].contains(days.count) {
+                options.insert((8, dayNames(days)), at: 0)
             }
-            ForEach(0..<7, id: \.self) { day in Text(names[(day + 1) % 7]).tag(day) }
+            options.insert((7, tr("每天", "Every day")), at: 0)
         }
+        return picker(label, selection, options)
+    }
+
+    private func picker<V: Hashable>(_ label: String, _ selection: Binding<V>, _ options: [(value: V, title: String)]) -> some View {
+        LabeledContent(label) { BoxPicker(title: label, selection: selection, options: options) }
     }
 
     private var operation: PeriodicMutation? {

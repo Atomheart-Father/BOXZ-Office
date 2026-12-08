@@ -1,43 +1,4 @@
-"""The one entry an idle scheduler calls: "these came due, what does delivery do about them".
-
-`officed` waits until the earliest real `due_at` (or a commit event), then hands the rows that came
-due to someone who knows what each kind *means*. That judgement is delivery's; this module is the
-seam. It does not sleep, does not scan, does not schedule.
-
-    outcome = worker.drain(store, {"batch": …, "tool_hang": …})
-
-## Two phases, and the order is the contract
-
-A handler is split in two, because a due row's decision needs host facts and the host must never be
-called while we hold the write lock:
-
-* `gather(row, at, store)` — **outside any write transaction.** Native re-reads, Core reads, adapter
-  calls. Returns opaque facts. This is where `tool_handler` calls `observe(call)`, which is a real
-  call to a host process that can take seconds; doing it under `BEGIN IMMEDIATE` would block every
-  other writer in the office for that whole time.
-* `apply(conn, row, facts, at)` — **inside this row's own transaction.** Writes only: no native
-  call, no network, no sleeping. Everything it does rolls back together.
-
-The CAS version is read before `gather` and handed to `apply` unchanged, which is the same contract
-as `due.settle_tool_deadline`: an observation describes the row at that version, and a decision taken
-on it may only be written if the row has not moved since.
-
-## One transaction per row
-
-A row that fails must not take the others with it, and — the case that produced this shape — must not
-leave a half-write behind. If a handler fires the row and then fails writing the system letter, the
-*row* has to be back where it was: a `fired` deadline with no letter is a stall nobody was told about
-and nobody will ever be told about, because the row no longer comes due. So each row commits on its
-own; a failure rolls that row back completely and is reported in `failed`, and the remaining rows
-still settle.
-
-## Only kinds that have a handler are read
-
-`due.due_rows(kinds=…)` filters to the kinds registered in this call. A row whose kind nobody handles
-must not be returned: it is permanently overdue, so the scheduler would wake on it immediately, for
-ever, and every pass would report it `unhandled` — a spin loop that looks like work. It stays armed
-and simply is not read here; whoever registers that kind picks it up when they do.
-"""
+"""The one entry an idle scheduler calls: "these came due, what does delivery do about them"."""
 from __future__ import annotations
 
 import hashlib
@@ -109,17 +70,7 @@ class Handler:
 
 
 def drain(store, handlers, *, now_ts: float | None = None, limit: int = DEFAULT_LIMIT, rows=None) -> dict:
-    """Settle the rows that are due **right now**, one transaction each; return post-commit actions.
-
-    `store` is a `storage.Storage` (anything with `transaction()`); this module never opens its own
-    database, so the caller keeps one write discipline.
-
-    Returns `{"handled", "actions", "failed"}`:
-
-    * `handled` — one entry per row that settled, with its key, decision and version after the write;
-    * `actions` — handler actions in row order, to be performed **after** the transactions commit;
-    * `failed` — `(key, error)` for a row whose handler raised; that row's writes were rolled back;
-    """
+    """Settle the rows that are due **right now**, one transaction each; return post-commit actions."""
     at = due_mod.now() if now_ts is None else float(now_ts)
     out = {"handled": [], "actions": [], "failed": []}
     if not handlers:
@@ -157,10 +108,7 @@ def _apply_one(store, handler, row, facts, at, out):
                                    "version": (after or {}).get("version")})
         return answer
     except Exception as exc:                          # noqa: BLE001
-        # The transaction above has already rolled back — including whatever the handler wrote
-        # before it raised. That matters most when a handler fires a row and then fails to write the
-        # system letter: committing the fire alone would leave a stall nobody is told about, and the
-        # row would never come due again. The row stays exactly where it was.
+        # The handler's writes rolled back with it, so the row is still due and will be asked again.
         out["failed"].append((row["due_key"], "%s: %s" % (type(exc).__name__, exc)))
         return None
 
@@ -275,12 +223,9 @@ class IdleWorkHandler(Handler):
 class ToolHandler(Handler):
     """A tool deadline: re-read the native call outside the lock, then settle inside the row's txn."""
 
-    def __init__(self, *, observe=None, notify, rearm_seconds: float = 60.0,
-                 retry_seconds: float = 30.0):
+    def __init__(self, *, observe=None, notify):
         self.observe = observe
         self.notify = notify
-        self.rearm_seconds = rearm_seconds
-        self.retry_seconds = retry_seconds
 
     def eligible(self, row):
         return self.observe is not None or bool(row['payload'].get('process_birth'))
@@ -331,22 +276,11 @@ class ToolHandler(Handler):
             return {'decision': 'retired'}
         return due_mod.settle_tool_deadline(
             conn, call=call, due_version=row["version"], observation=observation,
-            now_ts=at, rearm_seconds=self.rearm_seconds, retry_seconds=self.retry_seconds,
-            notify=self.notify)
+            now_ts=at, notify=self.notify)
 
 
 class WaitDeadlineHandler(Handler):
-    """「继续等到 X」到期：段、owner、due 版本的最终判断**全部在这一个写事务里**。
-
-    不做事务外 gather：这里的判断读的是本机库（毫秒级），而在锁外先判再进锁写，会留一个
-    「已恢复仍发」的窗口 —— 判断与升级必须在同一把写锁下分先后。判断次序也是契约：
-
-    1. **due 版本先核**：行在读后被重新 arm 过（经理换了截止时间）⇒ 那次观察作废，
-       零写入 —— 过期观察不碰新版本；
-    2. 仍是那个段且仍受阻（Active + 行上段首键 == payload 的 fact）⇒ 升级一封，
-       `fact + ":escalated"` 去重 ⇒ 同一段只此一封，重拍重烧也不多；
-    3. 已解除或段翻篇 ⇒ 静默清行（清不是 fire：等的事没发生，行还得能被新一段重新 arm）。
-    """
+    """「继续等到 X」到期：段、owner、due 版本的最终判断**全部在这一个写事务里**。"""
 
     def __init__(self, *, core):
         self.core = core
@@ -375,20 +309,14 @@ class WaitDeadlineHandler(Handler):
             due_mod.clear(conn, "wait_deadline", work_ref, now_ts=at)
             return {"decision": "moot", "work_ref": work_ref}
         fact = (row["payload"] or {}).get("fact")
-        if fallback and any(n["kind"] == "work.blocked" and n["need"] == coord.SUPERVISION_NEED
+        if fallback and any(n["kind"] == "work.blocked" and coord.is_unmanaged(n["need"])
                             and n["box"] in boxes for n in coord.wait_notices(self.core, conn, fact)):
             due_mod.fire(conn, "wait_deadline", work_ref, expected_version=row["version"], now_ts=at)
             return {"decision": "already_supervised", "work_ref": work_ref}
         escalate = "%s:escalated" % fact
-        action = ("当前没有有效的项目管理授权，请恢复授权并将此阻塞交给负责经理。" if fallback
-                  else "先读 office_work_get，再决定改派（work.update assign）、催办（给解环人写信）或取消（work.update cancel）。")
-        sent = self.core.system_letter(
+        sent = self.core.notice_letter(
+            "work_still_blocked_unmanaged" if fallback else "work_still_blocked", boxes, {"work_ref": work_ref},
             letter_id="waitup-" + hashlib.sha256(escalate.encode("utf-8")).hexdigest()[:16],
-            boxes=boxes,
-            subject="阻塞仍未解除：%s" % work_ref,
-            body=("%s 的等待已到截止时间，重读后它仍被阻塞（等待理由仍在 Work 上）。\n"
-                  "同一段只升级这一次。%s" % (work_ref, action)),
-            need=coord.SUPERVISION_NEED if fallback else "决定改派、催办或取消",
             kind="work.blocked", fact_key=escalate, work_ref=work_ref, conn=conn, now_ts=at)
         fired = due_mod.fire(conn, "wait_deadline", work_ref,
                              expected_version=row["version"], now_ts=at)
@@ -438,8 +366,7 @@ class BatchHandler(Handler):
                 # Keep the letter readable and stop scheduling an address that has been retired.
                 cleared = due_mod.clear_batch(conn, facts["unit"], expected_version=row["version"], now_ts=at)
                 return {"decision": "manual", "version": cleared["version"]}
-            # §3: a position's mail waits for a legal incumbent. Pushing the row back keeps it in
-            # this queue without inventing a round or sending to nobody.
+            # A position's mail waits for a holder: keep the row queued and send to nobody.
             if self.warn is not None:
                 self.warn(conn, facts["unit"], at, "vacant")
             moved = due_mod.push_back(conn, "batch", facts["unit"],
@@ -455,10 +382,8 @@ class BatchHandler(Handler):
             cleared = due_mod.clear_batch(conn, facts["unit"], expected_version=row["version"], now_ts=at)
             return {"decision": reason, "version": (cleared or {}).get("version")}
         hold_until = plan.get("hold_until")
-        # **Not cleared here.** The round is built by the host after this commit, and a crash between
-        # the two must not consume the deadline: the row is pushed back by `retry_seconds` and stays
-        # armed, so the next pass asks again. A second attempt is harmless because Core's selection
-        # excludes refs that are already active — the host then finds `created=0` and clears.
+        # Pushed back, not cleared: the host builds the round after this commit and may crash first.
+        # Asking again is harmless, because refs already active are not selected.
         moved = due_mod.push_back(conn, "batch", facts["unit"],
                                   hold_until if hold_until is not None and hold_until > at
                                   else at + max(1.0, float(self.retry_seconds)), now_ts=at)

@@ -1,24 +1,10 @@
-"""W1：Work 的业务链 —— 派工（create）、读现状（get）、改约定与关系（update）、列表（list）。
-
-这一层只决定**业务事实**，三条边界都守着：
-
-  · 判权用 Core 给的**一个**谓词：有没有本项目的 `project.manage`。管理与读私密 Work 问的是同一句，
-    不另写一份"谁能动"。
-  · 事务、幂等账、事件流水归 Core 与 storage —— 这里只收一个 `conn`，不自己开事务、不另记账。
-  · 成果、交付、审核走已合入的 `work_flow` / `work_result`，本模块不碰字节。
-
-`project_ref` 只在这一层解释一次（`_project_row`），派工对象只解析一次（`_resolve_person`），
-审核安排只判一次（`_review_mode`）—— 每个问题一个答案，调用方不重复问。
-
-读侧的形状（提交摘要、退回意见、材料与关系的投影）就在**本模块**，一处一份；
-提交版本的选择由 `work_result` 统一处理。
-"""
+"""Work 的业务链 —— 派工（create）、读现状（get）、改约定与关系（update）、列表（list）。"""
 import json
 
 from lib import work_periodic
 import re
 from functools import cache
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 
 from lib.position import archived_recipients
 from storage import PROJECT_ARCHIVE_PREFIX
@@ -37,7 +23,7 @@ from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_de
                            assignee_ready, can_replace_submission, can_review_submission,
                            runnable_work, same_submitter, same_submitter_many)
 
-#: 关系词表：`belongs_to` / `modifies` / `waits_for` / `based_on` / `references`（后端规格 §4.2）。
+#: 关系词表。
 RELATIONS = ("belongs_to", "modifies", "waits_for", "based_on", "references")
 #: 单值的两种"属于/修正"关系：一个 Work 只属于一个父、只修正一个源。
 #: 列表能筛的角色。`all` 是"我能看到的每一件"，逐项判权。
@@ -60,12 +46,7 @@ def _project_row(conn, project_ref, *, or_none=False):
 
 
 def _roles_of(conn, actor, row, *, can_manage, holders=None):
-    """我在这件 Work 上是什么角色：`assignee` / `reviewer` / `manager` 的子集。
-
-    承办与审核是本模块的现存事实（当前任职、当前审核人）；`manager` 只有调用方给的管理判据
-    能回答 —— **本模块不自己判**。`get` 曾经少传这一格，于是同一个人的 `your_roles` 在列表里
-    是 `["manager"]`、在详情里是 `[]`，管理按钮一条都不给（实测）。
-    """
+    """我在这件 Work 上是什么角色：`assignee` / `reviewer` / `manager` 的子集。"""
     roles = set()
     if holders is None:
         holders = _positions_held(conn, actor)
@@ -213,13 +194,7 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
 
 
 def _given(judge, work_ref, what="管理判据"):
-    """调用方**必须**在同一事务里给的判据（有没有本项目的 `project.manage`，不在这里自己算）。
-
-    本模块曾经自带一份兜底（只查 `grants`，无治理身份、无到期、无 scope 覆盖、无岗位现任）：
-    它被 `work.list`/`work.get` 真正走着，于是"治理身份在自己的列表里看不到自己在管的项目"
-    （实测 `role=managed → 0`，接上 Core 判据后为 1）。判据只能有一份，与 `release.record` 的
-    `may_release` 同口径：不给就拒，不猜。
-    """
+    """调用方**必须**在同一事务里给的判据（有没有本项目的 `project.manage`，不在这里自己算）。"""
     if not callable(judge):
         raise ResultRefused("invalid_request",
                             "这条入口需要调用方在同一事务里给出%s" % what,
@@ -366,20 +341,7 @@ def _summary_many(conn, work_refs):
 
 def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summary=False, loc="zh",
         todo=False, person=None, material=None, source=None, cursor=None):
-    """一件 Work 的现状：目标、责任、当前/最终提交、退回意见、参考、关系、角色、能做什么。
-
-    形状是**一层的**：调用方不用再拼第二遍。允许动作按角色算一次（与按钮、与撤回/审核的
-    判据同一句话），不在展示层另判。
-
-    `can_manage(project_ref)` = 有没有本项目的 `project.manage`：既是**经理角色**（`your_roles` 与
-    `available_actions` 的管理按钮），也是私密项目里"能不能打开"的那一条（本件与关系对端同一句）。
-    由调用方在同一事务里给，本模块不自己算。
-
-    `history=True`：多给一份完整履历（事件流、已决定的审核轮次、材料与关系的全部变化）。
-    默认不给 —— 履历随历史线性增长，而日常处理靠的是现状、准确提交和最近一次退回。
-    `summary=True`：图和抽屉使用现状、审核数和用量，省去材料引用和完整履历。`history` 优先。
-    `todo=True`：附带 `runnable_work` 的完整计数和有界预览。
-    """
+    """一件 Work 的现状：目标、责任、当前/最终提交、退回意见、参考、关系、角色、能做什么。"""
     row = _work_row(conn, work_ref)
     if not _may_read(conn, actor, work_ref, can_manage):
         raise ResultRefused("forbidden", "读不到这件 Work",
@@ -757,7 +719,7 @@ def collaboration(conn, actor, parent, can_manage, *, run_prefix, preview_limit=
     if not children:
         return [], 0
     rows = conn.execute("SELECT w.*, m.v AS assistant_run FROM work w LEFT JOIN meta m ON m.k=? || w.work_ref"
-                        " WHERE w.work_ref IN (SELECT value FROM json_each(?)) ORDER BY w.created_at, w.work_ref",
+                        " WHERE w.work_ref IN (SELECT value FROM json_each(?)) ORDER BY w.created_at, w.rowid",
                         (run_prefix, json.dumps(children))).fetchall()
     entries = []
     waits_for = {edge["work"] for edge in parent["relations"]["relations"] if edge["relation"] == "waits_for"}
@@ -1031,9 +993,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             _require_holder(conn, actor, row, "补记/移除资料", work_ref,
                             en="only the current assignee or a manager of this project may change "
                                "the references")
-        # 同一次 add/remove 混着"资料引用"与"关系"：形状自己说明是哪一种（`{work,…}` 是关系）。
-        # 规格 §3.2 要的就是 `work.update(relations)` 能增能删；不另开动作。整批先验后写。
-        # `add` 那一半与 `create` 同一件事：同一个形状校验、同一批落行。
+        # add/remove 里可以混着资料引用和关系（`{work,…}` 是关系）。整批先验后写。
         add_refs, add_rels = _check_additions(
             conn, actor, row["project_ref"],
             [it for it in (add or ()) if not _is_relation(it)],
@@ -1233,14 +1193,7 @@ def _overview_roots(conn, visible, project_ref, *, include_revisions=True):
 def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20, cursor=None, top_level=False,
               reviewable=False, summary=False, main_only=False, periodic=None, query=None, person=None, now_ts=None,
               can_manage):
-    """我相关的 Work（服务端过滤 + 分页）。`role` 缺省 = assigned + review + managed。
-
-    `role="all"` 是"这个项目里我能打开的每一件"（私密项目逐件判权）。列表里没有的，要么我无权
-    打开，要么不符合筛选条件 —— 不会出现"能打开却列不出来"。
-
-    `can_manage(project_ref)` = 有没有本项目的 `project.manage`：既是**经理角色**（`role="managed"`、
-    `your_roles`），也是私密项目里"能不能打开"的那一条 —— 读与管同一个判据，不再有只读授权。
-    """
+    """我相关的 Work（服务端过滤 + 分页）。`role` 缺省 = assigned + review + managed。"""
     if role is not None and role not in LIST_ROLES:
         raise ResultRefused("invalid_request", "role 只能是 %s" % (list(LIST_ROLES),),
                             en="role must be one of %s" % (list(LIST_ROLES),), field="role")
@@ -1275,17 +1228,16 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         where.append("project_ref=?")
         args.append(project_ref)
     if periodic is not None:
-        if periodic not in ("active", "all"):
+        if periodic not in ("active", "inactive", "all"):
             raise ResultRefused("invalid_request", "无效的周期 Work 筛选", en="Invalid recurring Work filter")
-        where.append("EXISTS(SELECT 1 FROM meta WHERE k=?||work_ref" +
-                     (" AND json_extract(v,'$.paused')=0)" if periodic == "active" else ")"))
+        running = "work.state='Active' AND COALESCE(json_extract(v,'$.paused'),0)=0"
+        scope = {"active": f" AND ({running})", "inactive": f" AND NOT ({running})"}.get(periodic, "")
+        where.append(f"EXISTS(SELECT 1 FROM meta WHERE k=?||work_ref{scope})")
         args.append(work_periodic.PREFIX)
-        if periodic == "active":
-            where.append("state='Active'")
     elif main_only:
         where.append("NOT EXISTS(SELECT 1 FROM meta WHERE k=?||work_ref)")
         args.append(work_periodic.PREFIX)
-    if states is not None:
+    if states is not None and not main_only:
         where.append("state IN (%s)" % ",".join("?" for _ in states))
         args.extend(states)
     if query is not None:
@@ -1340,9 +1292,20 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         roots = _overview_roots(conn, [row["work_ref"] for row, _ in picked], project_ref,
                                 include_revisions=not main_only)
         picked = [(row, roles) for row, roles in picked if row["work_ref"] in roots]
+    if main_only and states is not None:
+        # A visible parent still owns its children after leaving the selected states.
+        picked = [(row, roles) for row, roles in picked if row["state"] in states]
+
+    def order_key(row):
+        ref = row["work_ref"]
+        # Within a project, a longer canonical Work number is newer at the same timestamp.
+        return row["created_at"], row["project_ref"] if main_only else "", len(ref) if main_only else 0, ref
+
+    def picked_key(item):
+        return order_key(item[0])
 
     total = len(picked)
-    start = 0
+    anchor = None
     if cursor is not None:
         anchor = _work_row(conn, cursor, or_none=True) if isinstance(cursor, str) else None
         if (anchor is None or (project_ref is not None and anchor["project_ref"] != project_ref)
@@ -1350,10 +1313,15 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
                                      management=manage, holders=holders)):
             raise ResultRefused("invalid_request", "此续页位置不可用，请省略 cursor 重新列出",
                                 en="This cursor is unavailable. Omit cursor to start the list again.", field="cursor")
-        # The anchor may have left the current filter since the previous page.
-        start = bisect_right(picked, (anchor["created_at"], anchor["work_ref"]),
-                             key=lambda item: (item[0]["created_at"], item[0]["work_ref"]))
-    page = picked[start:start + limit]
+    # The anchor may have left the current filter since the previous page.
+    if main_only:
+        picked.sort(key=picked_key)
+        end = total if anchor is None else bisect_left(picked, order_key(anchor), key=picked_key)
+        start = max(0, end - limit)
+        page, more = picked[start:end][::-1], start > 0
+    else:
+        start = 0 if anchor is None else bisect_right(picked, order_key(anchor), key=picked_key)
+        page, more = picked[start:start + limit], start + limit < total
     page_refs = [row["work_ref"] for row, _ in page]
     # Authorization, totals and cursor order use the lightweight rows. Only the page needs the text.
     objectives = dict(conn.execute(
@@ -1378,7 +1346,6 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         for item in items:
             item["summary"] = summaries[item["work_ref"]]
             item["relations"] = relations[item["work_ref"]]
-    more = start + limit < total
     return {"items": items, "total": total, "has_more": more,
             "next_cursor": items[-1]["work_ref"] if more and items else None}
 

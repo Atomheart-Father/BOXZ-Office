@@ -30,12 +30,11 @@ public struct NativeResourceHost: Decodable, Sendable, Identifiable {
     /// 后端说这个宿主是否装了；缺省 = 没报，不拿它推断冲突。
     public let installed: Bool?
     public let configured: Bool?
-    public let pendingReload: Bool?
     public let reason: String?
 
     public init(host: String, enabled: Bool?, canToggle: Bool, source: String,
                 managedMatch: Bool? = nil, installed: Bool? = nil,
-                configured: Bool? = nil, pendingReload: Bool? = nil, reason: String? = nil) {
+                configured: Bool? = nil, reason: String? = nil) {
         self.host = host
         self.enabled = enabled
         self.canToggle = canToggle
@@ -43,7 +42,6 @@ public struct NativeResourceHost: Decodable, Sendable, Identifiable {
         self.managedMatch = managedMatch
         self.installed = installed
         self.configured = configured
-        self.pendingReload = pendingReload
         self.reason = reason
     }
 }
@@ -79,16 +77,13 @@ public struct ManagedResourceControl: Decodable, Sendable {
     public var pendingGlobal: Bool? = nil
     public var pendingWorkspaces: [String]? = nil
     public var hostRelativeLaunch: Bool? = nil
-    /// 后端只在“这一行本来可操作、但项目开关被宿主边界限制”时给值；目前是 `agy_global_only`。
-    public let projectControl: String?
 
     public init(enabled: Bool, canToggle: Bool, blockedByGlobal: Bool? = nil,
-                needsReconcile: Bool? = nil, projectControl: String? = nil) {
+                needsReconcile: Bool? = nil) {
         self.enabled = enabled
         self.canToggle = canToggle
         self.blockedByGlobal = blockedByGlobal
         self.needsReconcile = needsReconcile
-        self.projectControl = projectControl
     }
 }
 
@@ -127,7 +122,6 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     public var skillSourceUnavailable: Bool? = nil
     public var groupId: String? = nil
     public var versions: [NativeResourceVersion]? = nil
-    public var versionSelectionRequired: Bool? = nil
     public var sources: [String]? = nil
     public var contentSha: String? = nil
     public var applicableHosts: [String]? = nil
@@ -137,31 +131,15 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
 
     public var groupKey: String { groupId ?? id }
 
-    /// 同名异内容时必须显式选版本；默认沿用当前这一项，不静默改已有分配。
-    public var requiresVersionChoice: Bool { versionSelectionRequired == true }
-
-    /// 同名条目存在但不是 Office 登记的连接。absent host 的 managed_match 也是 false，
-    /// 所以只在已安装且不可写的宿主上认冲突，避免把“还没写”误报成冲突。
-    public var hasHostConflict: Bool {
-        hosts.contains { $0.installed == true && $0.managedMatch == false && !$0.canToggle }
+    /// 已安装、但这里切换不了的宿主；其余宿主照常切换。
+    public var unavailableHosts: [String] {
+        hosts.filter { $0.installed == true && !$0.canToggle }.map(\.host)
     }
 
     /// 至少一个已安装宿主的原生条目与登记连接一致。
     public var hasMatchedHost: Bool {
         hosts.contains { $0.installed == true && $0.managedMatch == true }
     }
-
-    /// AGY 的项目 MCP 配置不覆盖继承的全局条目；这一行只在全局开关上可操作。
-    public var isAGYGlobalOnly: Bool {
-        managedControl?.projectControl == "agy_global_only"
-    }
-}
-
-public struct NativeSkillScan: Decodable, Sendable {
-    public let candidates: Int?
-    public let compared: Int?
-    public let bytes: Int?
-    public let elapsedMs: Int?
 }
 
 public struct NativeResourceInventory: Decodable, Sendable {
@@ -171,7 +149,6 @@ public struct NativeResourceInventory: Decodable, Sendable {
     public let sharedWorkspace: Bool
     /// 逻辑工作区名 → 本机绝对路径；旧服务不返回 = nil。
     public var workspacePaths: [String: String]? = nil
-    public var skillScan: NativeSkillScan? = nil
 
     public func items(ofKind kind: String) -> [NativeResource] {
         items.filter { $0.kind == kind }
@@ -278,7 +255,6 @@ public enum WorkState: Sendable, Equatable {
         switch raw { case "Planned": self = .planned; case "Active": self = .active; case "Submitted": self = .submitted; case "Done": self = .done; case "Cancelled": self = .cancelled; default: self = .other(raw) }
     }
     /// 还在流转：进行中或待审核（席位件数只数这两种）。
-    public var isLive: Bool { self == .active || self == .submitted }
     /// 待审核：这时才轮得到审核入口。
     public var canReview: Bool { self == .submitted }
     /// 状态方框里的编号。
@@ -349,18 +325,6 @@ public struct SubmissionSummary: Sendable, Equatable {
     public let files: [SubmissionFile]
 }
 
-public struct ChildWorkSummary: Sendable, Equatable, Identifiable {
-    public let row: WorkRow
-    public let resultPreview: String
-    public let sourceVersion: String?
-    public let reportedSourceVersion: String?
-    public let assistantStatus: String?
-    public let assistantReason: String?
-    public let usage: WorkUsageCard?
-    public let relations: [WorkRelation]
-    public let reversed: [WorkRelation]
-    public var id: String { row.ref }
-}
 
 public struct WorkDetail: Sendable, Equatable {
     public let row: WorkRow
@@ -374,7 +338,9 @@ public struct WorkDetail: Sendable, Equatable {
     public let assistantStatus: String?
     public let assistantReason: String?
     public let assistantReport: String?
-    public let collaboration: [ChildWorkSummary]?
+    public let assistantHost: String?
+    public let assistantModel: String?
+    public let collaboration: [WorkRow]?
     /// 这件 Work 指向谁（work.get 的 relations[]）。nil = 后端没给（未知）；[] = 没有。
     public let relations: [WorkRelation]?
     /// 谁指向我（work.get 的 relations.reversed：归属父 / 下游 / 修正者）。target = 对端那件 Work。nil = 没给（未知）。
@@ -531,9 +497,10 @@ public struct OfficeReads: Sendable {
     }
 
     /// 老板可读的全部 Work（role=all），一页 200；还有更多时 `hasMore` 为真，不装作读全了。
-    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, mainOnly: Bool = false, periodic: String? = nil) -> Outcome<WorkList> {
+    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, mainOnly: Bool = false, periodic: String? = nil, currentOnly: Bool = false) -> Outcome<WorkList> {
         var params: [String: Any] = ["role": role, "limit": limit]
-        params["state"] = state
+        if currentOnly { params["state"] = ["Planned", "Active", "Submitted"] }
+        else { params["state"] = state }
         params["project_ref"] = projectRef
         params["cursor"] = cursor
         params["reviewable"] = reviewable
@@ -567,11 +534,11 @@ public struct OfficeReads: Sendable {
     }
 
     /// 一个游标失效时只重读一次首页，把实际读取的游标交还给调用方。
-    public func projectWorkPage(projectRef: String, cursor: String?, mainOnly: Bool = false)
+    public func projectWorkPage(projectRef: String, cursor: String?, mainOnly: Bool = false, currentOnly: Bool = false)
         -> (cursor: String?, result: Outcome<WorkList>) {
         func read(_ cursor: String?) -> Outcome<WorkList> {
             workList(projectRef: projectRef, cursor: cursor, limit: mainOnly ? 30 : 200,
-                     summary: mainOnly, mainOnly: mainOnly)
+                     summary: mainOnly, mainOnly: mainOnly, currentOnly: currentOnly)
         }
         let page = read(cursor)
         if cursor != nil, case .refused("invalid_request", _, "cursor") = page {
@@ -596,16 +563,7 @@ public struct OfficeReads: Sendable {
             guard let row = Self.workRow(r) else { return nil }
             let history = r["history"] as? [String: Any]
             let summary = r["summary"] as? [String: Any]
-            let collaboration = (r["collaboration"] as? [[String: Any]])?.compactMap { fields -> ChildWorkSummary? in
-                guard let child = Self.workRow(fields) else { return nil }
-                return ChildWorkSummary(row: child, resultPreview: fields["result_preview"] as? String ?? "",
-                                        sourceVersion: fields["source_version"] as? String,
-                                        reportedSourceVersion: fields["reported_source_version"] as? String,
-                                        assistantStatus: fields["assistant_status"] as? String,
-                                        assistantReason: fields["assistant_reason"] as? String,
-                                        usage: (fields["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse),
-                                        relations: Self.relations(fields) ?? [], reversed: Self.relations(fields, "reversed") ?? [])
-            }
+            let collaboration = (r["collaboration"] as? [[String: Any]])?.compactMap(Self.workRow)
             return WorkDetail(row: row, acceptance: r["acceptance"] as? String ?? "",
                               createdAt: r["created_at"] as? String ?? "",
                               current: Self.submission(r["current_submission"]), final: Self.submission(r["final_submission"]),
@@ -614,6 +572,8 @@ public struct OfficeReads: Sendable {
                               assistantStatus: (r["one_shot"] as? [String: Any])?["status"] as? String,
                               assistantReason: (r["one_shot"] as? [String: Any])?["reason"] as? String,
                               assistantReport: (r["one_shot"] as? [String: Any])?["report"] as? String,
+                              assistantHost: (r["one_shot"] as? [String: Any])?["host"] as? String,
+                              assistantModel: (r["one_shot"] as? [String: Any])?["model"] as? String,
                               collaboration: collaboration,
                               relations: Self.relations(r["relations"]), reversed: Self.relations(r["relations"], "reversed"),
                               relationsComplete: ((r["relations"] as? [String: Any])?["relations_complete"] as? Bool)

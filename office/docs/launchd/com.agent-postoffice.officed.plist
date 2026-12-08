@@ -34,10 +34,6 @@
   <true/>
   <key>RunAtLoad</key>
   <true/>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>Nice</key>
-  <integer>5</integer>
   <key>StandardOutPath</key>
   <string>__OFFICE_HOME__/logs/officed.log</string>
   <key>StandardErrorPath</key>

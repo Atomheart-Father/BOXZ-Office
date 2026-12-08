@@ -1,6 +1,7 @@
 """Scheduling and receipts for recurring Work, on the existing due and mail ledgers."""
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -212,15 +213,18 @@ def configure(core, conn, actor, work, spec, at):
     return state
 
 
-def _results(conn, ref, lower=0, limit=5, *, include_blocked=False):
+def _results(conn, ref, lower=0, limit=5, *, include_blocked=False, through=None):
+    count = ", count(*) OVER () AS total" if through is not None else ""
+    upper = " AND json_extract(e.payload_json,'$.cycle')<=?" if through is not None else ""
+    bounds = (through,) if through is not None else ()
     rows = conn.execute(
         "SELECT s.sub_ref, s.created_at, substr(s.note,1,440) AS note, s.change_set_json,"
-        " json_extract(e.payload_json,'$.cycle') AS cycle"
+        " json_extract(e.payload_json,'$.cycle') AS cycle" + count +
         " FROM work_events e JOIN subs s ON s.sub_ref=json_extract(e.payload_json,'$.sub_ref')"
         " WHERE e.work_ref=? AND e.op='work.publish' AND json_extract(e.payload_json,'$.cycle')>?"
         " AND s.state<>'withdrawn'"
-        " AND (? OR COALESCE(json_extract(e.payload_json,'$.cycle_blocked'),0)=0)"
-        " ORDER BY e.seq DESC LIMIT ?", (ref, lower, include_blocked, limit))
+        " AND (? OR COALESCE(json_extract(e.payload_json,'$.cycle_blocked'),0)=0)" + upper +
+        " ORDER BY e.seq DESC LIMIT ?", (ref, lower, include_blocked, *bounds, limit))
     results = []
     for row in rows:
         result = dict(row)
@@ -303,19 +307,91 @@ def _report(core, conn, work, state, at):
     if not unit:
         return
     cutoff = results[0]["cycle"]
+    letter = _send_digest(core, conn, ref, unit, after, cutoff, at, results, count)
+    state.update(reported=cutoff, unreported=0)
+    return {"letter_id": letter, "boxes": [unit]}
+
+
+def _send_digest(core, conn, ref, unit, lower, cutoff, at, results, count, *, withdrawn=None):
     zh = core._locale_of(core._config(), unit) == "zh"
-    head = (f"{ref} 已完成 {count} 轮。请看近期结果，读后无需回信。全部记录在原 Work。"
-            if zh else f"{ref} completed {count} runs. Read the recent results below; no reply is needed. "
-                       "The Work holds the full record.")
-    lines = [head]
+    lines = []
+    occurrence = f"{lower}-{cutoff}"
+    if withdrawn:
+        lines.append(f"{withdrawn} 已撤回。" if zh else f"{withdrawn} was withdrawn.")
+        occurrence = f"withdraw:{withdrawn}:{occurrence}"
+    lines.append(f"{ref} 已完成 {count} 轮。读后无需回信。全部记录在原 Work。"
+                 if zh else f"{ref} completed {count} runs. No reply is needed. The Work holds the full record.")
     for result in reversed(results):
         lines.append(f"{result['sub_ref']} · {result['note']}")
         lines.extend(_evidence(result["sub_ref"], result["files"], result["omitted_files"], zh))
-    body = "\n".join(lines)
-    _letter(core, conn, ref, unit, REPORT, cutoff, f"{'周期 Work 汇总' if zh else 'Recurring Work digest'} · {ref}",
-            body, "查看汇总结论，有待办再处理" if zh else "Read the digest and act on any outstanding issue", at)
-    state["reported"] = cutoff
-    state["unreported"] = 0
+    return _letter(core, conn, ref, unit, REPORT, occurrence,
+                   f"{'周期 Work 汇总' if zh else 'Recurring Work digest'} · {ref}", "\n".join(lines),
+                   "查看汇总结论，有待办再处理" if zh else "Read the digest and act on any outstanding issue", at)
+
+
+def _has_legacy_digest(ref, body):
+    return re.search(
+        rf"\n\n{re.escape(ref)} (?:completed \d+ runs\. Read the recent results below; no reply is needed\. "
+        r"The Work holds the full record\.|已完成 \d+ 轮。请看近期结果，读后无需回信。全部记录在原 Work。)\n",
+        body) is not None
+
+
+def _digest_bounds(core, conn, ref, occurrence):
+    lower, sep, cutoff = occurrence.partition("-")
+    if sep:
+        return int(lower), int(cutoff)
+    # Older keys stored only their cutoff. A signed-off combined digest also closes a range.
+    cutoff = int(occurrence)
+    previous = conn.execute(
+        "SELECT json_extract(meta_json,'$.fact_key') FROM letters"
+        " WHERE from_actor=? AND json_valid(meta_json) AND json_extract(meta_json,'$.work_ref')=?"
+        " AND json_extract(meta_json,'$.system')=?", (core.SYSTEM_MAIL_SENDER, ref, REPORT))
+    cutoffs = (int(row[0].rsplit(":", 1)[-1].rsplit("-", 1)[-1]) for row in previous)
+    lower = max((value for value in cutoffs if value < cutoff), default=0)
+    issues = conn.execute(
+        "SELECT l.body,json_extract(e.payload_json,'$.cycle') AS cycle FROM letters l"
+        " JOIN work_events e ON e.work_ref=? AND e.op='work.publish'"
+        " AND json_extract(e.payload_json,'$.sub_ref')=json_extract(l.meta_json,'$.sub_ref')"
+        " WHERE l.from_actor=? AND json_extract(l.meta_json,'$.system')=?"
+        " AND json_extract(l.meta_json,'$.work_ref')=? AND cycle>? AND cycle<?"
+        " AND EXISTS (SELECT 1 FROM letter_states s WHERE s.letter_id=l.letter_id AND s.accepted_at IS NOT NULL)",
+        (ref, core.SYSTEM_MAIL_SENDER, ISSUE, ref, lower, cutoff))
+    return max((row["cycle"] for row in issues if _has_legacy_digest(ref, row["body"])), default=lower), cutoff
+
+
+def _hold_digest(state, lower, cutoff, withdrawn=None, *, source=None):
+    item = [lower, withdrawn]
+    if source:
+        item.append(source)
+    state.setdefault("pending_digests", {})[str(cutoff)] = item
+
+
+def _send_pending_digests(core, conn, work, state, at):
+    pending = state.get("pending_digests")
+    if not pending or not (unit := _recipient(core, conn, work, state, at)):
+        return
+    ref = work["work_ref"]
+    for end, (lower, withdrawn, *legacy) in list(pending.items()):
+        if legacy:
+            [source] = legacy
+            if conn.execute("SELECT 1 FROM letter_states WHERE letter_id=? AND accepted_at IS NOT NULL",
+                            (source,)).fetchone():
+                del pending[end]
+                continue
+            if conn.execute("SELECT 1 FROM round_ref WHERE ref=? AND ref_state='active'", (source,)).fetchone():
+                continue
+            if state.get("issue_notice") == source:
+                state["issue_notice"] = _send_issue(core, conn, work, state, f"separate:{source}", at, unit, False)
+                _archive_notice(conn, source)
+        cutoff = int(end)
+        results = _results(conn, ref, lower, through=cutoff)
+        if results or withdrawn:
+            count = results[0]["total"] if results else 0
+            _send_digest(core, conn, ref, unit, lower, cutoff, at, results, count, withdrawn=withdrawn)
+        del pending[end]
+    if not pending:
+        state.pop("pending_digests")
+    return True
 
 
 def _manager(core, conn, work, requested, at):
@@ -348,10 +424,12 @@ def _evidence(sub_ref, files, omitted, zh):
 
 
 def compatible_version(conn, work, initial):
+    """A run stays valid until its goal or owner changes. Materials, reviewer and schedule may change under it."""
     if type(initial) is not int or not 1 <= initial <= work["version"]:
         return False
     return not conn.execute(
-        "SELECT 1 FROM work_events WHERE work_ref=? AND version_after>? AND op<>'work.schedule' LIMIT 1",
+        "SELECT 1 FROM work_events WHERE work_ref=? AND version_after>?"
+        " AND op NOT IN ('work.schedule','work.references','work.reviewer') LIMIT 1",
         (work["work_ref"], initial)).fetchone()
 
 
@@ -396,17 +474,22 @@ def check_result(conn, work, cycle, *, temporary, final, issue):
 def completed(core, conn, work, cycle, sub_ref, note, issue, at, *, blocked=False):
     ref = work["work_ref"]
     state = read(conn, ref)
+    if not issue:
+        _clear_issue(conn, ref, state)
+    state["unreported"] = state.get("unreported", 0) + (not blocked)
+    sent, kind = None, ISSUE
     if issue:
         reason = "assistant_blocked" if blocked else note[:600]
-        _issue(core, conn, work, state, cycle, reason, at, sub_ref=sub_ref,
-               report=note if blocked else None)
-    else:
-        _clear_issue(conn, ref, state)
+        sent = _issue(core, conn, work, state, cycle, reason, at, sub_ref=sub_ref,
+                      report=note if blocked else None)
     clear_active(core, conn, ref, state)
-    state["unreported"] = state.get("unreported", 0) + (not blocked)
+    _send_pending_digests(core, conn, work, state, at)
     if state["unreported"] >= state["settings"].get("report_every", float("inf")):
-        _report(core, conn, work, state, at)
+        report_notice = _report(core, conn, work, state, at)
+        if not sent:
+            sent, kind = report_notice, REPORT
     save(conn, ref, state)
+    return (sent, kind) if sent else None
 
 
 def _issue_route(core, conn, work, at, manager):
@@ -459,10 +542,19 @@ def _issue(core, conn, work, state, cycle, reason, at, *, sub_ref=None, report=N
     previous = _current_issue(conn, ref, state)
     changed = signature != state.get("issue_signature")
     state.update(last_issue=reason, issue_signature=signature, issue_sub_ref=sub_ref, issue_report=(report or "")[:600])
-    if changed or not previous:
-        _archive_notice(conn, previous)
-        unit, fallback = _issue_route(core, conn, work, at, _recipient(core, conn, work, state, at))
-        state["issue_notice"] = _send_issue(core, conn, work, state, cycle, at, unit, fallback)
+    unit, fallback = _issue_route(core, conn, work, at, _recipient(core, conn, work, state, at))
+    if not (changed or not previous):
+        if unit and conn.execute(
+                "SELECT 1 FROM letter_states WHERE letter_id=? AND box=? AND state_reason IS NOT 'obsolete'",
+                (previous, unit)).fetchone():
+            return {"letter_id": previous, "boxes": [unit]}
+        return
+    state.pop("issue_digest", None)
+    _archive_notice(conn, previous)
+    letter = _send_issue(core, conn, work, state, cycle, at, unit, fallback)
+    state["issue_notice"] = letter
+    if letter:
+        return {"letter_id": letter, "boxes": [unit]}
 
 
 def failed(core, conn, ref, cycle, reason, at, *, report=None):
@@ -494,42 +586,45 @@ def withdrawn(core, conn, work, sub_ref, at, *, resumed=False):
     payload = conn.execute(
         "SELECT payload_json FROM work_events WHERE work_ref=? AND op='work.publish'"
         " AND json_extract(payload_json,'$.sub_ref')=? LIMIT 1", (ref, sub_ref)).fetchone()
+    cycle = None
     if payload:
         event = json.loads(payload["payload_json"])
-        if (event.get("cycle") or 0) > state["reported"] and not event.get("cycle_blocked"):
+        if not event.get("cycle_blocked"):
+            cycle = event.get("cycle")
+        if cycle is not None and cycle > state["reported"]:
             state["unreported"] = max(0, state.get("unreported", 0) - 1)
         if event.get("issue"):
             _clear_issue(conn, ref, state, sub_ref=sub_ref)
-    save(conn, ref, state)
-    # A summary or start signal may already be queued with this submission in its preview.
-    # Keep the original for audit and hand the pending reader a current, bounded pointer.
+    # Replace only unread copies. A digest keeps all surviving results in its original range.
     pending = conn.execute(
         "SELECT l.letter_id,l.subject,l.need,l.meta_json,s.box FROM letters l JOIN letter_states s USING(letter_id)"
         " WHERE l.from_actor=? AND s.state='delivered' AND s.accepted_at IS NULL"
         " AND json_extract(l.meta_json,'$.work_ref')=?"
-        " AND json_extract(l.meta_json,'$.system') IN (?,?)"
-        " AND (json_extract(l.meta_json,'$.sub_ref')=? OR instr(l.body, ?)>0)",
-        (core.SYSTEM_MAIL_SENDER, ref, TICK, REPORT, sub_ref, sub_ref + " · ")).fetchall()
+        " AND ((json_extract(l.meta_json,'$.system')=? AND instr(l.body, ?)>0)"
+        " OR (json_extract(l.meta_json,'$.system')=? AND ? IS NOT NULL))",
+        (core.SYSTEM_MAIL_SENDER, ref, TICK, sub_ref + " · ", REPORT, cycle)).fetchall()
     for row in pending:
         meta = json.loads(row["meta_json"])
-        kind = meta["system"]
-        _retire(conn, row)
-        box = row["box"] if kind == TICK else _recipient(core, conn, work, state, at)
-        if not box:
-            continue
-        zh = core._locale_of(core._config(), box) == "zh"
-        text = (f"{sub_ref} 已撤回。请按 {ref} 当前记录继续。"
-                if zh else f"{sub_ref} was withdrawn. Use the current record on {ref}.")
         occurrence = meta["fact_key"].rsplit(":", 1)[-1]
-        if kind == TICK:
-            cycle = (state.get("active") or {}).get("cycle")
-            if str(cycle) != occurrence:
+        if meta["system"] == REPORT:
+            lower, cutoff = _digest_bounds(core, conn, ref, occurrence)
+            if not lower < cycle <= cutoff:
                 continue
-            text += (f" 使用 office_work_publish(cycle={cycle}) 交当前轮次。"
-                     if zh else f" Submit this run with office_work_publish(cycle={cycle}).")
-        else:
-            text += " 读后无需回信。" if zh else " No reply needed."
-        _letter(core, conn, ref, box, kind, f"withdraw:{sub_ref}:{occurrence}", row["subject"], text, row["need"], at)
+            _hold_digest(state, lower, cutoff, sub_ref)
+            _retire(conn, row)
+            continue
+        _retire(conn, row)
+        active_cycle = (state.get("active") or {}).get("cycle")
+        if str(active_cycle) != occurrence:
+            continue
+        box = row["box"]
+        zh = core._locale_of(core._config(), box) == "zh"
+        text = (f"{sub_ref} 已撤回。请按 {ref} 当前记录继续。使用 office_work_publish(cycle={active_cycle}) 交当前轮次。"
+                if zh else f"{sub_ref} was withdrawn. Use the current record on {ref}. "
+                           f"Submit this run with office_work_publish(cycle={active_cycle}).")
+        _letter(core, conn, ref, box, TICK, f"withdraw:{sub_ref}:{occurrence}", row["subject"], text, row["need"], at)
+    _send_pending_digests(core, conn, work, state, at)
+    save(conn, ref, state)
 
 
 def _retire(conn, row):
@@ -563,8 +658,39 @@ def _clear_issue(conn, ref, state, *, sub_ref=None):
                 (notice, sub_ref)).fetchone():
             return
     _archive_notice(conn, notice)
-    for field in ("issue_notice", "issue_signature", "last_issue", "issue_sub_ref", "issue_report"):
+    for field in ("issue_notice", "issue_signature", "last_issue", "issue_sub_ref", "issue_report", "issue_digest"):
         state.pop(field, None)
+
+
+def restore_pending_digests(core, conn, at, refs=None):
+    """Separate unread digests left inside issue letters by the earlier 4.1 candidate."""
+    scope, args = "", (PREFIX, PREFIX + "*", PROJECT_ARCHIVE_PREFIX)
+    if refs is not None:
+        if not refs:
+            return
+        scope = (" AND w.work_ref IN (SELECT json_extract(meta_json,'$.work_ref') FROM letters"
+                 " WHERE letter_id IN (SELECT value FROM json_each(?)) AND from_actor=?"
+                 " AND json_extract(meta_json,'$.system')=?)")
+        args += (json.dumps(refs), core.SYSTEM_MAIL_SENDER, ISSUE)
+    rows = conn.execute(
+        "SELECT w.work_ref,w.project_ref,m.v FROM meta m JOIN work w ON m.k=?||w.work_ref"
+        " WHERE m.k GLOB ? AND w.state='Active' AND (json_type(m.v,'$.issue_digest')='array'"
+        " OR json_type(m.v,'$.pending_digests')='object')"
+        " AND NOT EXISTS (SELECT 1 FROM meta WHERE k=?||w.project_ref)" + scope, args).fetchall()
+    for work in rows:
+        state = json.loads(work["v"])
+        ref = work["work_ref"]
+        if digest := state.pop("issue_digest", None):
+            notice = state.get("issue_notice")
+            pending = conn.execute("SELECT l.body FROM letters l JOIN letter_states s USING(letter_id)"
+                                   " WHERE l.letter_id=? AND s.state='delivered' AND s.accepted_at IS NULL",
+                                   (notice,)).fetchone()
+            if pending and _has_legacy_digest(ref, pending["body"]):
+                lower, cutoff, _ = digest
+                _hold_digest(state, lower, cutoff, source=notice)
+        sent = _send_pending_digests(core, conn, work, state, at)
+        if digest or sent:
+            save(conn, ref, state)
 
 
 def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=None):
@@ -576,16 +702,21 @@ def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=No
         "SELECT w.work_ref,w.project_ref,m.v FROM work w JOIN meta m ON m.k=?||w.work_ref"
         " WHERE w.state='Active' AND ((json_extract(m.v,'$.paused')=1"
         " AND json_extract(m.v,'$.last_issue')='executor_no_longer_authorized'"
-        " AND json_extract(m.v,'$.issue_notice') IS NULL) OR json_type(m.v,'$.active.overdue')='true')"
+        " AND json_extract(m.v,'$.issue_notice') IS NULL) OR json_type(m.v,'$.active.overdue')='true'"
+        " OR json_type(m.v,'$.pending_digests')='object')"
         " AND (? IS NULL OR w.project_ref=?) AND (? IS NULL OR w.work_ref=?)",
         (PREFIX, project, project, work_ref, work_ref)).fetchall()
     for row in unreported:
-        state = json.loads(row["v"])
+        ref, state = row["work_ref"], json.loads(row["v"])
+        sent_digest = _send_pending_digests(core, conn, row, state, at)
         if (state.get("active") or {}).get("overdue") is True:
             _notify_overdue(core, conn, row, state, at)
-        else:
+        elif (state["paused"] and state.get("last_issue") == "executor_no_longer_authorized"
+              and not state.get("issue_notice")):
             _issue(core, conn, row, state, f"executor:{state['sequence']}", state["last_issue"], at)
-            save(conn, row["work_ref"], state)
+            save(conn, ref, state)
+        elif sent_digest:
+            save(conn, ref, state)
     pending = conn.execute(
         "SELECT l.letter_id,l.subject,l.body,l.need,l.meta_json,s.box,s.accepted_at,s.state,w.work_ref,w.project_ref,m.v"
         " FROM letters l JOIN letter_states s USING(letter_id)"
@@ -633,6 +764,7 @@ def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=No
                 overdue = active["cycle"] if field == "overdue" else None
                 if overdue is None:
                     state.setdefault("issue_sub_ref", meta.get("sub_ref"))
+                    state.pop("issue_digest", None)
                 issue_state[field] = _send_issue(core, conn, row, state, f"handover:{letter}", at, target, fallback,
                                                   overdue=overdue)
             else:
@@ -656,6 +788,7 @@ def clear_active(core, conn, ref, state):
 
 def end(core, conn, ref, state, at):
     state["paused"] = True
+    state.pop("pending_digests", None)
     clear_active(core, conn, ref, state)
     _clear_issue(conn, ref, state)
     save(conn, ref, state)

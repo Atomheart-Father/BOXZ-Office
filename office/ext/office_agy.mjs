@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { nativeDescriptor, openControlledEndpoint } from "./office_socket.mjs";
-import { createPiRoundClient, releaseVersion } from "./office_pi_round.mjs";
+import { createRoundClient, releaseVersion } from "./office_round.mjs";
 import { createWakeLoop, writeReceiptStore } from "./office_wake_loop.mjs";
 
 export const AGY_SESSION_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -439,7 +439,7 @@ export function createAgyAdapter({
 		if (!endpoint.ok || endpoint.endpoint.hostSessionRef !== sessionId || endpoint.endpoint.bindingId !== `agy-${sessionId}`) {
 			return false;
 		}
-		const client = createPiRoundClient({ socketPath: endpoint.socketPath, tokenFile: endpoint.tokenFile });
+		const client = createRoundClient({ socketPath: endpoint.socketPath, tokenFile: endpoint.tokenFile });
 		const receiptFile = join(officeHome, endpoint.endpoint.actor, `.agy-receipts-${sessionId}.json`);
 		const store = readReceiptStore(receiptFile);
 		const { generation, instance } = endpoint.endpoint;

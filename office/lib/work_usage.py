@@ -1,10 +1,4 @@
-"""用量与发版的读写（产品 §5、§13；W3、W4）。Core 混入，只依赖 Core 的显式契约；文字在 work_usage_text.json。
-
-`usage.record`：键 = sha(宿主, 本绑定, 原生 id)，重复只算一次；`at` 早于本绑定签发时刻（binding_events 首条 registered）的条目不入账，回执 `skipped`；条目可带 `ref`（适配层从原生记录读出的
-`work.publish` 的 sub_ref / `work.review` 的 review_ref），Core 按**已提交事实**（提交/审核人 = 上报窗口）
-推 work_ref 与角色，没带或对不上 ⇒ 未归属，不猜。`usage.read`：我的或某项目的，已计入 / 未覆盖分开。
-`release.status`：最近发布 + 逐窗口当前代次实际加载的版本，没上报过 = `known=false`（不是旧版）。
-"""
+"""用量与发版的读写。Core 混入，只依赖 Core 的显式契约；文字在 work_usage_text.json。"""
 import hashlib
 import json
 import time
@@ -14,22 +8,26 @@ from pathlib import Path
 
 from delivery.selection import delivery_projection
 from delivery.worker import quota_state
-from work_history import USAGE_KEYS, UsageSum, combine_usage
+from work_history import USAGE_KEYS, UsageSum, attribute_usage, combine_usage
 from work_release import not_releaser, release_projects
-from work_result import _positions_held, may_read_work
+from work_result import _positions_held, may_read_work, now_text
 
 TEXT = json.loads(Path(__file__).with_name("work_usage_text.json").read_text(encoding="utf-8"))
 ACTION = "usage.record"
 ISSUED_AT = "SELECT MIN(acted_at_ms)/1000.0 FROM binding_events WHERE binding_id={} AND op='registered'"
 
 
-def record_temporary_usage(conn, run, manager, tokens):
+def record_temporary_usage(conn, run, manager, usage):
     """An ephemeral process uses its Work as the only attribution target."""
-    if tokens and any(value is not None for value in tokens.values()):
+    # Claude names each model it used. The others run one, recorded as sessions do: without the provider.
+    models = usage if run["host"] == "claude" else {run["model"].split("/", 1)[-1]: usage}
+    for model, tokens in models.items():
+        if not any(tokens.values()):
+            continue
         conn.execute(
             "INSERT OR IGNORE INTO usage(entry_id,harness,actor,work_ref,role_in_work,model,"
             " tokens_in,tokens_out,tokens_cache,attribution,at) VALUES(?,?,?,?,'assignee',?,?,?,?,'temporary',?)",
-            ("work-once:" + run["run_id"], run["host"], manager, run["work_ref"], run["model"],
+            (f"work-once:{run['run_id']}:{model}", run["host"], manager, run["work_ref"], model,
              *(tokens.get(key) for key in USAGE_KEYS), time.time()))
 
 
@@ -53,7 +51,7 @@ class UsageOperations:
         if isinstance(at, bool) or not isinstance(at, (int, float)):
             raise self._usage_bad("at", "at", i=i)
         tokens = e.get("tokens") if isinstance(e.get("tokens"), dict) else {}
-        if set(tokens) - {"in", "out", "cache"}:                                        # 旧账同规：未知分项直接拒
+        if set(tokens) - {"in", "out", "cache"}:
             raise self._usage_bad("tokens", "tokens_unknown", i=i, key=sorted(set(tokens) - {"in", "out", "cache"}))
         n = {}
         for key in ("in", "out", "cache"):
@@ -97,6 +95,8 @@ class UsageOperations:
                     "INSERT OR IGNORE INTO usage(entry_id, harness, binding_id, actor, position, work_ref,"
                     " role_in_work, model, tokens_in, tokens_out, tokens_cache, attribution, at)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", row).rowcount
+            if added:
+                attribute_usage(conn, actor, now_text(min(row[-1] for row in fresh)))
             out = {"ok": True, "added": added, "duplicated": len(fresh) - added, "skipped": len(got) - len(fresh),
                    "binding_id": binding[0] or None, "generation": binding[1] or None}
             self.storage.record_action(conn, actor, ACTION, act_key, digest, out, now_ts)
@@ -119,14 +119,16 @@ class UsageOperations:
                                  en="Use the previous page's next_cursor", field="cursor")
         by_binding = group_by == "binding"
         fields = ("binding_id", "actor", "harness", "position") if by_binding else ("work_ref", "role_in_work")
-        group_columns = ", ".join(fields)
-        order = group_columns if by_binding else "work_ref IS NULL, " + group_columns
+        # Temporary workers have no thread of their own and share one row.
+        group_columns = ", ".join(f"iif(attribution='temporary', 'temporary', {field})"
+                                  if field in ("actor", "harness") else field for field in fields)
+        order = f"{fields[0]} IS NULL, {group_columns}"
         with self._txn(read_only=True) as conn:
             eligible = f"at >= COALESCE(({ISSUED_AT.format('usage.binding_id')}), at)"
             where, params = "actor=? AND ", (actor,)
             if by_binding and actor == self._request_user():
                 where, params = "", ()
-            if project_ref is None:
+            elif project_ref is None:
                 where += "attribution <> 'temporary' AND "
             if project_ref is not None:
                 project = conn.execute("SELECT * FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
@@ -144,7 +146,7 @@ class UsageOperations:
             totals = json.loads(row["totals"])
             gaps = totals.pop("missing")
             if by_binding:
-                key = {field: row[field] for field in fields}
+                key = dict(zip(fields, row))
             else:
                 work_ref = row["work_ref"]
                 key = {"work_ref": work_ref, "role": row["role_in_work"], "unassigned": work_ref is None}

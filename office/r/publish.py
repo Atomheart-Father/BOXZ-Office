@@ -1,30 +1,13 @@
 """R package: controlled publish seam. Turns the files an employee selected in its scope into the exact
 change_set Core's work.submit records. Digest and ref are computed HERE, never taken from the wire.
-
-The base every `files[].path` is read under is **this Work's working directory**: what `workspace-map[scope]`
-maps to on this machine (R2-F). It is not the mailbox directory and it does not follow the shell's cwd; when
-the scope has no mapping the caller refuses instead of falling back.
-
-Every read is fd-relative from that directory with O_NOFOLLOW; a file must be a single-link regular file
-inside it (never `_priv`). Bytes are streamed: the digest is computed over exactly the bytes copied into the
-host-owned store, so the digest stays verifiable after the employee changes its working copy. Any byte format is
-accepted (text, binary, media). A deletion is a tombstone: the path must be absent now; no empty file is invented.
-
-All-or-nothing: every selected file is snapshotted into private temp objects first; only when all succeeded are
-they renamed under their digest names and the change_set returned. A failure leaves no object under a final name
-and Core is never asked to reference bytes that are not stored. Authority stays with Core."""
+"""
 import hashlib, os, secrets, stat
 import artifact_read as ART   # 只借 `version_name`：`exact_version` 那个令牌的拼法只有一份（见其 docstring）
 
 #: Configurable safety cap (not a product file limit). OFFICE_PUBLISH_MAX_BYTES overrides; 0 = no cap.
 MAX_BYTES = int(os.environ.get("OFFICE_PUBLISH_MAX_BYTES") or 4 * 1024 ** 3)
 CHUNK = 1024 * 1024
-#: 一条交付项只有两种：写一份新字节，或删掉一份（墓碑）。
-#:
-#: ★ W436 v19：`add` / `modify` 退出。它们是为**中间候选**留的词表 —— 当年想区分"新增/修改/写入"，
-#:   但 `work.submit` 的 change_set 从来只记 `write` / `delete`（产品库 17,563 项：write 17,048、
-#:   delete 515，`add`/`modify` 各 0），工具说明也早就是"op 只在删除时写 delete"，CLI 与适配器
-#:   都不产生这两个值。留着它们的唯一后果是：同一个文件"是写还是删"有四种说法，而实际只有两种。
+#: 一条交付项：写一份新字节，或删掉一份。
 OPS = ("write", "delete")
 
 
@@ -38,20 +21,7 @@ class PublishRefused(Exception):
 
 
 def carries_prefix(rel, scope, *, exact=False):
-    """这个路径是不是**带着 `scope` 前缀**写出来的 —— 一处判据，两种用法。
-
-    两种用法问的是同一句话（"这段路径写没写交付范围前缀"），只是要的东西不同：
-
-      · `_Where.strip_prefix`（`exact=False`）：在**已经选定**的那个范围上把前缀剥掉，
-        所以只认 `<scope>/…`；光写 `<scope>` 不是文件，原样留着让"文件不存在"去回答。
-      · `endpoint._scope_prefix_of`（`exact=True`）：在**若干候选**里挑这个路径属于哪个范围，
-        `<scope>` 本身也算命中 —— 它指的就是那个工作空间的根。
-
-    以前两处各写一遍条件（`path == s or path.startswith(s + "/")` 与 `rel.startswith(prefix + "/")`），
-    逐例对拍 14 组只有 `rel == scope` 一组不同，也就是下头这个开关。把它写成参数而不是留两份
-    手写条件，是因为这条差别必须**看得见**：`exact=True` 命中的那种路径到了 publish 侧剥不掉
-    前缀，会以"文件不存在"拒绝（它本来就是个目录），这是既有行为，不是这里要改的东西。
-    """
+    """这个路径是不是**带着 `scope` 前缀**写出来的 —— 一处判据，两种用法。"""
     if not isinstance(rel, str) or not isinstance(scope, str) or not scope:
         return False
     if exact and rel == scope:
@@ -60,19 +30,7 @@ def carries_prefix(rel, scope, *, exact=False):
 
 
 class _Where:
-    """The four facts every path refusal has to carry, built from the same values the read used:
-
-    * the path exactly as received;
-    * where it resolves to (the working directory + that path);
-    * the one allowed root, and this Work's delivery root (the ref prefix);
-    * what to write instead.
-
-    One object per publish call, so the wording can never drift from the read: `root` is the directory the
-    files are opened under — **this Work's working directory**, i.e. what `workspace-map[scope]` maps to on
-    this machine (R2-F; the host resolves it, never the wire, and it is neither the mailbox directory nor
-    whatever the shell's cwd happens to be), and `prefix` is the Work's scope. There is no second base and no
-    second root to explain: a path that is not under `root` is refused with these same facts.
-    """
+    """The four facts every path refusal has to carry, built from the same values the read used:"""
 
     def __init__(self, scope, prefix):
         self.root = os.path.abspath(scope)
@@ -204,7 +162,7 @@ def _absent(scope_fd, rel, where):
 
 def _snapshot(scope_fd, rel, cap, store_fd, where):
     """Stream one file into a private temp in the store (or only hash it when there is no store).
-    Returns (digest_hex, size, temp_name|None). Refuses symlinks, hard links, non-regular files and a source that
+    Returns (digest_hex, size, temp_name|None). Refuses symlinks, non-regular files and a source that
     changed while it was being read."""
     parts = _check_rel(rel, where)
     fds = []
@@ -221,8 +179,8 @@ def _snapshot(scope_fd, rel, cap, store_fd, where):
             raise PublishRefused(f"文件不可用：{rel!r}（{e.strerror}）", en=f"file not usable: {rel!r} ({e.strerror})")
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                raise PublishRefused(f"不是单链接的普通文件：{rel!r}", en=f"not a single-link regular file: {rel!r}")
+            if not stat.S_ISREG(st.st_mode):
+                raise PublishRefused(f"不是普通文件：{rel!r}", en=f"not a regular file: {rel!r}")
             if cap and st.st_size > cap:
                 raise PublishRefused(f"文件超过配置的发布上限（{cap} 字节）：{rel!r}", en=f"file larger than the configured publish cap ({cap} bytes): {rel!r}")
             if store_fd is not None:
@@ -369,9 +327,6 @@ def _snapshot_group(scope, prefix, where, items, store_fd, max_bytes):
             digest, size, tmp = _snapshot(scope_fd, path, max_bytes, store_fd, where)
             if tmp is not None:
                 temps.append((tmp, digest, size))
-            # 不带 `size`：它以前被写进 change_set，却没有任何读者，反而参与 `sub_digest` 摘要
-            # （同一个文件小改一下字节、长度恰好不变时，摘要是靠 `exact_version` 区分的，不是它）。
-            # 真实大小要在读的时候问 `artifact.read` —— 那里的 `size` 是按字节现算的。
             out.append({"ref": ref, "exact_version": ART.version_name(digest), "op": op})
         if not out:
             raise PublishRefused("没有可发布的内容（只选中了影子文件）", en="nothing to publish (only shadow files were selected)")

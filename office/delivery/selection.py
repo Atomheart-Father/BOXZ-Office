@@ -1,24 +1,4 @@
-"""Which letters leave a mailbox now: the delivery rule, read from the record instead of the disk.
-
-The file-era selector answered this by scanning `<box>/inbox/*.md` and comparing file mtimes. That
-world is gone: `letter.send` writes `letters` + `letter_states` in one transaction, and there is no
-"letter file waiting to be delivered" left to scan. The *policy* did not change, though, and it is the
-reason this module exists:
-
-* a letter that asks for action waits out the batch window, then leaves in a bounded batch;
-* receipts, notices and cc copies ride along with that batch (they never trigger one themselves);
-* a second reminder for a letter that is already in an active round is suppressed — the person has
-  been told, and telling them again is what turns a useful reminder into noise;
-* "nothing to do" is not the same as "nothing there", so the answer names which it is (`hold_until`
-  vs `reason`).
-
-**Facts are read, policy is passed.** `window` and `batch` are the caller's policy values
-(`RoundOperations._selection_timing` owns them); this module never invents a default, because a
-default here would be a second policy silently disagreeing with the configured one.
-
-**No round is created and nothing is written.** `round_begin` owns the round, the refs and the
-freeze; this function only answers "what would go, and why not yet".
-"""
+"""Which letters leave a mailbox now: the delivery rule, read from the record instead of the disk."""
 from __future__ import annotations
 
 import json
@@ -40,14 +20,7 @@ def _meta(raw):
 
 
 def _kind_of(row, meta, need):
-    """One letter's kind for this box, from record facts only.
-
-    `cc` is a property of the *copy* (`letter_states.category`), not of the letter; an alarm is a
-    system letter whose `meta.system` says so; everything else splits on whether `need` asks for
-    anything. That split is the only place the old rule's `receipt`/`notice` distinction still
-    matters, and it is expressed as "rides along" rather than by naming every system kind — a new
-    system kind should not need this function edited to be treated as a notice.
-    """
+    """One letter's kind for this box, from record facts only."""
     if (row["category"] or "to") == "cc":
         return "cc"
     system = str(meta.get("system") or "")
@@ -58,16 +31,7 @@ def _kind_of(row, meta, need):
 
 
 def _epoch(value):
-    """`letters.created_at` → epoch 秒；两种形状都认，**认不出就是 None，不是 0**。
-
-    列声明 REAL，写入方（`lib/mail._now`）写的是本机文本时间 `YYYY-mm-dd HH:MM:SS` —— 全树的时间列
-    都是这一个形状，`letter.read` 给出去的也是它。所以这里按"库里实际存的"解析，并把这段当作
-    **过渡**：写入侧统一（列声明改成 TEXT）后，这个函数就该删掉。
-
-    `0.0` 是错的答案：时间认不出时窗口判不了，当成 1970 就让这封信**永远最急**、插到所有正常信前面
-    —— 坏数据不该获得最高优先级。调用方拿 `None` 把该行排除出 `deliver` 并**点名**报出，这样它既不
-    被丢、也不会插队。
-    """
+    """`letters.created_at` → epoch 秒；两种形状都认，**认不出就是 None，不是 0**。"""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -102,17 +66,7 @@ def _item(row, origins, *, formal_only=False):
 
 def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_reserved=False, now=None,
                formal_only=False, _seen_alerts=()):
-    """This box's deliverable letters, oldest first, as plain dicts.
-
-    Deliverable means: the state row is `delivered` (not archived/read-legacy), the copy has not been
-    accepted (`accepted_at IS NULL` — acceptance is Core's fact and stays there), and the letter is
-    not already in an active round. The last condition is the one that used to live in the file
-    selector as a `.claims` scan; here it is the unique index `ux_round_ref_active` doing the work.
-
-    `only`/`exclude` are the caller's ref filters (`round_begin(only_refs=, exclude_refs=)`), applied
-    here rather than at the round so "what would go" and "what goes" see the same list.
-    Supervision can include reserved refs without making them selectable for another send.
-    """
+    """This box's deliverable letters, oldest first, as plain dicts."""
     keep = set(only) if only is not None else None
     if keep == set():
         return []
@@ -123,10 +77,7 @@ def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_re
         " WHERE s.box=? AND s.state='delivered' AND s.accepted_at IS NULL"
         " AND COALESCE(s.category,'to')<>'cc'" +
         (" AND s.letter_id IN (SELECT value FROM json_each(?))" if keep is not None else "") +
-        # No `ORDER BY l.created_at`: the column can hold both text and epoch rows during the
-        # transition, and SQLite sorts numbers before text, so a mixed table would silently reorder
-        # the queue (measured: the epoch row jumped ahead of an older text row). Ordering happens in
-        # Python on the parsed value instead, which is the only shape this module reasons about.
+        # Sorted in Python: `created_at` holds both text and epoch rows, which SQLite orders apart.
         " ORDER BY s.letter_id", (box,) if keep is None else (box, json.dumps(sorted(keep)))).fetchall()
     drop = set(exclude or ())
     if not include_reserved:
@@ -195,7 +146,7 @@ def automatic_pending_count(conn, box):
 
 def pending_delivery_count(conn, box):
     """Existing waiting and in-flight count; retained for existing consumers."""
-    return automatic_pending_count(conn, box) + len(_reserved_refs(conn, box, include_unknown=False))
+    return delivery_projection(conn, box)["pending"]
 
 
 def unresolved_refs(conn, box, *, only=None):
@@ -217,8 +168,10 @@ def unresolved_refs(conn, box, *, only=None):
 def delivery_projection(conn, box):
     """Keep the existing count while separating selectable work from uncertain sends."""
     automatic = automatic_pending_count(conn, box)
-    normal = set(_reserved_refs(conn, box, include_unknown=False))
-    unresolved = unresolved_refs(conn, box)
+    normal, unresolved = set(_reserved_refs(conn, box, include_unknown=False)), unresolved_refs(conn, box)
+    # A notice overtaken by events no longer waits for anyone.
+    current = {item["ref"] for item in candidates(conn, box, only=normal | unresolved, include_reserved=True)}
+    normal, unresolved = normal & current, unresolved & current
     letters = sorted(unresolved)
     return {"pending": automatic + len(normal), "automatic": automatic,
             "in_flight": len(normal - unresolved),
@@ -266,16 +219,7 @@ def _has_cc(conn, box, *, only=None, exclude=None):
 
 
 def select(conn, box, *, window, batch, now=None, only=None, exclude=None):
-    """`{deliver, carry, hold_until, reason, unread, would_deliver}` — the one selection answer.
-
-    The vocabulary is the file rule's, so an operator reading a log sees the same words:
-    `window_elapsed` (something leaves), `window` (something is waiting), `unread_reminder` (a letter
-    is already in an active round and still unaccepted, so this pass must not remind again),
-    `cc_wait` (only copies), `receipts_wait` (only things that ride).
-
-    `batch` bounds both halves independently: a mailbox with more formal letters than the batch sends
-    the oldest `batch`, and the rest keep their `hold_until` so the next pass does not starve them.
-    """
+    """`{deliver, carry, hold_until, reason, unread, would_deliver}` — the one selection answer."""
     at = time.time() if now is None else float(now)
     window = max(0.0, float(window))
     batch = max(0, int(batch))
@@ -297,21 +241,14 @@ def select(conn, box, *, window, batch, now=None, only=None, exclude=None):
             # keep their window and the next pass with a real batch takes them.
             return {"deliver": [], "carry": [], "hold_until": min(i["created_at"] for i in formal) + window,
                     "reason": "window", "unread": False}
-        # Leftovers behind the batch are **not** held by the window — the window has passed, they are
-        # simply next in line. Saying `hold_until: <their oldest + window>` would make the caller sleep
-        # a full window for a letter that is ready now; so they are named as `rest` and the caller
-        # decides whether to come straight back (it can) instead of guessing from an empty answer.
+        # Letters beyond this batch are ready now, so they are named as `rest` instead of held by the window.
         return _with_bad({"deliver": depart, "carry": [item["ref"] for item in ride][:batch],
                           "hold_until": None, "reason": "window_elapsed", "unread": False,
                           "rest": [item["ref"] for item in formal][batch:]}, bad)
     if formal:
         return {"deliver": [], "carry": [], "reason": "window", "unread": False,
                 "hold_until": min(item["created_at"] for item in formal) + window}
-    # A letter that is already in an active round is excluded from `candidates` (that is the unique
-    # index doing the old `.claims` scan), so it can never appear in `deliver`. Without this branch an
-    # operator would be told "cc_wait" or "receipts_wait" for a mailbox whose real state is "already
-    # reminded, waiting for the round" — a wrong explanation is worse than no explanation, because it
-    # sends the next person looking for copies that are not there.
+    # A letter in an active round is not a candidate; say so instead of naming a wait that is not the cause.
     in_round = _reserved_refs(conn, box)
     if in_round:
         return {"deliver": [], "carry": [], "hold_until": None, "reason": "unread_reminder",

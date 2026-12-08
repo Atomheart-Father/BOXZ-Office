@@ -607,21 +607,12 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
                     control = Control(cfg, workspace or config_root, "pi-skill", name, str(path))
             groups[str(real)][host] = (name, path, enabled, None if oc_layers else control)
 
-    # An exact name control cannot safely choose between competing files with that name.
-    counts = defaultdict(int)
-    for hosts in groups.values():
-        for host, (name, _, _, _) in hosts.items():
-            counts[host, name] += 1
     output, controls, facts = [], {}, {}
     for identity, hosts in groups.items():
         item_id = hashlib.sha256(f"skill\0{identity}".encode()).hexdigest()
-        enabled_by_host = {host: (None if counts[host, hosts[host][0]] > 1 else hosts[host][2])
-                           for host in hosts}
-        facts[item_id] = enabled_by_host
+        facts[item_id] = {host: hosts[host][2] for host in hosts}
         rows = []
         for host, (name, source, enabled, control) in hosts.items():
-            if counts[host, name] > 1:
-                enabled, control = None, None
             available = bool(writable and control and enabled is not None
                              and target_ok(control.path, control.root)
                              and control.writable(not enabled, read(control.path)))
@@ -630,8 +621,6 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
             rows.append({"host": host, "enabled": enabled, "can_toggle": available,
                          "source": str(source)})
         output.append({"id": item_id, "kind": "skill", "name": next(iter(hosts.values()))[0], "hosts": rows})
-        if any(counts[host, members[0]] > 1 for host, members in hosts.items()):
-            output[-1]["skill_conflict"] = True
     return sorted(output, key=lambda row: (row["name"].lower(), row["id"])), controls, facts
 
 

@@ -4,7 +4,7 @@ import Foundation
 ///   1. 这个 id 是某个岗位的 holder → 标题 = 岗位地址（同一个人持多个岗位就都写）；
 ///   2. 查不到 → 按上下文写"项目经理"或"个人身份"；标题里永远没有 id；
 ///   3. id 固定缩写成 `employee-92d5…3a42` 放次级行（同一个 id 到处一样）；完整 id 只在抽屉里出现。
-/// 不是个人 id 的（`postoffice`、`@rev.player` 这类地址 / 系统名）原样当标题，没有缩写行。
+/// 不是个人 id 的（`postoffice`、`@promo.lead` 这类地址 / 系统名）原样当标题，没有缩写行。
 public struct PersonLabel: Sendable, Equatable {
     public enum Context: Sendable { case manager, person }
 
@@ -27,7 +27,7 @@ public struct PersonLabel: Sendable, Equatable {
     public static func resolve(_ id: String, holders: [String: [String]], context: Context) -> PersonLabel {
         guard id.hasPrefix("employee-") else { return PersonLabel(title: id, shortID: nil, fullID: nil) }
         let names = holders[id] ?? []
-        let title = names.isEmpty ? (context == .manager ? tr("项目经理", "Project manager") : tr("个人身份", "Individual identity")) : names.joined(separator: "、")
+        let title = names.isEmpty ? (context == .manager ? tr("项目经理", "Project manager") : tr("个人身份", "Individual identity")) : names.joined(separator: tr("、", ", "))
         return PersonLabel(title: title, shortID: abbreviate(id), fullID: id)
     }
 

@@ -103,17 +103,6 @@ func deliveryText(_ count: Int?, inFlight: Int?, unresolved: UnresolvedDelivery?
     return pending + handoff + tr(" · 未决 \(unresolved.count)（\(refs)）", " · Unresolved: \(unresolved.count) (\(refs))")
 }
 
-/// 读口不是"读到了"时的单格显示：未知 / 未连接 / 被拒绝 各说各的，不画成 0。
-struct FactText<T: Sendable>: View {
-    let panel: Panel<T>
-    var body: some View {
-        if let w = panel.fact { Text(w).foregroundStyle(tone) }
-    }
-    private var tone: Color {
-        switch panel { case .loading: Theme.ink3; case .done(.refused): Theme.bad; default: Theme.ink2 }
-    }
-}
-
 /// 读口非成功时的整块显示：拒绝带后端那句话，未知/未连接各说各的。成功才走 `content`。
 struct PanelBody<T: Sendable, Content: View>: View {
     let panel: Panel<T>
@@ -148,6 +137,18 @@ struct BoxButton: View {
     }
 }
 
+struct WorkRefButton: View {
+    let ref: String
+    let project: String
+    let action: () -> Void
+
+    var body: some View {
+        let prefix = project + "/"
+        let title = ref.hasPrefix(prefix) ? String(ref.dropFirst(prefix.count)) : ref
+        BoxButton(title: title, action: action).accessibilityLabel(ref)
+    }
+}
+
 /// 统计块：34px 数字 + 13px ink-3 说明；读不到时数字位置是文字"未知"，不画成 0。
 struct Stat: View {
     let value: String
@@ -161,18 +162,14 @@ struct Stat: View {
     }
 }
 
-/// Work 状态标记：方框里的数字和文字一起表示状态。
+/// Work 状态标记：方框里的数字表示状态。
 struct WorkMark: View {
     let state: WorkState
-    var label = false
     var body: some View {
-        HStack(spacing: 7) {
-            Text(state.number).font(Theme.Font.mark).frame(width: 21, height: 17)
-                .foregroundStyle(state == .done || state == .cancelled ? Theme.ink3 : Theme.ink)
-                .overlay(Rectangle().strokeBorder(border, lineWidth: Theme.Line.hair))
-                .opacity(state == .cancelled ? 0.55 : 1)
-            if label { Text(state.displayName).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
-        }
+        Text(state.number).font(Theme.Font.mark).frame(width: 21, height: 17)
+            .foregroundStyle(state == .done || state == .cancelled ? Theme.ink3 : Theme.ink)
+            .overlay(Rectangle().strokeBorder(border, lineWidth: Theme.Line.hair))
+            .opacity(state == .cancelled ? 0.55 : 1)
     }
     private var border: Color { state == .submitted ? Theme.red : (state == .active ? Theme.ink : Theme.ink3) }
 }
@@ -195,12 +192,10 @@ struct PageScaffold<Content: View>: View {
 /// 页标题行：大标题 + （夹具数据时）"模拟数据"标 + 右侧统计。
 struct PageTitle<Stats: View>: View {
     let title: String
-    var fixture = false
     @ViewBuilder let stats: Stats
     var body: some View {
         HStack(alignment: .bottom) {
             Text(title).font(Theme.Font.viewTitle).tracking(Theme.Track.viewTitle).padding(.vertical, -6)
-            if fixture { Chip(text: tr("模拟数据", "Sample data"), style: .dashed).padding(.leading, 20).padding(.bottom, 14) }
             Spacer()
             stats.padding(.bottom, 4)
         }
@@ -250,16 +245,11 @@ struct PersonName: View {
     let id: String
     let holders: [String: [String]]
     var context: PersonLabel.Context = .person
-    var tag: String? = nil          // 比如tr("经理", "Manager")
-    var titleFont: Font = Theme.Font.bodyBold
     var full = false
     var body: some View {
         let l = PersonLabel.resolve(id, holders: holders, context: context)
         VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 9) {
-                Text(l.title).font(titleFont).lineLimit(2)
-                if let tag { Text(tag).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
-            }
+            Text(l.title).font(Theme.Font.bodyBold).lineLimit(2)
             if let s = l.shortID, !full { Text(s).font(Theme.Font.mono).foregroundStyle(Theme.ink3).lineLimit(1) }   // 次级行，固定缩写，不被系统截断
             if full, let f = l.fullID { Text(f).font(Theme.Font.mono).foregroundStyle(Theme.ink3).textSelection(.enabled) }
         }

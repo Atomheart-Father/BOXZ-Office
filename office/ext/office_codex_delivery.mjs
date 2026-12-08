@@ -24,7 +24,6 @@ async function reportTurn(core, turn) {
 }
 
 const [mode, session, arg, monitoredTurn] = process.argv.slice(2);
-const dueKey = mode === 'send' ? arg : undefined;
 const candidates = mode === 'poll' && arg ? JSON.parse(arg) : [];
 const wanted = new Set(candidates.map(row => row.token));
 const nativeRefs = new Set(candidates.map(row => row.native_ref).filter(ref => typeof ref === 'string' && ref));
@@ -35,19 +34,22 @@ try {
     const event = JSON.parse(readFileSync(0, 'utf8'));
     await handleSerialDelivery({event, mode, descriptorPath:nativeDescriptor(null, 'codex', event.session_id),
       hostPid:process.ppid, codexNative:true});
+    // Every turn ends here, whether the user or Office mail started it.
+    if (['Stop', 'Interrupt'].includes(event.hook_event_name)) {
+      const bound = openSession({nativeSession:{surface:'codex', ref:event.session_id}});
+      if (bound.ok) await reportCodexUsage(bound.core, event);
+    }
     process.exit(0);
   }
-  if (!['send', 'poll'].includes(mode)) process.exit(0);
+  if (mode !== 'poll') process.exit(0);
   const ref = session, descriptorPath = nativeDescriptor(null, 'codex', ref);
   const nativeSession = {surface: 'codex', ref};
   const options = {event: {session_id: session, hook_event_name:'SessionStart'}, descriptorPath, collectUsage: false,
-    promptMatches: (prompt, expected) => typeof prompt === 'string' && prompt === expected,
-    stopCanStart: false, waitMs: 1, dueKey, codexNative: true};
+    waitMs: 1, codexNative: true};
   {
     let result = await handleSerialDelivery({...options, mode: 'prepare'});
     const retry = result?.reason === 'pending' && typeof result.text === 'string';
     const handed = result?.status === 'handoff';
-    if (!handed && !retry && mode === 'send') process.exit(0);
     let unsent = handed && result.state, nativeWrite = false;
     try {
     const child = spawn('codex', ['app-server'], {stdio: ['pipe', 'pipe', 'ignore']});
@@ -66,10 +68,9 @@ try {
       }
       nativeWrite = true;
       call(2, 'thread/queue/add', {threadId:ref, clientUserMessageId:marker, input:[{type:'text', text:result.text}]});
-      if (result.state?.frame?.kind === 'batch_round')
-        await handleSerialDelivery({...options, mode:'attempted', expectedOffer:result.state.offer});
+      await handleSerialDelivery({...options, mode:'attempted', expectedOffer:result.state.offer});
     }
-    let usageTurn, markerFound = false, firstPage = true, currentTurn;
+    let markerFound = false, firstPage = true, currentTurn;
     let marker = result.text?.split('\n', 1)[0];
     call(1, 'initialize', {clientInfo: {name: 'office', version: '1'}, capabilities: {experimentalApi: true}});
     const stream = rl[Symbol.asyncIterator]();
@@ -99,7 +100,7 @@ try {
       const msg = JSON.parse(next.value);
       if (msg.id === 1 && msg.result) {
         if (retry) call(5, 'thread/queue/list', {threadId: ref, limit: 100});
-        else if (handed) await enqueue();
+        else if (handed) { await enqueue(); if (finished) break; }
         else call(6, 'thread/turns/list', {threadId: ref, limit: wanted.size ? 20 : 1, sortDirection: 'desc', itemsView: needsPayload ? 'full' : 'notLoaded'});
       }
       if (msg.error) {
@@ -139,8 +140,7 @@ try {
         const queuedItem = msg.result.data.find(x => x.clientUserMessageId === marker);
         if (queuedItem) {
           await handleSerialDelivery({...options, mode:'seen', expectedOffer:result.offer, event:{...options.event, client_id:marker}});
-          if (result.batch)
-            await handleSerialDelivery({...options, mode:'append', expectedOffer:result.offer, queuedItem, codexQueue});
+          await handleSerialDelivery({...options, mode:'append', expectedOffer:result.offer, queuedItem, codexQueue});
           if (timedOut || child.exitCode !== null) break;
           call(3, 'thread/turns/list', {threadId: ref, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded'});
           continue;
@@ -185,34 +185,20 @@ try {
           }
         }
         const found = marker && !markerFound && turns.find(turn => Boolean(turn.id) && turn.items?.some(item => item.type === 'userMessage'
-          && item.clientId === marker && item.content?.length === 1
-          && (result.batch || item.content[0]?.text === result.text)));
+          && item.clientId === marker && item.content?.length === 1));
         if (found) {
           await handleSerialDelivery({...options, mode:'seen', expectedOffer:result.offer, event:{...options.event, client_id:marker}});
           markerFound = true;
           const prompt = found.items.find(item => item.type === 'userMessage' && item.clientId === marker).content[0].text;
-          const evidence = {...options.event, prompt_id:found.id, prompt, started_ts:found.startedAt,
-            terminal_ts:terminal(found) && Number.isFinite(found.completedAt) ? found.completedAt : undefined,
-            historical:found.id !== currentTurn?.id, aborted: found.status !== 'completed'};
-          if (result.batch) {
-            const receipt = await handleSerialDelivery({...options, mode:'receipt', expectedOffer:result.offer, event:evidence});
-            for (const token of receipt?.tokens || []) wanted.delete(token);
-          } else if (!result.batch) {
-            const observe = (name, nativeStart = false) => handleSerialDelivery({...options, mode:'observe', nativeStart,
-              nativeTerminalViaPoll: nativeTerminalViaPoll && found.id === currentTurn.id,
-              event: {...evidence, hook_event_name:name}});
-            const opened = await observe('UserPromptSubmit', true);
-            if (opened?.reason === 'prompt') await observe('PostModelRequest', true);
-            if (terminal(found) && Number.isFinite(found.completedAt)) await observe('Stop');
-          }
-          if (terminal(found) && Number.isFinite(found.completedAt)) usageTurn = found.id;
+          const receipt = await handleSerialDelivery({...options, mode:'receipt', expectedOffer:result.offer,
+            event:{...options.event, prompt_id:found.id, prompt,
+              terminal_ts:terminal(found) && Number.isFinite(found.completedAt) ? found.completedAt : undefined}});
+          for (const token of receipt?.tokens || []) wanted.delete(token);
         }
-        if (initial && currentTurn && terminal(currentTurn) && Number.isFinite(currentTurn.completedAt)
-            && !(found?.id === currentTurn.id && !result.batch)) {
+        if (initial && currentTurn && terminal(currentTurn) && Number.isFinite(currentTurn.completedAt)) {
           await handleSerialDelivery({...options, mode:'observe', nativeTerminalViaPoll,
             event:{...options.event, prompt_id:currentTurn.id,
             terminal_ts:currentTurn.completedAt, hook_event_name:'Stop'}});
-          usageTurn = currentTurn.id;
         }
         if (!found && marker && !markerFound) {
           if (msg.result.nextCursor) {
@@ -227,6 +213,7 @@ try {
             nativeWrite = false;
             marker = result.text.split('\n', 1)[0];
             await enqueue();
+            if (finished) break;
             continue;
           }
         }
@@ -235,17 +222,6 @@ try {
           call(6, 'thread/turns/list', {threadId:ref, limit:20, sortDirection:'desc',
             itemsView:marker || needsPayload ? 'full' : 'notLoaded', cursor:msg.result.nextCursor});
           continue;
-        }
-        if (usageTurn) { call(7, 'thread/read', {threadId:ref, includeTurns:false}); continue; }
-        finished = true;
-        break;
-      }
-      if (msg.id === 7) {
-        const path = msg.result?.thread?.id === ref && msg.result.thread.path;
-        const bound = path && openSession({nativeSession});
-        if (bound?.ok) {
-          try { await reportCodexUsage(bound.core, {session_id:ref, turn_id:usageTurn, transcript_path:path}); }
-          finally { await bound.core.close(); }
         }
         finished = true;
         break;

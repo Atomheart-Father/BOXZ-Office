@@ -1,8 +1,8 @@
-import {appendFileSync, createReadStream, mkdirSync, readFileSync, realpathSync, lstatSync, statSync} from 'node:fs';
+import {appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, lstatSync, statSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createInterface} from 'node:readline';
-import {nativeDescriptor} from './office_socket.mjs';
+import {claudeSessionRef, nativeDescriptor} from './office_socket.mjs';
 import {reportClaudeUsage} from './office_claude_usage.mjs';
 import {handleSerialDelivery, reconnect, captureBatch, authorizeBatch, good, nonempty} from './office_serial_delivery.mjs';
 import messages from '../delivery/messages.json' with {type: 'json'};
@@ -71,16 +71,18 @@ async function confirmToolMail(client, event) {
     }
   }
   for (const frame of due.frames || [])
-    if (frame.kind === 'batch_round') await client.wakeAck(frame.unit, frame.due_key, undefined, frame.due_version);
+    if (frame.kind === 'batch_round') await client.wakeAck(frame.unit, frame.due_key, frame.due_version);
 }
 
 async function toolMail(client, descriptor, event) {
   if (!nonempty(event.prompt_id) || !/^[A-Za-z0-9_-]+$/.test(event.prompt_id)) return;
   const due = await client.awaitFrames({waitMs: 0});
-  const frame = due?.frames?.find(item => item.kind === 'batch_round' && due.units?.includes(item.unit));
+  const pending = (await client.serialState('read')).state;
+  const frame = due?.frames?.find(item => item.kind === 'batch_round' && due.units?.includes(item.unit)
+    && !(pending?.unit === item.unit && item.refs?.some(ref => pending.frame?.refs?.includes(ref))));
   if (!frame?.refs?.length) return;
   const unit = Buffer.from(frame.unit).toString('base64url');
-  const copy = frame.locale === 'en' ? messages.en : messages;
+  const copy = messages[frame.locale === 'en' ? 'en' : 'zh'];
   const batch = await captureBatch(client, descriptor, frame, 'native_delivery', (token, refs) =>
     `[Office mail ${token} ${unit} ${event.prompt_id}]\n${copy.tool_batch} ${JSON.stringify(refs)}\n${copy.read_instruction}`);
   if (!batch.token) return;
@@ -105,12 +107,23 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(re
   };
   try {
     const input = JSON.parse(readFileSync(0, 'utf8'));
-    descriptorPath = nativeDescriptor(null, 'claude', input.session_id);
+    const sessionRef = claudeSessionRef(null, input.session_id);
+    descriptorPath = nativeDescriptor(null, 'claude', sessionRef);
     const parent = process.ppid;
-    const args = {event: input, descriptorPath, reportWaitError: logWait, hostPid: parent,
-      windowOpen: () => parent > 1 && process.ppid === parent};
-    if (['wait', 'stop'].includes(mode))
+    let newest = () => true;
+    if (['wait', 'stop'].includes(mode)) {
       process.once('SIGTERM', () => { logWait('SIGTERM'); process.exit(143); });
+      if (existsSync(descriptorPath)) {
+        // Every SessionStart and Stop starts a waiter. The newest one replaces the others.
+        const dir = join(dirname(descriptorPath), '.claude-wake'), me = String(process.pid);
+        const waiter = join(dir, basename(descriptorPath, '.endpoint.json') + '.waiter');
+        mkdirSync(dir, {recursive:true, mode:0o700});
+        writeFileSync(waiter, me, {mode:0o600});
+        newest = () => { try { return readFileSync(waiter, 'utf8') === me; } catch { return true; } };
+      }
+    }
+    const args = {event: input, descriptorPath, sessionRef, reportWaitError: logWait, hostPid: parent,
+      windowOpen: () => parent > 1 && process.ppid === parent && newest()};
     let result;
     if (mode === 'stop') {
       // The same native Stop must keep the same action parameters across daemon recovery.
@@ -125,10 +138,14 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(re
       if (!args.windowOpen()) result = {status:'window_closed'};
       else if (done.reason === 'session_or_descriptor' && descriptorPath
           && !lstatSync(descriptorPath, {throwIfNoEntry:false})) process.exit(0);
-      else if (done.status !== 'finished' && done.reason !== 'no_pending')
-        throw Error('stop remains unknown: ' + done.reason);
+      else if (done.reason === 'session_or_descriptor') throw Error('stop remains unknown: ' + done.reason);
+      // An unsettled receipt must not stop this session from hearing about later mail.
+      else if (done.status !== 'finished' && done.reason !== 'no_pending') logWait('stop remains unknown: ' + done.reason);
     }
-    result ??= await handleClaudeHook({...args, mode: mode === 'stop' ? 'wait' : mode});
+    // `pending` here means a waiter this one replaces was mid-handoff. Wait for its outcome.
+    const run = () => handleClaudeHook({...args, mode: mode === 'stop' ? 'wait' : mode});
+    result ??= await run();
+    while (result.reason === 'pending' && args.windowOpen()) result = await run();
     logWait(args.windowOpen() ? [result.reason || result.status, result.error].filter(Boolean).join(':') : 'window_closed');
     if (result.status === 'handoff') { process.stderr.write(result.text + '\n'); process.exitCode = 2; }
     if (result.status === 'context') console.log(JSON.stringify({hookSpecificOutput:

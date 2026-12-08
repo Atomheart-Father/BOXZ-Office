@@ -1,664 +1,345 @@
-// Office 1.1 employee tools: ONE definition, consumed by every host adapter (Pi, OpenCode).
+// The Office tools, as every host offers them: name, Core op, schema and wording in one place.
 //
-// Each entry: name, op (the controlled-socket op it calls), write (needs an idempotency key), the
-// model-facing text in both languages, and a plain JSON-Schema `parameters` object. Hosts render one
-// language per session (01_DESIGN §9: single language). Descriptions say what the tool does, the
-// business fields it needs and what comes back -- nothing about grants, epochs, act keys or SQL.
-//
-// The model chooses targets, people, material, deliverables and conclusions. The system resolves
-// identity, existing authority, snapshots, versions (CAS) and notifications.
+// A description is a `[zh, en]` pair; a host shows one language per session. Only business fields are
+// here. Identity, versions, keys and notifications belong to the adapter and to Core, which authorizes
+// every call.
 
-import OFFICE_TOOL_TEXT from "./office_tool_text.json" with { type: "json" };
+const S = (zh, en, extra) => ({ type: "string", description: [zh, en], ...extra });
+const I = (zh, en, extra) => ({ type: "integer", description: [zh, en], ...extra });
+const B = (zh, en) => ({ type: "boolean", description: [zh, en] });
+const A = (items, zh, en, extra) => ({ type: "array", items, description: [zh, en], ...extra });
+const STRING = { type: "string" };
+const object = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
+const tool = (name, op, zh, en, properties = {}, required = []) =>
+	({ name, op, description: [zh, en], parameters: object(properties, required) });
+const read = (...args) => ({ ...tool(...args), write: false });
+const write = (...args) => ({ ...tool(...args), write: true });
 
-// The model-facing words live in `office_tool_text.json`, one entry per tool and per field. This
-// module keeps what a host must act on -- name, op, type, required, additionalProperties, write and
-// capability flags -- and reads the prose from that file at load time. A second copy in here would
-// be the copy that drifts: the two languages of one field must move together or not at all.
-const TEXT = OFFICE_TOOL_TEXT._tools;
-const SHARED = OFFICE_TOOL_TEXT._shared;
-const textOf = (key, metadata = false) => {
-	const [tool, field] = key.split("/");
-	const e = tool === "_shared" ? SHARED[field]
-		: (metadata ? TEXT[tool]?.[field] : TEXT[tool]?.parameters?.[field]);
-	if (!e) throw new Error(`office_tool_text.json 缺少 ${key}`);
-	return e;
-};
-//: A tool's label and description are a `[zh, en]` pair, so they share one reader with the fields.
-const textPair = (key) => { const e = textOf(key, true); return [e.zh, e.en]; };
-//: The same entry as an object's own `description_zh` / `description_en` pair (schema nodes).
-const textFields = (key) => { const e = textOf(key); return { description_zh: e.zh, description_en: e.en }; };
-const CLOCK = { type: "object", additionalProperties: false, required: ["time", "days"], properties: {
-    time: { type: "string" }, days: { type: "array", items: { type: "integer", minimum: 0, maximum: 6 } },
-} };
-const RECURRENCE = { type: "object", additionalProperties: false, properties: {
-    interval: { type: "integer", minimum: 1 }, at: CLOCK, timezone: { type: "string" },
-    report_every: { type: "integer", minimum: 1 }, report_at: CLOCK, recipient: { type: "string" },
-    temporary: { type: "boolean" }, paused: { type: "boolean" },
-} };
-const WORKFLOW = textPair("_shared/WORKFLOW");
-const S = (key, extra = {}) => ({ type: "string", ...textFields(key), ...extra });
-const I = (key, extra = {}) => ({ type: "integer", ...textFields(key), ...extra });
-const B = (key) => ({ type: "boolean", ...textFields(key) });
-
-const WORK = S("_shared/WORK");
-// Review is one plain field; the adapter turns it into the wire's {mode, reviewer}. "none" is the explicit
-// no-review choice (never inferred from a missing reviewer).
-const REVIEWER = S("_shared/REVIEWER");
-// ★ W24: creating a Work or a request is one operation, not "whatever has the same fields". The caller
-//   can name it before the first send; the adapter derives the same act_key from that name in any later
-//   process or host. `retry_ref` remains the answer-side continuation receipt for an unknown outcome.
-const OPERATION_ID = { operation_ref: S("_shared/OPERATION_REF"), retry_ref: S("_shared/RETRY_REF") };
-const REFERENCE = textFields("_shared/REFERENCE");
-const RESOURCE_REFERENCE = {
-	type: "object",
-	properties: { resource: { type: "string" }, version: { type: "string" },
-		sub: { type: "string" }, note: { type: "string" } },
-	required: ["resource"], additionalProperties: false,
-};
-const FILE_CHANGE = {
-	type: "object",
-	properties: { path: { type: "string" }, op: { type: "string", enum: ["write", "delete"] } },
-	required: ["path"], additionalProperties: false,
-};
-const RELATION = {
-	type: "object",
-	...textFields("_shared/RELATION"),
-	properties: { work: S("_shared/RELATION_WORK"),
-		relation: S("_shared/RELATION_KIND", { enum: ["belongs_to", "modifies", "waits_for", "based_on", "references"] }),
-		note: S("_shared/RELATION_NOTE") },
-	required: ["work"],
-	additionalProperties: false,
-};
-
-const REQUEST_REF = S("_shared/REQUEST_REF");
-const QUOTES = { type: "array", items: { type: "object" }, ...textFields("_shared/REQUEST_QUOTES") };
-const REQUEST_TOOLS = [
-	["request.admin_set", { enabled: B("office_request_admin_set/enabled") }, ["enabled"]],
-	["request.create", {
-		kind: S("office_request_create/kind", { enum: ["grant", "holder", "revoke", "project", "project_archive", "deactivate", "retire", "unbind", "broadcast", "read_mail", "join", "workspace"] }),
-		target: S("office_request_create/target"), reason: S("office_request_create/reason"),
-		position: S("_shared/APPOINTMENT_POSITION"), quotes: QUOTES,
-		params: { type: "object", ...textFields("office_request_create/params") },
-		create: { type: "object", ...textFields("office_request_create/create") },
-		...OPERATION_ID,
-	}, ["kind", "reason"]],
-	["request.decide", {
-		request_ref: REQUEST_REF, quotes: QUOTES, reason: S("office_request_decide/reason"),
-		decision: S("office_request_decide/decision", { enum: ["approve", "refuse", "escalate", "to_user"] }),
-		expected_version: I("office_request_decide/expected_version"),
-	}, ["request_ref", "decision", "expected_version"]],
-	["request.withdraw", { request_ref: REQUEST_REF }, ["request_ref"]],
-	["request.revoke", { request_ref: REQUEST_REF }, ["request_ref"]],
-	["handover.return", { position: S("_shared/APPOINTMENT_POSITION") }, ["position"]],
-	["identity.deactivate", {}, []],
-	["position.retire", { position: S("_shared/APPOINTMENT_POSITION"),
-		cancel_work: B("office_position_retire/cancel_work") }, ["position"]],
-].map(([op, properties, required]) => {
-	const name = `office_${op.replace(".", "_")}`;
-	return { name, op, write: true, label: textPair(`${name}/label`), description: textPair(`${name}/description`),
-		business_fields: op === "request.decide" ? ["expected_version"] : [],
-		parameters: { type: "object", properties, required, additionalProperties: false } };
-});
+const WORK = S("Work 编号，如 prj-1/W17。", "Work ID, e.g. prj-1/W17.");
+const SUBMISSION = S("提交编号，如 prj-1/W17/S2。", "Submission ID, e.g. prj-1/W17/S2.");
+const WORK_VERSION = I("office_work_get 给的 work_version。本会话读过这件 Work 就不用填。",
+	"work_version from office_work_get. Omit if this session has read the Work.", { minimum: 1 });
+const POSITION = S("岗位，如 @app.dev。", "Position, e.g. @app.dev.");
+const PROJECT = S("只看这个项目。", "Only this project.");
+const LETTER = S("完整的信件编号。", "Full letter ID.");
+const CURSOR = S("上一页的 next_cursor。", "next_cursor from the previous page.");
+const LIMIT = I("每页条数。", "Page size.", { minimum: 1, maximum: 200 });
+const OPERATION_REF = S("可选的唯一编号。没收到结果时，用同一编号重试不会办两次。",
+	"Optional unique ID. If the answer was lost, repeating the call with the same ID cannot act twice.");
+const RESOURCE = object({ resource: STRING, version: STRING, sub: STRING, note: STRING }, ["resource"]);
+const RELATION = object({ work: STRING, note: STRING,
+	relation: { type: "string", enum: ["belongs_to", "modifies", "waits_for", "based_on", "references"] } }, ["work"]);
+const CLOCK = object({ time: STRING, days: { type: "array", items: { type: "integer", minimum: 0, maximum: 6 } } }, ["time", "days"]);
+const RECURRENCE = { interval: { type: "integer", minimum: 1 }, at: CLOCK, timezone: STRING,
+	report_every: { type: "integer", minimum: 1 }, report_at: CLOCK, recipient: STRING,
+	temporary: { type: "boolean" }, paused: { type: "boolean" } };
 
 export const OFFICE_TOOLS = [
-	...["revise", "retract"].map((action) => {
-		const name = `office_letter_${action}`;
-		return { name, op: `letter.${action}`, write: true,
-			label: textPair(`${name}/label`), description: textPair(`${name}/description`),
-			parameters: { type: "object", required: ["letter_id", "to", "content_version"], additionalProperties: false,
-				properties: { letter_id: S("office_letter_read/letter_id"), to: S("office_letter_send/to"),
-					content_version: I("office_letter_revise/content_version", { minimum: 1 }),
-					...(action === "revise" ? { subject: S("office_letter_send/subject"),
-						need: S("office_letter_revise/need"), body: S("office_letter_send/body") } : {}) } } };
-	}),
-	{
-		name: "office_request_list", op: "request.list", write: false,
-		label: textPair("office_request_list/label"), description: textPair("office_request_list/description"),
-		parameters: { type: "object", additionalProperties: false, properties: {
-			state: S("office_request_list/state", { enum: ["all", "pending", "done", "refused", "withdrawn", "revoked"] }),
-			limit: I("office_request_list/limit", { minimum: 1, maximum: 100 }),
-			cursor: I("office_request_list/cursor", { minimum: 1 }),
-		} },
-	},
-	...REQUEST_TOOLS,
-	{
-		name: "office_binding_revoke", op: "binding.revoke", write: true,
-		label: textPair("office_binding_revoke/label"), description: textPair("office_binding_revoke/description"),
-		parameters: { type: "object", additionalProperties: false, properties: {
-			target: S("office_binding_revoke/target"),
-			expect_generation: I("office_binding_revoke/expect_generation"),
-		} },
-	},
-	{
-		name: "office_coord_respond", op: "coord.respond", write: true,
-		label: textPair("office_coord_respond/label"),
-		description: textPair("office_coord_respond/description"),
-		parameters: { type: "object", additionalProperties: false, required: ["item", "choice"],
-			properties: {
-				item: S("office_coord_respond/item"),
-				choice: S("office_coord_respond/choice", { enum: ["handle", "delegate", "wait"] }),
-				reason: S("office_coord_respond/reason"),
-				deadline: I("office_coord_respond/deadline"),
-			},
-		},
-	},
-	...[["office_usage_read", "usage.read"], ["office_release_status", "release.status"]]
-		.map(([name, op]) => ({
-			name, op, write: false, label: textPair(`${name}/label`),
-			description: textPair(`${name}/description`),
-			parameters: { type: "object", additionalProperties: false,
-				properties: { project_ref: S(`${name}/project_ref`), ...(op === "usage.read" ? {
-					group_by: S(`${name}/group_by`, { enum: ["binding"] }),
-					limit: I(`${name}/limit`, { minimum: 1, maximum: 200 }), cursor: S(`${name}/cursor`),
-				} : {}) } },
-		})),
-	{
-		name: "office_resource_list", op: "resource.inventory", write: false,
-		label: textPair("office_resource_list/label"),
-		description: textPair("office_resource_list/description"),
-		parameters: { type: "object", additionalProperties: false, properties: {
-			project_ref: S("office_resource_list/project_ref"),
-			workspace_ref: S("office_resource_list/workspace_ref"),
-		} },
-	},
-	{
-		name: "office_resource_set", op: "resource.visibility", write: true,
-		label: textPair("office_resource_set/label"),
-		description: textPair("office_resource_set/description"),
-		parameters: { type: "object", additionalProperties: false,
-			required: ["resource_id", "host", "enabled", "expected_enabled"],
-			properties: {
-				resource_id: S("office_resource_set/resource_id"),
-				host: S("office_resource_set/host"),
-				enabled: B("office_resource_set/enabled"),
-				expected_enabled: B("office_resource_set/expected_enabled"),
-				project_ref: S("office_resource_set/project_ref"),
-				workspace_ref: S("office_resource_set/workspace_ref"),
-			} },
-	},
-	{
-		name: "office_whoami", op: "office.context", write: false,
-		label: textPair("office_whoami/label"),
-		description: textPair("office_whoami/description").map((description, i) => `${WORKFLOW[i]} ${description}`),
-		parameters: { type: "object", additionalProperties: false,
-			properties: { include_todo: B("office_whoami/include_todo") } },
-	},
-	{
-		name: "office_lookup", op: "office.lookup", write: false,
-		label: textPair("office_lookup/label"), description: textPair("office_lookup/description"),
-		parameters: { type: "object", additionalProperties: false,
-			properties: { query: S("office_lookup/query"), project_ref: S("office_lookup/project_ref"),
-				roster: B("office_lookup/roster") } },
-	},
-	{
-		name: "office_work_create", op: "work.create", write: true,
-		label: textPair("office_work_create/label"),
-		description: textPair("office_work_create/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				project_ref: S("office_work_create/project_ref"),
-				parent_work_ref: S("office_work_create/parent_work_ref"),
-				objective: S("office_work_create/objective"),
-				assignee: S("office_work_create/assignee"),
-				reviewer: REVIEWER,
-				planned: B("office_work_create/planned"),
-				temporary: B("office_work_create/temporary"),
-				recurrence: { ...RECURRENCE, ...textFields("office_work_create/recurrence") },
-				acceptance: S("office_work_create/acceptance"),
-				references: { type: "array", items: { anyOf: [{ type: "string" }, RESOURCE_REFERENCE] }, ...REFERENCE },
-				relations: { type: "array", items: RELATION, ...textFields("office_work_create/relations") },
-				scope: S("office_work_create/scope"),
-				operation_ref: S("office_work_create/operation_ref"),
-				retry_ref: S("_shared/RETRY_REF"),
-			},
-			required: ["objective"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_work_update", op: "work.update", write: true,
-		business_fields: ["expected_version"],
-		label: textPair("office_work_update/label"),
-		description: textPair("office_work_update/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				work_ref: WORK,
-				expected_version: I("_shared/WORK_VERSION", {minimum: 1}),
-				action: S("office_work_update/action",
-					{ enum: ["assign", "start", "run_once", "reviewer", "edit", "references", "wait", "continue", "cancel", "schedule"] }),
-				assignee: S("office_work_update/assignee"),
-				recurrence: { ...RECURRENCE, ...textFields("office_work_update/recurrence"),
-                    properties: { ...RECURRENCE.properties, close_cycle: { type: "integer", minimum: 1 } } },
-				scope: S("office_work_update/scope"),
-				reviewer: S("office_work_update/reviewer"),
-				objective: S("office_work_update/objective"),
-				acceptance: S("office_work_update/acceptance"),
-				add: { type: "array", items: { anyOf: [{ type: "string" }, RESOURCE_REFERENCE, RELATION] },
-					...textFields("office_work_update/add") },
-				remove: { type: "array", items: { anyOf: [RESOURCE_REFERENCE, RELATION, {
-					type: "object", properties: { relation_id: { type: "integer", minimum: 1 } },
-					required: ["relation_id"], additionalProperties: false,
-				}] },
-					...textFields("office_work_update/remove") },
-				reason: S("office_work_update/reason"),
-				on: S("office_work_update/on"),
-				note: S("office_work_update/note"),
-				operation_ref: S("_shared/WORK_OPERATION_REF"),
-				retry_ref: S("_shared/RETRY_REF"),
-			},
-			required: ["work_ref", "action"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_work_withdraw", op: "work.withdraw", write: true,
-		label: textPair("office_work_withdraw/label"),
-		description: textPair("office_work_withdraw/description"),
-		parameters: {
-			type: "object",
-			properties: { work_ref: WORK, sub_ref: S("office_work_withdraw/sub_ref") },
-			required: ["work_ref", "sub_ref"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_work_publish", op: "work.publish", write: true,
-		business_fields: ["expected_version"],
-		label: textPair("office_work_publish/label"),
-		description: textPair("office_work_publish/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				work_ref: WORK,
-				expected_version: I("_shared/WORK_VERSION", {minimum: 1}),
-				files: { type: "array", items: { anyOf: [{ type: "string" }, FILE_CHANGE] },
-					...textFields("office_work_publish/files") },
-				note: S("office_work_publish/note"),
-				replaces: S("office_work_publish/replaces"),
-				final: B("office_work_publish/final"),
-				cycle: I("office_work_publish/cycle", { minimum: 1 }),
-				issue: B("office_work_publish/issue"),
-				operation_ref: S("_shared/WORK_OPERATION_REF"),
-				retry_ref: S("_shared/RETRY_REF"),
-			},
-			required: ["work_ref", "files"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_work_review", op: "work.review", write: true,
-		label: textPair("office_work_review/label"),
-		description: textPair("office_work_review/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				work_ref: WORK,
-				sub_ref: S("office_work_review/sub_ref"),
-				decision: S("office_work_review/decision", { enum: ["accept", "return"] }),
-				reason: S("office_work_review/reason"),
-				evidence: { type: "array", items: { type: "object" }, ...textFields("office_work_review/evidence") },
-			},
-			required: ["work_ref", "sub_ref", "decision"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_position_profile", op: "position.profile", write: false,
-		label: textPair("office_position_profile/label"),
-		description: textPair("office_position_profile/description"),
-		parameters: {
-			type: "object",
-			properties: { position: S("office_position_profile/position") },
-			required: ["position"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_position_duties_set", op: "position.duties.set", write: true,
-		label: textPair("office_position_duties_set/label"),
-		description: textPair("office_position_duties_set/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				position: S("office_position_profile/position"),
-				duties: { type: "array", items: { type: "string" }, ...textFields("office_position_duties_set/duties") },
-				expected_duties: { type: "array", items: { type: "string" }, ...textFields("office_position_duties_set/expected_duties") },
-			},
-			required: ["position", "duties", "expected_duties"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_position_knowledge_read", op: "knowledge.read", write: false,
-		label: textPair("office_position_knowledge_read/label"),
-		description: textPair("office_position_knowledge_read/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				position: S("office_position_knowledge_read/position"),
-				version: I("office_position_knowledge_read/version", { minimum: 1 }),
-			},
-			required: ["position"],
-			additionalProperties: false,
-		},
-	},
-	{
-		// `expected_version` is this tool's business field (the CAS token the model read and sends back), so
-		// the adapter's STRIP list must not drop it -- same protection as grant_ref above.
-		name: "office_position_knowledge_update", op: "knowledge.update", write: true,
-		business_fields: ["expected_version"],
-		label: textPair("office_position_knowledge_update/label"),
-		description: textPair("office_position_knowledge_update/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				position: S("office_position_knowledge_update/position"),
-				action: S("office_position_knowledge_update/action", { enum: ["add", "replace", "remove", "restore"] }),
-				id: S("office_position_knowledge_update/id"),
-				text: S("office_position_knowledge_update/text"),
-				section: S("office_position_knowledge_update/section"),
-				why: S("office_position_knowledge_update/why"),
-				use_for: S("office_position_knowledge_update/use_for", { enum: ["general", "plan", "execute", "review"] }),
-				when: { type: "array", items: { type: "string" }, maxItems: 8,
-					...textFields("office_position_knowledge_update/when") },
-				expected_version: I("office_position_knowledge_update/expected_version", { minimum: 0 }),
-				to_version: I("office_position_knowledge_update/to_version", { minimum: 1 }),
-			},
-			required: ["position", "action"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_project_create", op: "project.create", write: true, operation_namespace: "request.create",
-		label: textPair("office_project_create/label"),
-		description: textPair("office_project_create/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				...OPERATION_ID,
-				name: S("office_project_create/name"),
-				// ★ W361：岗位负责人按**明确任职人（holder）**派生，不是"在岗候选"；也不要求候选非空。
-				owner_ref: S("office_project_create/owner_ref"),
-				workspace_refs: { type: "array", items: { type: "string" },
-					...textFields("office_project_create/workspace_refs") },
-				description: S("office_project_create/description"),
-				visibility: S("office_project_create/visibility", { enum: ["shared", "private"] }),
-			},
-			required: ["name", "owner_ref", "workspace_refs"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_grant_create", op: "grant.create", write: true, operation_namespace: "request.create",
-		label: textPair("office_grant_create/label"),
-		description: textPair("office_grant_create/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				...OPERATION_ID,
-				subject_ref: S("office_grant_create/subject_ref"),
-				scope: { type: "array", items: { type: "string" }, ...textFields("office_grant_create/scope") },
-				actions: { type: "array", items: { type: "string" }, ...textFields("office_grant_create/actions") },
-				project_ref: S("office_grant_create/project_ref"),
-				expires_at: S("office_grant_create/expires_at"),
-			},
-			required: ["subject_ref", "scope", "actions"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_grant_revoke", op: "grant.revoke", write: true, operation_namespace: "request.create",
-		business_fields: ["grant_ref"],   // see office_grant_show: the tool acts on this ref
-		label: textPair("office_grant_revoke/label"),
-		description: textPair("office_grant_revoke/description"),
-		parameters: {
-			type: "object",
-			properties: { ...OPERATION_ID, grant_ref: S("office_grant_revoke/grant_ref") },
-			required: ["grant_ref"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_work_list", op: "work.list", write: false,
-		label: textPair("office_work_list/label"),
-		description: textPair("office_work_list/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				role: S("office_work_list/role", { enum: ["assigned", "review", "managed", "all"] }),
-				project_ref: S("office_work_list/project_ref"),
-				top_level: B("office_work_list/top_level"),
-				state: S("office_work_list/state", { enum: ["Planned", "Active", "Submitted", "Done", "Cancelled"] }),
-				query: S("office_work_list/query", { minLength: 1, maxLength: 200 }),
-				cursor: S("office_work_list/cursor"),
-				limit: I("office_work_list/limit",
-					{ minimum: 1, maximum: 200 }),
-			},
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_work_get", op: "work.get", write: false,
-		label: textPair("office_work_get/label"),
-		description: textPair("office_work_get/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				work_ref: WORK,
-				history: B("office_work_get/history"),
-				material: S("office_work_get/material", { minLength: 1 }),
-				source: S("office_work_get/source", { minLength: 1 }),
-				cursor: I("office_work_get/cursor", { minimum: 0 }),
-				todo: B("office_work_get/todo"),
-			},
-			required: ["work_ref"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_work_runnable", op: "work.runnable", write: false,
-		label: textPair("office_work_runnable/label"),
-		description: textPair("office_work_runnable/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				unit: S("office_work_runnable/unit"),
-			},
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_work_read", op: "work.read", write: false,
-		label: textPair("office_work_read/label"),
-		description: textPair("office_work_read/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				work_ref: S("office_work_read/work_ref"),
-				sub_ref: S("office_work_read/sub_ref"),
-				compare_to: S("office_work_read/compare_to"),
-				path: S("office_work_read/path"),
-				search: S("office_work_read/search"),
-				cursor: { anyOf: [{ type: "integer", minimum: 1 }, { type: "string" }], ...textFields("office_work_read/cursor") },
-				limit: I("office_work_read/limit"),
-			},
-			required: [],
-			additionalProperties: false,
-		},
-	},
+	read("office_whoami", "office.context",
+		"查看身份、岗位、职责、权限、额度和收信状态。",
+		"Your identity, positions, duties, authority, quota and mail delivery.", {
+			include_todo: B("附上现在能动手的 Work。", "Also list Work you can act on now."),
+		}),
+	read("office_lookup", "office.lookup",
+		"查项目、经理和能写信的地址。给出项目可查它的岗位和 Work 参与人，你管理的项目还会给工作区名字。",
+		"Find projects, managers and mail addresses. Name a project for its positions and Work participants, plus its workspaces if you manage it.", {
+			query: S("信箱、@岗位、项目名开头，或 manager。", "A mailbox, @position, start of a project name, or manager."),
+			project_ref: S("项目编号，如 prj-1。", "Project ID, e.g. prj-1."),
+			roster: B("列出项目名册。", "List the project roster."),
+		}),
 
-	{
-		// ★ W111（#12 P0-2）：**普通员工发信的工具化入口**。
-		//
-		//   现状（W110 核实）：普通信的底层写路径早就是唯一的 `delivery/letters.py::write_letter`，
-		//   但普通员工的**入口**是导航里那句 shell 教学
-		//     printf '正文' | postoffice send <对方> <自己> "<事由>" "<需要>"
-		//   —— 模型要自己学参数序、背信箱名、回信还要把 `--reply-to` 的编号抄全。
-		//   而同一层级的"干活"（Work）有整套结构化工具：两套范式。
-		//
-		//   这两个工具**零新业务逻辑**：只把字段映射到 `write_letter`（与 CLI / 页面相同），
-		//   权限/批窗/抄送的判据一条都不在这里写（★ W383：紧急已取消）。
-		name: "office_letter_send", op: "letter.send", write: true,
-		label: textPair("office_letter_send/label"),
-		description: textPair("office_letter_send/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				to: S("office_letter_send/to"),
-				subject: S("office_letter_send/subject"),
-				intent: S("office_letter_send/intent", { enum: ["fyi", "request"] }),
-				need: S("office_letter_send/need"),
-				body: S("office_letter_send/body"),
-				reply_to: S("office_letter_send/reply_to"),
-				keep_open: B("office_letter_send/keep_open"),
-				// ★ W116：抄送 —— 与 CLI `send --cc` **同一份实现**，不是新机制。抄送副本只可见
-				//   可归档、**不唤醒**，也不承担回复义务。
-				cc: {
-					type: "array", items: { type: "string" },
-					...textFields("office_letter_send/cc"),
-				},
-				// ★ W229 R3：结果未知时的续接回执。只有上一回答里给出的那个值可以原样带回来；
-				//   它不是权限凭证、不改变身份，只是让适配器把这**同一次**发信还原成同一个
-				//   act_key（Core 与端点据它回放/同一封信）。新发一封就不填。
-				...OPERATION_ID,
-			},
-			required: ["subject", "intent", "body"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_letter_list", op: "letter.read", write: false,
-		label: textPair("office_letter_list/label"),
-		description: textPair("office_letter_list/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				target: S("office_letter_list/target"),
-				include_archived: B("office_letter_list/include_archived"),
-				cursor: S("office_letter_list/cursor"),
-				limit: I("office_letter_list/limit"),
-			},
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_letter_read", op: "letter.read", write: false,
-		label: textPair("office_letter_read/label"),
-		description: textPair("office_letter_read/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				letter_id: S("office_letter_read/letter_id"),
-				target: S("office_letter_read/target"),
-				include_archived: B("office_letter_read/include_archived"),
-				cursor: I("office_letter_read/cursor"),
-				limit: I("office_letter_read/limit"),
-			},
-			required: ["letter_id"],
-			additionalProperties: false,
-		},
-	},
-	{
-		name: "office_letter_archive", op: "letter.archive", write: true,
-		label: textPair("office_letter_archive/label"),
-		description: textPair("office_letter_archive/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				letter_id: S("office_letter_archive/letter_id"),
-				unit: S("office_letter_archive/unit"),
-			},
-			required: ["letter_id"],
-			additionalProperties: false,
-		},
-	},
-	{
-		// `grant_ref` is this tool's business object, not a bookkeeping name: without this entry the
-		// adapter's STRIP list would drop it before the wire (the same protection office_grant_revoke
-		// needs). One comment, both tools, one rule.
-		name: "office_grant_show", op: "grant.show", write: false,
-		business_fields: ["grant_ref"],
-		label: textPair("office_grant_show/label"),
-		description: textPair("office_grant_show/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				grant_ref: S("office_grant_show/grant_ref"),
-			},
-			required: ["grant_ref"],
-			additionalProperties: false,
-		},
-	},
-	{
-		// 修复批 2 D：授权列表。只读；"能看全部还是只看与自己相关的"由 Core 判（visible 字段说清）。
-		name: "office_grant_list", op: "grant.list", write: false,
-		label: textPair("office_grant_list/label"),
-		description: textPair("office_grant_list/description"),
-		parameters: {
-			type: "object",
-			properties: {
-				project_ref: S("office_grant_list/project_ref"),
-				subject_ref: S("office_grant_list/subject_ref"),
-				include_revoked: B("office_grant_list/include_revoked"),
-			},
-			additionalProperties: false,
-		},
-	},
+	write("office_work_create", "work.create",
+		"在和用户共用的待办清单里记一件。用户的一个需求就是一件 Work，现在做不了的用 planned=true。填 parent_work_ref 和 temporary=true，便宜的临时工就在后台做其中一块，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。",
+		"Add to the to-do list you share with the user. One request from them is one Work; planned=true if it must wait. With parent_work_ref and temporary=true, a low-cost worker does a piece of it in the background, like a subagent: use it for chores, checks and research. Leave that piece to it: carry on or end the turn, and its receipt wakes you. Full regression or work needing role knowledge goes to a standing assistant.", {
+			project_ref: S("管多个项目时填，如 prj-1。", "Needed only if you manage several projects, e.g. prj-1."),
+			parent_work_ref: S("派临时工或助手时填所属的主 Work，回执回到那里。",
+				"The main Work a temporary worker or helper belongs to. Its receipt goes there."),
+			objective: S("用户要什么，用用户的话写，让他一眼认出是哪次说的。派给助手时写要做的事。",
+				"What the user asked for, in their words, so they recognise it at a glance. For a helper, the job to do."),
+			assignee: S("不填就是自己。交给别人时填员工或只有一人在岗的岗位。",
+				"Defaults to you. Name a person, or a role with exactly one holder, to hand it over."),
+			reviewer: S("默认 none。成果要别人判断时填一个人或岗位，要用户签收才填 boss。",
+				"Default none. Name one person or position if the result needs their judgment; boss only for the user's sign-off."),
+			planned: B("先记下，以后用 office_work_update 开工。", "Record it now and start it later with office_work_update."),
+			temporary: B("用 App 里选好的宿主和模型派临时工，不填 assignee。查某个 Git 版本时加引用 git:<完整 SHA>。",
+				"Launch a temporary worker on the host and model set in the App; omit assignee. To check a Git revision, add a git:<full SHA> reference."),
+			recurrence: { ...object(RECURRENCE), description: [
+				"周期执行。interval 填秒，或 at={time:'HH:mm',days:[0..6]（周一为 0）}，配 IANA 时区 timezone。report_every 按完成轮数汇报，report_at 按时间，都不填只报异常。temporary=true 用临时工。recipient 默认项目经理岗位。",
+				"Run on a schedule: interval in seconds, or at={time:'HH:mm',days:[0..6] (Monday=0)} with an IANA timezone. Report every report_every runs or at report_at; with neither, only problems. temporary=true uses a temporary worker. recipient defaults to the project manager position."] },
+			acceptance: S("怎样算做好。容易理解不一致时给个检查办法。", "What a usable result looks like, with a check if it could be read differently."),
+			references: A({ anyOf: [STRING, RESOURCE] }, "参考资料的位置，或 {resource, version?, sub?, note?}。",
+				"Materials: a location, or {resource, version?, sub?, note?}."),
+			relations: A(RELATION, "与其他 Work 的关系。照着已有成果做用 based_on，没有它就做不下去才用 waits_for。",
+				"Links to other Work: based_on for an existing result, waits_for only if blocked without it."),
+			scope: S("项目有多个工作区时选一个，填名字，如 repo/app。", "Which workspace to deliver to if the project has several; a name such as repo/app."),
+			operation_ref: OPERATION_REF,
+		}, ["objective"]),
+	write("office_work_update", "work.update",
+		"改一件没结束的 Work，一次一个 action。已结束的只能用 references，要续做就另建一件并关联。待审的先退回或撤回再改。",
+		"Change an open Work, one action per call. Closed Work accepts only references; for follow-up, create a related Work. Return or withdraw a pending submission before changing what was agreed.", {
+			work_ref: WORK,
+			expected_version: WORK_VERSION,
+			action: S("assign 改派，start 开工，run_once 把没开工的 Work 交给临时工，reviewer 换审核人，edit 改目标或验收，references 改引用和关系，wait 等待，continue 继续，cancel 取消，schedule 改周期。",
+				"assign; start a planned Work; run_once to hand your planned Work to a temporary worker; reviewer; edit the goal or acceptance; references; wait; continue; cancel; schedule a recurring Work.",
+				{ enum: ["assign", "start", "run_once", "reviewer", "edit", "references", "wait", "continue", "cancel", "schedule"] }),
+			assignee: S("assign：新承办人。schedule：新的常驻助理。", "assign: the new assignee. schedule: the new standing assistant."),
+			recurrence: { ...object({ ...RECURRENCE, close_cycle: { type: "integer", minimum: 1 } }), description: [
+				"schedule：新设置，或 {paused:true/false}。确认助理已停后，用 {close_cycle:N} 结束逾期的一轮。",
+				"schedule: new settings, or {paused:true|false}. {close_cycle:N} closes an overdue run once its assistant has stopped."] },
+			scope: S("assign：交付的工作区名字。", "assign: the workspace name to deliver to."),
+			reviewer: S("reviewer：审核人或 none。Work 若在等这个决定，再用 office_coord_respond(delegate) 交回承办人。",
+				"reviewer: a reviewer or none. If the Work was waiting on this, hand it back with office_coord_respond(delegate)."),
+			objective: S("edit：新目标。", "edit: the new goal."),
+			acceptance: S("edit：新的验收要求。", "edit: the new acceptance."),
+			add: A({ anyOf: [STRING, RESOURCE, RELATION] }, "references：要加的资料或关系 {work, relation}。要等助手的成果，就用 waits_for 指向它的 Work，然后结束本轮。",
+				"references: materials or relations {work, relation} to add. To wait for a helper, add waits_for to its Work and end the turn."),
+			remove: A({ anyOf: [RESOURCE, RELATION, object({ relation_id: { type: "integer", minimum: 1 } }, ["relation_id"])] },
+				"references：按 office_work_get 给的值移除：{resource}、{work, relation} 或 {relation_id}。",
+				"references: remove by {resource}, {work, relation} or {relation_id}, as office_work_get shows them."),
+			reason: S("wait、cancel：原因。", "wait, cancel: why."),
+			on: S("wait：在等的资料、Work 或人。", "wait: the material, Work or person."),
+			note: S("continue：说明。", "continue: a note."),
+		}, ["work_ref", "action"]),
+	write("office_work_publish", "work.publish",
+		"存稿或交付成果。达到要求才用 final=true 正式交付，有审核人时邮局会送审。退回后在原 Work 改好再交。回执 notification 里的人邮局已经通知，不用再写信。",
+		"Save a draft or deliver. Use final=true once the result meets the Work's acceptance; Office notifies the reviewer, if any. After a return, fix and publish on the same Work. Anyone listed under notification has already been told.", {
+			work_ref: WORK,
+			expected_version: WORK_VERSION,
+			files: A({ anyOf: [STRING, object({ path: STRING, op: { type: "string", enum: ["write", "delete"] } }, ["path"])] },
+				"要交的文件，路径相对本 Work 的工作区，如 export.py。删除用 {path, op:\"delete\"}。没有文件就填 []，结论写在 note。",
+				"Paths relative to this Work's workspace, e.g. export.py. Delete with {path, op:\"delete\"}. With no file, pass [] and put the result in note."),
+			note: S("先说这版能直接用什么，再说怎么验的、还有什么没解决。", "What is ready to use, how it was checked, and what is unresolved."),
+			replaces: S("要换掉的待审终稿编号。", "Your pending final submission that this replaces."),
+			final: B("true 正式交付，否则只存稿。", "true delivers; otherwise only a draft is saved."),
+			cycle: I("周期 Work 来信里的轮次。", "Run number from the recurring Work letter.", { minimum: 1 }),
+			issue: B("这一轮有异常，立刻叫经理。", "This run found a problem: wake the manager."),
+		}, ["work_ref", "files"]),
+	write("office_work_withdraw", "work.withdraw",
+		"撤回自己还没审的提交。", "Withdraw your submission before it is reviewed.",
+		{ work_ref: WORK, sub_ref: SUBMISSION }, ["work_ref", "sub_ref"]),
+	write("office_work_review", "work.review",
+		"按 Work 的要求判断这份提交。已有的证据直接用，重点查实质风险。复审先看上次的问题和这次的改动。只为影响交付的问题退回，并写清怎么复查。",
+		"Judge this submission against the Work's acceptance. Reuse existing evidence and check material risks. On re-review, start with the returned issues and the new changes. Return only for issues that block delivery, each with a concrete check.", {
+			work_ref: WORK,
+			sub_ref: SUBMISSION,
+			decision: { type: "string", enum: ["accept", "return"] },
+			reason: S("理由，退回必填。", "Why; required for return."),
+			evidence: A({ type: "object" }, "可选的依据。", "Optional evidence."),
+		}, ["work_ref", "sub_ref", "decision"]),
+	read("office_work_list", "work.list",
+		"查 Work，接到要求先看有没有原单。role=managed 加项目可看管理清单和统筹经验。",
+		"Find Work; look for an existing one before creating another. role=managed with a project adds its planning notes.", {
+			role: S("assigned 我承办，review 待我审，managed 我管理，all 全部可见。", "Assigned to you, for your review, managed by you, or all visible.",
+				{ enum: ["assigned", "review", "managed", "all"] }),
+			project_ref: PROJECT,
+			top_level: B("只列顶层成果，配 role=all。", "Top-level results only, with role=all."),
+			state: S("默认列没结束的。", "Defaults to open Work.", { enum: ["Planned", "Active", "Submitted", "Done", "Cancelled"] }),
+			query: S("目标里的字，或 Work 编号。", "Words in the objective, or a Work ID.", { minLength: 1, maxLength: 200 }),
+			cursor: CURSOR,
+			limit: LIMIT,
+		}),
+	read("office_work_get", "work.get",
+		"打开一件 Work，看目标、材料和可用动作。助手的回执已经答了问题就直接用。临时工的交付被退回后由经理接手。复审时把 review_compare_to 交给 office_work_read 看改动。",
+		"Open a Work: goal, materials and available actions. If a helper's receipt answers your question, use it. A manager takes over a temporary worker's returned delivery. For re-review, pass review_compare_to to office_work_read.", {
+			work_ref: WORK,
+			history: B("附全部历史。", "Include the full history."),
+			material: S("按名字找材料、关系和交付文件。* 浏览全部；ref:<seq>、relation:<id> 或提交编号读完整备注。",
+				"Find materials, links or delivered files by name. * browses all; ref:<seq>, relation:<id> or a submission ID reads its full note.", { minLength: 1 }),
+			source: S("配 material：只找这件 Work、提交或上游里的。", "With material: only in this Work, submission or upstream Work.", { minLength: 1 }),
+			cursor: I("上一页的 next_cursor。", "next_cursor from the previous page.", { minimum: 0 }),
+		}, ["work_ref"]),
+	read("office_work_read", "work.read",
+		"读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。",
+		"Read the files in a submission. With compare_to, see what changed: omit path for the list, then pass one for detail.", {
+			work_ref: S("读这件 Work 当前的提交。", "Reads this Work's current submission."),
+			sub_ref: S("读指定的提交，如 prj-1/W17/S2。", "Reads this submission, e.g. prj-1/W17/S2."),
+			compare_to: S("更早的提交。没重交的文件不算删除。", "An earlier submission. A file not resubmitted is not a deletion."),
+			path: S("文件路径。提交里不止一个文件时要填。", "File path. Needed if the submission has several."),
+			search: S("在文件里找的字。", "Text to find in the file."),
+			cursor: { anyOf: [{ type: "integer", minimum: 1 }, STRING], description: ["上一页的 cursor。", "cursor from the previous page."] },
+			limit: I("最多几行。", "Maximum lines."),
+		}),
+
+	write("office_letter_send", "letter.send",
+		"写信。要对方做事或确认用 request；fyi 和抄送不叫醒人。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。",
+		"Write a letter. Use request when the recipient must act or confirm; fyi and cc wake nobody. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work.", {
+			to: S("信箱或 @岗位，用 office_lookup 查。回给原发件人时不用填。", "Mailbox or @position from office_lookup. Omit to reply to the sender."),
+			subject: S("事由，一行。", "Subject, one line."),
+			intent: S("迟看、漏看都没事才用 fyi。", "fyi only if it can safely be read late or missed.", { enum: ["fyi", "request"] }),
+			need: S("request 必填：对方要做什么。", "Required for request: what the recipient should do."),
+			body: S("先写结论，附 Work 或成果编号。", "Conclusion first, with the Work or artifact reference."),
+			reply_to: S("要回的信。回给原发件人后，原信自动归档。", "The letter you answer. It is filed once its sender gets the reply."),
+			keep_open: B("原信的事还没完，先不归档。", "The original still needs action; keep it open."),
+			cc: A(STRING, "抄送的信箱或 @岗位。", "Mailboxes or @positions to copy."),
+			operation_ref: OPERATION_REF,
+		}, ["subject", "intent", "body"]),
+	read("office_letter_list", "letter.read",
+		"列收件箱，新的在前，默认个人箱。delivery_unresolved 的信不要自己重发。",
+		"List an inbox, newest first; yours by default. Never resend delivery_unresolved letters yourself.", {
+			target: S("@岗位或信箱。", "@position or mailbox."),
+			include_archived: B("包括已归档的。", "Include archived letters."),
+			cursor: CURSOR,
+			limit: LIMIT,
+		}),
+	read("office_letter_read", "letter.read",
+		"读一封信。读过不等于办完。", "Read a letter. Reading is not handling it.", {
+			letter_id: LETTER,
+			target: S("信在哪个信箱，读别人获批的信时填。", "Its mailbox, when reading someone else's letter by approval."),
+			include_archived: B("已归档的也读。", "Read it even if archived."),
+			cursor: I("长信续读：上一页的 body_page.cursor。", "For long letters: body_page.cursor from the previous page."),
+			limit: I("每页字数，默认 8000，最多 20000。", "Characters per page, default 8000, at most 20000."),
+		}, ["letter_id"]),
+	write("office_letter_revise", "letter.revise",
+		"投递开始前，改或撤回自己发的信。", "Change or retract a letter you sent, before delivery begins.", {
+			letter_id: LETTER,
+			to: S("主送收件人。", "The direct recipient."),
+			content_version: I("信的版本，新信是 1。", "Its version; a new letter is 1.", { minimum: 1 }),
+			retract: B("撤回这封信。", "Retract the letter."),
+			subject: S("新事由。", "New subject."),
+			need: S("新的行动要求，仅告知填 FYI。", "New action, or FYI if none."),
+			body: S("新正文。", "New body."),
+		}, ["letter_id", "to", "content_version"]),
+	write("office_letter_archive", "letter.archive",
+		"归档来信，只是整理，不算办完，也不通知谁。办结的信会自动归档。",
+		"File a letter. This is only tidying: it handles nothing and notifies nobody. Settled letters are filed for you.", {
+			letter_id: LETTER,
+			unit: S("收到它的信箱或 @岗位，不止一处时填。", "The mailbox or @position that received it, if several did."),
+		}, ["letter_id"]),
+
+	write("office_request_create", "request.create",
+		"提申请：开信箱、上岗、建项目、要权限等。你有权的当场办好，其余送给能批的人。想上岗，先用 office_lookup 找到项目，再提 kind=holder。",
+		"Apply for a mailbox, position, project or authority. What you may already do is done at once; the rest goes to whoever can approve it. To take a position, find the project with office_lookup, then use kind=holder.", {
+			kind: S("join 开个人信箱，只填 reason。holder 任职。project 建项目。project_archive 归档或恢复项目。grant、revoke 授予或收回项目管理权。retire 撤岗。deactivate 归档个人信箱。unbind 解除会话绑定。workspace 登记工作区。read_mail 读别人的信。broadcast 广播。",
+				"join: open a personal mailbox, reason only. holder: appoint. project: create. project_archive: archive or restore. grant, revoke: project management authority. retire: close a position. deactivate: archive a personal mailbox. unbind: release a session. workspace: register a directory. read_mail: read someone's letters. broadcast: announce.",
+				{ enum: ["join", "holder", "project", "project_archive", "grant", "revoke", "retire", "deactivate", "unbind", "workspace", "read_mail", "broadcast"] }),
+			target: S("holder、deactivate：个人信箱，unbind：绑定编号，不填都指自己。project、grant：经理岗位。project_archive：项目。revoke：授权编号。read_mail：信箱。workspace：工作区名。broadcast：标题。",
+				"holder, deactivate: a mailbox; unbind: a binding ID; each defaults to you. project, grant: the manager position. project_archive: the project. revoke: the grant ID. read_mail: the mailbox. workspace: its name. broadcast: the title."),
+			reason: S("理由。", "Why."),
+			position: S("holder、retire：岗位名。", "holder, retire: the position."),
+			params: { type: "object", description: [
+				"project：{name, workspace_refs, description?, visibility?}。project_archive：{archived}。grant：{scope:[\"prj-2\"], actions:[\"project.manage\"], expires_at?}。retire：{cancel_work?}。workspace：{path, project_ref?}，改指已有的加 expected_path 写原路径。read_mail：{letter_ids}。broadcast：{body}。",
+				"project: {name, workspace_refs, description?, visibility?}. project_archive: {archived}. grant: {scope:[\"prj-2\"], actions:[\"project.manage\"], expires_at?}. retire: {cancel_work?}. workspace: {path, project_ref?}, plus expected_path (the current path) to repoint one. read_mail: {letter_ids}. broadcast: {body}."] },
+			create: { type: "object", description: [
+				"holder 要新建岗位时填。已有项目的岗位：{position:{project_ref:\"prj-2\"}}，组织岗位填 null。连项目一起建：position=promo.lead，create={position:{}, project:{name:\"推广\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}。",
+				"For holder, to create the position. In an existing project: {position:{project_ref:\"prj-2\"}}; null for an organization role. With its project: position=promo.lead, create={position:{}, project:{name:\"Promotion\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}."] },
+			operation_ref: OPERATION_REF,
+		}, ["kind", "reason"]),
+	read("office_request_list", "request.list",
+		"列自己的申请和你能批的申请。", "Your requests, and those you can decide.", {
+			state: S("默认 pending。", "Defaults to pending.", { enum: ["all", "pending", "done", "refused", "withdrawn", "revoked"] }),
+			limit: I("每页条数。", "Page size.", { minimum: 1, maximum: 100 }),
+			cursor: I("上一页的 next_cursor。", "next_cursor from the previous page.", { minimum: 1 }),
+		}),
+	write("office_request_decide", "request.decide",
+		"处理送到你这里的申请，或收回自己的。", "Decide a request sent to you, or take back your own.", {
+			request_ref: S("申请编号。", "Request ID."),
+			decision: S("approve 批准，refuse 拒绝，escalate 转上一级，to_user 直接转 Boss，withdraw 收回自己的申请，revoke 撤销已批的读信。",
+				"approve; refuse; escalate to the next tier; to_user for Boss; withdraw your own; revoke an approved read_mail.",
+				{ enum: ["approve", "refuse", "escalate", "to_user", "withdraw", "revoke"] }),
+			reason: S("理由。", "Why."),
+			expected_version: I("你看到的申请版本。", "The request version you read."),
+		}, ["request_ref", "decision"]),
+	read("office_grant_list", "grant.list",
+		"列你能看到的授权。", "List the grants you can see.", {
+			project_ref: PROJECT,
+			subject_ref: S("只看授给这个人或岗位的。", "Only those given to this person or position."),
+			include_revoked: B("false 只看还有效的。", "false lists only those still in force."),
+		}),
+	write("office_handover_return", "handover.return",
+		"交还自己的岗位。信、Work 和待办留在岗位上。", "Give up a position you hold. Its mail, Work and to-dos stay with it.",
+		{ position: POSITION }, ["position"]),
+	write("office_coord_respond", "coord.respond",
+		"答复 Work 受阻的通知。", "Answer a notice that a Work is blocked.", {
+			item: S("通知的信件编号。", "The notice's letter ID."),
+			choice: S("handle 自己接手，delegate 交回承办人，wait 继续等。", "handle it yourself, delegate to the assignee, or wait.", { enum: ["handle", "delegate", "wait"] }),
+			reason: S("理由。", "Why."),
+			deadline: I("wait 必填：等到什么时候，Unix 秒。", "Required for wait: until when, in Unix seconds."),
+		}, ["item", "choice"]),
+
+	read("office_position_profile", "position.profile",
+		"看岗位职责，以及你能不能改。", "A position's duties, and whether you may edit them.", { position: POSITION }, ["position"]),
+	write("office_position_duties_set", "position.duties.set",
+		"更新岗位职责，在任的人会收到通知。", "Replace a position's duties. Its holder is told.", {
+			position: POSITION,
+			duties: A(STRING, "完整的新职责。", "The full new list."),
+			expected_duties: A(STRING, "office_position_profile 读到的职责，原样填。", "The list from office_position_profile, unchanged."),
+		}, ["position", "duties", "expected_duties"]),
+	read("office_position_knowledge_read", "knowledge.read",
+		"读岗位经验。", "Read a position's knowledge.", {
+			position: POSITION,
+			version: I("看某个旧版本。", "Read an older snapshot.", { minimum: 1 }),
+		}, ["position"]),
+	write("office_position_knowledge_update", "knowledge.update",
+		"维护岗位经验，改之前先读。", "Maintain a position's knowledge. Read it before editing.", {
+			position: POSITION,
+			action: { type: "string", enum: ["add", "replace", "remove", "restore"] },
+			id: S("replace、remove：条目号，如 K3。", "replace, remove: the entry, e.g. K3."),
+			text: S("add、replace：正文。", "add, replace: the text."),
+			section: S("主题。", "Topic heading."),
+			why: S("来由，比如哪次事故。", "The incident or reason behind it."),
+			use_for: S("general 通用，plan 派工时，execute 做事时，review 审核时。", "general, or when you plan, execute or review Work.", { enum: ["general", "plan", "execute", "review"] }),
+			when: A(STRING, "只用于这些项目（prj-3）或路径（office/lib）。general 留空，plan 只看项目。",
+				"Only for these projects (prj-3) or paths (office/lib). Empty for general; plan matches projects only.", { maxItems: 8 }),
+			expected_version: I("replace、remove：条目的版本。restore：岗位当前版本。", "replace, remove: the entry's version. restore: the position's current version.", { minimum: 0 }),
+			to_version: I("restore：要恢复的版本。", "restore: the snapshot to restore.", { minimum: 1 }),
+		}, ["position", "action"]),
+
+	read("office_usage_read", "usage.read",
+		"看自己或项目的模型用量。", "Model usage, yours or a project's.", {
+			project_ref: S("看这个项目，不填看自己。", "This project; omit for yourself."),
+			group_by: S("binding 按会话分组。", "binding groups by session.", { enum: ["binding"] }),
+			limit: LIMIT,
+			cursor: CURSOR,
+		}),
+	read("office_release_status", "release.status",
+		"看各窗口加载的邮局版本、额度和投递情况。", "Which Office version each window loaded, with quota and delivery state.", {
+			project_ref: S("管多个项目时填。", "Needed if you manage several projects."),
+		}),
+	read("office_resource_list", "resource.inventory",
+		"列本机 Skills 和 MCP。", "List local Skills and MCP servers.", {
+			project_ref: PROJECT,
+			workspace_ref: S("只看这个工作区。", "Only this workspace."),
+		}),
+	write("office_resource_set", "resource.visibility",
+		"开关一个本机 Skill 或 MCP。若提示归档的工作区离线，接回后再关一次。",
+		"Turn a local Skill or MCP server on or off. If told an archived workspace is offline, reconnect it and disable again.", {
+			resource_id: S("资源编号。", "Resource ID."),
+			host: S("shared 表示全部，或单个宿主：codex、claude、pi、opencode、dsh、agy。", "shared for all, or one of codex, claude, pi, opencode, dsh, agy."),
+			enabled: B("要开还是关。", "The state you want."),
+			expected_enabled: B("现在是开还是关。", "The state you see now."),
+			project_ref: PROJECT,
+			workspace_ref: S("只管这个工作区。", "Only this workspace."),
+		}, ["resource_id", "host", "enabled", "expected_enabled"]),
 ];
 
 export const TOOL_NAMES = OFFICE_TOOLS.map((t) => t.name);
 
-/** Localized, host-neutral JSON Schema (description_* collapsed to one `description`). */
-function localizeSchema(node, idx) {
-	if (Array.isArray(node)) return node.map((n) => localizeSchema(n, idx));
-	if (!node || typeof node !== "object") return node;
-	const out = {};
-	for (const [k, v] of Object.entries(node)) {
-		if (k === "description_zh" || k === "description_en") continue;
-		out[k] = localizeSchema(v, idx);
-	}
-	const d = idx === 1 ? node.description_en : node.description_zh;
-	if (d) out.description = d;
-	return out;
-}
-
-//: ★ W112：**语言的默认值只有一个定义处** —— 与 `office_core.DEFAULT_LOCALE` 同值。
-//
-//  为什么这里也要有：适配层在 `office.context` 回来之前要先把工具表注册出来（Pi 的
-//  `session_start` / OC2 的 `setup` 都是同步点），所以必须有一个"首帧语言"。以前这个首帧
-//  取自环境变量 `OFFICE_LOCALE`（生产里没人设 ⇒ 恒为 zh ⇒ **首轮工具描述是中文**，
-//  第二轮才被 `office.context.locale` 纠正）。用户 20261104 澄清：未设置默认英文。
-//
-//  纪律：这个常量**只用于首帧**。任何"以它为准"的判断都不许有 —— 真值一律来自
-//  `office.context.locale`（`office_core.resolve_locale`：箱 > 公司 > DEFAULT_LOCALE）。
-//  `test/office_locale_test.mjs` 与 `tests/fix_w112_locale_single_source_test.py` 钉住这一条。
+//: Until the session's own language is known, a host registers its tools in this one.
 export const DEFAULT_LOCALE = "en";
+export const isLocale = (loc) => loc === "zh" || loc === "en";
+export const normLocale = (loc) => isLocale(loc) ? loc : DEFAULT_LOCALE;
+const index = (locale) => normLocale(locale) === "en" ? 1 : 0;
 
-/** The one language normalisation, the same rule `office_core.norm_locale` applies.
- *
- *  Callers still resolve the real value (mailbox > company > default) before asking; this is the
- *  normalisation those resolutions end with, not a second resolution.
- */
-export function isLocale(loc) {
-	return loc === "zh" || loc === "en";
+/** A schema in one language. `description` is also a field name in some schemas, so only a pair is text. */
+function localize(node, idx) {
+	if (Array.isArray(node)) return node.map((n) => localize(n, idx));
+	if (!node || typeof node !== "object") return node;
+	return Object.fromEntries(Object.entries(node).map(([k, v]) =>
+		[k, k === "description" && Array.isArray(v) ? v[idx] : localize(v, idx)]));
 }
 
-export function normLocale(loc) {
-	return isLocale(loc) ? loc : DEFAULT_LOCALE;
-}
+/** The shared tool catalog in one language. */
+export const toolSpecs = (locale = DEFAULT_LOCALE) => OFFICE_TOOLS.map((t) => localize(t, index(locale)));
 
-export function workInstructions(locale) {
-	return WORKFLOW[normLocale(locale) === "en" ? 1 : 0];
-}
+const MANAGER = ["你是邮局里的经理 %s。", "You are a manager in Office: %s. "];
+const WORKFLOW = [
+	"Work 是你和用户共用的待办清单。当经理时，用户提了需求，动手前先用 office_work_create(objective) 记一件，标题用用户的话，现在做不了的另记一件并加 planned=true。要翻很多材料的杂活和调研，像子代理一样派给临时工：再建一件，填 parent_work_ref 和 temporary=true。互不相干的一次派几件，派出去的不用自己再做。手上有别的就接着做，没有就结束本轮，回执会叫醒你。开工和收工时看一眼清单，时机到了的接着做。设计、代码、判断和一两步的小活自己做。整套回归交常驻助理。返工沿用原单。周期检查等人决定时可暂停。",
+	"Work is the to-do list you share with the user. As a manager, before starting on a request, record it with office_work_create(objective) in their words, and anything that must wait with planned=true. It is also your subagent (parent_work_ref, temporary=true): use it for research and reading-heavy chores. Send independent ones together and leave that part to them. Carry on with the rest or end the turn; the receipt wakes you. Glance at the list when you start and finish, and pick up what is ready. Keep design, code, judgement and one-step jobs. Full regression goes to a standing assistant. Revisions stay on the same Work. Pause recurring checks while waiting for a decision.",
+];
 
-/** The shared tool catalog. Core authorizes each operation when called. */
-export function toolSpecs(locale = DEFAULT_LOCALE) {
-	const idx = normLocale(locale) === "en" ? 1 : 0;
-	return OFFICE_TOOLS.map((t) => ({
-		name: t.name, op: t.op, write: t.write,
-		label: t.label[idx], description: t.description[idx],
-		parameters: localizeSchema(t.parameters, idx),
-	}));
+/** What a host tells the model at startup. `context` is the caller's office.context when already known. */
+export function workInstructions(locale, context) {
+	const idx = index(locale);
+	const seats = context?.capabilities?.management ? context.positions.map((p) => "@" + p.role).join(", ") : "";
+	return (seats && MANAGER[idx].replace("%s", seats)) + WORKFLOW[idx];
 }

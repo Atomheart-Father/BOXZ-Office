@@ -1,11 +1,4 @@
-"""Grant facts and their authorization rules, bound to Core's transaction primitives.
-
-A grant is the only delegated ability, and there is one kind: `project.manage` (the fixed action
-catalogue is `grant_actions.json`; an unknown action is refused). This module owns issuing,
-revoking, showing and listing grants and the "does this actor's current grant cover those projects"
-reading. Core owns the connection, the transaction, idempotency/audit storage and who the
-administrators are.
-"""
+"""Grant facts and their authorization rules, bound to Core's transaction primitives."""
 import datetime
 import json
 import re
@@ -259,7 +252,6 @@ class GrantOperations:
         self._check_actor(actor)
         now_ts = due.now() if now_ts is None else now_ts
         now = self._now(now_ts)
-        # ★ H1：可见性是**一条**规则（`_grant_visible_to`），show 与 list 都问它。
         with self._txn(read_only=True) as conn:
             see_all = actor == self._request_user() or self._is_governance(conn, actor)
             rows = conn.execute(f"SELECT g.*,d.due_at FROM grants g {GRANT_EXPIRY_JOIN}").fetchall()
@@ -297,6 +289,4 @@ class GrantOperations:
                            "active": sum(1 for g in out if g["state"] == "active"),
                            "expired": sum(1 for g in out if g["state"] == "expired"),
                            "revoked": sum(1 for g in out if g["state"] == "revoked")},
-                "visible": "all" if see_all else "mine",
-                "note": ("看到的是全部授权" if see_all else
-                         "只列出与你相关的授权（发给你的、你发出的）；要全部需要管理员")}
+                "visible": "all" if see_all else "mine"}

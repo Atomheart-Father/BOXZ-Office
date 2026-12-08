@@ -9,7 +9,7 @@ struct HarnessPage: View {
     var body: some View {
         ScrollViewReader { proxy in
             PageScaffold {
-                PageTitle(title: Page.host.title, fixture: desk.isFixture) { stats }
+                PageTitle(title: Page.host.title) { stats }
                 PanelBody(panel: desk.hosts) { page in
                     let groups = groupedByHost(page.threads, harness: \.harness)
                     VStack(alignment: .leading, spacing: 28) {
@@ -47,11 +47,9 @@ struct HarnessPage: View {
                 Text(g.name).font(Theme.Font.sectionTitle).tracking(Theme.Track.blockTitle)
                 Text(tr("\(g.items.count) 个会话", "\(g.items.count) \(pl(g.items.count, "session"))")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
                 Spacer(minLength: 0)
-                let blocked = g.items.first.map { desk.fixtureBlocksWrite(.unbind(bindingID: $0.id, label: $0.title)) } ?? true
-                BoxButton(title: tr("全部下线", "Take all offline"), disabled: blocked) {
+                BoxButton(title: tr("全部下线", "Take all offline")) {
                     desk.askOffline(title: tr("全部下线 · ", "Take all offline · ") + g.name, bindings: g.items.flatMap(\.bindings))
                 }
-                .help(blocked ? tr("模拟数据，不能写", "Sample data: cannot write") : "")
             }
             .padding(.top, 12).padding(.bottom, 12)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 310), spacing: 12, alignment: .topLeading)], alignment: .leading, spacing: 10) {
@@ -72,6 +70,7 @@ func hostName(_ harness: String?) -> String {
     case "pi": "Pi"
     case "dsh": "DeepSeek Harness"
     case "agy": "Antigravity CLI"
+    case "temporary": tr("临时工", "Temporary workers")
     case .some(let h) where !h.isEmpty: h
     default: tr("来源未知", "Unknown source")
     }
@@ -107,37 +106,38 @@ private struct BindingCard: View {
                         mailbox(address, label: tr("个人信箱", "Personal inbox"), secondary: true)
                     }
                 }
-                if let quota = binding.quota, ["exhausted", "blocked", tr("已阻塞", "Blocked")].contains(quota) {
-                    Text(Labels.quota("exhausted")).font(Theme.Font.small).foregroundStyle(Theme.bad)
+                if binding.quotaBlocked {
+                    Text(tr("额度用完", "Quota exhausted")).font(Theme.Font.small).foregroundStyle(Theme.bad)
                 }
             }
             Spacer(minLength: 0)
-            Menu {
-                if !roles.isEmpty {
-                    ForEach(personal, id: \.self) { address in
-                        Button(personal.count == 1 ? tr("个人信箱", "Personal inbox") : address) { desk.openSeat(address) }
-                    }
-                }
-                if !thread.sessionRef.isEmpty {
-                    Button(tr("复制会话编号", "Copy session ID")) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(thread.sessionRef, forType: .string)
-                    }
-                }
-                Button(tr("下线", "Take offline"), role: .destructive) {
-                    desk.askOffline(title: tr("下线 · ", "Take offline · ") + thread.title, bindings: thread.bindings)
-                }
-                .disabled(desk.fixtureBlocksWrite(.unbind(bindingID: binding.bindingID, label: thread.title)))
-            } label: {
-                Image(systemName: "ellipsis").accessibilityLabel(tr("会话操作", "Session actions"))
+            BoxMenu(title: tr("会话操作", "Session actions"), rows: actions(roles: roles, personal: personal)) { active in
+                Image(systemName: "ellipsis").frame(width: 28, height: 24)
+                    .foregroundStyle(active ? Theme.paper : Theme.ink)
+                    .background(active ? Theme.ink : .clear, ignoresSafeAreaEdges: [])
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             HeldMark(desk: desk, key: "unbind:" + binding.bindingID)
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .overlay(Rectangle().strokeBorder(focused ? Theme.ink : Theme.wire,
                                           lineWidth: focused ? 2 : Theme.Line.hair).allowsHitTesting(false))
         .id(thread.id)
+    }
+
+    private func actions(roles: [String], personal: [String]) -> [MenuRow] {
+        var rows = roles.isEmpty ? [] : personal.map { address in
+            MenuRow(title: personal.count == 1 ? tr("个人信箱", "Personal inbox") : address) { desk.openSeat(address) }
+        }
+        if !thread.sessionRef.isEmpty {
+            rows.append(MenuRow(title: tr("复制会话编号", "Copy session ID")) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(thread.sessionRef, forType: .string)
+            })
+        }
+        rows.append(MenuRow(title: tr("下线", "Take offline"), danger: true) {
+            desk.askOffline(title: tr("下线 · ", "Take offline · ") + thread.title, bindings: thread.bindings)
+        })
+        return rows
     }
 
     private func mailbox(_ address: String, label: String, secondary: Bool = false, sessionID: String? = nil) -> some View {
@@ -147,7 +147,7 @@ private struct BindingCard: View {
         return Button { desk.openSeat(address) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label).font(secondary ? Theme.Font.small.weight(.semibold) : Theme.Font.rowTitle)
-                    .lineLimit(1)
+                    .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
                 Text(pendingDeliveryText(desk.deliveryPending(address)))
                     .font(Theme.Font.small).foregroundStyle(Theme.ink3)
             }

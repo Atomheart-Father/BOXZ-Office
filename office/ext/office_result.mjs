@@ -10,54 +10,20 @@ import RESULT_TEXT from "./office_result_text.json" with { type: "json" };
 
 const GUIDE = Object.fromEntries(
 	Object.entries(RESULT_TEXT.guide).map(([k, e]) => [k, [e.zh, e.en]]));
-;
 
-/** ★ W194：`no_controlled_endpoint` 的**可证实原因** → 一句话（与宿主无关的口径；宿主只给状态码）。
- *  one language per session. */
 const NO_ENDPOINT_STATE = Object.fromEntries(
 	Object.entries(RESULT_TEXT.no_endpoint_state).map(([k, e]) => [k, [e.zh, e.en]]));
-;
-export const NO_ENDPOINT_STATES = Object.keys(NO_ENDPOINT_STATE);
-
-/**
- * One refusal code -> one sentence in the session's language, with the adapter's detail appended.
- *
- * Adapters use the same language normalisation and fallback for missing text.
- *
- * @param {Record<string, () => [string, string]>} table code -> [zh, en]
- * @param {string} reason stable code; an unknown one falls back to `detail`, else to the code itself
- * @param {string} locale the session's one language (mailbox > company > default, resolved by the caller)
- * @param {*} [detail] short, language-neutral fact (e.g. a mailbox name)
- */
-export function sayReason(table, reason, locale, detail) {
-	const entry = table?.[reason];
-	if (!entry) return detail ? String(detail) : String(reason);
-	const en = normLocale(locale) === "en";
-	const text = entry()[en ? 1 : 0];
-	if (!detail) return text;
-	return `${text}${en ? ` (${detail})` : `（${detail}）`}`;
-}
 
 // Fields the model never acts on: the adapter's concurrency baseline (the integer Work version), digests,
 // Binding/source bookkeeping and legacy fields from older Office servers.
-// ★ R3-W181.1: letter ids and timestamps are NOT bookkeeping. The old list also hid
-// `letter_id`, `created_at` and `recorded_at`; with the one-JSON rule that made letter.send's
-// exact id and work_get's timestamps disappear from the only copy. They stay: business ids and
-// times the employee has to act on, on every host (Pi/OC/MCP share this renderer).
+// Letter ids and times are not bookkeeping: they stay.
 const INTERNAL = new Set(["ok", "sub_digest", "binding",
 	"sources", "navigation", "epoch_at_submit", "body_sha256"]);
 const QUIET_FALSE = new Set(["has_more", "truncated", "waiting"]);
 // an empty list that answers a question ("nothing", "no role here", "nothing you can do") stays visible
 const KEEP_EMPTY = new Set(["items", "your_roles", "available_actions", "work_participants"]);
 
-/** The success payload as the model reads it: same keys and values, minus internal and empty fields.
- *
- *  One argument: the three filters below are decided **by key** (`INTERNAL` / `QUIET_FALSE` /
- *  `KEEP_EMPTY`), and each one is applied where the key is in hand, inside this loop. There used to
- *  be a second parameter `key` that every recursive call passed and nothing ever read -- the third
- *  time a signature in this wave claimed something the body did not do (after the daemon client's
- *  and `runEntry`'s `timeoutMs`, and `writeActivity`'s `sessionID`).
- */
+/** The success payload as the model reads it: same keys and values, minus internal and empty fields. */
 export function compact(v) {
 	if (Array.isArray(v)) return v.map(compact).filter((x) => x !== undefined);
 	if (v && typeof v === "object") {
@@ -93,7 +59,6 @@ export function renderToolResult(result, locale = DEFAULT_LOCALE, options = {}) 
 		const endpointGuide = code === "no_controlled_endpoint" && NO_ENDPOINT_STATE[result.state]?.[idx];
 		const msg = !endpointGuide && localizedMessage ? String(localizedMessage).replace(new RegExp(`^${code}: `), "") : "";
 		if (msg) lines.push(msg);
-		// 原因可证实时用具体那句（业务口径在本共享层，不在宿主里）；否则用兜底那句。
 		const g = endpointGuide || GUIDE[code]?.[idx];
 		if (g) lines.push(g);
 		const d = result.detail;
@@ -101,8 +66,6 @@ export function renderToolResult(result, locale = DEFAULT_LOCALE, options = {}) 
 		const extra = d && typeof d === "object"
 			? Object.fromEntries(Object.entries(d).filter(([k, x]) => k !== "reason_code" && !msg.includes(String(x))))
 			: {};
-		if (result.retry_ref) lines.push(`retry_ref: ${result.retry_ref}`);
-		if (result.retry_hint) lines.push(String(result.retry_hint));
 		if (Object.keys(extra).length) lines.push(JSON.stringify(extra));
 		if (result.reason_code) lines.push(`reason_code=${result.reason_code}`);
 		const details = { ...fields, message: endpointGuide || localizedMessage };
@@ -128,8 +91,7 @@ export function renderToolResult(result, locale = DEFAULT_LOCALE, options = {}) 
  *
  *   ok       — Core answered; `result` is the business payload.
  *   refused  — Core explicitly refused: `code` + `message` say why and what to do next.
- *   unknown  — the transport cannot say whether the write happened; `retry_ref` (when the op has
- *              one) is the only thing that may be carried back, unchanged.
+ *   unknown  — the transport cannot say whether the write happened.
  *
  * `sent === false` is the transport's own fact, not a judgement: it means no frame ever left this
  * process, so "refused because nothing was reachable" is provable and is NOT an empty result.
@@ -159,7 +121,7 @@ export function outcomeOf(result) {
  * Exit code for one result: 0 ok / 2 refused / 3 nothing was sent / 4 unknown.
  *
  * 3 and 2 are separate because "the line is not reachable" is not "the request was refused", and 4
- * forbids an automatic retry (the caller must re-send with the same act_key / retry_ref, or verify).
+ * forbids an automatic retry (the caller must re-send the same request, or verify).
  */
 export function exitCodeOf(result) {
 	const state = outcomeOf(result);

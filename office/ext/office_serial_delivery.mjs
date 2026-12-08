@@ -2,7 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {lstatSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {createPiRoundClient, readDescriptor, isCreated} from './office_pi_round.mjs';
+import {createRoundClient, readDescriptor, isCreated} from './office_round.mjs';
 
 export const good = x => x && typeof x === 'object' && x.ok !== false && !x.refused;
 export const nonempty = x => typeof x === 'string' && x.length > 0;
@@ -196,7 +196,7 @@ async function receiveCodexBatch(client, state, event) {
     received.push(part);
   }
   for (const part of received) {
-    const ack = await client.wakeAck(part.unit, part.frame.due_key, undefined, part.frame.due_version);
+    const ack = await client.wakeAck(part.unit, part.frame.due_key, part.frame.due_version);
     if (!good(ack) && ack?.code !== 'not_found' && ack?.reason_code !== 'unit_not_carried') pending = true;
   }
   if (Number.isFinite(event.terminal_ts)) {
@@ -229,9 +229,9 @@ async function receiveCodexHistory(client, descriptor, event) {
   return {tokens:received};
 }
 
-export async function handleSerialDelivery({event, mode, descriptorPath, clientFactory = createPiRoundClient, waitMs = 60000, promptMatches = (prompt, text) => prompt === text, claude, nativeStart = false, stopCanStart = true, dueKey = null, collectUsage = true, absentMarker = null, codexNative = false, nativeTerminalViaPoll = false, expectedOffer, attempted = false, observedAttempted, codexQueue, queuedItem, windowOpen = () => true, reportWaitError = () => {}, hostPid}) {
+export async function handleSerialDelivery({event, mode, descriptorPath, clientFactory = createRoundClient, waitMs = 60000, promptMatches = (prompt, text) => prompt === text, claude, collectUsage = true, absentMarker = null, codexNative = false, nativeTerminalViaPoll = false, expectedOffer, attempted = false, observedAttempted, codexQueue, queuedItem, windowOpen = () => true, reportWaitError = () => {}, hostPid, sessionRef}) {
   const d = readDescriptor(descriptorPath);
-  const session = event?.session_id;
+  const session = sessionRef ?? event?.session_id;
   if (!d || !nonempty(session) || d.hostSessionRef !== session) return {status: 'unknown', reason: 'session_or_descriptor'};
   const client = clientFactory({socketPath: d.socketPath, tokenFile: d.tokenFile}).setConnBox(d.actor);
   const retryAuth = () => {
@@ -435,7 +435,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
         if (pending.status) return pending;
         if (mode === 'prepare' && pending.frame.kind !== 'batch_round') return {status:'unknown', reason:'retired_wake'};
         if (mode === 'prepare') return {status: 'unknown', reason: 'pending', text: pending.text, offer:pending.offer,
-          ...(codexNative && pending.frame.kind === 'batch_round' ? {batch: true, queueAttempted: pending.queueAttempted === true} : {})};
+          queueAttempted: pending.queueAttempted === true};
         if (pending.recoveryFailed) return {status: 'unknown', reason: 'recover'};
         const {due_key, due_version} = pending.frame;
         const skip = [Number.isInteger(due_version) ? `${due_key}#${due_version}` : due_key];
@@ -450,7 +450,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
         if (!windowOpen()) return {status: 'window_closed'};
         if (!good(received) || !Array.isArray(received.frames)) return {status: 'unknown', reason: 'await', error:received?.code};
         const units = Array.isArray(received.units) ? received.units : [];
-        frame = received.frames.find(f => f?.kind === 'batch_round' && units.includes(f.unit) && (!dueKey || f.due_key === dueKey));
+        frame = received.frames.find(f => f?.kind === 'batch_round' && units.includes(f.unit));
         if (mode === 'prepare' && !frame) return {status: 'unknown', reason: 'frame'};
         if (received.frames.length && !frame) return {status: 'unknown', reason: 'unsupported_frame'};
       } while (!frame);
@@ -485,24 +485,22 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
       const s = (await client.serialState('read')).state;
       if ((!s || s.prompt !== event.prompt_id) && event.hook_event_name === 'Stop' && nonempty(event.prompt_id)) {
         await client.endNative(event.prompt_id);
-        if (codexNative && (event.historical || nativeTerminalViaPoll)) return {status:'finished'};
+        if (nativeTerminalViaPoll) return {status:'finished'};
         const ended = observedStop?.turn === event.prompt_id ? observedStop.result
           : await client.hostEvent('turn_end', event.terminal_ts ?? Math.floor(Date.now()/1000),
               {turn_id: event.prompt_id, act_key: `${codexNative ? 'codex' : 'claude'}:turn_end:${event.prompt_id}`});
         return good(ended) ? {status: codexNative ? 'turn_end_reported' : 'finished'} : unknownEnd(ended);
       }
-      if (!codexNative && event.hook_event_name === 'UserPromptSubmit' && (!s || !promptMatches(event.prompt, s.text))
+      if (event.hook_event_name === 'UserPromptSubmit' && (!s || !promptMatches(event.prompt, s.text))
           && await claude?.receiveLateWake(client, event, promptMatches)) return {status:'running'};
       if (!s || s.session !== session) return {status: 'unknown', reason: 'no_pending'};
       if (event.hook_event_name === 'UserPromptSubmit') {
         if (s.phase !== 'handed' || !nonempty(event.prompt_id) || !promptMatches(event.prompt, s.text))
           return {status: 'unknown', reason: 'prompt'};
-        if (s.frame.kind === 'batch_round') {
-          const out = await client.recordAdmission(s.unit, s.token, event.prompt_id);
-          if (!good(out) || !out.recorded) return {status: 'unknown', reason: 'admission'};
-        }
+        const out = await client.recordAdmission(s.unit, s.token, event.prompt_id);
+        if (!good(out) || !out.recorded) return {status: 'unknown', reason: 'admission'};
         s.prompt = event.prompt_id; s.phase = 'admitted'; await client.serialState('write', s);
-        if (!nativeStart) return {status: 'admitted'};
+        return {status: 'admitted'};
       }
       if (!nonempty(event.prompt_id) || event.prompt_id !== s.prompt) return {status: 'unknown', reason: 'prompt_id'};
       if (event.hook_event_name === 'StopFailure' && s.phase === 'admitted') {
@@ -511,49 +509,28 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
         await client.serialState('clear');
         return {status:'finished'};
       }
-      if ((nativeStart || ['MessageDisplay', 'PostToolUse'].includes(event.hook_event_name)
-           || (stopCanStart && event.hook_event_name === 'Stop')) && s.phase === 'admitted') {
-        if (s.frame.kind === 'batch_round') {
-          const run = await client.runBegin(s.unit, s.token, s.owner, s.prompt);
-          if (!good(run) || !run.recorded) return {status: 'unknown', reason: 'run'};
-        }
-        const fields = {attempt_id:s.attempt};
-        if (codexNative) {
-          fields.turn_id = s.prompt;
-          if (Number.isFinite(event.started_ts) && Number.isFinite(event.terminal_ts) && event.terminal_ts >= event.started_ts) {
-            // A recovered terminal turn must never briefly appear as an expired live attempt.
-            fields.terminal_ts = event.terminal_ts;
-            fields.act_key = `codex:recovered_attempt:${s.attempt}`;
-          }
-        }
-        const started = await client.hostEvent('round.started', event.started_ts ?? Math.floor(Date.now()/1000), fields);
+      // From here on only Claude's hooks arrive: Codex turns are read back from its history.
+      if (['MessageDisplay', 'PostToolUse', 'Stop'].includes(event.hook_event_name) && s.phase === 'admitted') {
+        // The native prompt already matched the frozen handoff. The exact captured payload and
+        // prompt ID survive changes to the sending channel's owner.
+        const run = await client.runBegin(s.unit, s.token, undefined, s.prompt, s.frame.text);
+        if (!good(run) || !run.recorded) return {status: 'unknown', reason: 'run'};
+        const started = await client.hostEvent('round.started', Math.floor(Date.now()/1000), {attempt_id:s.attempt});
         if (!good(started)) return {status: 'unknown', reason: 'started'};
-        if (s.frame.kind === 'batch_round') {
-          const settled = await client.settle(s.unit, s.token, 'accepted', s.prompt);
-          if (!good(settled) || settled.state !== 'accepted') return {status: 'unknown', reason: 'settle'};
-        }
         s.phase = 'running'; s.ackUnknown = true; await client.serialState('write', s);
-        const ack = await client.wakeAck(s.unit, s.frame.due_key, undefined, s.frame.due_version);
+        const ack = await client.wakeAck(s.unit, s.frame.due_key, s.frame.due_version);
         s.ackUnknown = !(ack?.code === 'not_found' || (good(ack) && ack.taken)); await client.serialState('write', s);
         if (event.hook_event_name !== 'Stop') {
-          if (s.frame.kind === 'batch_round' && !s.ackUnknown) await client.serialState('clear');
+          if (!s.ackUnknown) await client.serialState('clear');
           return {status: 'running', ack: s.ackUnknown ? 'unknown' : 'taken'};
         }
       }
       if (['Stop', 'StopFailure'].includes(event.hook_event_name) && s.phase === 'running') {
-        if (s.frame.kind === 'batch_round') {
-          const out = await client.consume(s.unit, {type: 'agent_settled', aborted: event.hook_event_name === 'StopFailure'}, s.owner, s.token);
-          if (!good(out) || !out.recorded) return {status: 'unknown', reason: 'consume'};
-        }
+        const out = await client.endNative(s.prompt);
+        if (!good(out) || !out.recorded) return {status: 'unknown', reason: 'consume'};
         if (!s.stopTs) { s.stopTs = event.terminal_ts ?? Math.floor(Date.now()/1000); await client.serialState('write', s); }
-        if (codexNative && !good(await client.hostEvent('turn_end', s.stopTs,
-          {attempt_id:s.attempt, attempt_only:true, act_key:`codex:attempt_end:${s.attempt}`})))
-          return {status: 'unknown', reason: 'turn_end'};
-        if (!codexNative || (!event.historical && !nativeTerminalViaPoll)) {
-          const fields = codexNative ? {turn_id:s.prompt, act_key:`codex:turn_end:${s.prompt}`} : {attempt_id:s.attempt};
-          const ended = await client.hostEvent('turn_end', s.stopTs, fields);
-          if (!good(ended)) return unknownEnd(ended);
-        }
+        const ended = await client.hostEvent('turn_end', s.stopTs, {attempt_id:s.attempt});
+        if (!good(ended)) return unknownEnd(ended);
         await client.serialState('clear');
         if (observedStop && !good(observedStop.result)) return unknownEnd(observedStop.result);
         return {status: 'finished'};

@@ -1,20 +1,4 @@
-"""成果可回读 —— 一条纵切：交上去的字节能按**那一版**再读回来。
-
-这一条纵切只有两件事，两头都以字节为准：
-
-  · **写入**：把提交清单里每一项按内容寻址核一遍（`<store>/<sha256 hex>` 里真有这份字节，且它的
-    sha256 逐位等于声明的版本），核不到的**不拒收**（协议原文：接受并记 unverified），但必须把
-    结论记在**这一项**上 —— 自报的 SHA 不会因为"提交成功"就变成核实过。
-  · **读出**：给定（提交，文件，版本）时，先判这个人读不读得到这件 Work，再判这一对
-    ref@版本在不在那次提交里，最后从库里取出**这一份**字节并复核摘要。三件事各自给不同的拒绝，
-    不合并成一个"读不到"。
-
-`sub_ref` 是唯一入口：一次提交就是一组 (ref, version)；没有"文件路径"这一层，所以读回不依赖
-任何人当时的工作树。页面后置 —— 这里只给可执行的事实，不做展示形状。
-
-库的布局是 schema 级事实：一项成果的字节就放在 `<store>/<sha256 hex>`，没有第二份副本。
-本模块解析版本令牌并核对完整摘要，不猜缺失的字节。
-"""
+"""成果可回读 —— 一条纵切：交上去的字节能按**那一版**再读回来。"""
 import hashlib
 import json
 import os
@@ -195,9 +179,9 @@ def change_set_of(raw):
 def check_ref_shape(ref, *, what="ref", path=True):
     """Validate logical references and the stricter subset used as artifact paths."""
     require_text(ref, what, limit=200)
-    if any(ch.isspace() for ch in ref):
-        raise ResultRefused("invalid_request", "%s 不能含空白" % what,
-                            en="%s must not contain whitespace" % what, field=what)
+    if "\n" in ref or ref != ref.strip() or (not path and any(ch.isspace() for ch in ref)):
+        raise ResultRefused("invalid_request", "%s 不能含换行或首尾空格" % what,
+                            en="%s must not contain line breaks or outer spaces" % what, field=what)
     if ref.startswith("/") or ref.endswith("/"):
         raise ResultRefused("invalid_request", "%s 不能以 / 开头或结尾" % what,
                             en="%s must not start or end with /" % what, field=what)
@@ -270,16 +254,16 @@ def now_text(now_ts=None):
 
 
 def record_result(conn, actor, *, work_ref, change_set, store_root, epoch, act_key, note="",
-                  final=False, now_ts=None, staged_bytes=None, note_only=False):
+                  final=False, now_ts=None, staged_bytes=None):
     """写一次提交（`subs` 一行），返回这次提交的事实。
 
     `final`：1.1 的最终交付标记，原样写进 `subs.final`。收不收、会不会因此关闭 Work 是审核/终交
     那一步的事，不在这里决定。
     """
     require_actor(actor)
-    if not isinstance(change_set, (list, tuple)) or (not change_set and not (note_only and isinstance(note, str) and note.strip())):
-        raise ResultRefused("invalid_request", "change_set 至少一条成果",
-                            en="change_set needs at least one result")
+    if not isinstance(change_set, (list, tuple)) or (not change_set and not (isinstance(note, str) and note.strip())):
+        raise ResultRefused("invalid_request", "没有文件时，把结论写在 note",
+                            en="With no file, put the result in note", field="note")
     checked, seen = [], set()
     for item in change_set:
         if not isinstance(item, dict):
@@ -317,20 +301,7 @@ def record_result(conn, actor, *, work_ref, change_set, store_root, epoch, act_k
 
 
 def may_read_work(conn, actor, row, prow, *, management=None, holders=None):
-    """**唯一**的"这个人读不读得到这件 Work"。
-
-    只在 `work_result` 里实现一次：它是这一族模块里最底层的一个（只 import 标准库），
-    所以 `work_business` 的 `work.get`/`work.list` 与成果回读共用它，写不出第二份。
-
-    · 共享项目：登记在册的员工都能读（含历史提交）；
-    · 私密项目：承办、审核、或持本项目 `project.manage` 的人；承办/审核可以是**岗位地址**
-      （岗位不持有会话、现任才持有），所以 `holders` 里的岗位也算 —— 否则"岗位派工给的活
-      自己能交、却读不回自己的成果"；
-    · `management` 必给：有没有本项目的 `project.manage`（Core 给，含有效期/撤销/scope 覆盖/岗位现任）。
-      **不在这里再查一遍 `grants`**。发版、资源状态也问它，没有第二份。
-
-    判据只看**现存事实**（`projects.visibility`、`work.assignee_ref`/`reviewer_ref`），不看历史。
-    """
+    """**唯一**的"这个人读不读得到这件 Work"。"""
     if prow is None or row is None:
         return False
     if (prow["visibility"] or "shared") != "private":
@@ -345,15 +316,7 @@ def may_read_work(conn, actor, row, prow, *, management=None, holders=None):
 
 
 def require_read_work(conn, actor, row, prow, *, management=None, holders=None):
-    """读权那道门：判据只有 `may_read_work` 一处，这句话也只有一处。
-
-    **一件 Work 读得到 = 它的成果读得到**：展示层（`work.get`/`work.list`）与字节层
-    （`read_by_path`）问的是同一句，不给两套话术 —— 曾经一边说"读不到这件
-    Work"、一边说"读不到这件 Work 的成果"，同一次拒绝在日志里长得像两件事。
-
-    `read_by_path` 必须在本门**之后**才判"这一项是什么"：否则没读权的人能从 `forbidden` 与
-    `not_found` 的差别里探测一份自己读不到的提交里有哪些文件。
-    """
+    """读权那道门：判据只有 `may_read_work` 一处，这句话也只有一处。"""
     if not may_read_work(conn, actor, row, prow, management=management, holders=holders):
         raise ResultRefused("forbidden", "读不到这件 Work",
                             en="this Work is not readable by you", work_ref=row["work_ref"])
@@ -376,16 +339,7 @@ def final_submission(conn, work):
 
 
 def _match_path(changes, path):
-    """`path` → 提交里那一项（**含删除记录**）。完整 ref 优先；没完全相同的才按路径段收尾找。
-
-    三条边界都是拿两仓夹具实测出来的：
-
-      · **完整 ref 优先**：两个登记根有重叠时（`docs/a.md` 与 `x/docs/a.md` 在同一份提交里），
-        一个完整 ref 曾经既命中"完全相同"、又命中"后缀相同"，被当成歧义拒掉 —— 而它压根不歧义。
-      · **只脆 `./` 前缀，不脆点**：`lstrip("./")` 是按**字符集**剔的，会把 `.env` 剔成 `env`，
-        于是根目录下的 dotfile 永远读不到（它要的是 `/.env` 这个收尾，真名里的点被吃掉了）。
-      · **后缀命中必须唯一**：`a.md` 同时命中两份才是**真**歧义，这时返回 None，由调用方要求写完整 ref。
-    """
+    """`path` → 提交里那一项（**含删除记录**）。完整 ref 优先；没完全相同的才按路径段收尾找。"""
     want = path or ""
     while want.startswith("./"):        # 只去掉真正的 `./` 前缀（可以叠几层）
         want = want[2:]

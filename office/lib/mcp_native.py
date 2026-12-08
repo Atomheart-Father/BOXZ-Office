@@ -1,11 +1,4 @@
-"""Native host adapters for Office shared MCP definitions.
-
-The shared definition stays in ``managed_mcp``.  This module only projects one
-registered name into the native configuration plane of each host.  Creation
-uses the host CLI where it has a native MCP command; the few remaining writes
-are deliberately narrow (one Codex table, one OpenCode server object, or the
-Office-owned DSH marker block).
-"""
+"""Native host adapters for Office shared MCP definitions."""
 from __future__ import annotations
 
 import json
@@ -254,32 +247,16 @@ def projection(host, definition, enabled=None):
 
 
 def _claude_matches(entry, expected):
-    """Claude writes empty stdio args/env explicitly; omission is equivalent.
-
-    Only stdio entries are normalized, and only on Claude's side; the Office
-    projection already omits empty values.  A string, tuple or other type is a
-    real shape difference and must stay unmatched.
-    """
-    if not isinstance(entry, dict):
-        return False
-    actual = dict(entry)
-    if expected.get("type") in ("stdio", "http"):
-        # Claude's native config may omit the transport type on a direct entry.
-        actual.setdefault("type", expected["type"])
-    if expected.get("type") == "stdio":
-        if type(actual.get("args")) is list and actual["args"] == []:
-            actual.pop("args")
-        if type(actual.get("env")) is dict and actual["env"] == {}:
-            actual.pop("env")
-    return actual == dict(expected)
+    # Claude's native config may omit the transport type on a direct entry.
+    return isinstance(entry, dict) and _same({"type": expected["type"], **entry}, expected)
 
 
 def _same(actual, expected):
-    actual, expected = dict(actual), dict(expected)
-    for key, default in (("enabled", True), ("disabled", False)):
-        if actual.pop(key, default) != expected.pop(key, default):
-            return False
-    return actual == expected
+    """Hosts may write out a default, such as empty args, that the Office projection omits."""
+    def plain(entry):
+        return {key: value for key, value in entry.items()
+                if (key, value) not in (("args", []), ("env", {}), ("enabled", True), ("disabled", False))}
+    return plain(actual) == plain(expected)
 
 
 def _read_once(reader, cache, *args):
@@ -328,15 +305,21 @@ def _dsh_foreign(text):
     return re.search(direct, stripped) is not None or re.search(flow, stripped) is not None
 
 
-def _dsh_servers(text):
-    match = re.search(re.escape(DSH_MARKER) + r"\n- id: mcp-manager\n  config:\n    servers: (\{[^\n]*\})", text)
+def _dsh_managed(text):
+    """Office's own block as (start, end, servers). DSH may have laid it out over several lines."""
+    match = re.search(re.escape(DSH_MARKER) + r"\n- id: mcp-manager\n  config:\n    servers:\s*(?=\{)", text)
     if not match:
         return None
     try:
-        value = json.loads(match.group(1))
+        servers, end = json.JSONDecoder().raw_decode(text, match.end())
     except ValueError as exc:
-        raise HostError("invalid Office DSH marker block") from exc
-    return value if isinstance(value, dict) else None
+        raise HostError("conflict: unreadable Office DSH block") from exc
+    return match.start(), end + text.startswith("\n", end), servers
+
+
+def _dsh_servers(text):
+    managed = _dsh_managed(text)
+    return managed and managed[2]
 
 
 def _disabled_names(data):
@@ -504,20 +487,12 @@ def _enabled_state(entry, host, definition, source):
         return State(source=str(source))
     if not isinstance(entry, dict):
         return State(enabled=False, conflict=f"malformed {host} MCP entry", source=str(source), can_toggle=False)
-    if definition["transport"] == "stdio":
-        # Hosts may omit semantically empty args/env; projection always carries them for codex.
-        empty = lambda key, value: (key == "env" and value == {}) or (key == "args" and value == [])
-        entry = {key: value for key, value in entry.items() if not empty(key, value)}
     if host == "agy" and "url" in entry and "serverUrl" not in entry:
         entry = {**{key: value for key, value in entry.items() if key != "url"},
                  "serverUrl": entry["url"]}
     enabled = (entry.get("disabled") is not True) if host == "agy" else (entry.get("enabled") is not False)
-    expected = projection(host, definition, enabled)
-    if definition["transport"] == "stdio":
-        expected = {key: value for key, value in expected.items()
-                    if not ((key == "env" and value == {}) or (key == "args" and value == []))}
     return State(exists=True, enabled=enabled,
-                 matches=_same(entry, expected), source=str(source))
+                 matches=_same(entry, projection(host, definition, enabled)), source=str(source))
 
 
 def scan_entries(host, workspace=None, cache=None):
@@ -762,7 +737,8 @@ def _jsonc_replace_server(target, name, entry):
 
 
 def _dsh_strip(text):
-    return re.sub(re.escape(DSH_MARKER) + r"\n- id: mcp-manager\n  config:\n    servers: [^\n]*(?:\n|$)", "", text)
+    managed = _dsh_managed(text)
+    return text[:managed[0]] + text[managed[1]:] if managed else text
 
 
 def _dsh_block(servers):
@@ -782,7 +758,8 @@ def sync_dsh(definitions, names=None):
     for definition in definitions:
         if selected is None or definition["name"] in selected:
             servers[definition["name"]] = projection("dsh", definition)
-    stripped = _dsh_strip(text).rstrip()
+    # DSH ships this file as an empty list, which nothing can follow.
+    stripped = re.sub(r"(?m)^\[\s*\]\s*$", "", _dsh_strip(text)).rstrip()
     updated = (stripped + "\n\n" if stripped else "") + _dsh_block(servers)
     if updated == text:
         return "unchanged"
@@ -1004,8 +981,7 @@ def _write_agy(definition, workspace, *, new, remove=False):
         return
     if not isinstance(entry, dict):
         raise HostError(f"agy has no entry named {name}")
-    expected = projection("agy", definition)
-    if not _same({**entry, "disabled": False}, {**expected, "disabled": False}):
+    if not _enabled_state(entry, "agy", definition, target).matches:
         raise HostError("conflict: Antigravity MCP entry changed")
     _json_patch_entry(target, ["mcpServers"], name,
                       {"disabled": definition["enabled"] is False})

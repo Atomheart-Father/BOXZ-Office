@@ -19,6 +19,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createAgyAdapter } from "../ext/office_agy.mjs";
+import { officeHome } from "../ext/office_socket.mjs";
 import { TOOL_NAMES } from "../ext/office_tool_spec.mjs";
 
 const PERMISSION_FILE = ".office-agy-permissions.json";
@@ -51,8 +52,7 @@ Interactive commands:
 `;
 
 function defaultHome() {
-	if (process.env.POSTOFFICE_HOME) return process.env.POSTOFFICE_HOME;
-	try {
+	if (!process.env.POSTOFFICE_HOME) try {
 		const entry = process.argv[1];
 		if (entry && lstatSync(entry).isSymbolicLink()) {
 			const target = resolve(dirname(entry), readlinkSync(entry));
@@ -61,7 +61,7 @@ function defaultHome() {
 			}
 		}
 	} catch { /* fall back to standard Office home */ }
-	return join(homedir(), "office11");
+	return officeHome();
 }
 
 function parseArgs(argv) {

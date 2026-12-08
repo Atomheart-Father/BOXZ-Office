@@ -1,26 +1,8 @@
 #!/usr/bin/env node
-// office-cli: the thin business entry. argv -> one controlled op; the answer is shown as it came.
+// office-cli: one command is one Office tool call. Fields come from the tool's own schema, identity from the
+// endpoint the host delivered.
 //
-// Why this file is short and stays short
-// --------------------------------------
-// The tool table is `ext/office_tool_spec.mjs` (one definition, also consumed by the MCP server and
-// every host adapter), the call path is `ext/office_tools.mjs` (one validator, one act_key rule, one
-// retry_ref rule) and the three outcomes are decided in `ext/office_result.mjs` (one classifier, one
-// exit-code table). What is left for this program is: turn argv into that tool's business fields.
-//
-// What it must never do
-// ---------------------
-//   * report an identity. `--actor`, `--binding-id`, `--generation` do not exist here; the actor,
-//     binding, generation and instance come from the endpoint the host delivered, and the listener
-//     fixed them to the socket. An argument that tried would reach Core as an unknown field and be
-//     refused -- which is the intended outcome, not a gap to fill.
-//   * carry a second field list. Allowed fields are the tool's own JSON schema; anything else is
-//     refused by `validateArgs` with the schema's own sentence, so there is one contract.
-//   * fall back to another entry. There is no `postoffice` passthrough here and no local write:
-//     no endpoint means exit 3 and nothing written.
-//
-// Exit codes (they are the reason `sent` exists in the transport):
-//   0 ok            2 refused            3 unavailable (nothing was sent)            4 unknown (no auto-retry)
+// Exit codes: 0 ok, 2 refused, 3 not connected (nothing was sent), 4 unknown (do not retry blindly).
 
 import { readFileSync } from "node:fs";
 import { OFFICE_TOOLS } from "../ext/office_tool_spec.mjs";
@@ -36,20 +18,14 @@ import { installCodexMonitor } from "../ext/office_codex_install.mjs";
 const VERBS = {
 	whoami: { tool: "office_whoami", positional: [] },
 	lookup: { tool: "office_lookup", positional: [] },
-	"binding revoke": { tool: "office_binding_revoke", positional: [] },
 	"coord respond": { tool: "office_coord_respond", positional: ["item", "choice"] },
 	"request create": { tool: "office_request_create", positional: ["kind", "target"] },
 	"request list": { tool: "office_request_list", positional: [] },
-	"request admin-set": { tool: "office_request_admin_set", positional: [] },
 	"request decide": { tool: "office_request_decide", positional: ["request_ref", "decision"] },
-	"request withdraw": { tool: "office_request_withdraw", positional: ["request_ref"] },
-	"request revoke": { tool: "office_request_revoke", positional: ["request_ref"] },
 	"handover return": { tool: "office_handover_return", positional: ["position"] },
 	"identity join": { name: "identity join", op: "identity.join", positional: ["session_ref"],
 		parameters: { properties: { session_ref: { type: "string" }, surface: { type: "string" } },
 			required: ["session_ref"], additionalProperties: false } },
-	"identity deactivate": { tool: "office_identity_deactivate", positional: [] },
-	"position retire": { tool: "office_position_retire", positional: ["position"] },
 	"usage read": { tool: "office_usage_read", positional: [] },
 	"release status": { tool: "office_release_status", positional: [] },
 	send: { tool: "office_letter_send", positional: ["to"] },
@@ -57,33 +33,25 @@ const VERBS = {
 	read: { tool: "office_letter_read", positional: ["letter_id"] },
 	archive: { tool: "office_letter_archive", positional: ["letter_id"] },
 	revise: { tool: "office_letter_revise", positional: ["letter_id", "to"] },
-	retract: { tool: "office_letter_retract", positional: ["letter_id", "to"] },
 	"work list": { tool: "office_work_list", positional: [] },
 	"work get": { tool: "office_work_get", positional: ["work_ref"] },
-	"work runnable": { tool: "office_work_runnable", positional: [] },
 	"work read": { tool: "office_work_read", positional: ["work_ref"] },
 	"work create": { tool: "office_work_create", positional: [] },
 	"work update": { tool: "office_work_update", positional: ["work_ref"] },
 	"work withdraw": { tool: "office_work_withdraw", positional: ["work_ref"] },
 	"work publish": { tool: "office_work_publish", positional: ["work_ref"] },
 	"work review": { tool: "office_work_review", positional: ["work_ref"] },
-	"grant create": { tool: "office_grant_create", positional: [] },
-	"grant revoke": { tool: "office_grant_revoke", positional: ["grant_ref"] },
 	"grant list": { tool: "office_grant_list", positional: [] },
-	"project create": { tool: "office_project_create", positional: [] },
-	"grant show": { tool: "office_grant_show", positional: ["grant_ref"] },
 	"resources list": { tool: "office_resource_list", positional: [] },
 	"resources set": { tool: "office_resource_set", positional: ["resource_id", "host"] },
 };
 
 //: Verbs this program answers itself: no tool, no wire, no session.
 const LOCAL_VERBS = {
-	"install codex-hooks": "[--home DIR]：安装只上报原生运行状态的 Office 钩子",
-	"install opencode": "[--home DIR]：安装或升级此固定发布包的 OpenCode 全局入口",
-	"install pi": "--home DIR：安装或升级 Pi 用户级入口",
+	"install codex-hooks": "[--home DIR]: install the Codex status hooks",
+	"install opencode": "[--home DIR]: install or upgrade the OpenCode plugin",
+	"install pi": "--home DIR: install or upgrade the Pi extension",
 };
-
-//: 本树被 Pi 加载的那一个文件（与 `pi install` 要的同一个路径），只从自身位置算一次。
 
 const BY_NAME = Object.fromEntries(OFFICE_TOOLS.map((t) => [t.name, t]));
 
@@ -196,7 +164,7 @@ function toArgs(tool, positional, tail) {
 		const a = tail[i];
 		if (!a.startsWith("--")) {
 			const slot = free.shift();
-			if (!slot) throw new Error(`${tool.name} 不接受多余的位置参数 ${a}`);
+			if (!slot) throw new Error(`${tool.name} takes no extra argument ${a}`);
 			args[slot] = a;
 			i += 1;
 			continue;
@@ -209,13 +177,13 @@ function toArgs(tool, positional, tail) {
 			// before anything is sent — a wrong explicit value must not become true.
 			const v = eq > 0 ? a.slice(eq + 1) : "true";
 			if (v !== "true" && v !== "false")
-				throw new Error(`--${name.replace(/_/g, "-")} 是布尔开关：--x（真）或 --x=false（假），不能是 ${JSON.stringify(v)}`);
+				throw new Error(`--${name.replace(/_/g, "-")} is a switch: --x or --x=false, not ${JSON.stringify(v)}`);
 			args[name] = v === "true";
 			i += 1;
 			continue;
 		}
 		const value = eq > 0 ? a.slice(eq + 1) : tail[i + 1];
-		if (value === undefined) throw new Error(`--${name.replace(/_/g, "-")} 需要一个值`);
+		if (value === undefined) throw new Error(`--${name.replace(/_/g, "-")} needs a value`);
 		args[name] = coerce(prop, value);
 		i += eq > 0 ? 1 : 2;
 	}
@@ -224,7 +192,8 @@ function toArgs(tool, positional, tail) {
 		args.body = readFileSync(args.body_file, "utf8");
 		delete args.body_file;
 	}
-	for (const slot of free) throw new Error(`缺少 ${slot}`);
+	for (const slot of free)
+		if (args[slot] === undefined && tool.parameters.required?.includes(slot)) throw new Error(`missing ${slot}`);
 	return args;
 }
 
@@ -260,18 +229,12 @@ function main(argv) {
 		return;
 	}
 	if (!VERBS[verb]) {
-		fail(`不认识的命令 ${verb}`, 2);
+		fail(`unknown command ${verb}`, 2);
 		process.stderr.write(usage() + "\n");
 		return;
 	}
 	const spec = VERBS[verb];
 	const tool = BY_NAME[spec.tool];
-	if (!tool && !spec.op) {
-		// The verb table and the shared tool table disagree. That is a defect in this build, not a
-		// business answer, so it is said as one: nothing was sent and the name is missing.
-		fail(`这条命令还没接通（共用工具表里没有 ${spec.tool}）：没有发出任何请求`);
-		return;
-	}
 	let args;
 	try {
 		args = toArgs(tool ?? spec, spec.positional, tail);
@@ -327,8 +290,8 @@ function report(res, locale, asJson, fullWork = false) {
 	// restores the top-level CAS token for the stateless CLI.
 	const rendered = renderToolResult(res, locale, { keepWorkVersion: fullWork });
 	const text = rendered.content?.[0]?.text ?? "";
-	// A refusal goes to stderr so a shell pipeline never mistakes it for a result; the retry_ref and
-	// the next-step sentence are part of it and stay in one block.
+	// A refusal goes to stderr so a shell pipeline never mistakes it for a result; its next-step sentence
+	// stays in the same block.
 	if (outcomeOf(res) === OUTCOMES.ok) process.stdout.write(text + "\n");
 	else process.stderr.write(text + "\n");
 }

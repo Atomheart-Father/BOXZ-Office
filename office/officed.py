@@ -1,27 +1,4 @@
-"""officed — one resident daemon, one socket, every binding.
-
-Usage:
-
-    python office/officed.py --home DIR --bindings PATH [--socket PATH] [--descriptor PATH]
-
-Why one process: the old shape had one listener per binding inside the endpoint package, which
-meant the endpoint had to own a socket, a token file and a thread per person. That is replaced by
-this: the daemon owns the **one** socket and the **one** wake timer; an endpoint is only the frame
-shape (`r/endpoint.py`).
-
-What it does, in order:
-
-1. read the bindings supply file (0600/0400, owned by this user — refusing anything looser)
-2. register each binding in Core, and mint one credential per binding
-3. write a descriptor (0600) that names the socket and each binding's credential, so a host can
-   find its connection without guessing
-4. serve: one line in, one frame out, identity resolved **only** from the credential
-5. re-arm the wake timer after every committed request, so the next due fact is noticed without a
-   periodic scan
-
-The daemon never decides business facts. It resolves a credential to a trusted context, hands the
-request to `Core.handle`, and — after the commit — asks the due table when the next thing is due.
-"""
+"""officed — one resident daemon, one socket, every binding."""
 import argparse
 import errno
 import fcntl
@@ -52,9 +29,9 @@ for _p in (str(_HERE), str(_HERE / "lib")):
 
 import office_core as core_mod
 from delivery import dispatch as dispatch_mod, due as due_mod, selection as selection_mod, worker as worker_mod
-from delivery.round import MESSAGES
 from lib import host_discovery, work_once, work_periodic
 from lib.watchdog import shell_tool
+from lib.work_history import attribute_usage
 from r import endpoint as endpoint_mod
 from storage import StorageError, config_commit_lock, directory_lock, prune_backups
 
@@ -71,16 +48,16 @@ def read_bindings(path: Path, *, with_document=False):
         data = json.load(supply)
     items = data.get("bindings") if isinstance(data, dict) else data
     if not isinstance(items, list):
-        raise ValueError("供给文件必须是 {\"version\":1,\"bindings\":[…]} 或一个数组")
+        raise ValueError("binding supply must be {\"version\":1,\"bindings\":[...]} or an array")
     out, seen, tokens = [], set(), set()
     for i, it in enumerate(items):
         if not isinstance(it, dict):
-            raise ValueError("bindings[%d] 不是对象" % i)
+            raise ValueError("bindings[%d] is not an object" % i)
         bid, actor = it.get("binding_id"), it.get("actor")
         if not isinstance(bid, str) or not bid or not isinstance(actor, str) or not actor:
-            raise ValueError("bindings[%d] 缺 binding_id/actor" % i)
+            raise ValueError("bindings[%d] needs binding_id and actor" % i)
         if bid in seen:
-            raise ValueError("binding_id 重复：%s" % bid)
+            raise ValueError("duplicate binding_id: %s" % bid)
         seen.add(bid)
         core_mod.check_box_name(actor, "actor")
         if "token" in it:
@@ -90,10 +67,10 @@ def read_bindings(path: Path, *, with_document=False):
             if token in tokens:
                 raise ValueError("duplicate credential in binding supply")
             tokens.add(token)
-        for k in ("generation", "scope", "surface", "source",
+        for k in ("generation", "scope", "surface",
                   "instance", "channel_lifetime_ref", "host_session_ref"):
             if k in it and it[k] is not None and not isinstance(it[k], (str, int)):
-                raise ValueError("bindings[%d].%s 类型不对" % (i, k))
+                raise ValueError("bindings[%d].%s has the wrong type" % (i, k))
         out.append(dict(it))
     return (out, data) if with_document else out
 
@@ -307,12 +284,12 @@ class Officed:
                         or (current["host_session_ref"] or None) != (host or None)
                         or (current["channel_lifetime_ref"] and current["channel_lifetime_ref"] !=
                             (it.get("channel_lifetime_ref") or "ch-" + bid))))):
-                    self._log("忽略已撤销或过期的绑定供给：%s" % bid)
+                    self._log("ignoring revoked or expired binding supply: %s" % bid)
                     continue
                 ctx = self.ep.bind_and_open(bid, actor, gen, inst,
                                            host_session_ref=host,
                                            channel_lifetime_ref=it.get("channel_lifetime_ref"),
-                                           source=it.get("source"), surface=it.get("surface"))
+                                           surface=it.get("surface"))
             token = it.get("token")
             if token is None:
                 token = self._fresh_token(tokens)
@@ -325,8 +302,10 @@ class Officed:
             self.core._upgrade_mcp_pending(conn)
             work_once.upgrade_dependency_notices(self.core, conn)
             work_once.upgrade_delivery_receipts(conn)
+            attribute_usage(conn)
             now = time.time()
             work_periodic.restore_schedule(conn, now)
+            work_periodic.restore_pending_digests(self.core, conn, now)
             work_periodic.retarget_pending(self.core, conn, now)
         self._write_descriptor()
         self.assistant.recover()
@@ -395,21 +374,21 @@ class Officed:
         surface, session_ref = req.get("surface", "pi"), req.get("session_ref")
         if (set(req) - {"op", "session_ref", "surface", "req_id"}
                 or surface not in host_discovery.HOSTS or not isinstance(session_ref, str)):
-            return {"ok": False, "code": "invalid_request", "message": "需要受支持的宿主和原生会话引用"}
+            return {"ok": False, "code": "invalid_request", "message": "A supported host and its native session reference are required"}
         with self.core._authority_lock():
             with self.core._txn(read_only=True) as conn:
                 try:
                     actor = authorizer and self.core._verify_trusted_ctx(conn, authorizer.ctx)
                 except core_mod.CoreError:
-                    return {"ok": False, "code": "unauthorized_attempt", "message": "授权者绑定已失效"}
+                    return {"ok": False, "code": "unauthorized_attempt", "message": "The authorizing binding is no longer valid"}
                 if authorizer and actor != (self.core._request_user() or ""):
-                    return {"ok": False, "code": "unauthorized_attempt", "message": "只有老板能签发新个人身份"}
+                    return {"ok": False, "code": "unauthorized_attempt", "message": "Only the Boss can issue a new personal identity"}
             if surface == "pi":
                 try:
                     session_ref, _ = self.core._pi_session_ref(
                         session_ref, expected_binding[3:] if expected_binding else None)
                 except (OSError, ValueError, TypeError, AttributeError):
-                    return {"ok": False, "code": "invalid_request", "message": "所选文件不是可用的 Pi 原生会话"}
+                    return {"ok": False, "code": "invalid_request", "message": "The selected file is not a usable Pi session"}
             elif surface == "dsh":
                 try:
                     prefix = "session-" if session_ref.startswith("session-") else ""
@@ -420,21 +399,21 @@ class Officed:
                 try:
                     session_ref = str(uuid.UUID(session_ref))
                 except ValueError:
-                    return {"ok": False, "code": "invalid_request", "message": "需要原生会话 UUID"}
+                    return {"ok": False, "code": "invalid_request", "message": "A native session UUID is required"}
             elif not re.fullmatch(r"ses_[A-Za-z0-9]+", session_ref):
-                return {"ok": False, "code": "invalid_request", "message": "需要 OpenCode 原生会话 ID"}
+                return {"ok": False, "code": "invalid_request", "message": "An OpenCode session ID is required"}
 
             def same_session(ref):
                 return ref == session_ref or (surface == "pi" and isinstance(ref, str) and os.path.isabs(ref)
                                               and str(Path(ref).resolve()) == session_ref)
 
             if expected_binding and surface != "pi" and expected_binding != surface + "-" + session_ref:
-                return {"ok": False, "code": "conflict", "message": "申请与原生会话不符"}
+                return {"ok": False, "code": "conflict", "message": "The request does not match the native session"}
             if rejoin_actor is not None or rejoin_generation is not None:
                 actor, generation = rejoin_actor, rejoin_generation
                 if (not re.fullmatch(r"employee-[0-9a-f]{32}", actor or "")
                         or type(generation) is not int or generation < 2):
-                    return {"ok": False, "code": "invalid_request", "message": "rejoin 参数不完整"}
+                    return {"ok": False, "code": "invalid_request", "message": "Incomplete rejoin parameters"}
                 items, supply = read_bindings(self.bindings_path, with_document=True)
                 matches = [it for it in items if it.get("binding_id") == expected_binding
                            and it.get("actor") == actor and same_session(it.get("host_session_ref") or "")]
@@ -491,9 +470,9 @@ class Officed:
                                                    "generation": generation, "host_session_ref": session_ref,
                                                    "descriptor": str(self.descriptor_path_for(binding))}}
                 if len(matches) != 1 or int(matches[0].get("generation") or 0) >= generation:
-                    return {"ok": False, "code": "conflict", "message": "原绑定不能再上线"}
+                    return {"ok": False, "code": "conflict", "message": "The original binding can no longer be restored"}
                 if not current or current["state"] != "revoked" or current["actor"] != actor:
-                    return {"ok": False, "code": "conflict", "message": "原绑定不是已下线状态"}
+                    return {"ok": False, "code": "conflict", "message": "The original binding is not offline"}
                 instance = surface + "-" + secrets.token_hex(16)
                 updated = []
                 for it in items:
@@ -543,7 +522,7 @@ class Officed:
                     resumed = None
             if history:
                 if not resumed:
-                    return {"ok": False, "code": "conflict", "message": "该会话已经有绑定历史，不能作为新人签发"}
+                    return {"ok": False, "code": "conflict", "message": "This session already has a binding history and cannot join as new"}
                 binding, is_new = resumed
                 self._write_descriptor([binding])
                 if is_new:
@@ -553,7 +532,7 @@ class Officed:
                                                "host_session_ref": session_ref, "descriptor": str(self.descriptor_path_for(binding))}}
             items, supply = read_bindings(self.bindings_path, with_document=True)
             if any(same_session(it.get("host_session_ref") or "") for it in items):
-                return {"ok": False, "code": "conflict", "message": "该会话已经在受控供给中"}
+                return {"ok": False, "code": "conflict", "message": "This session is already in the binding supply"}
             # The requester does not choose an existing mailbox or position.
             actor = "employee-" + secrets.token_hex(16)
             while any(it["binding_id"] == actor or it["actor"] == actor for it in items) or (self.home / actor).exists():
@@ -564,7 +543,7 @@ class Officed:
                         "SELECT 1 FROM bindings WHERE binding_id=? OR actor=?"
                         " UNION ALL SELECT 1 FROM position_holders WHERE position=? LIMIT 1",
                         (binding_id, actor, actor)).fetchone():
-                    return {"ok": False, "code": "conflict", "message": "生成的身份已存在，请重试"}
+                    return {"ok": False, "code": "conflict", "message": "The generated identity already exists; retry"}
             instance = surface + "-" + secrets.token_hex(16)
             item = {"binding_id": binding_id, "actor": actor, "generation": 1, "instance": instance,
                     "surface": surface, "host_session_ref": session_ref}
@@ -662,7 +641,7 @@ class Officed:
                         break
                     if exc.errno in (errno.EINTR, errno.ECONNABORTED, errno.EMFILE, errno.ENFILE,
                                      errno.ENOBUFS, errno.ENOMEM):
-                        self._log(f"accept 暂不可用（errno={exc.errno}），稍后重试")
+                        self._log(f"accept unavailable (errno={exc.errno}), retrying")
                         self._stop.wait(0.25)
                         continue
                     raise
@@ -733,7 +712,7 @@ class Officed:
                 try:
                     request = json.loads(line)
                 except ValueError:
-                    reply({"ok": False, "code": "invalid_request", "message": "请求不是合法 JSON"})
+                    reply({"ok": False, "code": "invalid_request", "message": "The request is not valid JSON"})
                     continue
                 if isinstance(request, dict) and request.get("op") == "host.serial.acquire":
                     binding = self.resolve(request.get("session_token"))
@@ -860,7 +839,7 @@ class Officed:
 
     def _one_frame(self, req, disconnected=None):
         if not isinstance(req, dict):
-            return {"ok": False, "code": "invalid_request", "message": "请求必须是 JSON 对象"}
+            return {"ok": False, "code": "invalid_request", "message": "The request must be a JSON object"}
 
         token = req.pop("session_token", None)
         b = self.resolve(token)
@@ -868,7 +847,7 @@ class Officed:
             return self._join_entry(req)
         if b is None:
             return {"ok": False, "code": "unauthorized_attempt",
-                    "message": "线路持有凭据缺失或不符（未进入 Core）"}
+                    "message": "The connection credential is missing or wrong"}
         upgrade = _native_send_version_error(req, b)
         if upgrade is not None:
             return upgrade
@@ -904,7 +883,7 @@ class Officed:
             frame = self.ep.dispatch(req, ctx)
         op, result = req.get("op"), frame.get("result") or {}
         unchanged_due = (op == "usage.record" or (op == "host.event" and (
-                         result.get("idempotent") or result.get("reason") == "progress_expired"))
+                         result.get("idempotent") or result.get("reason") == "event_expired"))
                          or (op == "round.authorize_send" and not result.get("rejected"))
                          or (op == "round.run.end" and req.get("native_ref") is not None and result.get("recorded") == []))
         if frame.get("ok") and not unchanged_due and not core_mod.read_only_request(req, b.ctx):
@@ -916,7 +895,7 @@ class Officed:
                     done["surface"], done["session_ref"], done["binding_id"],
                     rejoin=done.get("rejoin"), actor=done.get("actor"), generation=done.get("generation"))
             except Exception:  # The request decision has already committed.
-                return {"ok": False, "code": "outcome_unknown", "message": "审批已提交，身份签发结果未知；请用原操作键重试"}
+                return {"ok": False, "code": "outcome_unknown", "message": "The approval was recorded but issuing the identity is unconfirmed; retry with the same key"}
         return frame
 
     def _join_entry(self, req):
@@ -924,7 +903,7 @@ class Officed:
         ns = req["native_session"]
         if not (set(req) <= {"op", "kind", "reason", "native_session", "act_key", "req_id"} and set(ns) == ({"surface", "ref", "session_ref"} if ns.get("surface") == "pi" else {"surface", "ref"})
                 and req.get("op") == "request.create" and req.get("kind") == "join" and ns["surface"] in ("claude", "codex", "pi", "opencode", "dsh", "agy")):
-            return {"ok": False, "code": "unauthorized_attempt", "message": "未登记的会话只能登记自己的个人信箱"}
+            return {"ok": False, "code": "unauthorized_attempt", "message": "An unregistered session can only register its own mailbox"}
         who = "%s-%s" % (ns["surface"], ns["ref"])
         try:
             result = self.core.request_create(who, kind="join", target=who, reason=req.get("reason"), params={"session_ref": ns["session_ref"]} if ns["surface"] == "pi" else None, act_key=req.get("act_key") or "join:" + who)
@@ -934,7 +913,7 @@ class Officed:
             try:
                 result["issuance"] = self._issue_join(ns["surface"], ns.get("session_ref", ns["ref"]), who)
             except Exception:  # The request decision has already committed.
-                return {"ok": False, "code": "outcome_unknown", "message": "登记已提交，身份签发结果未知；请用原操作键重试"}
+                return {"ok": False, "code": "outcome_unknown", "message": "The registration was recorded but issuing the identity is unconfirmed; retry with the same key"}
         return {"ok": True, "result": result}
 
     def _issue_join(self, surface, session_ref, binding_id, *, rejoin=None, actor=None, generation=None):
@@ -943,7 +922,7 @@ class Officed:
                                            rejoin_actor=actor if rejoin else None,
                                            rejoin_generation=generation if rejoin else None)
         if not out.get("ok"):
-            raise ValueError(out.get("message", "身份签发失败"))
+            raise ValueError(out.get("message", "could not issue the identity"))
         return "issued"
 
     # ---------------------------------------------------------------- wake
@@ -961,7 +940,7 @@ class Officed:
         try:
             self.assistant.reconcile()
         except (core_mod.CoreError, sqlite3.Error, OSError) as exc:
-            self._log(f"临时工执行权核对失败：{exc}")
+            self._log(f"temporary worker check failed: {exc}")
 
     def _eligible_due(self, row):
         return (self._handed.get(row["due_key"]) != row["version"]
@@ -980,7 +959,7 @@ class Officed:
                         earliest = effective if earliest is None else min(earliest, effective)
             return earliest
         except Exception as exc:                                   # noqa: BLE001
-            self._log(f"读取投递期限失败，将重试：{exc}")
+            self._log(f"reading delivery deadlines failed, retrying: {exc}")
             return time.time() + self.DUE_RETRY_SECONDS
 
     DUE_RETRY_SECONDS = 2.0
@@ -990,7 +969,7 @@ class Officed:
         return retry_at if version == row['version'] else 0
 
     def _start_waker(self):
-        progress_backlog = self._age_progress_actions()
+        event_backlog = self._expire_host_events()
         if "grant_expiry" in self.handlers:
             self.core._restore_grant_deadlines()
         # 启动时先把最早的**绝对** due_at 算出来：否则 `_next_due_at` 是 None，循环会无限等待，
@@ -999,7 +978,7 @@ class Officed:
         t = threading.Thread(target=self._wake_loop, daemon=True)
         t.start()
         self._threads.append(t)
-        poller = threading.Thread(target=self._poll_codex, args=(progress_backlog,), daemon=True)
+        poller = threading.Thread(target=self._poll_codex, args=(event_backlog,), daemon=True)
         self._codex_poller = poller
         self._threads.append(poller)
         poller.start()
@@ -1011,13 +990,13 @@ class Officed:
     LOG_CHECK_INTERVAL = 60
     LOG_SEGMENT_BYTES = 1024 * 1024
     LOG_BACKUPS = 3
-    PROGRESS_SWEEP_INTERVAL = 3600
+    EXPIRY_INTERVAL = 3600
 
-    def _age_progress_actions(self):
+    def _expire_host_events(self):
         try:
-            return self.store.expire_progress_actions() == self.store.PROGRESS_PRUNE_LIMIT
+            return self.store.expire_host_events()
         except (OSError, sqlite3.Error, ValueError, StorageError) as exc:
-            self._log(f"宿主进展回执老化失败，将重试：{exc}")
+            self._log(f"pruning host events failed, retrying: {exc}")
             return True
 
     def _rotate_logs(self):
@@ -1063,7 +1042,7 @@ class Officed:
                 pass
         child.wait()
 
-    def _poll_codex(self, progress_backlog=False):
+    def _poll_codex(self, event_backlog=False):
         """Observe up to four independent sessions with the existing per-session process."""
         active = {}
         jobs = iter(())
@@ -1073,21 +1052,21 @@ class Officed:
         next_log_check = time.monotonic()
         next_scan = next_log_check + self.CODEX_POLL_INTERVAL
         next_stale_scan = next_scan
-        next_progress_check = next_log_check + (0 if progress_backlog else self.PROGRESS_SWEEP_INTERVAL)
+        next_expiry = next_log_check + (0 if event_backlog else self.EXPIRY_INTERVAL)
         try:
             while not self._stop.is_set():
                 now = time.monotonic()
                 if now >= next_log_check:
                     self._rotate_logs()
                     next_log_check = now + self.LOG_CHECK_INTERVAL
-                    if now >= next_progress_check:
-                        backlog = self._age_progress_actions()
-                        next_progress_check = now + (self.LOG_CHECK_INTERVAL if backlog else self.PROGRESS_SWEEP_INTERVAL)
+                    if now >= next_expiry:
+                        backlog = self._expire_host_events()
+                        next_expiry = now + (self.LOG_CHECK_INTERVAL if backlog else self.EXPIRY_INTERVAL)
                 for ref, (child, deadline) in list(active.items()):
                     if child.poll() is not None or now >= deadline:
                         if child.returncode is None:
                             self._stop_codex_poll(child)
-                            self._log(f"Codex 原生回执读取超时 {ref}")
+                            self._log(f"Codex receipt read timed out {ref}")
                         active.pop(ref)
                 if not scanning and now >= next_scan:
                     include_stale = now >= next_stale_scan
@@ -1132,7 +1111,7 @@ class Officed:
                         if hint is not None and scanning:
                             hinted_in_scan.add(ref)
                     except OSError as exc:
-                        self._log(f"Codex 原生回执读取失败 {ref}：{exc}")
+                        self._log(f"Codex receipt read failed {ref}: {exc}")
                 delay = 0.2 if active else max(0, min(next_scan, next_log_check) - time.monotonic())
                 with self._frames_ready:
                     self._frames_ready.wait_for(
@@ -1192,7 +1171,7 @@ class Officed:
                 yield binding.host_session_ref, self._codex_command(
                     binding, "poll", json.dumps([dict(row) for row in outstanding if row["captured"]]), *turn_args)
             except Exception as exc:  # one unavailable binding must not stop other observations
-                self._log("Codex 原生回执读取失败 %s：%s" % (binding.host_session_ref, exc))
+                self._log("Codex receipt read failed %s: %s" % (binding.host_session_ref, exc))
 
     def _codex_business_serial(self, binding, units):
         try:
@@ -1228,7 +1207,7 @@ class Officed:
             try:
                 handed = self._consume_due()
             except Exception as exc:  # Keep the single scheduler alive after a failed pass.
-                self._log(f"投递调度未完成，将重试：{type(exc).__name__}: {exc}")
+                self._log(f"delivery scheduling incomplete, retrying: {type(exc).__name__}: {exc}")
                 handed = None
             with self._wake:
                 if not handed:
@@ -1251,7 +1230,7 @@ class Officed:
                     # Publish mail between process-tree observations.
                     rows = take(("tool_hang",), 1)
         except Exception as exc:                                   # noqa: BLE001
-            self._log(f"读取到期任务失败，将重试：{exc}")
+            self._log(f"reading due items failed, retrying: {exc}")
             return None
         # 交给投递层去**转态**：`worker.drain` 每行一个写事务，返回动作在提交之后才执行。
         # daemon 自己不写 due 行 —— 否则唤醒路径就成了第二个转态者。
@@ -1287,10 +1266,10 @@ class Officed:
         try:
             out = worker_mod.drain(self.store, self.handlers, rows=rows, now_ts=now_ts)
         except Exception as exc:                                   # noqa: BLE001
-            self._log("drain 失败：%s: %s" % (type(exc).__name__, exc))
+            self._log("drain failed: %s: %s" % (type(exc).__name__, exc))
             return {"failed": [(row['due_key'], str(exc)) for row in rows]}
         for key, err in out.get("failed") or []:
-            self._log("到期项未结算 %s：%s" % (key, err))
+            self._log("due item not settled %s: %s" % (key, err))
         return out
 
     def ack_action(self, action, binding):
@@ -1319,18 +1298,15 @@ class Officed:
         """daemon 的诊断行：一律 stderr，不进业务库、不进信件。"""
         print("officed: %s" % message, file=sys.stderr, flush=True)
 
-    def _warn_unaccepted(self, conn, unit, ref, recipient, at, locale, reason=None, *, fallback=False):
+    def _warn_unaccepted(self, conn, unit, ref, recipient, at, reason=None, *, fallback=False):
         if not recipient or recipient == unit:
             return
-        copy = MESSAGES["en"] if locale == "en" else MESSAGES
         suffix = {"vacant": "_vacant", "quota": "_quota"}.get(reason, "")
         fact_key = f"delivery-unconfirmed:{unit}:{ref}"
         letter_id = self.core._delivery_alert_letter_id(unit, ref, recipient)
-        self.core.system_letter(
-            conn=conn, letter_id=letter_id, boxes=[recipient],
-            subject=copy["delivery_unconfirmed_subject" + suffix] % unit,
-            body=copy["delivery_unconfirmed_body" + suffix] % ref,
-            need=copy["delivery_unconfirmed_need"],
+        self.core.notice_letter(
+            "delivery_unconfirmed" + suffix, [recipient],
+            {"unit": ", ".join("@" + held["role"] for held in self.core._positions_of(conn, unit)) or unit, "ref": ref}, conn=conn, letter_id=letter_id,
             kind="delivery.unconfirmed", fact_key=fact_key, now_ts=at,
             delivery_alert={"unit": unit, "ref": ref, "fallback": bool(fallback)},
         )
@@ -1438,8 +1414,7 @@ class Officed:
                             conn, [{"box": recipient}], touched=[recipient], now_ts=at,
                             need="coordinate", informational=False)
                 continue
-            locale = self.core._locale_of(cfg, recipient)
-            self._warn_unaccepted(conn, orig_unit, first_ref, recipient, at, locale, first_reason, fallback=fallback)
+            self._warn_unaccepted(conn, orig_unit, first_ref, recipient, at, first_reason, fallback=fallback)
 
     def _notify_tool(self, conn, row):
         binding = conn.execute("SELECT actor FROM bindings WHERE binding_id=? AND generation=? AND state='active' AND revoked_at IS NULL",
@@ -1450,12 +1425,10 @@ class Officed:
         boxes, route = self.core._monitor_recipients(conn, actor)
         if not boxes:
             return None
-        from delivery.round import MESSAGES
         fact = 'tool:%s#%s' % (row['due_key'], row['version'])
-        return self.core.system_letter(conn=conn, letter_id='tool-' + hashlib.sha256(fact.encode()).hexdigest()[:24],
-                                       boxes=boxes, subject=MESSAGES['tool_stall_subject'] % actor,
-                                       body=MESSAGES['tool_stall_body'] % actor, need='统筹', kind='tool.due',
-                                       fact_key=fact, monitor_route=route)['letter_id']
+        return self.core.notice_letter('tool_stall', boxes, {'actor': actor}, conn=conn,
+                                       letter_id='tool-' + hashlib.sha256(fact.encode()).hexdigest()[:24],
+                                       kind='tool.due', fact_key=fact, monitor_route=route)['letter_id']
 
     def box_dir_for(self, unit):
         """Resolve the private wake directory from a validated logical mailbox."""
@@ -1480,7 +1453,7 @@ class Officed:
                 with self._frame_lock:
                     sender(action)
             except Exception as exc:                               # noqa: BLE001
-                self._log("唤醒帧未写出 %s：%s: %s"
+                self._log("wake frame not written %s: %s: %s"
                           % (action.get("due_key"), type(exc).__name__, exc))
                 continue
             written.append(action)
@@ -1502,7 +1475,7 @@ class Officed:
                                 or selection_mod.own_alert_only(conn, binding.host_session_ref, action.get('refs'), action.get('unit'))):
                             continue
                 except Exception as exc:  # The frame is durable; the regular poll can still pick it up.
-                    self._log(f"Codex 消费者检查失败 {ref} {action.get('due_key')}：{type(exc).__name__}: {exc}")
+                    self._log(f"Codex consumer check failed {ref} {action.get('due_key')}: {type(exc).__name__}: {exc}")
                     continue
                 targets.add(ref)
         if targets:
@@ -1510,10 +1483,8 @@ class Officed:
                 self._codex_pending.update(dict.fromkeys(sorted(targets)))
                 self._frames_ready.notify_all()
 
-    # ------------------------------------------------- 唤醒回执（同一条受控连接上）
-    #: 帧文件仍是持久记录（`delivery/dispatch.py` 的边界不变：socket 是宿主→Core 方向）。
-    #: 下面两个 op 只是让**宿主自己在同一条连接上**取帧并回执，于是不必给 daemon 编一个
-    #: 监听侧身份，也不必让宿主去猜 `<home>/<unit>/wake/` 在哪。
+    # ---------------------------------------------------------------- 唤醒回执
+    #: 宿主在自己的连接上取帧并回执；帧文件仍是持久记录。
     _WAKE_OPS = ("wake.ack", "round.await")
 
     def _wake_frames(self, unit, limit=8):
@@ -1629,7 +1600,7 @@ class Officed:
         units = [u for u in units if isinstance(u, str) and u and u in carried]
         if not units:
             return {"ok": False, "code": "forbidden",
-                    "message": "这条连接不能取该投递单元的唤醒帧"}
+                    "message": "This connection cannot take wake frames for that unit"}
         if req.get("op") == "round.await":
             wait_ms = req.get("wait_ms")
             frames = self._await_wake(units, binding, self.AWAIT_DEFAULT_MS if wait_ms is None
@@ -1641,7 +1612,7 @@ class Officed:
                 frames = [f for f in frames if f.get("unit") in live]
                 if not frames:
                     return {"ok": False, "code": "forbidden",
-                            "message": "等待期间该投递单元的责任已变更"}
+                            "message": "Responsibility for that unit changed while waiting"}
             result = {"unit": asked, "units": units, "frames": frames, "more": len(frames) >= 64}
             if req.get("tool_mail") is True and binding.ctx.get("surface") == "claude":
                 with self.core._txn(read_only=True) as conn:
@@ -1682,7 +1653,7 @@ class Officed:
                                 "taken": False, "kind": frame.get("kind"), "unit": frame.get("unit"),
                                 "due_key": frame.get("due_key"),
                                 "applied": {"cleared": False, "reason": "no_native_attempt",
-                                            "note": "本帧所属的这一轮还没有原生受理/尝试"}}}
+                                            "note": "this round has no native acceptance or attempt yet"}}}
                         applied = self.ack_action(frame, binding)   # 结清 due / 记尝试：与帧同一份事实
                         taken = applied is not None
                         if taken:
@@ -1695,7 +1666,7 @@ class Officed:
                                                        "due_key": frame.get("due_key"),
                                                        "applied": applied}}
                 return {"ok": False, "code": "not_found",
-                        "message": "没有这一帧（可能已被取走）"}
+                        "message": "No such frame; it may already have been taken"}
 
     def stop(self):
         self._stop.set()
@@ -1741,7 +1712,7 @@ def main(argv=None):
     maintenance.add_argument("--gc", action="store_true", help="delete artifact objects no submission references")
     args = ap.parse_args(argv)
     if args.version:
-        print("officed 0.1 (W439)")
+        print("officed 1.1")
         return 0
     home = Path(args.home).expanduser().resolve()
     if test_root := os.environ.get("OFFICE_TEST_ROOT"):
@@ -1754,9 +1725,9 @@ def main(argv=None):
     if args.backup or args.routine_backup or args.restore or args.gc:
         # 备份/清扫只碰**已经存在**的 home（还原的前提正好相反：目标就是空的）。
         if (args.backup or args.routine_backup or args.gc) and not (home / "office_core.db").is_file():
-            print("officed: 这个 home 还没有库：%s" % (home / "office_core.db"), file=sys.stderr)
+            print("officed: no database in this home: %s" % (home / "office_core.db"), file=sys.stderr)
             return 2
-        daemon_core = core_mod.Core(home, registered_refs={})
+        daemon_core = core_mod.Core(home)
         try:
             if args.backup and Path(args.backup).expanduser().resolve().is_relative_to((home / "backups/routine").resolve()):
                 raise ValueError("Choose a manual backup directory outside backups/routine")
@@ -1803,9 +1774,7 @@ def main(argv=None):
         deliver = plan.get("deliver") or ()
         # Reuse this round's selection; only a blocked unit pays for another read.
         daemon._warn_blocked(conn, unit, at, "normal", plan=plan, window=window, cfg=cfg)
-        # ★ 冻结的是**这一轮选中的全部 ref**：`deliver` 与 `carry` 都进了 `round_ref`（Core 按这个
-        #   顺序 INSERT）。只报 `deliver` 会让"帧的 refs"比"真冻结的 refs"少一截 —— 宿主按帧带着
-        #   的那批信受理，受理的却只是其中一部分，差额（通知/回执/抄送）永远没人送。
+        # 帧带上这一轮冻结的全部 ref（`deliver` 与 `carry`），宿主受理的就是整批。
         return {"refs": [*deliver, *(plan.get("carry") or ())],
                 "reason": plan.get("reason"), "hold_until": plan.get("hold_until"),
                 "bad_created_at": plan.get("bad_created_at"),

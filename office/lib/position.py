@@ -38,8 +38,6 @@ class PositionOperations:
         position = self._profile_position(position)
         with self._txn(read_only=True) as conn:
             can_edit, _ = self._position_edit_access(conn, actor, position, now_ts)
-            if not can_edit:
-                raise self.CoreError("forbidden", "无权查看该岗位职责", en="You cannot view this position's duties")
             if not self._position_exists(conn, position):
                 raise self.CoreError("not_found", "岗位不存在或已撤销", en="The position does not exist or is retired")
             return {"ok": True, **self._position_spec(conn, position), "can_edit": can_edit}
@@ -90,10 +88,8 @@ class PositionOperations:
                              (self.canonical_json(duties), position))
                 if notify:
                     change = hashlib.sha256(self.canonical_json([actor, act_key]).encode("utf-8")).hexdigest()[:24]
-                    self.system_letter(
-                        letter_id="duties-" + change, boxes=[position], subject=f"岗位职责已更新：@{position}",
-                        body=f"@{position} 的职责已更新。请用 office_whoami 查看该岗位的最新职责。",
-                        need="查看最新职责", kind="position.duties_updated", conn=conn, now_ts=now_ts)
+                    self.notice_letter("position_duties", [position], {"position": position}, letter_id="duties-" + change,
+                                       kind="position.duties_updated", conn=conn, now_ts=now_ts)
             result = {"ok": True, "position": position}
             self.storage.record_action(conn, actor, op, act_key, digest, result, now_ts)
             return result
@@ -223,7 +219,6 @@ class PositionOperations:
             made["project"] = self._project_insert(
                 conn, actor, name=proj.get("name"), owner_ref=proj["owner_ref"],
                 workspace_refs=proj.get("workspace_refs"), description=proj.get("description", ""),
-                group_refs=proj.get("group_refs") or (), skill_refs=proj.get("skill_refs") or (),
                 visibility=proj.get("visibility"), now_ts=now_ts)
             conn.execute("UPDATE position_holders SET project_ref=? WHERE position=? AND project_ref IS NULL",
                          (made["project"]["project_ref"], position))      # 申请里写了岗位的项目就按它；没写才归新项目
@@ -304,27 +299,6 @@ class PositionOperations:
                 if facts["work_ref"] not in pending_delegated:
                     coord.notify_delegated(self, conn, None, facts, now_ts=now_ts, handover=generation)
 
-    def position_facts(self, actor, *, all=False):
-        """只读**地址投影**：全部已注册岗位的 `position / registered / box`（`box` = 权威逻辑地址 `positions/<岗位>`）。
-
-        投递、路径、发信目标都用它；任何已登记 actor 可读，向已注册岗位发信不要求是候选人。只有 `all=True` 这一种问法
-        （`delivery` 进程内与持线都只要"哪些名字是岗位箱"的全集）；绑定事实读 `position.bindings`，任职事实读 `position_holders`。
-        """
-        self._check_actor(actor)
-        if not all:
-            # 与 v19 之前对"什么都没给"的答案一致（那时也是 invalid_request），只是不再
-            # 列出三个已经退场的开关。
-            raise self.CoreError("invalid_request",
-                                 "要全部已注册岗位给 all=True", field="all")
-        with self._txn(read_only=True) as conn:
-            want = sorted(r[0] for r in conn.execute(
-                "SELECT position FROM position_holders").fetchall())
-        # ★ 只有**已注册**岗位才给 box：`registered=false` 时给 None，调用方不可能拿它当
-        #   有效岗位箱（A 08:33：构造了 positions/<name> 就有被误用的风险）。
-        out = [{"position": name, "registered": True, "box": "positions/%s" % name}
-               for name in want]
-        return {"ok": True, "positions": out, "count": len(out)}
-
     def office_lookup(self, actor, *, query=None, project_ref=None, roster=False, now_ts=None):
         """Model and UI contact projection. Mail still acts on the registered address in to."""
         self._check_actor(actor)
@@ -393,10 +367,7 @@ class PositionOperations:
                         g["subject_ref"] for g in self._project_grants(conn, ref, now_ts)})
                     summary["managers"] = [c for name in managers
                                            if (c := self._directory_contact(conn, name, include_holder=roster))]
-                    # 定向查项目时，只把该项目已经登记给 Work 使用的工作区引用给
-                    # 对这个项目有管理权的人；与 work.create 选 scope 共用
-                    # project_refs(kind='workspace') 这一份登记事实。这里只回逻辑
-                    # 名称，不回 workspace-map 的本机路径，也不扩到宽查询/全局列表。
+                    # 定向查项目时，把登记的工作区名称给对它有管理权的人；只给名称，不给本机路径。
                     if project_ref and ref in managed:
                         summary["workspace_refs"] = [row["ref"] for row in conn.execute(
                             "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'"
@@ -475,8 +446,7 @@ class PositionOperations:
         return self.CoreError(e.code, e.zh, en=e.en, reason_code=e.reason_code, **e.fields)
 
     def _knowledge_gate(self, conn, actor, position, now_ts):
-        if not isinstance(position, str) or not position.strip():
-            raise self._knowledge_refusal(position_knowledge.Refused("invalid_request", "position_required"))
+        position = self._profile_position(position)
         if not self._position_exists(conn, position):
             raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position,
                                  field="position")
@@ -484,6 +454,7 @@ class PositionOperations:
             raise self.CoreError("forbidden", "无权读写 %r 的岗位知识" % position,
                                  en="You cannot read or edit the knowledge of %r" % position,
                                  reason_code="position_knowledge_role_required", actor=actor, position=position)
+        return position
 
     def knowledge_read(self, actor, *, position, version=None, now_ts=None):
         """`knowledge.read`：现行条目 + 岗位版本 + 快照索引；给 `version`（快照号）再附那一版的整版正文。"""
@@ -492,7 +463,7 @@ class PositionOperations:
             raise self.CoreError("invalid_request", "version 必须是整数快照号", en="version must be an integer snapshot number",
                                  field="version")
         with self._txn(read_only=True) as conn:
-            self._knowledge_gate(conn, actor, position, now_ts)
+            position = self._knowledge_gate(conn, actor, position, now_ts)
             out = position_knowledge.read(conn, position)
             if version is not None:
                 try:
@@ -510,7 +481,7 @@ class PositionOperations:
         if use_for is not None:
             params["use_for"] = use_for
         with self._txn() as conn:
-            self._knowledge_gate(conn, actor, position, now_ts)
+            position = params["position"] = self._knowledge_gate(conn, actor, position, now_ts)
             replay, digest = self.storage.action_replay(conn, actor, "knowledge.update", act_key, params)
             if replay is not None:
                 return replay
@@ -534,9 +505,9 @@ class PositionOperations:
         if not (knowledge or duties):
             return
         fact = "position-welcome:%s:%s" % (position, change)
-        self.system_letter(
+        self.notice_letter(
+            "position_welcome", [recipient],
+            {"position": position, "duties": "; ".join(duties) or "-",
+             "knowledge": position_knowledge.render(position, knowledge) if knowledge else ""},
             letter_id="welcome-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16],
-            boxes=[recipient], subject=position_knowledge.TEXT["welcome"]["subject"] % position,
-            body=(position_knowledge.TEXT["welcome"]["duties"] % "；".join(duties) + "\n\n" if duties else "")
-            + (position_knowledge.render(position, knowledge) if knowledge else ""), kind="position.welcome", fact_key=fact,
-            conn=conn, now_ts=now_ts)
+            kind="position.welcome", fact_key=fact, conn=conn, now_ts=now_ts)

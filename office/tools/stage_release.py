@@ -23,7 +23,7 @@ const [shared, pi, oc] = await Promise.all([import(sharedURL), import(piURL), im
 if (typeof pi.default !== 'function' || typeof oc.default?.setup !== 'function' ||
     [piURL, ocURL].some(url => shared.releaseVersion(url)?.version !== commit)) process.exit(1);"""
     run("node", "--input-type=module", "-e", check,
-        (office / "ext/office_pi_round.mjs").as_uri(), (office / "ext/native_pi_bootstrap.ts").as_uri(),
+        (office / "ext/office_round.mjs").as_uri(), (office / "ext/native_pi_bootstrap.ts").as_uri(),
         (office / "opencode/postoffice.ts").as_uri(), commit)
 
 

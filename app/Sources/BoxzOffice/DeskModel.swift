@@ -11,6 +11,19 @@ enum Page: String, CaseIterable, Identifiable {
     }
 }
 
+enum WorkPageMode: CaseIterable {
+    case current, all
+
+    var currentOnly: Bool { self == .current }
+
+    var title: String {
+        switch self {
+        case .current: tr("当前", "Current")
+        case .all: tr("全部", "All")
+        }
+    }
+}
+
 /// 右侧抽屉里放什么。
 enum Drawer: Equatable {
     case inbox
@@ -50,11 +63,16 @@ final class DeskModel: ObservableObject {
     }
     /// Resources 页当前项目页签（nil = 全局）；启动参数取证也会先放这里。
     @Published var resourcesProject: String?
+    /// 各范围上次读到的资源清单：再打开先显示它，新的读到就换掉。
+    var resourceInventories: [[String?]: NativeResourceInventory] = [:]
     /// 顶栏 Refresh 在 Resources 页被手动点击时加一；页面据此扫描一次当前范围。
     @Published var resourceRefresh = 0
     /// Work 页当前项目页签（nil = 第一个项目）。
     @Published var workTab: String? {
         didSet { if page == .work && effectiveWorkTab(oldValue) != currentWorkTab { queueMainWork() } }
+    }
+    @Published var workPageMode: WorkPageMode = .all {
+        didSet { if page == .work && oldValue.currentOnly != workPageMode.currentOnly { queueMainWork() } }
     }
     /// 界面语言（设置页切换；存本机）。
     @Published var lang: Lang {
@@ -94,7 +112,7 @@ final class DeskModel: ObservableObject {
     @Published var whoami: Panel<String> = .loading
     @Published var projects: Panel<[ProjectDetail]> = .loading
     @Published var work: Panel<WorkList> = .loading
-    @Published var workCollaborationExpanded = false
+    @Published var workCollaborationSelected = false
     @Published var mainWork: Panel<WorkList> = .loading
     @Published private(set) var mainWorkCursor: String?
     @Published var projectWork: Panel<WorkList> = .loading
@@ -109,14 +127,13 @@ final class DeskModel: ObservableObject {
     @Published var hosts: Panel<HostPage> = .loading
     @Published var inboxTab: InboxTab = .letters
     private var inboxTabChosen = false
-    /// 决策入口的进行中状态，key = "decide:HR-2" / "reply:<信号>" / "review:<work_ref>" / "unbind:<binding_id>"。
+    /// 决策入口的进行中状态，key = "decide:HR-2" / "reply:<信号>" / "review:<sub_ref>" / "unbind:<binding_id>"。
     @Published var book = ActionBook()
 
     // 刷新时算一次的派生事实（视图只读，不在每次渲染里重算）
     @Published private(set) var holders: [String: [String]] = [:]
     /// 席位名下的件数；归不到唯一席位 / 没读全都是 nil（未知）。
     /// 没挂在任何项目花名册上的活动绑定：R2 窗口减花名册（不是后端给的列表）。任何一边没读到 = 未知。
-    @Published private(set) var unassigned: Panel<[HostBinding]> = .loading
 
     let socket: OfficeSocket
     var journal: ActionJournal?
@@ -125,8 +142,6 @@ final class DeskModel: ObservableObject {
     @Published var journalError: String?
     let reads: OfficeReads
     let writes: OfficeWrites
-    private let contract: ContractSource
-    var isFixture: Bool { contract.isFixture }
 
     // MARK: 读取节奏
     // 只有一个节拍：前台时读一轮、睡 30 秒；App 不活跃 / 窗口被遮挡 / 最小化时不读、也不睡
@@ -147,14 +162,12 @@ final class DeskModel: ObservableObject {
     /// 切页 / 开抽屉触发的读排成一条链（不并发重复读）；`settle()` 等它读完。
     private var loading: Task<Void, Never>?
 
-    init(socket: OfficeSocket, contract: ContractSource, alwaysForeground: Bool = false) {
-        let transport = contract.isFixture ? OfficeSocket(home: socket.home, offline: true) : socket
-        self.socket = transport
-        reads = OfficeReads(socket: transport)
-        writes = OfficeWrites(socket: transport)
-        self.contract = contract
+    init(socket: OfficeSocket, alwaysForeground: Bool = false) {
+        self.socket = socket
+        reads = OfficeReads(socket: socket)
+        writes = OfficeWrites(socket: socket)
         self.alwaysForeground = alwaysForeground
-        lang = Lang(rawValue: UserDefaults.standard.string(forKey: Prefs.languageKey) ?? "zh") ?? .zh
+        lang = Lang(rawValue: UserDefaults.standard.string(forKey: Prefs.languageKey) ?? "") ?? .en
         Lang.current = lang
         let names: [Notification.Name] = [
             NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
@@ -210,11 +223,12 @@ final class DeskModel: ObservableObject {
             pollTask = Task { @MainActor in
                 Prefs.applyAppearance()
                 isForeground = currentlyForeground()
-                var hook = afterFirstRound
+                var hook = afterFirstRound, prefetched = false
                 while !Task.isCancelled {
                     if isForeground {
                         await refresh()
                         if let h = hook { hook = nil; await h(self) }
+                        if !prefetched { prefetched = true; await prefetch() }
                     }
                     if !Task.isCancelled { await sleepOrWake(isForeground ? 30 : nil) }
                 }
@@ -225,6 +239,14 @@ final class DeskModel: ObservableObject {
             if subscribers == 0 { pollTask?.cancel(); pollTask = nil; wake() }
         }
         while !Task.isCancelled { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+    }
+
+    /// 首轮之后先读好 Usage 和 Resources，第一次点开就有数。
+    private func prefetch() async {
+        let reads = self.reads
+        async let resources = Task.detached { reads.nativeResources(project: nil, workspace: nil) }.value
+        await read(Needs(usage: true))
+        if case .ok(let inventory) = await resources { resourceInventories[[nil, nil]] = inventory }
     }
 
     /// 顶栏 Refresh 的唯一入口：Resources 只走本页的显式扫描/清单读取，不等其它面板；
@@ -244,18 +266,17 @@ final class DeskModel: ObservableObject {
         let readStudio = page == .org
         let reviewGeneration = readReviews ? ticket("reviews") : nil
         let reads = self.reads
-        let contract = self.contract
-        let identity = isFixture ? nil : socket.identity()
+        let identity = socket.identity()
         async let w = Task.detached { reads.context() }.value
         async let p = Task.detached { reads.projectDetails() }.value
         let cursor = reviewCursor
         async let q: Outcome<WorkList>? = readReviews ? Task.detached { reads.reviewPage(cursor: cursor) }.value : nil
         async let i = Task.detached { reads.inbox(withWaitingCount: true) }.value
         let requestPage = requestCursor
-        async let r = Task.detached { contract.requests(cursor: requestPage) }.value
+        async let r = Task.detached { reads.requests(cursor: requestPage) }.value
         let context = await w
         let who = context.map(\.actor)
-        async let h = Task.detached { contract.hosts(boss: who) }.value
+        async let h = Task.detached { reads.hosts(boss: who) }.value
         let (projectResult, reviewResult, inboxResult, requestResult, hostResult) = await (p, q, i, r, h)
         let projectPanel = Panel.done(projectResult)
         let workResult = (readStudio || readReviews) && projectPanel.value == nil
@@ -276,7 +297,7 @@ final class DeskModel: ObservableObject {
                 do { book.sync(try journal.load()) }
                 catch { journalError = tr("未决操作无法读取，暂不能发送", "Cannot read unresolved actions; sending is unavailable"); self.journal = nil }
             }
-        } else if !isFixture {
+        } else {
             journal = nil; journalIdentity = nil; journalActor = nil
         }
         whoami = .done(who)
@@ -291,8 +312,8 @@ final class DeskModel: ObservableObject {
         if page == .work { await fetchMainWork(cursor: mainWorkCursor) }
         if case .project = drawer { await fetchProjectWork(cursor: projectCursor) }
         guard current("refresh", generation) else { return }
-        adminApproval = .done(contract.adminApproval(context: context))
-        if !isFixture, case .ok(let office) = context {
+        adminApproval = .done(reads.adminApproval(context: context))
+        if case .ok(let office) = context {
             batchWindowSeconds = office.batchWindowSeconds
             assistantProfile = office.assistantProfile
             assistantHosts = office.assistantHosts
@@ -306,10 +327,10 @@ final class DeskModel: ObservableObject {
         }
         if !inboxTabChosen, let rs = requests.value {         // 待办抽屉默认落在有事要做的那一页
             inboxTabChosen = true
-            if rs.items.contains(where: { $0.bossCanApprove == true }) { inboxTab = .requests }
+            if rs.items.contains(where: { $0.bossCanApprove }) { inboxTab = .requests }
         }
         refreshedAt = Date()
-        deriveFacts()
+        holders = PersonLabel.holders(projects.value ?? [])
         prune()
         var n = needs(page)
         n.formUnion(needs(drawer))
@@ -356,7 +377,7 @@ final class DeskModel: ObservableObject {
         let previous = lang
         lang = value
         localeError = nil
-        guard !isFixture, whoami.value != nil else { return }
+        guard whoami.value != nil else { return }
         localeAttempt += 1
         let attempt = localeAttempt
         let writes = self.writes, key = "boxz-" + UUID().uuidString.lowercased()
@@ -367,20 +388,13 @@ final class DeskModel: ObservableObject {
             case .done:
                 localeError = nil
                 await refresh()
-            case .refused(_, let message, _, _), .notConnected(let message), .unknown(let message, _):
+            case .refused(_, let message, _, _), .notConnected(let message), .unknown(let message):
                 lang = previous
                 localeError = message.isEmpty
                     ? tr("语言未写入，已恢复本机选择。", "Could not save the language; restored the local choice.")
                     : message
             }
         }
-    }
-
-    private func deriveFacts() {
-        holders = PersonLabel.holders(projects.value ?? [])
-        if case .done(let h) = hosts, case .done(let p) = projects {
-            unassigned = .done(Unassigned.derive(hosts: h, projects: p))
-        } else { unassigned = .loading }
     }
 
     /// 缓存只留当前集合里还有的（项目 / Work / 席位没了，对应的信箱、详情、用量也丢掉）。
@@ -418,8 +432,8 @@ final class DeskModel: ObservableObject {
     func loadRequests(cursor: String?) async {
         requestCursor = cursor
         requests = .loading
-        let generation = ticket("requests"), contract = self.contract
-        let result = await Task.detached { contract.requests(cursor: cursor) }.value
+        let generation = ticket("requests"), reads = self.reads
+        let result = await Task.detached { reads.requests(cursor: cursor) }.value
         if current("requests", generation), requestCursor == cursor { requests = .done(result) }
     }
 
@@ -431,10 +445,6 @@ final class DeskModel: ObservableObject {
         let result = await Task.detached { reads.reviewPage(cursor: cursor) }.value
         if current("reviews", generation), reviewCursor == cursor { reviews = .done(result) }
     }
-    func usageCard(_ ref: String, _ usage: WorkUsageCard?) -> (card: WorkUsageCard?, simulated: Bool) {
-        contract.workUsage(ref: ref, real: usage)
-    }
-
     private func fetchMainWork(cursor: String?) async {
         guard let project = currentWorkTab else { mainWork = .loading; return }
         let generation = ticket("mainWork")
@@ -445,9 +455,12 @@ final class DeskModel: ObservableObject {
             return
         }
         mainWorkCursor = cursor
-        let reads = self.reads
-        let read = await Task.detached { reads.projectWorkPage(projectRef: project, cursor: cursor, mainOnly: true) }.value
-        if current("mainWork", generation) && currentWorkTab == project && mainWorkCursor == cursor {
+        let reads = self.reads, currentOnly = workPageMode.currentOnly
+        let read = await Task.detached {
+            reads.projectWorkPage(projectRef: project, cursor: cursor, mainOnly: true, currentOnly: currentOnly)
+        }.value
+        if current("mainWork", generation), currentWorkTab == project, mainWorkCursor == cursor,
+           workPageMode.currentOnly == currentOnly {
             mainWorkCursor = read.cursor
             mainWork = .done(read.result)
             periodicRevision += 1
@@ -536,7 +549,6 @@ final class DeskModel: ObservableObject {
 
     private func read(_ n: Needs) async {
         let reads = self.reads
-        let contract = self.contract
         let mailTickets = Dictionary(uniqueKeysWithValues: n.mail.map { ($0, ticket("mail:" + $0)) })
         let workTicket = n.work.map { ticket("work:" + $0) }
         let adminTicket = n.admin ? ticket("admin") : 0
@@ -557,14 +569,14 @@ final class DeskModel: ObservableObject {
                 }
             }
             if n.admin { group.addTask { let o = reads.adminHolder(); await MainActor.run { if self.current("admin", adminTicket) { self.adminHolder = .done(o) } } } }
-            if n.usage { group.addTask { let o = contract.threadUsage(); await MainActor.run { if self.current("usage", usageTicket) { self.threads = .done(o) } } } }
+            if n.usage { group.addTask { let o = reads.threadUsage(); await MainActor.run { if self.current("usage", usageTicket) { self.threads = .done(o) } } } }
         }
     }
 
     // MARK: 视图用的小方法
 
     func openWork(_ ref: String, collaboration: Bool = false) {
-        workCollaborationExpanded = collaboration
+        workCollaborationSelected = collaboration
         drawer = .work(ref)
     }
     func openSeat(_ addr: String) { drawer = .seat(addr) }

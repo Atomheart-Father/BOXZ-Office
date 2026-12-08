@@ -20,6 +20,8 @@ public struct WorkUsageCard: Sendable, Equatable {
     public let assignee: RoleUsage?
     public let reviewer: RoleUsage?
     public let total: UsageCell?
+    /// 有些用量是按接手到交付的时段推给这件 Work 的。
+    public var estimated = false
 
     /// 节点上的 token：覆盖了才有；没覆盖 / 没给卡 = nil = 全部"未知"。
     public var spent: UsageCell? { covered ? total : nil }
@@ -51,6 +53,7 @@ public struct WorkUsageCard: Sendable, Equatable {
     public static func parse(_ r: [String: Any]) -> WorkUsageCard? {
         guard let covered = r["covered"] as? Bool else { return nil }
         return WorkUsageCard(covered: covered, assignee: role(r["assignee"]), reviewer: role(r["reviewer"]),
-                             total: (r["total"] as? [String: Any]).map(cell))
+                             total: (r["total"] as? [String: Any]).map(cell),
+                             estimated: ((r["total"] as? [String: Any])?["estimated_events"] as? Int ?? 0) > 0)
     }
 }

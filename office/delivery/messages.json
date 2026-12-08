@@ -1,77 +1,183 @@
 {
-  "quota_subject": "额度受限：%s",
-  "quota_body": "%s 的宿主报告额度耗尽（status=%s，窗口=%s），自动投递已暂停，待办保留。请按用户授权决定套餐安排；承办人可在原宿主继续。",
-  "turn_failed_subject": "宿主回合失败：%s",
-  "turn_failed_body": "%s 的宿主报告回合最终失败：%s。请核查并协调处理。",
-  "turn_interrupted_subject": "回合中断，有 Work 待处理：%s",
-  "turn_interrupted_body": "%s 的宿主报告回合中断，原因未核实，仍有可办 Work。请核查是否需要协调。",
-  "idle_work_subject": "空闲且有可办 Work：%s",
-  "idle_work_body": "%s 的宿主报告空闲，当前仍有可办 Work。请核查并协调。",
-  "tool_stall_subject": "工具疑似停滞：%s",
-  "tool_stall_body": "%s 的当前 shell 长时间没有进展，关联进程树采样也未见活动。请核查。",
-  "delivery_unconfirmed_subject": "投递超时：%s",
-  "delivery_unconfirmed_body": "信件 %s 到期 20 分钟仍未确认受理。请检查该单元的原生会话或额度状态。原信仍在收件箱。",
-  "delivery_unconfirmed_subject_vacant": "岗位空缺，行动信待处理：%s",
-  "delivery_unconfirmed_body_vacant": "信件 %s 到达已超过 20 分钟，但岗位当前没有可受理的现任。请项目授权经理安排受理。原信仍在收件箱。",
-  "delivery_unconfirmed_subject_quota": "额度阻断，行动信待处理：%s",
-  "delivery_unconfirmed_body_quota": "信件 %s 到达已超过 20 分钟，宿主额度阻断中。请处理额度或安排恢复。原信仍在收件箱。",
-  "delivery_unconfirmed_need": "核查投递阻塞并安排受理",
-  "empty_batch": "本轮 %s 没有可投的信。",
-  "batch_header": "本轮 %s 有 %d 封信：",
-  "fyi_summary": "其中 %d 封 FYI，按需查收。",
-  "unavailable_letter": "- %s｜（这封信此刻读不到，请先查清再处理）",
-  "letter": "- %s｜%s｜%s｜需要：%s",
-  "unspecified_need": "（未写）",
-  "read_instruction": "先用 office_letter_read 逐封读正文。需要回信时用 office_letter_send，在 reply_to 填原信编号。",
-  "tool_batch": "邮局送达以下信件编号：",
-  "work_assigned": {
-    "subject": "新 Work：%s",
-    "body": "你被派了一件 Work：%s\n目标：%s\n先用 office_work_get 读取现状，完成并按要求提交；要等外部输入就用 Work 的 wait 状态。",
-    "need": "开始并提交这件 Work"
-  },
-  "work_unblocked": {
-    "subject": "可以开始了：%s",
-    "body": "%s 的前置条件都已满足，现在可以开工。\n先用 office_work_get 读取现状，再按承办人职责完成并提交。",
-    "need": "开始并提交这件 Work"
-  },
-  "work_unassigned": {
-    "subject": "Work 已改派：%s",
-    "body": "Work %s 已改派，原承办责任已解除。\n说明：%s\n请停止按原责任继续。",
-    "need": "停止按原责任继续"
-  },
-  "work_review_unassigned": {
-    "subject": "Work 审核已改派：%s",
-    "body": "Work %s 的原审核责任已解除。\n说明：%s\n请停止按原审核责任继续。",
-    "need": "停止原审核"
-  },
-  "work_cancelled": {
-    "subject": "Work 已取消：%s",
-    "body": "Work %s 已取消，原责任已解除。\n说明：%s\n请停止按原责任继续。",
-    "need": "停止按原责任继续"
-  },
-  "work_returned": {
-    "subject": "Work 已退回：%s",
-    "body": "工作 %s 已退回（退回时版本 v%d）。\n理由：%s\n用 office_work_get 读取当前版本和要求。修改后重新正式交付，邮局会通知审核人。",
-    "need": "处理退回要求并重新提交"
-  },
-  "work_stage_accepted": {
-    "subject": "阶段成果已通过：%s",
-    "body": "Work %s 的阶段提交 %s 已通过。请用 office_work_get 核对当前要求，继续完成交付。",
-    "need": "继续完成这件 Work"
-  },
-  "work_review_requested": {
-    "subject": "待审核 Work：%s",
-    "body": "Work %s 已提交待审核。\n目标：%s\n请用 office_work_get 读取当前提交并审核。",
-    "need": "审核当前提交"
+  "zh": {
+    "empty_batch": "本轮 %s 没有可投的信。",
+    "batch_header": "本轮 %s 有 %d 封信：",
+    "fyi_summary": "其中 %d 封 FYI，按需查收。",
+    "unavailable_letter": "- %s｜（这封信此刻读不到，请先查清再处理）",
+    "letter": "- %s｜%s｜%s｜需要：%s",
+    "unspecified_need": "（未写）",
+    "read_instruction": "先用 office_letter_read 逐封读正文。需要回信时用 office_letter_send，在 reply_to 填原信编号。",
+    "tool_batch": "邮局送达以下信件编号：",
+    "work_assigned": {
+      "subject": "新 Work：{work_ref}",
+      "body": "你被派了一件 Work：{work_ref}\n目标：{detail}\n先用 office_work_get 读取现状，完成并按要求提交；要等外部输入就用 Work 的 wait 状态。",
+      "need": "开始并提交这件 Work"
+    },
+    "work_unblocked": {
+      "subject": "可以开始了：{work_ref}",
+      "body": "{work_ref} 的前置条件都已满足，现在可以开工。\n先用 office_work_get 读取现状，再按承办人职责完成并提交。",
+      "need": "开始并提交这件 Work"
+    },
+    "work_unassigned": {
+      "subject": "Work 已改派：{work_ref}",
+      "body": "Work {work_ref} 已改派，原承办责任已解除。\n说明：{detail}\n请停止按原责任继续。",
+      "need": "停止按原责任继续"
+    },
+    "work_review_unassigned": {
+      "subject": "Work 审核已改派：{work_ref}",
+      "body": "Work {work_ref} 的原审核责任已解除。\n说明：{detail}\n请停止按原审核责任继续。",
+      "need": "停止原审核"
+    },
+    "work_cancelled": {
+      "subject": "Work 已取消：{work_ref}",
+      "body": "Work {work_ref} 已取消，原责任已解除。\n说明：{detail}\n请停止按原责任继续。",
+      "need": "停止按原责任继续"
+    },
+    "work_returned": {
+      "subject": "Work 已退回：{work_ref}",
+      "body": "工作 {work_ref} 已退回（退回时版本 v{version}）。\n理由：{detail}\n用 office_work_get 读取当前版本和要求。修改后重新正式交付，邮局会通知审核人。",
+      "need": "处理退回要求并重新提交"
+    },
+    "work_stage_accepted": {
+      "subject": "阶段成果已通过：{work_ref}",
+      "body": "Work {work_ref} 的阶段提交 {detail} 已通过。请用 office_work_get 核对当前要求，继续完成交付。",
+      "need": "继续完成这件 Work"
+    },
+    "work_accepted": {
+      "subject": "Work 已通过：{work_ref}",
+      "body": "Work {work_ref} 的最终提交 {detail} 已通过审核，这件 Work 已完成。有后续安排就继续，没有则无需处理。",
+      "need": "继续后续安排"
+    },
+    "work_review_requested": {
+      "subject": "待审核 Work：{work_ref}",
+      "body": "Work {work_ref} 已提交待审核。\n目标：{detail}\n请用 office_work_get 读取当前提交并审核。",
+      "need": "审核当前提交"
+    },
+    "delivery_unconfirmed": {
+      "subject": "投递超时：{unit}",
+      "body": "信件 {ref} 到期 20 分钟仍未确认受理。请检查该单元的原生会话或额度状态。原信仍在收件箱。",
+      "need": "核查投递阻塞并安排受理"
+    },
+    "delivery_unconfirmed_vacant": {
+      "subject": "岗位空缺，行动信待处理：{unit}",
+      "body": "信件 {ref} 到达已超过 20 分钟，但岗位当前没有可受理的现任。请项目授权经理安排受理。原信仍在收件箱。",
+      "need": "核查投递阻塞并安排受理"
+    },
+    "delivery_unconfirmed_quota": {
+      "subject": "额度阻断，行动信待处理：{unit}",
+      "body": "信件 {ref} 到达已超过 20 分钟，宿主额度阻断中。请处理额度或安排恢复。原信仍在收件箱。",
+      "need": "核查投递阻塞并安排受理"
+    },
+    "quota": {
+      "subject": "额度受限：{actor}",
+      "body": "{actor} 的宿主报告额度耗尽（status={status}，窗口={window}），自动投递已暂停，待办保留。请按用户授权决定套餐安排；承办人可在原宿主继续。",
+      "need": "统筹"
+    },
+    "turn_failed": {
+      "subject": "宿主回合失败：{actor}",
+      "body": "{actor} 的宿主报告回合最终失败：{reason}。请核查并协调处理。",
+      "need": "统筹"
+    },
+    "turn_interrupted": {
+      "subject": "回合中断，有 Work 待处理：{actor}",
+      "body": "{actor} 的宿主报告回合中断，原因未核实，仍有可办 Work。请核查是否需要协调。",
+      "need": "统筹"
+    },
+    "idle_work": {
+      "subject": "空闲且有可办 Work：{actor}",
+      "body": "{actor} 的宿主报告空闲，当前仍有可办 Work。请核查并协调。",
+      "need": "统筹"
+    },
+    "tool_stall": {
+      "subject": "工具疑似停滞：{actor}",
+      "body": "{actor} 的当前 shell 长时间没有进展，关联进程树采样也未见活动。请核查。",
+      "need": "统筹"
+    },
+    "work_blocked": {
+      "subject": "阻塞待统筹：{work_ref}",
+      "body": "{work_ref} 被承办人 {assignee} 声明阻塞。\n目标：{objective}\n等待理由：{reason}\n等待对象：{on}\n可解环的人：{who}\n先读 office_work_get，再决定改派、催办或取消。",
+      "need": "统筹解除这件 Work 的阻塞"
+    },
+    "work_blocked_unmanaged": {
+      "subject": "阻塞待统筹：{work_ref}",
+      "body": "{project_ref} 有待统筹的阻塞，但没有有效的项目管理授权。请恢复授权并交给负责经理。",
+      "need": "恢复此项目的管理授权并安排阻塞统筹"
+    },
+    "work_still_blocked": {
+      "subject": "阻塞仍未解除：{work_ref}",
+      "body": "{work_ref} 的等待已到截止时间，仍被阻塞。同一段只提醒这一次。先读 office_work_get，再决定改派、催办或取消。",
+      "need": "决定改派、催办或取消"
+    },
+    "work_still_blocked_unmanaged": {
+      "subject": "阻塞仍未解除：{work_ref}",
+      "body": "{work_ref} 的等待已到截止时间，仍被阻塞。当前没有有效的项目管理授权，请恢复授权并交给负责经理。",
+      "need": "恢复此项目的管理授权并安排阻塞统筹"
+    },
+    "work_delegated": {
+      "subject": "请接手一处阻塞：{work_ref}",
+      "body": "{actor} 请你接手 {work_ref} 的阻塞。\n等待理由：{reason}\n等待对象：{on}\n先读 office_work_get，解决后解除等待，再继续交付。",
+      "need": "接手处理这件 Work 的阻塞"
+    },
+    "work_delegated_handover": {
+      "subject": "请接手一处阻塞：{work_ref}",
+      "body": "你接任的岗位有一处已委派的阻塞：{work_ref}。\n等待理由：{reason}\n等待对象：{on}\n先读 office_work_get，解决后解除等待，再继续交付。",
+      "need": "接手处理这件 Work 的阻塞"
+    },
+    "request_pending": {
+      "subject": "申请待批：{ref}",
+      "body": "{applicant} 提了申请 {ref}（{kind}，目标 {target}，版本 {version}）：{reason}\n需要你批的项：{items}\n用 office_request_decide 处理，request_ref={ref}，expected_version={version}。",
+      "need": "批准、拒绝，或转上一级"
+    },
+    "request_to_user": {
+      "subject": "申请转给你：{ref}",
+      "body": "{applicant} 的申请 {ref}（{kind}，目标 {target}，版本 {version}）已转给你。\n申请理由：{reason}\n转办理由：{referral_reason}\n可以批准或拒绝。",
+      "need": "决定这条申请"
+    },
+    "request_done": {
+      "subject": "申请已批准：{ref}",
+      "body": "{ref} 已由 {by} 批准并执行。"
+    },
+    "request_refused": {
+      "subject": "申请被拒绝：{ref}",
+      "body": "{ref} 被 {by} 拒绝。原因：{reason}"
+    },
+    "request_items": {
+      "position": "岗位与绑定",
+      "project": "新建项目",
+      "project_archive": "归档或恢复项目",
+      "grant": "授权",
+      "revoke": "收回授权",
+      "deactivate": "归档个人信箱（不撤销绑定或岗位权限）",
+      "unbind": "撤销别人的绑定",
+      "broadcast": "全员广播",
+      "read_mail": "读信箱里点名的信",
+      "join": "开个人信箱",
+      "workspace": "登记工作区目录"
+    },
+    "position_duties": {
+      "subject": "岗位职责已更新：@{position}",
+      "body": "@{position} 的职责已更新。请用 office_whoami 查看该岗位的最新职责。",
+      "need": "查看最新职责"
+    },
+    "position_welcome": {
+      "subject": "岗位资料：{position}",
+      "body": "你的职责：{duties}\n\n{knowledge}"
+    },
+    "request_outcomes": {
+      "done": "已批准",
+      "refused": "已拒绝",
+      "withdrawn": "已撤回",
+      "revoked": "已收回",
+      "referred": "已转办",
+      "items_handled": "中你负责的部分已处理"
+    },
+    "request_settled": {
+      "subject": "申请{outcome}：{ref}",
+      "body": "申请 {ref} {outcome}。你无需再次处理。",
+      "need": "无需处理"
+    }
   },
   "en": {
-    "delivery_unconfirmed_subject": "Delivery overdue: %s",
-    "delivery_unconfirmed_body": "Letter %s is still unaccepted 20 minutes after it was due. Check that unit's native session or quota. The letter remains in its inbox.",
-    "delivery_unconfirmed_subject_vacant": "Vacant position with pending action mail: %s",
-    "delivery_unconfirmed_body_vacant": "Letter %s has waited over 20 minutes and the position has no incumbent. Ask the project-authorized manager to arrange handling. The letter remains in its inbox.",
-    "delivery_unconfirmed_subject_quota": "Quota-blocked action mail: %s",
-    "delivery_unconfirmed_body_quota": "Letter %s has waited over 20 minutes while the host is quota-blocked. Resolve or restore quota. The letter remains in its inbox.",
-    "delivery_unconfirmed_need": "Inspect blocked delivery and arrange handling",
     "empty_batch": "No mail to deliver to %s.",
     "batch_header": "%s has %d letters:",
     "fyi_summary": "FYI: %d (open inbox if needed).",
@@ -81,44 +187,172 @@
     "read_instruction": "Read with office_letter_read. To reply, set reply_to to the original letter ID.",
     "tool_batch": "Office delivered these letters:",
     "work_assigned": {
-      "subject": "New work: %s",
-      "body": "You have been assigned %s.\nObjective: %s\nRead the current requirements with office_work_get, then complete and submit the work. Record a wait if blocked.",
+      "subject": "New work: {work_ref}",
+      "body": "You have been assigned {work_ref}.\nObjective: {detail}\nRead the current requirements with office_work_get, then complete and submit the work. Record a wait if blocked.",
       "need": "Start and submit the work"
     },
     "work_unblocked": {
-      "subject": "Ready to start: %s",
-      "body": "The prerequisites for %s are satisfied.\nUse office_work_get to read the current requirements, then complete and submit the work.",
+      "subject": "Ready to start: {work_ref}",
+      "body": "The prerequisites for {work_ref} are satisfied.\nUse office_work_get to read the current requirements, then complete and submit the work.",
       "need": "Start and submit the work"
     },
     "work_unassigned": {
-      "subject": "Work reassigned: %s",
-      "body": "%s has been reassigned.\nReason: %s\nStop working under the previous assignment.",
+      "subject": "Work reassigned: {work_ref}",
+      "body": "{work_ref} has been reassigned.\nReason: {detail}\nStop working under the previous assignment.",
       "need": "Stop work under the previous assignment"
     },
     "work_review_unassigned": {
-      "subject": "Review reassigned: %s",
-      "body": "The previous reviewer for %s has been released.\nReason: %s\nStop reviewing under the previous assignment.",
+      "subject": "Review reassigned: {work_ref}",
+      "body": "The previous reviewer for {work_ref} has been released.\nReason: {detail}\nStop reviewing under the previous assignment.",
       "need": "Stop the previous review"
     },
     "work_cancelled": {
-      "subject": "Work cancelled: %s",
-      "body": "%s has been cancelled.\nReason: %s\nStop work under the previous assignment.",
+      "subject": "Work cancelled: {work_ref}",
+      "body": "{work_ref} has been cancelled.\nReason: {detail}\nStop work under the previous assignment.",
       "need": "Stop work under the previous assignment"
     },
     "work_returned": {
-      "subject": "Work returned: %s",
-      "body": "%s was returned at version v%d.\nReason: %s\nOpen office_work_get for the current version and requirements. Deliver the corrected version; Office will notify the reviewer.",
+      "subject": "Work returned: {work_ref}",
+      "body": "{work_ref} was returned at version v{version}.\nReason: {detail}\nOpen office_work_get for the current version and requirements. Deliver the corrected version; Office will notify the reviewer.",
       "need": "Revise and submit the work again"
     },
     "work_stage_accepted": {
-      "subject": "Stage accepted: %s",
-      "body": "The stage submission for %s was accepted: %s. Use office_work_get to check the current requirements and continue the work.",
+      "subject": "Stage accepted: {work_ref}",
+      "body": "The stage submission for {work_ref} was accepted: {detail}. Use office_work_get to check the current requirements and continue the work.",
       "need": "Continue the work"
     },
+    "work_accepted": {
+      "subject": "Work accepted: {work_ref}",
+      "body": "{work_ref} is done. Its final submission was accepted: {detail}. Continue with any follow-up; otherwise nothing is needed.",
+      "need": "Continue with any follow-up"
+    },
     "work_review_requested": {
-      "subject": "Review requested: %s",
-      "body": "%s is ready for review.\nObjective: %s\nUse office_work_get to read and review the current submission.",
+      "subject": "Review requested: {work_ref}",
+      "body": "{work_ref} is ready for review.\nObjective: {detail}\nUse office_work_get to read and review the current submission.",
       "need": "Review the current submission"
+    },
+    "delivery_unconfirmed": {
+      "subject": "Delivery overdue: {unit}",
+      "body": "Letter {ref} is still unaccepted 20 minutes after it was due. Check that unit's native session or quota. The letter remains in its inbox.",
+      "need": "Inspect blocked delivery and arrange handling"
+    },
+    "delivery_unconfirmed_vacant": {
+      "subject": "Vacant position with pending action mail: {unit}",
+      "body": "Letter {ref} has waited over 20 minutes and the position has no incumbent. Ask the project-authorized manager to arrange handling. The letter remains in its inbox.",
+      "need": "Inspect blocked delivery and arrange handling"
+    },
+    "delivery_unconfirmed_quota": {
+      "subject": "Quota-blocked action mail: {unit}",
+      "body": "Letter {ref} has waited over 20 minutes while the host is quota-blocked. Resolve or restore quota. The letter remains in its inbox.",
+      "need": "Inspect blocked delivery and arrange handling"
+    },
+    "quota": {
+      "subject": "Quota exhausted: {actor}",
+      "body": "{actor} is out of quota (status={status}, window={window}). Automatic delivery is paused and pending mail is kept. Arrange the plan as the user authorized; the assignee can continue in the same host.",
+      "need": "Coordinate"
+    },
+    "turn_failed": {
+      "subject": "Turn failed: {actor}",
+      "body": "The host reports that a turn of {actor} failed: {reason}. Check it and coordinate.",
+      "need": "Coordinate"
+    },
+    "turn_interrupted": {
+      "subject": "Turn interrupted with open Work: {actor}",
+      "body": "The host reports an interrupted turn of {actor}, cause unverified. Runnable Work remains. Check whether it needs coordinating.",
+      "need": "Coordinate"
+    },
+    "idle_work": {
+      "subject": "Idle with runnable Work: {actor}",
+      "body": "The host reports {actor} idle while runnable Work remains. Check it and coordinate.",
+      "need": "Coordinate"
+    },
+    "tool_stall": {
+      "subject": "Tool may be stuck: {actor}",
+      "body": "The current shell of {actor} has made no progress for a long time and its process tree shows no activity. Check it.",
+      "need": "Coordinate"
+    },
+    "work_blocked": {
+      "subject": "Work blocked: {work_ref}",
+      "body": "{assignee} reports {work_ref} blocked.\nObjective: {objective}\nReason: {reason}\nWaiting on: {on}\nCan unblock: {who}\nRead office_work_get, then reassign, chase or cancel.",
+      "need": "Unblock this Work"
+    },
+    "work_blocked_unmanaged": {
+      "subject": "Work blocked: {work_ref}",
+      "body": "{project_ref} has blocked Work and no one is authorized to manage the project. Restore the authorization and hand this to the manager.",
+      "need": "Restore project management and have the blocked Work coordinated"
+    },
+    "work_still_blocked": {
+      "subject": "Still blocked: {work_ref}",
+      "body": "{work_ref} is still blocked past its deadline. This is the only reminder. Read office_work_get, then reassign, chase or cancel.",
+      "need": "Reassign, chase or cancel"
+    },
+    "work_still_blocked_unmanaged": {
+      "subject": "Still blocked: {work_ref}",
+      "body": "{work_ref} is still blocked past its deadline and no one is authorized to manage the project. Restore the authorization and hand this to the manager.",
+      "need": "Restore project management and have the blocked Work coordinated"
+    },
+    "work_delegated": {
+      "subject": "Please unblock: {work_ref}",
+      "body": "{actor} asks you to unblock {work_ref}.\nReason: {reason}\nWaiting on: {on}\nRead office_work_get, resolve it, clear the wait and continue.",
+      "need": "Unblock this Work"
+    },
+    "work_delegated_handover": {
+      "subject": "Please unblock: {work_ref}",
+      "body": "The position you took over has a delegated block: {work_ref}.\nReason: {reason}\nWaiting on: {on}\nRead office_work_get, resolve it, clear the wait and continue.",
+      "need": "Unblock this Work"
+    },
+    "request_pending": {
+      "subject": "Request to decide: {ref}",
+      "body": "{applicant} filed {ref} ({kind}, target {target}, version {version}): {reason}\nYours to approve: {items}\nUse office_request_decide with request_ref={ref}, expected_version={version}.",
+      "need": "Approve, refuse or pass up"
+    },
+    "request_to_user": {
+      "subject": "Request passed to you: {ref}",
+      "body": "{ref} from {applicant} ({kind}, target {target}, version {version}) was passed to you.\nReason: {reason}\nPassed on because: {referral_reason}\nYou can approve or refuse it.",
+      "need": "Decide this request"
+    },
+    "request_done": {
+      "subject": "Request approved: {ref}",
+      "body": "{by} approved {ref} and it was carried out."
+    },
+    "request_refused": {
+      "subject": "Request refused: {ref}",
+      "body": "{by} refused {ref}. Reason: {reason}"
+    },
+    "request_items": {
+      "position": "position and binding",
+      "project": "new project",
+      "project_archive": "archive or restore a project",
+      "grant": "authorization",
+      "revoke": "withdraw an authorization",
+      "deactivate": "archive a personal mailbox (bindings and positions stay)",
+      "unbind": "revoke someone's binding",
+      "broadcast": "broadcast to everyone",
+      "read_mail": "read the named letters in a mailbox",
+      "join": "open a personal mailbox",
+      "workspace": "register a workspace folder"
+    },
+    "position_duties": {
+      "subject": "Duties updated: @{position}",
+      "body": "The duties of @{position} changed. Read them with office_whoami.",
+      "need": "Read the new duties"
+    },
+    "position_welcome": {
+      "subject": "About your position: {position}",
+      "body": "Your duties: {duties}\n\n{knowledge}"
+    },
+    "request_outcomes": {
+      "done": "approved",
+      "refused": "refused",
+      "withdrawn": "withdrawn",
+      "revoked": "taken back",
+      "referred": "passed on",
+      "items_handled": "decided for your part"
+    },
+    "request_settled": {
+      "subject": "Request {outcome}: {ref}",
+      "body": "{ref} was {outcome}. No action is needed.",
+      "need": "No action needed"
     }
   }
 }

@@ -39,8 +39,7 @@ def frame_for(action: dict, *, at: float | None = None) -> dict:
     if kind == "batch_round":
         body = action.get("text")
         if not isinstance(body, str) or not body:
-            # 没有正文的批次帧不可执行，而"没人能执行的帧"与"已经投递过"长得一样 ⇒ 拒写，
-            # 不写 `text: null` 让宿主去猜（那是第二个答案的入口）。
+            # A batch frame without its text cannot be carried out, so it is never written.
             raise ValueError("batch_round frame needs the body delivery wrote")
         frame.update({"refs": list(action.get("refs") or ()),
                       # 正文由投递层写（`delivery.round.batch_text`），帧只搬运它。

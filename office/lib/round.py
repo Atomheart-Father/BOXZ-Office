@@ -1,13 +1,4 @@
-"""Delivery rounds: the unit's selectable work, the round that carries it, and the facts read back.
-
-A round is one delivery attempt over a unit's current file-backed work. Core opens the transaction
-and rechecks authorization; this module owns the round/ref rows, the payload admission records and
-the terminal read that a host renders. It never decides on its own who may round, and it keeps no
-second copy of letter, work or position facts.
-
-Core owns the connection, the caller's transaction, the controlled-host seams and the shared
-authority lock; the round facts and their state transitions live here.
-"""
+"""Delivery rounds: the unit's selectable work, the round that carries it, and the facts read back."""
 import hashlib
 import json
 import os
@@ -87,9 +78,6 @@ class RoundOperations:
                 if unit is not None and target_box != actor:
                     if not is_position or not self._may_accept_for(conn, target_box, actor):
                         raise self._refuse_unit_not_carried(target_box)
-                # 选信只有一份实现，在 `delivery/selection.py`：它读 `letter_states` / `round_ref`
-                # 这些记录事实，不再碰磁盘。窗口与批次上限是**政策**，由 `_selection_timing()` 给，
-                # 这里只转交，不在 Core 里给默认值（默认值就是第二份政策）。
                 window, batch = self._selection_timing(conn)
                 plan = selection_mod.select(conn, target_box, window=window, batch=batch,
                                             only=None if only is None else sorted(only),
@@ -162,12 +150,7 @@ class RoundOperations:
                 if channel == "codex" and expected_refs is not None and plan.get("rest"):
                     # Ready overflow can join the pending Codex item as another authorized batch.
                     due_mod.push_back(conn, 'batch', target_box, now)
-                # ★ 这里**不**清 `batch` 到期项。建轮不是"信送到了"：真机上建轮之后的硬门
-                # （record_payload 的 ref/hash/原生运行事实）拒绝时，轮是 `begun`、信还在箱里、
-                # 原生一次都没跑 —— 此时清账就等于"提醒没了、信没送"。结账只发生在
-                # `wake.ack`：它要求本帧所属的这一轮**真的起过原生 run**，之后才 `clear_batch`。
-                # 于是未送的待办仍是 `armed`，而重试沿同一轮恢复（`round.recover` /
-                # `channel_owner` 的既有事实），不会被自己的清账掩盖。
+                # 建轮不等于信送到了，所以这里不清 `batch` 到期项；真起过原生回合后由 `wake.ack` 清。
                 return {"ok": True, "created": 1, "token": token, "box": target_box,
                         "channel": channel, "proto": proto, "deliver": deliver, "carry": carry,
                         "hold_until": None, "reason": plan.get("reason"),
@@ -331,8 +314,7 @@ class RoundOperations:
                     "owner_gen": row["owner_gen"], "created_at": row["created_at"],
                     "revoked": row["revoked_at"] is not None}
 
-    @staticmethod
-    def _release_round_refs(conn, token, *, only=None):
+    def _release_round_refs(self, conn, token, *, only=None):
         """退掉这一轮还占着的 active refs。**唯一实现**，三个调用方共用。
 
         "释放"只是"这些 ref 不再占着这个箱"，不是作废这一轮：`settle` 取的是本轮**全部** refs
@@ -345,21 +327,13 @@ class RoundOperations:
             args += (json.dumps(only),)
         released = [r["ref"] for r in conn.execute("SELECT ref FROM round_ref" + where, args)]
         conn.execute("UPDATE round_ref SET ref_state='released'" + where, args)
+        if released:
+            from lib.work_periodic import restore_pending_digests
+            restore_pending_digests(self, conn, time.time(), released)
         return released
 
     def _round_not_in_unit(self, token):
-        """This round token does not name a round in the unit that is asking — one frame.
-
-        Six entry points answer this question (`round_run_begin`, `round_run_end`'s transaction,
-        `round.settle`'s transaction, `round.record_admission`, `round.record_payload`,
-        `round.payload`) and each used to carry the sentence in full. They had **already drifted**
-        in the part a client reads: three reported the offending token as `detail["round_token"]`,
-        three as `detail["token"]` — so a client keying on it worked against `round.settle` and
-        silently saw nothing on `round.payload`.
-
-        One frame, so one answer. The **queries stay as they are**: three sites need the whole
-        `round` row and three need only `box`; this factory decides neither what to read nor when.
-        """
+        """This round token does not name a round in the unit that is asking — one frame."""
         return self.CoreError("not_found", "round token does not belong to this unit",
                               en="round token does not belong to this unit", round_token=token)
 
@@ -441,14 +415,7 @@ class RoundOperations:
         if round_row is None or round_row["box"] != unit:
             raise self._round_not_in_unit(round_token)
         def refused(reason_code=None, reason=None, run_state=None):
-            """One refused run-end frame. Five branches below differ only in which fact was wrong.
-
-            ★ W436: they were spelled out five times with identical keys. The frames still carry the
-              same facts — `reason` where the answer is prose, `reason_code` where it is a machine
-              token — so a caller that switches on either keeps working; what is gone is five chances
-              to write the frame slightly differently (`created` as a string, `refused` missing, the
-              run_state read from the wrong row).
-            """
+            """One refused run-end frame. Five branches below differ only in which fact was wrong."""
             frame = {"token": round_token,
                      "run_state": (round_row["run_state"] or "unknown") if run_state is None else run_state,
                      "created": 0, "refused": True}
@@ -646,11 +613,6 @@ class RoundOperations:
             out["event_type"] = "agent_settled"
             return out
 
-    #: The three results a channel may report. One tuple: the vocabulary and the check that enforces
-    #: it are the same fact, and a status the store can hold but this set omits would be a hole.
-    #: The three results a channel may report. The **values** live in `delivery/round.py` (the module
-    #: that also validates them on the delivery side); this is the same tuple, read from that home so
-    #: the two cannot drift into "the store accepts a status the seam refuses".
     ROUND_SETTLE_RESULTS = _ROUND_SETTLE_RESULTS
 
     def round_settle(self, actor, *, token, status, unit=None, detail=None, harness_ref=None):
@@ -677,14 +639,7 @@ class RoundOperations:
 
     def _round_settle_in_tx(self, conn, actor, *, token, status, unit=None,
                             detail_text=None, harness_ref=None):
-        """Apply one already-normalized settle to a caller-owned Core transaction.
-
-        ``round_settle`` is the only caller and it has validated the arguments (including the
-        status vocabulary) before this transaction existed; re-checking here meant the same three
-        messages existed twice and could drift, with the second copy unreachable by anything.
-        What still belongs here is the part that needs the transaction: who owns the unit, which
-        round the token names, and whether the state machine allows this transition.
-        """
+        """Apply one already-normalized settle to a caller-owned Core transaction."""
         unit, binding_id, generation, instance = self._round_unit_identity(conn, actor, unit)
         row = conn.execute("SELECT * FROM round WHERE token=?", (token,)).fetchone()
         if row is None or row["box"] != unit:
@@ -737,6 +692,9 @@ class RoundOperations:
         if status != "unknown":
             from lib.work_once import upgrade_delivery_receipts
             reopened.extend(upgrade_delivery_receipts(conn, refs, accepted_unit=unit if status == "accepted" else None))
+            if status == "accepted" and refs:
+                from lib.work_periodic import restore_pending_digests
+                restore_pending_digests(self, conn, now, refs)
             if reopened:
                 from delivery.due import arm_batch
                 self._release_round_refs(conn, token, only=reopened)

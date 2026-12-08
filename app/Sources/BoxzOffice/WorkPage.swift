@@ -1,7 +1,7 @@
 import SwiftUI
 import OfficeClient
 
-/// 当前项目的主线 Work 图。依据、修改画线，其余关系仍可直达详情。
+/// 项目主线和周期 Work 共用一个工作台，协作子件留在主件抽屉。
 struct WorkPage: View {
     @ObservedObject var desk: DeskModel
     @State private var reviewOpen = false
@@ -11,27 +11,25 @@ struct WorkPage: View {
     }
 
     var body: some View {
-        let nodes = desk.mainWorkInTab.map { NodeFacts(row: $0, desk: desk) }
+        let nodes = desk.mainWorkInTab.map { NodeFacts(row: $0) }
         PageScaffold {
-            PageTitle(title: Page.work.title, fixture: nodes.contains { $0.usage.simulated }) { stats }
-            if reviewOpen { reviewList.padding(.top, 18) }
+            header
+            if reviewOpen { reviewList.padding(.top, 12) }
             if let tab = desk.currentWorkTab {
-                ProjectTabs(desk: desk, current: tab).padding(.top, 26)
+                ProjectTabs(desk: desk, current: tab).padding(.top, 18)
                 if workVisibility == .none {
                     Text(workVisibility.note ?? "").font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
                 } else {
-                    RecurringWorkSection(desk: desk, project: tab).id(tab + "/" + workVisibility.rawValue)
+                    mainToolbar(nodes).padding(.top, 16).padding(.bottom, 8)
                     PanelBody(panel: desk.mainWork) { list in
-                        let count = workVisibility == .limited
-                            ? tr("本页 \(list.items.count) / 可见 \(list.total)", "This page \(list.items.count) / \(list.total) visible")
-                            : tr("本页 \(list.items.count) / 共 \(list.total)", "This page \(list.items.count) / \(list.total) total")
-                        Text(count)
-                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 12)
-                        graph(nodes, rows: list.items)
-                        HStack {
-                            if desk.mainWorkCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadMainWork(cursor: nil) } } }
-                            if list.hasMore, let next = list.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadMainWork(cursor: next) } } }
-                        }.padding(.top, 12)
+                        if list.items.isEmpty {
+                            let message = desk.workPageMode.currentOnly
+                                ? tr("没有未结束的主线 Work", "No open project Work")
+                                : tr("没有可见的主线 Work", "No visible project Work")
+                            Text(message).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 20)
+                        } else {
+                            graph(nodes)
+                        }
                     }
                     if case .done = desk.mainWork, desk.mainWork.fact != nil {
                         HStack {
@@ -39,6 +37,9 @@ struct WorkPage: View {
                             if desk.mainWorkCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadMainWork(cursor: nil) } } }
                         }
                     }
+                    RecurringWorkSection(desk: desk, project: tab)
+                        .id(tab + "/" + workVisibility.rawValue)
+                        .padding(.top, 24)
                 }
             } else {
                 PanelBody(panel: desk.projects) { _ in
@@ -50,18 +51,42 @@ struct WorkPage: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { if desk.workPicked.count >= 2 { CompareBar(desk: desk, refs: desk.workPicked) { desk.workPicked = [] } } }
     }
 
-    // MARK: 顶部：数 + 待你审核
-
-    @ViewBuilder private var stats: some View {
-        HStack(alignment: .bottom, spacing: Theme.statGap) {
-            let label = workVisibility == .full ? tr("本项目主线", "Project Work") : tr("可见主线", "Visible project Work")
-            let count = workVisibility == .none ? tr("不可见", "Hidden") : desk.mainWork.text { "\($0.total)" }
-            Stat(value: count, label: label)
-            Button { reviewOpen.toggle() } label: {
-                Stat(value: desk.reviews.text { "\($0.total)" }, label: tr("待你审核", "Awaiting your review"))
-                    .overlay(alignment: .bottom) { Rectangle().fill(Theme.ink).frame(height: Theme.Line.outline).offset(y: 6) }
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(Page.work.title).font(Theme.Font.sectionTitle)
+            Spacer()
+            let count = desk.reviews.text { "\($0.total)" }
+            BoxButton(title: tr("待你审核 \(count)", "Awaiting your review · \(count)"), primary: reviewOpen) {
+                reviewOpen.toggle()
             }
-            .buttonStyle(.plain).focusRing()
+        }
+    }
+
+    private func mainToolbar(_ nodes: [NodeFacts]) -> some View {
+        HStack(spacing: 12) {
+            Picker(tr("主线 Work 视图", "Project Work view"), selection: $desk.workPageMode) {
+                ForEach(WorkPageMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+            }
+            .pickerStyle(.segmented).controlSize(.large).labelsHidden().fixedSize()
+            Spacer(minLength: 0)
+            let names = Self.modelNames(nodes)
+            if !names.isEmpty || !desk.workModels.isEmpty { modelFilter(names) }
+            if let list = desk.mainWork.value {
+                let count = list.items.count
+                let countLabel = count == list.total ? tr("\(count) 件", "\(count) items")
+                    : tr("本页 \(count) / \(list.total)", "\(count) of \(list.total)")
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(countLabel)
+                    if let note = workVisibility.note { Text(note) }
+                }
+                .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize()
+                if desk.mainWorkCursor != nil {
+                    BoxButton(title: tr("首页", "First")) { Task { await desk.loadMainWork(cursor: nil) } }
+                }
+                if list.hasMore, let next = list.nextCursor {
+                    BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadMainWork(cursor: next) } }
+                }
+            }
         }
     }
 
@@ -103,97 +128,51 @@ struct WorkPage: View {
 
     // MARK: 图
 
-    @ViewBuilder private func graph(_ all: [NodeFacts], rows: [WorkRow]) -> some View {
-        let byRef = Dictionary(uniqueKeysWithValues: all.map { ($0.row.ref, $0) })
+    @ViewBuilder private func graph(_ all: [NodeFacts]) -> some View {
         let outgoing = Dictionary(uniqueKeysWithValues: all.compactMap { f in f.relations.map { (f.row.ref, $0) } })
         let incoming = Dictionary(uniqueKeysWithValues: all.compactMap { f in f.reversed.map { (f.row.ref, $0) } })
         let complete = Set(all.filter(\.relationsKnown).map(\.row.ref))
-        let g = WorkGraph(refs: rows.map(\.ref), relations: outgoing, reversed: incoming, complete: complete)
-        let layout = GraphLayout(graph: g)
-        let placed = Set(g.layers.joined()).union(g.isolated)
-        let related = all.filter { !placed.contains($0.row.ref) }
-        let names = Self.modelNames(all)
-        if rows.isEmpty {
-            Text(workVisibility == .limited
-                 ? tr("没有可见的主线 Work", "No visible project Work")
-                 : tr("这个项目还没有 Work", "No Work in this project yet")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
+        let graph = WorkGraph(refs: all.map(\.row.ref), relations: outgoing, reversed: incoming, complete: complete)
+        let layout = GraphLayout(graph: graph)
+        let outside = all.filter { layout.nodes[$0.row.ref] == nil }
+        if layout.nodes.isEmpty {
+            ScrollView {
+                FlowLayout(spacing: GraphLayout.rowGap) {
+                    ForEach(outside, id: \.row.ref) { node($0) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+            }.frame(maxHeight: 360)
         } else {
-            if !names.isEmpty { modelFilter(names).padding(.top, 18) }
-            if !g.layers.isEmpty {
-                ScrollView(.horizontal) {
+            legend.padding(.vertical, 8)
+            let sideHeight = min(290, CGFloat(outside.count) * (GraphLayout.nodeH + GraphLayout.rowGap) + 22)
+            HStack(alignment: .top, spacing: 16) {
+                ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
                         Edges(layout: layout)
-                        ForEach(rows) { r in
-                            if let rect = layout.nodes[r.ref], let f = byRef[r.ref] {
+                        ForEach(all, id: \.row.ref) { f in
+                            if let rect = layout.nodes[f.row.ref] {
                                 node(f).offset(x: rect.minX, y: rect.minY)
                             }
                         }
                     }
                     .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
-                    .padding(.vertical, 14).padding(.trailing, 14)
+                    .padding(.horizontal, 14)
                 }
-                .padding(.top, 12)
-                legend.padding(.top, 18)
-            }
-            if !related.isEmpty {
-                FlowLayout(spacing: GraphLayout.rowGap) {
-                    ForEach(related, id: \.row.ref) { node($0) }
-                }.padding(.top, 12)
-            }
-            relationPanel(all, rows: rows)
-            if !g.isolated.isEmpty {
-                Text(tr("无关联 Work", "Unlinked Work")).font(Theme.Font.sub).foregroundStyle(Theme.ink3).padding(.top, 20)
-                FlowLayout(spacing: GraphLayout.rowGap) {
-                    ForEach(g.isolated, id: \.self) { ref in
-                        if let f = byRef[ref] { node(f) }
-                    }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay { Rectangle().strokeBorder(Theme.rule).allowsHitTesting(false) }
+                if !outside.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(tr("本页其他主线", "Other project Work")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        ScrollView {
+                            VStack(spacing: GraphLayout.rowGap) {
+                                ForEach(outside, id: \.row.ref) { node($0) }
+                            }.padding(.vertical, 4)
+                        }
+                    }.frame(width: GraphLayout.nodeW + 8)
                 }
-                .padding(.top, 8)
             }
+            .frame(height: min(380, max(layout.size.height, sideHeight)))
         }
-    }
-
-    /// 当前页每件 Work 的两向关系入口：等待/参考/属于/跨页端点都可点开详情。
-    @ViewBuilder private func relationPanel(_ all: [NodeFacts], rows: [WorkRow]) -> some View {
-        let byRef = Dictionary(uniqueKeysWithValues: all.map { ($0.row.ref, $0) })
-        let shown = rows.compactMap { byRef[$0.ref] }.filter { !$0.relationsKnown || $0.hasAnyRelation }
-        if !shown.isEmpty {
-            Text(tr("接续关系", "Relations")).font(Theme.Font.sub).foregroundStyle(Theme.ink3).padding(.top, 20)
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(shown, id: \.row.ref) { f in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Button { desk.openWork(f.row.ref) } label: {
-                            Text(f.row.ref + " · " + f.row.objective).font(Theme.Font.small.weight(.semibold)).lineLimit(1)
-                        }.buttonStyle(.plain).focusRing()
-                        if !f.relationsKnown {
-                            Text(tr("关系数据缺失或部分不可读", "Relation data is missing or partly unreadable"))
-                                .font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                        }
-                        ForEach(f.relations ?? [], id: \.self) { r in
-                            relationButton(r.forwardLabel, r.target)
-                        }
-                        ForEach((f.reversed ?? []).filter { $0.kind != "belongs_to" }, id: \.self) { r in
-                            relationButton(r.reverseLabel, r.target)
-                        }
-                        if f.collaboratorCount > 0 {
-                            Button { desk.openWork(f.row.ref, collaboration: true) } label: {
-                                Text(tr("协作 \(f.collaboratorCount) 件", "Collaboration · \(f.collaboratorCount)"))
-                                    .font(Theme.Font.small).foregroundStyle(Theme.ink2)
-                            }.buttonStyle(.plain).focusRing()
-                        }
-                    }
-                }
-            }.padding(.top, 8)
-        }
-    }
-
-    private func relationButton(_ label: String, _ target: String) -> some View {
-        Button { desk.openWork(target) } label: {
-            HStack(spacing: 8) {
-                Text(label).font(Theme.Font.small).foregroundStyle(Theme.ink3).frame(width: 66, alignment: .leading)
-                Text(target).font(Theme.Font.mono).foregroundStyle(Theme.ink2)
-            }.contentShape(Rectangle())
-        }.buttonStyle(.plain).focusRing()
     }
 
     private func node(_ f: NodeFacts) -> some View {
@@ -211,13 +190,18 @@ struct WorkPage: View {
     }
 
     private func modelFilter(_ names: [String]) -> some View {
-        FlowLayout(spacing: 8) {
-            Text(tr("模型", "Model")).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3).frame(minHeight: Theme.control)
-            ForEach(names, id: \.self) { m in
-                BoxButton(title: m, primary: desk.workModels.contains(m)) { if desk.workModels.contains(m) { desk.workModels.remove(m) } else { desk.workModels.insert(m) } }
+        let clear = desk.workModels.isEmpty ? [] : [MenuRow(title: tr("清除筛选", "Clear filter")) { desk.workModels = [] }]
+        return BoxMenu(title: tr("模型", "Models"), rows: names.map { model in
+            let on = desk.workModels.contains(model)
+            return MenuRow(title: model, checked: on) { if on { desk.workModels.remove(model) } else { desk.workModels.insert(model) } }
+        } + clear) { active in
+            let count = desk.workModels.count
+            HStack(spacing: 8) {
+                Text(count == 0 ? tr("模型", "Models") : tr("模型（\(count)）", "Models (\(count))"))
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
             }
-            if !desk.workModels.isEmpty { BoxButton(title: tr("清除", "Clear")) { desk.workModels = [] } }
-        }
+            .font(Theme.Font.small).foregroundStyle(active ? Theme.ink : Theme.ink2)
+        }.fixedSize()
     }
 
     private var legend: some View {
@@ -240,12 +224,7 @@ struct WorkPage: View {
 @MainActor struct NodeFacts {
     static var unknown: String { tr("未知", "Unknown") }
     let row: WorkRow
-    let usage: (card: WorkUsageCard?, simulated: Bool)
-
-    init(row: WorkRow, desk: DeskModel) {
-        self.row = row
-        usage = desk.usageCard(row.ref, row.summary?.usage)
-    }
+    var usage: WorkUsageCard? { row.summary?.usage }
     /// 我指向谁；没读到 = nil。
     var relations: [WorkRelation]? { row.summary?.relations }
     /// 谁指向我；没读到 = nil。
@@ -254,18 +233,17 @@ struct WorkPage: View {
         guard let s = row.summary, s.relations != nil, s.reversed != nil else { return false }
         return s.relationsComplete && s.reversedComplete
     }
-    var hasAnyRelation: Bool { !(relations ?? []).isEmpty || !(reversed ?? []).isEmpty }
     var collaboratorCount: Int { (reversed ?? []).filter { $0.kind == "belongs_to" && $0.target != row.ref }.count }
     var rounds: Int? { row.summary?.reviewRounds }
-    var spent: UsageCell? { usage.card.flatMap { $0.covered ? $0.assignee?.cell : nil } }
+    var spent: UsageCell? { usage.flatMap { $0.covered ? $0.assignee?.cell : nil } }
     /// 承办用的模型（没拆 / 没读到 = 空 = "未知"）。
-    var assigneeModels: [String] { (usage.card?.assigneeModels ?? []).map { $0 ?? Self.unknown } }
+    var assigneeModels: [String] { (usage?.assigneeModels ?? []).map { $0 ?? Self.unknown } }
     /// 筛选用：承办 + 审核涉及的全部模型；一个都没有 = {未知}。
     var filterKeys: Set<String> {
-        let m = (usage.card?.models ?? []).map { $0 ?? Self.unknown }
+        let m = (usage?.models ?? []).map { $0 ?? Self.unknown }
         return m.isEmpty ? [Self.unknown] : Set(m)
     }
-    var modelText: String { assigneeModels.isEmpty ? Self.unknown : assigneeModels.joined(separator: "、") }
+    var modelText: String { assigneeModels.isEmpty ? Self.unknown : assigneeModels.joined(separator: tr("、", ", ")) }
 
     static func n(_ v: Int?) -> String { v.map(TokenFmt.short) ?? unknown }
     var inText: String { Self.n(spent?.tokensIn) }
@@ -300,7 +278,7 @@ private struct GraphNode: View {
                             let reviewer = desk.seatName(w.reviewer)
                             Text(tr("审核 \(reviewer)", "Review · \(reviewer)")).lineLimit(1)
                         } else {
-                            Text(workAssigneeName(w, desk: desk)).lineLimit(1)
+                            Text(workAssigneeName(w, desk: desk)).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
                         }
                         if facts.collaboratorCount > 0 {
                             Text(tr("协作 \(facts.collaboratorCount)", "Team \(facts.collaboratorCount)"))
@@ -353,7 +331,7 @@ private struct CompareBar: View {
     private let labelW: CGFloat = 72, colW: CGFloat = 214
 
     var body: some View {
-        let items = refs.compactMap { r in desk.mainWorkInTab.first { $0.ref == r }.map { NodeFacts(row: $0, desk: desk) } }
+        let items = refs.compactMap { r in desk.mainWorkInTab.first { $0.ref == r }.map { NodeFacts(row: $0) } }
         VStack(alignment: .leading, spacing: 0) {
             Rectangle().fill(Theme.ink).frame(height: Theme.Line.hair)
             HStack(alignment: .top, spacing: 0) {

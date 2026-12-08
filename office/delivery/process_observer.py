@@ -76,5 +76,4 @@ def observe(call, payload, delay=1.0):
     if any(first[p][1] != second[p][1] for p in descendants):
         return None
     stationary = all(second[p][3] == first[p][3] for p in descendants)
-    return ToolObservation(call, 'running', payload.get('progress_revision'),
-                           process_tree_idle=stationary, process_tree_root=(shell, second[shell][1]))
+    return ToolObservation(call, stationary, (shell, second[shell][1]))

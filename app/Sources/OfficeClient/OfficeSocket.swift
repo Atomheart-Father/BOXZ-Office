@@ -14,7 +14,6 @@ struct EndpointDescriptor: Decodable {
 public struct OfficeSocket: Sendable {
     public let home: URL
     public let timeout: TimeInterval
-    public let offline: Bool
     private let expectedIdentity: String?
     private let testOnly: Bool
     /// 读取日志（默认关，由 App 注入）：给了路径就每次读 op 追加一行"时间 op"。只记时间和 op 名，不记参数、不记令牌。
@@ -24,10 +23,9 @@ public struct OfficeSocket: Sendable {
 
     public init(testOnly: Bool = false, home: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("office11"),
                 timeout: TimeInterval = 8,
-                readLog: URL? = nil, offline: Bool = false, expectedIdentity: String? = nil) {
+                readLog: URL? = nil, expectedIdentity: String? = nil) {
         self.home = home
         self.testOnly = testOnly
-        self.offline = offline
         self.expectedIdentity = expectedIdentity
         self.timeout = timeout
         self.readLog = readLog
@@ -41,7 +39,7 @@ public struct OfficeSocket: Sendable {
     /// 未决写跟随同一数据库与绑定代次，令牌轮换时使用新令牌认证。
     public func identity() -> String? {
         let testing = requiresIsolation
-        if offline || (testing && !WriteGate.isIsolated(path: home.path)) { return nil }
+        if testing && !WriteGate.isIsolated(path: home.path) { return nil }
         let url = home.appendingPathComponent("sock/boss.endpoint.json")
         guard let raw = try? Data(contentsOf: url), let desc = try? JSONDecoder().decode(EndpointDescriptor.self, from: raw),
               !testing || (WriteGate.isIsolated(path: desc.socketPath) && WriteGate.isIsolated(path: desc.tokenFile)),
@@ -52,7 +50,7 @@ public struct OfficeSocket: Sendable {
         SHA256.hash(data: Data((WriteGate.realPath(path) + "\0" + token).utf8)).map { String(format: "%02x", $0) }.joined()
     }
     public func bound(to identity: String) -> OfficeSocket {
-        OfficeSocket(testOnly: testOnly, home: home, timeout: timeout, readLog: readLog, offline: offline, expectedIdentity: identity)
+        OfficeSocket(testOnly: testOnly, home: home, timeout: timeout, readLog: readLog, expectedIdentity: identity)
     }
 
     private static let logLock = NSLock()
@@ -73,7 +71,6 @@ public struct OfficeSocket: Sendable {
     func exchange(_ request: [String: Any], isolatedOnly: Bool = false,
                   timeout override: TimeInterval? = nil) -> Outcome<[String: Any]> {
         let timeout = override ?? self.timeout
-        guard !offline else { return .notConnected(detail: tr("模拟数据，未连接", "Sample data: offline")) }
         let isolated = isolatedOnly || requiresIsolation
         if isolated && !WriteGate.isIsolated(path: home.path) { return .notConnected(detail: "test home is not isolated") }
         if !isolatedOnly { logRead(request["op"] as? String ?? "?") }
