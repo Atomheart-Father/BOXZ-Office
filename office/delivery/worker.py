@@ -28,21 +28,23 @@ def quota_bindings(conn, binding_id, generation):
 
 
 def quota_state(conn, binding_id, generation):
-    """The current actual session's blocked episodes, without inferring missing facts."""
+    """Whether mail must not wake the actual session: it ran out of quota, or someone paused it."""
     if binding_id is None or generation is None:
         return {"blocked": False}
-    observed = []
+    observed, paused = [], False
     for peer in quota_bindings(conn, binding_id, int(generation)):
-        row = conn.execute("SELECT value_json FROM binding_state WHERE binding_id=? AND generation=?"
-                           " AND key='quota'", peer).fetchone()
+        rows = dict(conn.execute("SELECT key,value_json FROM binding_state WHERE binding_id=? AND generation=?"
+                                 " AND key IN ('quota','paused')", peer).fetchall())
+        paused = paused or "paused" in rows
         try:
-            state = json.loads(row["value_json"]) if row is not None else {}
+            state = json.loads(rows.get("quota", "{}"))
         except (TypeError, ValueError):
             continue
         if isinstance(state, dict) and state.get("blocked") is True:
             observed.append(state.get("observed_at"))
     timestamps = [float(t) for t in observed if type(t) in (int, float)]
-    return {"blocked": bool(observed), "observed_at": max(timestamps) if timestamps else None}
+    return {"blocked": paused or bool(observed), "observed_at": max(timestamps) if timestamps else None,
+            **({"paused": True} if paused else {})}
 
 
 def quota_blocked(conn, binding_id, generation) -> bool:
@@ -294,7 +296,7 @@ class WaitDeadlineHandler(Handler):
         if cur is None or int(cur["version"]) != int(row["version"]):
             return {"decision": "superseded", "work_ref": work_ref}
         w = conn.execute(
-            "SELECT state, waiting_json, project_ref FROM work WHERE work_ref=?",
+            "SELECT state, waiting_json, project_ref, created_by, reviewer_ref FROM work WHERE work_ref=?",
             (work_ref,)).fetchone()
         try:
             waiting = json.loads(w["waiting_json"]) if (w is not None and w["waiting_json"]) else None
@@ -305,11 +307,12 @@ class WaitDeadlineHandler(Handler):
         if not same:
             due_mod.clear(conn, "wait_deadline", work_ref, now_ts=at)
             return {"decision": "moot", "work_ref": work_ref}
-        boxes, fallback = coord.supervision_route(self.core, conn, w["project_ref"], at,
+        boxes, fallback = coord.supervision_route(self.core, conn, w["project_ref"],
                                                    operator=self.core._request_user())
         if not boxes:
             due_mod.clear(conn, "wait_deadline", work_ref, now_ts=at)
             return {"decision": "moot", "work_ref": work_ref}
+        boxes = coord.block_owners(self.core, conn, w, boxes)
         fact = (row["payload"] or {}).get("fact")
         if fallback and any(n["kind"] == "work.blocked" and coord.is_unmanaged(n["need"])
                             and n["box"] in boxes for n in coord.wait_notices(self.core, conn, fact)):
@@ -324,22 +327,6 @@ class WaitDeadlineHandler(Handler):
                              expected_version=row["version"], now_ts=at)
         return {"decision": "escalated", "work_ref": work_ref,
                 "letter": sent.get("letter_id"), "fired": fired is not None}
-
-
-class GrantExpiryHandler(Handler):
-    def __init__(self, *, core):
-        self.core = core
-
-    def apply(self, conn, row, facts, at):
-        ref = row["subject_ref"]
-        if due_mod.fire(conn, "grant_expiry", ref, expected_version=row["version"], now_ts=at) is None:
-            return {"decision": "stale"}
-        grant = conn.execute("SELECT project_ref, revoked_at FROM grants WHERE grant_ref=?", (ref,)).fetchone()
-        if grant and not grant["revoked_at"]:
-            before = self.core._pending_approval_routes(conn, at, projects=(grant["project_ref"],), from_notices=True)
-            self.core._reroute_pending_approvals(conn, before, at)
-            coord.reroute_blocked(self.core, conn, grant["project_ref"], f"{ref}:expiry", at)
-        return {"decision": "expired"}
 
 
 class BatchHandler(Handler):

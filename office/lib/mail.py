@@ -9,7 +9,6 @@ from work_runnable import (ASSIGNEE_NOTICE_EVENTS, _open_dependencies, assignee_
                            can_review_submission, submitter_facts, submitter_state)
 from delivery.round import MESSAGES, delivery_messages
 from lib import host_discovery
-from lib.grant import GRANT_EXPIRY_JOIN
 
 SYSTEM_MAIL_SENDER = "postoffice"
 _WORK_NOTICE_SYSTEMS = {
@@ -124,7 +123,7 @@ class MailOperations:
 
     def system_letter(self, *, letter_id, boxes, subject, body, need="", kind, headers=None, now_ts=None,
                       fact_key=None, work_ref=None, sub_ref=None, conn=None, _observed_ctx=None, monitor_route=None,
-                      approval_items=None, delivery_alert=None):
+                      delivery_alert=None):
         """邮局自己的系统信（闹钟、广播汇总、交接、对外发送被拒）：由持有 Core 的进程内宿主（邮差）记入同一信件账，
         发信人固定为 postoffice。不是线路操作（不在 handle 里），会话无法以它的名义发信。
         幂等 = letter_id + 正文；不是普通信（meta 标 system），不能被改撤。
@@ -148,8 +147,6 @@ class MailOperations:
             meta['monitor_route'] = monitor_route
         if delivery_alert is not None:
             meta["delivery_alert"] = delivery_alert
-        if approval_items:
-            meta["approval_items"] = approval_items
         if fact_key is not None:
             if not isinstance(fact_key, str) or not fact_key.strip():
                 raise self.CoreError("invalid_request", "fact_key 必须是非空字符串",
@@ -490,7 +487,7 @@ class MailOperations:
                 return False
             if ref not in readable:
                 readable[ref] = _may_read(
-                    conn, actor, ref, lambda project: self._can_manage_project(conn, actor, project, now_ts))
+                    conn, actor, ref, lambda project: self._can_manage_project(conn, actor, project))
             return readable[ref]
 
         def permitted(row):
@@ -820,11 +817,7 @@ class MailOperations:
             return bool(holders) and not (holders <= blocked_actors)
 
         def project_managers(project_ref, blocked_actors):
-            return sorted({
-                g["subject_ref"]
-                for g in cls._project_grants_rows(conn, project_ref, now_ts)
-                if eligible(g["subject_ref"], blocked_actors)
-            })
+            return [name for name in cls._project_managers(conn, project_ref) if eligible(name, blocked_actors)]
 
         pos = conn.execute("SELECT project_ref, reports_to FROM position_holders WHERE position=?",
                            (unit,)).fetchone()
@@ -1041,7 +1034,7 @@ class MailOperations:
                 ref = meta.get("work_ref")
                 project = ref.partition("/")[0] if isinstance(ref, str) else None
                 if project and project not in schedule_managers:
-                    schedule_managers[project] = {grant["subject_ref"] for grant in cls._project_grants_rows(conn, project, now)}
+                    schedule_managers[project] = set(cls._project_managers(conn, project))
                 managers = schedule_managers.get(project, set())
                 if kind == work_periodic.ISSUE and project:
                     if ref not in schedule_states:
@@ -1052,7 +1045,7 @@ class MailOperations:
                         continue
                     if work_periodic.supervision_notice(fact):
                         from delivery.coord import supervision_route
-                        boxes, fallback = supervision_route(cls, conn, project, now, operator=operator)
+                        boxes, fallback = supervision_route(cls, conn, project, operator=operator)
                         if fallback and (box is None or box in boxes):
                             origins[row["letter_id"]] = ""
                         continue
@@ -1084,7 +1077,7 @@ class MailOperations:
                 parts = fact.split(":", 2)
                 if len(parts) == 3 and parts[0] == _APPROVAL_NOTICES[kind]:
                     rerouted = "state_reason" in row.keys() and row["state_reason"] == "request_rerouted"
-                    request_notices[row["letter_id"]] = (parts[1], box or parts[2], meta.get("approval_items"), rerouted)
+                    request_notices[row["letter_id"]] = (parts[1], rerouted)
             if kind not in ("tool.due", "model.silent", "quota.exhausted", "turn.failed",
                             "turn.interrupted", "idle.work", "delivery.unconfirmed"):
                 continue
@@ -1114,10 +1107,10 @@ class MailOperations:
         for ref in block_refs.intersection(facts):
             project = facts[ref]["project_ref"]
             if project not in routes:
-                routes[project] = supervision_route(cls, conn, project, now, operator=operator)
+                routes[project] = supervision_route(cls, conn, project, operator=operator)
             facts[ref]["block_route"] = routes[project]
         runnable_by_actor = {}
-        manager_projects = {}
+        project_managers = cls._project_managers(conn)
 
         def runnable_items(actor):
             from work_runnable import runnable_work
@@ -1125,22 +1118,13 @@ class MailOperations:
                 runnable_by_actor[actor] = runnable_work(conn, actor, person=cls._request_person(conn, actor))['items']
             return runnable_by_actor[actor]
 
-        def managed_projects(manager):
-            if manager not in manager_projects:
-                grants = conn.execute("SELECT g.project_ref,g.expires_at,d.due_at FROM grants g JOIN position_holders p"
-                                      f" ON p.position=g.subject_ref AND p.project_ref=g.project_ref {GRANT_EXPIRY_JOIN}"
-                                      " WHERE g.subject_ref=? AND g.revoked_at IS NULL AND json(g.actions_json)=json_array('project.manage')",
-                                      (manager,)).fetchall()
-                manager_projects[manager] = {g['project_ref'] for g in grants
-                                             if not cls._expiry_expired(g['expires_at'], now, g['due_at'])}
-            return manager_projects[manager]
         active = cls._active_txn_core()
         incident_operator = cls._delivery_alert_operator(operator) if interruptions or monitor_routes else None
 
         def supervises(recipient, projects):
             if not recipient or not projects:
                 return False
-            if recipient == incident_operator or projects & managed_projects(recipient):
+            if recipient == incident_operator or project_managers.get(recipient) in projects:
                 return True
             return bool(active is not None and recipient in active._governance_positions()
                         and active._request_person(conn, recipient))
@@ -1211,7 +1195,7 @@ class MailOperations:
                                     and entry.get('fact') == row['fact']
                                     and entry.get('fingerprint') == cls._idle_fingerprint(item))}
                 if (supervises(manager, projects) if kind == 'interruption_facts'
-                        else projects & managed_projects(manager)):
+                        else project_managers.get(manager) in projects):
                     valid[row['fact']] = row['host_session_ref']
             record_origins(refs, valid)
 
@@ -1272,25 +1256,14 @@ class MailOperations:
         facts["_derived_alerts"] = {ref: ref in origins for ref in alert_refs}
         facts["_alert_origins"] = origins
         if request_notices:
-            refs = json.dumps(sorted({ref for ref, _, _, _ in request_notices.values()}))
-            requests = {r["request_ref"]: r for r in conn.execute(
-                "SELECT request_ref,state,decider_ref,result_json FROM handover_requests"
-                " WHERE request_ref IN (SELECT value FROM json_each(?))", (refs,))}
+            refs = json.dumps(sorted({ref for ref, _ in request_notices.values()}))
+            states = dict(conn.execute("SELECT request_ref,state FROM handover_requests"
+                                       " WHERE request_ref IN (SELECT value FROM json_each(?))", (refs,)).fetchall())
             settled = {}
-            for letter, (ref, recipient, items, rerouted) in request_notices.items():
-                request = requests.get(ref)
-                if request is None:
-                    continue
-                state = request["state"]
-                if state == "pending" and (rerouted or request["decider_ref"] not in (None, recipient)):
+            for letter, (ref, rerouted) in request_notices.items():
+                state = states.get(ref)
+                if state == "pending" and rerouted:
                     state = "referred"
-                if state == "pending" and items:
-                    result = json.loads(request["result_json"] or "{}")
-                    approved = result.get("approved") or {}
-                    escalated = result.get("escalated") or {}
-                    moved = {key for key, tier in items.items() if escalated.get(key, 0) > tier}
-                    if all(item in approved or item in moved for item in items):
-                        state = "referred" if moved else "items_handled"
                 if state in MESSAGES["en"]["request_outcomes"]:
                     settled[letter] = (ref, state)
             facts["_settled_request_notices"] = settled

@@ -86,7 +86,7 @@ export function validateArgs(tool, args = {}) {
 		// The main Work is where the worker's receipt goes.
 		if (args.temporary === true && !args.recurrence) required.push("parent_work_ref");
 	}
-	if (tool.op === "work.publish" && Array.isArray(args.files) && !args.files.length) required.push("note");
+	if (tool.op === "work.publish" && !args.files?.length) required.push("note");
 	const unknown = Object.keys(args).filter((k) => !Object.hasOwn(properties, k));
 	const missing = required.filter((k) => isBlank(args[k]));
 	let invalid;
@@ -228,6 +228,7 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 		const args = Object.fromEntries(Object.entries(structuredClone(given ?? {})).filter(([, v]) => v !== null && v !== undefined));
 		const invalid = validateArgs(tool, args);
 		if (invalid) return invalid;
+		if (tool.op === "work.publish") args.files ??= [];
 		if (!trusted) return refuse("no_controlled_endpoint", "no_endpoint");
 		if (tool.write) return write(tool, args);
 		const res = await send(buildBody(tool, args));

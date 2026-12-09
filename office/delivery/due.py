@@ -6,8 +6,7 @@ import time
 from urllib.parse import quote
 
 #: A kind outside this list is refused: nothing would ever ask for it.
-KINDS = ("batch", "tool_hang", "wait_deadline", "idle_work", "address_expiry", "grant_expiry",
-         "cooldown", "work_periodic", "work_digest")
+KINDS = ("batch", "tool_hang", "wait_deadline", "idle_work", "cooldown", "work_periodic", "work_digest")
 
 #: How long a running call goes before each look at its processes.
 TOOL_LOOK_SECONDS = 600.0

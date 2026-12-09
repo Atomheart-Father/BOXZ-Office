@@ -110,6 +110,8 @@ extension DeskModel {
                         return writes.review(workRef: w, subRef: s, decision: d, reason: snapshot.text, actKey: snapshot.actKey)
                     case .unbind(let id, _, let generation):
                         return writes.unbind(bindingID: id, reason: snapshot.text, actKey: snapshot.actKey, generation: generation)
+                    case .pauseMail(let id, let paused):
+                        return writes.pauseMail(paused, bindingID: id, reason: snapshot.intent.title, actKey: snapshot.actKey)
                     }
                 }
             }
@@ -216,6 +218,8 @@ extension Intent {
             case "pending": return tr("已提交，等人批准", "Submitted, waiting for approval")
             default: return tr("后端已受理", "Accepted by the office") + (d.state.map { " · \($0)" } ?? "")
             }
+        case .pauseMail(_, let paused):
+            return paused ? tr("已暂停收信", "Mail paused") : tr("已恢复收信", "Mail resumed")
         case .startWork:
             return tr("已开始 Work", "Work started")
         case .periodic:

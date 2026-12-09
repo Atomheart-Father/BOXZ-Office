@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import uuid
 
 from delivery import due as due_mod
 from delivery.round import MESSAGES
@@ -32,15 +33,15 @@ def block_facts(conn, work_ref):
         breakers.append({"work_ref": t["tref"], "assignee": t["tassignee"],
                          "objective": t["tobj"], "state": t["tstate"]})
     return {"work_ref": work_ref, "project_ref": w["project_ref"], "assignee": w["assignee_ref"],
+            "created_by": w["created_by"], "reviewer_ref": w["reviewer_ref"],
             "state": w["state"], "objective": (w["objective"] or "").strip(),
             "version": int(w["version"] or 0),
             "waiting": waiting if isinstance(waiting, dict) else None,
             "breakers": breakers}
 
 
-def supervision_route(core, conn, project_ref, now_ts, *, operator=None):
-    grants = core._project_grants_rows if isinstance(core, type) else core._project_grants
-    managers = sorted({row["subject_ref"] for row in grants(conn, project_ref, now_ts)})
+def supervision_route(core, conn, project_ref, *, operator=None):
+    managers = list(core._project_managers(conn, project_ref))
     if managers:
         return managers, False
     operator = core._delivery_alert_operator(operator)
@@ -94,22 +95,32 @@ def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
     stamped["key"] = fact
     conn.execute("UPDATE work SET waiting_json=? WHERE work_ref=?",
                  (json.dumps(stamped, ensure_ascii=False), work_ref))
-    boxes, fallback = supervision_route(core, conn, facts["project_ref"], now_ts, operator=core._request_user())
+    boxes, fallback = supervision_route(core, conn, facts["project_ref"], operator=core._request_user())
     if not boxes:
         return {"sent": None, "reason": "no_manager"}
-    boxes = _other_supervisors(core, conn, facts["assignee"], boxes)
+    boxes = _other_supervisors(core, conn, facts["assignee"], block_owners(core, conn, facts, boxes))
     if not boxes:
         return {"sent": None, "reason": "declarer_is_manager"}
     return {"sent": _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts), "fact_key": fact}
 
 
+def _held_by(core, conn, refs, boxes):
+    people = {who for ref in refs if ref for who in (ref, *core._live_holders(conn, ref))}
+    return [box for box in boxes if not people.isdisjoint({box, *core._live_holders(conn, box)})]
+
+
+def block_owners(core, conn, work, boxes):
+    """Managers who created or review the Work; every manager if none did."""
+    return _held_by(core, conn, (work["created_by"], work["reviewer_ref"]), boxes) or boxes
+
+
 def _other_supervisors(core, conn, assignee, boxes):
-    declarers = {assignee, *core._live_holders(conn, assignee)}
-    return [box for box in boxes if declarers.isdisjoint({box, *core._live_holders(conn, box)})]
+    declarers = _held_by(core, conn, (assignee,), boxes)
+    return [box for box in boxes if box not in declarers]
 
 
-def current_blocked_notices(core, conn, work, key, now_ts):
-    boxes, fallback = supervision_route(core, conn, work["project_ref"], now_ts, operator=core._request_user())
+def current_blocked_notices(core, conn, work, key):
+    boxes, fallback = supervision_route(core, conn, work["project_ref"], operator=core._request_user())
     recipients = set(_other_supervisors(core, conn, work["assignee_ref"], boxes))
     by_letter = {}
     for notice in wait_notices(core, conn, key):
@@ -135,16 +146,16 @@ def _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts):
         kind="work.blocked", fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now_ts)
 
 
-def reroute_blocked(core, conn, project_ref, event, now_ts):
+def reroute_blocked(core, conn, project_ref, now_ts):
     from lib.work_periodic import retarget_pending
     retarget_pending(core, conn, time.time() if now_ts is None else now_ts, project=project_ref)
-    boxes, fallback = supervision_route(core, conn, project_ref, now_ts, operator=core._request_user())
+    boxes, fallback = supervision_route(core, conn, project_ref, operator=core._request_user())
     for row in conn.execute(
-            "SELECT work_ref, assignee_ref, json_extract(waiting_json,'$.key') AS wait_key FROM work"
+            "SELECT work_ref, assignee_ref, created_by, reviewer_ref, json_extract(waiting_json,'$.key') AS wait_key FROM work"
             " WHERE project_ref=? AND state='Active' AND json_valid(waiting_json)"
             " AND json_type(waiting_json,'$.key')='text'", (project_ref,)).fetchall():
         key = row["wait_key"]
-        desired = set(_other_supervisors(core, conn, row["assignee_ref"], boxes))
+        desired = set(_other_supervisors(core, conn, row["assignee_ref"], block_owners(core, conn, row, boxes)))
         notices = wait_notices(core, conn, key)
         covered = set()
         delegated = any(n["kind"] == "work.delegated" for n in notices)
@@ -158,7 +169,7 @@ def reroute_blocked(core, conn, project_ref, event, now_ts):
                              " WHERE letter_id=? AND box=?", (n["letter_id"], n["box"]))
         if not delegated and (missing := sorted(desired - covered)):
             facts = block_facts(conn, row["work_ref"])
-            _send_blocked(core, conn, facts, f"{key}:route:{event}", missing, fallback, now_ts)
+            _send_blocked(core, conn, facts, f"{key}:route:{uuid.uuid4().hex}", missing, fallback, now_ts)
 
 
 def notify_delegated(core, conn, actor, facts, *, now_ts=None, handover=None):
@@ -228,7 +239,7 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
     facts = block_facts(conn, work_ref)
     if facts is None:
         return {"refused": "stale_block"}
-    if not core._can_manage_project(conn, actor, facts["project_ref"], now_ts):
+    if not core._can_manage_project(conn, actor, facts["project_ref"]):
         return {"refused": "not_project_manager"}
     waiting = facts["waiting"] or {}
     if facts["state"] != "Active" or waiting.get("key") != fact:

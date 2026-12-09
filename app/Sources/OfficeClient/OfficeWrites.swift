@@ -220,6 +220,11 @@ public struct OfficeWrites: Sendable {
         return send("request.create", p)
     }
 
+    /// 暂停或恢复一个会话收信。暂停时信照收，不叫醒。
+    public func pauseMail(_ paused: Bool, bindingID: String, reason: String, actKey: String) -> WriteOutcome {
+        send("request.create", ["kind": paused ? "pause" : "resume", "target": bindingID, "reason": reason, "act_key": actKey])
+    }
+
     public func startWork(_ workRef: String, expectedVersion: Int, actKey: String) -> WriteOutcome {
         send("work.update", ["work_ref": workRef, "action": "start", "expected_version": expectedVersion, "act_key": actKey])
     }

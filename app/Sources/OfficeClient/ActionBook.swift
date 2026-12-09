@@ -23,6 +23,7 @@ public enum Intent: Equatable, Sendable, Codable {
     case compose(to: String)
     /// 下线一个绑定：提 request.create(kind=unbind)。老板自己提的会当场批。
     case unbind(bindingID: String, label: String, generation: Int? = nil)
+    case pauseMail(bindingID: String, paused: Bool)
 
     /// 收件人（回信 / 写信）。
     public var recipient: String? {
@@ -37,7 +38,7 @@ public enum Intent: Equatable, Sendable, Codable {
     public var needsText: Bool {
         switch self {
         case .compose, .positionDuties: true
-        case .unbind, .startWork, .periodic: false
+        case .unbind, .pauseMail, .startWork, .periodic: false
         case .adminApproval, .batchWindow, .assistantProfile, .archive, .archiveCompleted, .takeover: false
         case .decide(_, _, let d): d == .refuse            // 拒绝可以不写原因，但给框
         case .reply: true
@@ -46,7 +47,7 @@ public enum Intent: Equatable, Sendable, Codable {
     }
     public var textRequired: Bool {
         switch self {
-        case .decide, .unbind, .startWork, .periodic, .adminApproval, .batchWindow, .assistantProfile,
+        case .decide, .unbind, .pauseMail, .startWork, .periodic, .adminApproval, .batchWindow, .assistantProfile,
              .archive, .archiveCompleted, .positionDuties, .takeover: false
         case .reply, .compose: true
         case .review(_, _, let d): d == .return
@@ -65,6 +66,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .positionDuties: tr("保存职责", "Save duties")
         case .compose: tr("写信", "Write")
         case .unbind: tr("下线", "Take offline")
+        case .pauseMail(_, let paused): paused ? tr("暂停收信", "Pause mail") : tr("恢复收信", "Resume mail")
         case .startWork: tr("开始 Work", "Start Work")
         case .periodic: tr("保存周期 Work", "Save recurring Work")
         case .review(_, _, let d): d == .accept ? tr("通过", "Accept") : tr("退回", "Return")

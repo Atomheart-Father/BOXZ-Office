@@ -28,6 +28,8 @@ struct ActionBox: View {
                                 EmptyView()
                             } else if case .takeover = a.intent {
                                 EmptyView()
+                            } else if case .pauseMail = a.intent {
+                                EmptyView()
                             } else {
                                 BoxButton(title: tr("改后重发", "Edit and resend")) { desk.reeditAction(key) }
                             }
@@ -138,16 +140,16 @@ struct RequestList: View {
 enum Labels {
     static func requestKind(_ k: String) -> String {
         switch k {
-        case "grant": tr("授权", "Grant")
-        case "revoke": tr("收回授权", "Revoke grant")
+        case "manager": tr("经理岗", "Manager position")
         case "holder": tr("岗位持有人", "Position holder")
-        case "position": tr("岗位", "Position")
         case "retire": tr("撤销岗位", "Retire position")
         case "project": tr("项目", "Project")
         case "project_archive": tr("项目归档或恢复", "Archive or restore project")
         case "workspace": tr("工作区映射", "Workspace mapping")
         case "join": tr("恢复上线 / 会话加入", "Rejoin / Session join")
         case "unbind": tr("解除会话绑定", "Release session")
+        case "pause": tr("暂停收信", "Pause mail")
+        case "resume": tr("恢复收信", "Resume mail")
         case "deactivate": tr("归档个人信箱", "Archive personal mailbox")
         case "read_mail": tr("读取信件", "Read mail")
         case "broadcast": tr("全员广播", "Broadcast")
@@ -197,9 +199,6 @@ private struct RequestRow: View {
                 DisclosureGroup(tr("正文", "Body")) {
                     Text(body).font(Theme.Font.f14).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }
-            if canApprove {
-                Text(r.approvable.map(Labels.requestKind).joined(separator: tr("、", ", "))).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(2)
             }
             if canApprove && desk.actions[key] == nil {
                 HStack(spacing: 8) {

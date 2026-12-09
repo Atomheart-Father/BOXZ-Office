@@ -16,36 +16,36 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
     public let body: String?
     public let createdAt: String?
     /// 老板现在能批的项；空 = 这条老板批不了，只读。
-    public let approvable: [String]
-    public let decider: String?
+    public let bossCanApprove: Bool
     public var id: String { ref }
-    public var bossCanApprove: Bool { !approvable.isEmpty }
 
     /// 缺关键字段（编号 / 版本 / 状态 / 种类 / 申请人）= 读不懂，整条丢给调用方判"未知"，不猜默认值。
     public static func parse(_ r: [String: Any]) -> PendingRequest? {
         guard let ref = r["request_ref"] as? String, let version = r["version"] as? Int,
               let state = r["state"] as? String, let kind = r["kind"] as? String,
               let applicant = r["applicant"] as? String,
-              let approvable = r["actionable_items"] as? [String] else { return nil }
+              let canDecide = r["can_decide"] as? Bool else { return nil }
         let params = r["params"] as? [String: Any] ?? [:]
         let summaryParams = params.filter { $0.key != "body" }
         let create = params["create"] as? [String: [String: Any]]
         let proposed = create?["position"]
         let newProject = create?["project"].map { [tr("新建项目 ", "New project ") + ($0["name"] as? String ?? "")] } ?? []
-        let scope = params["scope"] as? [String] ?? (params["scope"] as? String).map { [$0] } ?? []
+        let management = kind == "manager" || proposed?["manager"] as? Bool == true
+            ? [params["manager"] as? Bool == false ? tr("不再管理项目", "Stops managing its project") : tr("管理项目", "Manages its project")]
+            : []
         let workspaceFields = kind == "workspace"
             ? [params["path"] as? String, params["project_ref"] as? String].compactMap { $0 }
             : []
         let projectAction = kind == "project_archive"
             ? [params["archived"] as? Bool == false ? tr("恢复项目", "Restore project") : tr("归档项目", "Archive project")]
             : []
-        let details = [params["name"], params["action"], params["grant_ref"], proposed?["name"], proposed?["project_ref"]]
-            .compactMap { $0 as? String } + newProject + workspaceFields + projectAction + scope + (params["letter_ids"] as? [String] ?? [])
+        let details = [params["name"], params["action"], proposed?["name"], proposed?["project_ref"]]
+            .compactMap { $0 as? String } + newProject + workspaceFields + projectAction + management + (params["letter_ids"] as? [String] ?? [])
         let paramsText = summaryParams.isEmpty ? "" : ((try? JSONSerialization.data(withJSONObject: summaryParams, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])).flatMap { String(data: $0, encoding: .utf8) } ?? "")
         return PendingRequest(ref: ref, version: version, state: state, kind: kind, applicant: applicant,
                               target: r["target"] as? String, position: r["position"] as? String, reason: r["reason"] as? String ?? "",
                               details: details, cancelWork: kind == "retire" ? (params["cancel_work"] as? Bool ?? false) : nil, paramsText: paramsText, body: params["body"] as? String, createdAt: r["created_at"] as? String,
-                              approvable: approvable, decider: r["decided_by"] as? String ?? r["decider_ref"] as? String)
+                              bossCanApprove: canDecide)
     }
 }
 
@@ -87,6 +87,7 @@ public struct HostBinding: Sendable, Equatable, Identifiable {
     public var deliveryInFlight: Int? = nil
     public var deliveryUnresolved: UnresolvedDelivery? = nil
     public var quotaBlocked = false
+    public var paused = false
     public var generation: Int? = nil
     public var id: String { bindingID }
 
@@ -96,7 +97,8 @@ public struct HostBinding: Sendable, Equatable, Identifiable {
                            harness: r["harness"] as? String, position: r["position"] as? String,
                            deliveryPending: r["delivery_pending"] as? Int,
                            deliveryAutomatic: r["delivery_automatic"] as? Int, deliveryInFlight: r["delivery_in_flight"] as? Int,
-                           deliveryUnresolved: UnresolvedDelivery.parse(r["delivery_unresolved"]), quotaBlocked: (r["quota"] as? [String: Any])?["blocked"] as? Bool ?? false, generation: r["generation"] as? Int)
+                           deliveryUnresolved: UnresolvedDelivery.parse(r["delivery_unresolved"]), quotaBlocked: (r["quota"] as? [String: Any])?["blocked"] as? Bool ?? false,
+                           paused: (r["quota"] as? [String: Any])?["paused"] as? Bool ?? false, generation: r["generation"] as? Int)
     }
 }
 

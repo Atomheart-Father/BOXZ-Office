@@ -32,10 +32,10 @@ def save(conn, ref, state):
                  (PREFIX + ref, json.dumps(state, ensure_ascii=False)))
 
 
-def manage(core, conn, actor, project, now=None):
-    if core._can_manage_project(conn, actor, project, now):
+def manage(core, conn, actor, project):
+    if core._can_manage_project(conn, actor, project):
         return True
-    if actor != core._request_user() and not core._is_governance(conn, actor):
+    if not core._runs_office(conn, actor):
         return False
     row = conn.execute("SELECT visibility FROM projects WHERE project_ref=?", (project,)).fetchone()
     return bool(row and row["visibility"] != "private")
@@ -148,7 +148,7 @@ def restore_schedule(conn, at):
 
 def valid_executor(core, conn, work, owner, at=None):
     return (owner == work["assignee_ref"] and len(json.loads(work["resource_scope_json"])) == 1
-            and manage(core, conn, owner, work["project_ref"], at))
+            and manage(core, conn, owner, work["project_ref"]))
 
 
 def require_executor(core, conn, work, state, at):
@@ -190,7 +190,7 @@ def configure(core, conn, actor, work, spec, at):
         unit = spec["recipient"]
         # Forms round-trip saved recipients, including a legacy default or a former manager.
         # An unchanged address can fall back to the current manager, but a new address must be authorized.
-        if unit and unit != old.get("recipient") and not core._can_manage_project(conn, unit, project, at):
+        if unit and unit != old.get("recipient") and not core._can_manage_project(conn, unit, project):
             raise ResultRefused("forbidden", "汇报收件人须有该项目管理权",
                                 en="Reports must go to a project manager")
         if unit or work["created_by"] == actor:
@@ -396,7 +396,7 @@ def _send_pending_digests(core, conn, work, state, at):
 
 def _manager(core, conn, work, requested, at):
     project = work["project_ref"]
-    seats = {grant["subject_ref"] for grant in core._project_grants(conn, project, at)}
+    seats = set(core._project_managers(conn, project))
     managers = sorted(seats - set(core._archived_recipients(conn, seats)))
     if requested in managers:
         return requested
@@ -496,7 +496,7 @@ def _issue_route(core, conn, work, at, manager):
     if manager:
         return manager, False
     from delivery.coord import supervision_route
-    boxes, fallback = supervision_route(core, conn, work["project_ref"], at, operator=core._request_user())
+    boxes, fallback = supervision_route(core, conn, work["project_ref"], operator=core._request_user())
     return (boxes[0], True) if fallback and boxes else (None, False)
 
 
@@ -506,8 +506,8 @@ def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, over
     ref, project = work["work_ref"], work["project_ref"]
     zh = core._locale_of(core._config(), unit) == "zh"
     if fallback:
-        title = f"{'周期 Work 需恢复管理授权' if zh else 'Recurring Work needs a manager'} · {project}"
-        need = "恢复该项目的管理授权" if zh else "Restore project management access"
+        title = f"{'周期 Work 需要项目经理' if zh else 'Recurring Work needs a manager'} · {project}"
+        need = "给该项目安排经理岗" if zh else "Give the project a manager position"
         return _letter(core, conn, ref, unit, ISSUE, f"supervision:{occurrence}", title,
                        f"{project} · {need}", need, at)
     if overdue is not None:
