@@ -73,7 +73,7 @@ def dependency_waiters(core, conn, source, *, cancelled=False):
     if child["state"] != (work_business.WORK_CANCELLED if cancelled else work_business.WORK_PLANNED):
         return {}
     project = child["project_ref"]
-    managers = {grant["subject_ref"] for grant in core._project_grants_rows(conn, project)}
+    managers = set(core._project_managers(conn, project))
     project_row = work_business._project_row(conn, project, or_none=True)
     temporary = not cancelled or bool(read(conn, RUN_PREFIX + source))
     result = {}
@@ -146,7 +146,7 @@ def delivery_routes(core, conn, sub, now_ts=None):
         return {}
 
     project = child["project_ref"]
-    managers = {grant["subject_ref"] for grant in core._project_grants_rows(conn, project, now_ts)}
+    managers = set(core._project_managers(conn, project))
     project_row = work_business._project_row(conn, project, or_none=True)
     routes = {}
     for edge, ref, unit, _, _, assignment in parent_links(conn, child["work_ref"], waits=False):
@@ -192,7 +192,7 @@ def prerequisite_result(core, conn, actor, box, meta, now_ts):
     submission = conn.execute("SELECT work_ref,note,change_set_json FROM subs WHERE sub_ref=?", (sub,)).fetchone()
     if not submission or not work_business._may_read(
             conn, actor, submission["work_ref"],
-            lambda project: core._can_manage_project(conn, actor, project, now_ts)):
+            lambda project: core._can_manage_project(conn, actor, project)):
         return {}
     zh = core._locale_of(core._config(), box) == "zh"
     notice = _delivery_content(conn, meta["work_ref"], sub, submission, zh)

@@ -14,7 +14,7 @@ from delivery import due
 class HandoverOperations:
     """交还与岗位绑定事实（在 Core 的显式契约上）；申请/审批本体已退役。"""
 
-    _REQUEST_TIERS = {"grant": 0, "admin": 1, "user": 2}
+    _REQUEST_TIERS = {"manager": 0, "admin": 1, "user": 2}
 
     def _session_facts(self, conn, session_ref, actor=None):
         """受控登记的会话事实（凭据关联用）：只认 `bindings` 里同 `host_session_ref` 的
@@ -163,7 +163,7 @@ class HandoverOperations:
                 raise self.CoreError("conflict", "请先为管理员岗位指定已登记的会话",
                                      en="Assign a registered session to the admin position first",
                                      reason_code="no_admin_session")
-            before = self._pending_approval_routes(conn, now_ts) if enabled != was_enabled else ()
+            before = self._pending_approval_routes(conn) if enabled != was_enabled else ()
             conn.execute("INSERT INTO meta(k,v) VALUES('admin_approval_enabled',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                          ("true" if enabled else "false",))
             self._reroute_pending_approvals(conn, before, now_ts)
@@ -171,51 +171,48 @@ class HandoverOperations:
             self.storage.record_action(conn, actor, "request.admin_set", act_key, digest, out, now_ts)
             return out
 
-    def _request_items(self, conn, kind, position, rparams, now_ts=None):
-        """申请里分别要批的项 `(项名, 项目|None, 严格)`：持有某一项权的人只批那一项。
-        项目 = 这一项落在哪个项目里（经理凭 `project.manage` 批）；严格 = 只有用户能批
-        （给已有的经理岗、组织岗任命接任人；撤岗和新建岗位不算）。组织层面的项归管理员，拿不准转用户。
+    def _request_item(self, conn, kind, position, rparams):
+        """这条申请批的是什么 `(名称, 项目|None, 严格)`：一条申请只归一个人批。
+        项目 = 落在哪个项目里（它的经理批），没有就是组织层面的事（管理员批，拿不准交上一级）；
+        严格 = 只有用户能批（给已有的经理岗、组织岗任命接任人；撤岗和新建岗位不算）。
         岗位归属项目只看 Core 的统一判定 `_position_management_project`，这里不另写一份。"""
         if kind == "read_mail":
             roles = ([position] if self._is_position_address(conn, position)
                      else [row["role"] for row in self._positions_of(conn, position)])
-            projects = {self._position_management_project(conn, role, now_ts=now_ts) for role in roles}
+            projects = {self._position_management_project(conn, role) for role in roles}
             project, = projects if len(projects) == 1 else (None,)
-            return [(kind, project, False)]
-        if kind not in ("holder", "retire"):                 # 授权给/收回、建项目、停用别人、撤别人的绑定：第 3 档，一项，管理员批；全员广播是严格项，只有用户批
-            return [(kind, None, kind == "broadcast")]
+            return kind, project, False
+        if kind not in ("holder", "retire"):
+            return kind, None, kind == "broadcast"
         create = rparams.get("create") or {}
-        project = self._position_management_project(
-            conn, position, project_ref=(create.get("position") or {}).get("project_ref"), now_ts=now_ts)
+        spec = create.get("position") or {}
+        project = self._position_management_project(conn, position, project_ref=spec.get("project_ref"))
         strict = kind == "holder" and (position in self._governance_positions() or (project is None
                   and self._is_position_address(conn, position)))
-        items = [("position", project, strict)]              # 岗位这一项归它所在项目的经理；组织岗位归管理员
-        if create.get("project"):                            # 新项目（负责人批准时拿 project.manage）另是一项：第 3 档，管理员
-            items.append(("project", None, False))
-        return items
+        if create.get("project"):                            # 建项目和设经理岗都是组织层面的事
+            return "project", None, strict
+        if spec.get("manager"):
+            return "manager", None, strict
+        return "position", project, strict
 
-    def _item_power(self, conn, actor, item, now_ts, authority):
-        """actor 对这一项有什么权：`user`（用户）/ `grant`（本项目的经理）/ `admin`（管理员）/ None。"""
+    def _item_power(self, conn, actor, item, authority):
+        """actor 凭什么能批：`manager`（本项目的经理）/ `admin`（管理员）/ `user`（用户）/ None。"""
         kind, project, strict = item
         user, enabled, admins = authority
         if actor == user:
             return "user"
         if strict:
             return None
-        if project and self._can_manage_project(conn, actor, project, now_ts):
-            return "grant"
+        if project and self._can_manage_project(conn, actor, project):
+            return "manager"
         if project and kind == "read_mail":
             return None
         return "admin" if enabled and (actor in admins or actor in admins.values()) else None
 
-    def _request_power(self, conn, actor, kind, position, rparams, now_ts, authority):
-        """actor 办这条申请的全部项各有什么权（`{项名: 权}`）；所有项都有权才能自己直接办。"""
-        items = self._request_items(conn, kind, position, rparams, now_ts)
-        return items, {i[0]: self._item_power(conn, actor, i, now_ts, authority) for i in items}
-
-    def _valid_approvals(self, conn, approved, items, now_ts, authority):
-        return {item[0]: approved[item[0]] for item in items if item[0] in approved
-                and self._item_power(conn, approved[item[0]]["by"], item, now_ts, authority)}
+    def _request_power(self, conn, actor, row, authority):
+        self._request_hard_refusal(conn, actor, row["kind"], row["to_ref"], request_ref=row["request_ref"])
+        item = self._request_item(conn, row["kind"], row["position"], json.loads(row["params_json"]))
+        return self._item_power(conn, actor, item, authority)
 
     def request_list(self, actor, *, state="pending", limit=20, cursor=None, now_ts=None):
         self._check_actor(actor)
@@ -239,49 +236,41 @@ class HandoverOperations:
                 result = json.loads(row["result_json"] or "{}")
                 person = result.get("applicant_person")
                 own = self._request_is_own(conn, actor, row["applicant"], person)
-                items, power = (), {}
-                if not own and (row["decider_ref"] in (None, actor) or actor == operator):
+                power = None
+                if not own:
                     try:
-                        self._request_hard_refusal(conn, actor, row["kind"], row["to_ref"])
-                        items, power = self._request_power(conn, actor, row["kind"], row["position"], params, now_ts, authority)
+                        power = self._request_power(conn, actor, row, authority)
                     except self.CoreError:
                         pass  # A retired/moved target or a hard refusal does not confer visibility.
                 pending = row["state"] == "pending"
-                approved = self._valid_approvals(conn, result.get("approved") or {}, items, now_ts, authority) if pending else {}
-                actionable = [item for item, allowed in power.items() if allowed and item not in approved]
-                if pending and actionable and not row["decider_ref"]:
-                    escalated = result.get("escalated") or {}
-                    routes = self._request_routes(conn, row["applicant"], row["kind"], row["to_ref"], items,
-                                                  now_ts, escalated, authority=authority, person=person)
-                    principals = self._principals(actor, conn)
-                    routed = [item for item in actionable if principals.intersection(routes[item][1])]
-                    actionable = routed if routed or state == "pending" else [
-                        item for item in actionable if self._REQUEST_TIERS[power[item]] >= escalated.get(item, 0)]
-                if not own and not (actionable if pending else any(power.values())):
+                if pending and power:
+                    routed = self._principals(actor, conn).intersection(self._request_route(conn, row, authority)[1])
+                    if not routed and (state == "pending" or self._REQUEST_TIERS[power] < result.get("tier", 0)):
+                        power = None
+                if not own and not power:
                     continue
                 if len(requests) == limit:
                     next_cursor = last_rowid
                     break
                 requests.append({
                     **{k: row[k] for k in ("request_ref", "state", "version", "kind", "position",
-                                            "applicant", "reason", "decider_ref", "decided_by")},
+                                            "applicant", "reason", "decided_by")},
                     "target": row["to_ref"],
                     "params": {k: v for k, v in params.items() if k not in (
                         "quotes", "session_ref", "target_session_ref", "target_instance", "target_generation",
                         "target_binding_event", "target_binding_id",
                         "rejoin_actor", "rejoin_prev_generation")},
-                    "actionable_items": actionable if pending else [],
+                    "can_decide": bool(pending and power),
                 })
                 last_rowid = row["rowid"]
         return {"ok": True, "requests": requests, "next_cursor": next_cursor}
 
     def _request_as_op(self, actor, op, kind, target, params, act_key, now_ts):
-        """公开的 `project.create` / `grant.create` / `grant.revoke`（第 3 档）只提申请：管理员直办等于批了自己的申请。
+        """公开的 `project.create`（第 3 档）只提申请：管理员直办等于批了自己的申请。
         用户自己提的由他自己批、当场办；别人的待批由管理员独立判断，拿不准转用户。真正执行只在申请批准的事务里。
         返回：办成 ⇒ 执行结果的字段加上申请号；待批 ⇒ 申请本身。"""
         got = self.request_create(actor, kind=kind, target=target, reason=op, params=params, act_key=act_key, now_ts=now_ts)
-        done = got.get("executed") or {}
-        return {**done.get("result", done), **got}
+        return {**(got.get("executed") or {}), **got}
 
     def _refuse_position(self, position, project):
         """岗位事务没有项目可管（组织岗位或经理岗位）：只能走申请。"""
@@ -290,27 +279,26 @@ class HandoverOperations:
                                  f"@{position} 是经理岗位或组织岗位：这类变动只能走申请（request.create），转老板裁定",
                                  en=f"@{position} is a manager or organization position; changes go through a request",
                                  reason_code="position_via_request", tier=3, ask="管理员 / 用户")
-        raise self.CoreError("unauthorized_attempt", f"要持有 {project} 的 project.manage（第 2 档），找本项目的经理",
-                             en=f"needs project.manage on {project} (tier 2); ask the manager",
+        raise self.CoreError("unauthorized_attempt", f"要是 {project} 的经理（第 2 档），找本项目的经理",
+                             en=f"needs to manage {project} (tier 2); ask its manager",
                              reason_code="no_project_manage", tier=2, ask="经理")
 
     def _request_hard_refusal(self, conn, actor, kind, target, **ids):
-        """硬拒绝（不看谁批）：给自己或自己的岗位授权。申请人提交时、审批人批准时各核一次。"""
-        if kind == "grant" and target in self._principals(actor, conn):
-            raise self.CoreError("unauthorized_attempt", "不能给自己（或自己的岗位）授权：这是硬拒绝",
-                                 en="you cannot grant yourself (or your own position) anything",
+        """硬拒绝：自己的岗位当不当经理岗，可以申请，不能自己批。"""
+        if kind == "manager" and target in self._principals(actor, conn):
+            raise self.CoreError("unauthorized_attempt", "自己的岗位要不要管项目，不能由自己批：这是硬拒绝",
+                                 en="you cannot decide whether your own position manages a project",
                                  reason_code="self_expand", tier=3, **ids)
 
     def _request_execute(self, conn, actor, kind, position, target, rparams, now, now_ts, act_key):
-        """六种申请的执行（`request.create` 当场执行与 `request.decide` 批准共用，同一事务）。"""
+        """申请的执行（`request.create` 当场执行与 `request.decide` 批准共用，同一事务）。"""
         if kind == "workspace":
             return self._workspace_apply(conn, target, rparams)
-        if kind == "grant":
-            made = self._grant_insert(conn, actor, {"subject_ref": target, **{
-                k: v for k, v in rparams.items() if k != "quotes"}}, now_ts)
-            return {"op": "grant.create", "result": made}
-        if kind == "revoke":
-            return {"op": "grant.revoke", **self._grant_revoke_in_txn(conn, actor, target, now, now_ts)}
+        if kind == "manager":
+            manager = rparams.get("manager", True)
+            project = self._check_manager_change(conn, target, manager)
+            self._set_manager(conn, target, manager, now_ts)
+            return {"op": "position.manager", "position": target, "project_ref": project, "manager": manager}
         if kind == "project":
             return {"op": "project.create", **self._project_insert(
                 conn, actor, owner_ref=target, now_ts=now_ts, **{k: v for k, v in rparams.items() if k != "quotes"})}
@@ -334,7 +322,7 @@ class HandoverOperations:
                     "SELECT b.binding_id FROM bindings b WHERE b.host_session_ref=? AND b.state='active'"
                     " AND b.revoked_at IS NULL AND b.binding_id IN (SELECT position FROM position_holders)"
                     " ORDER BY b.binding_id", (session,))]
-                before = self._pending_position_approval_routes(conn, now_ts, set(positions) | set(stale))
+                before = self._pending_position_approval_routes(conn, set(positions) | set(stale))
                 for position in stale:
                     self._binding_revoke_apply(conn, position, now_ms=self._now_ms(now_ts), now=now,
                                                vacate=True, reroute=False)
@@ -345,6 +333,8 @@ class HandoverOperations:
             return execution
         if kind == "unbind":
             return {"op": "binding.revoke", **self._unbind_apply(conn, target, rparams, now, now_ts)}
+        if kind in ("pause", "resume"):
+            return {"op": "session." + kind, **self._pause_apply(conn, target, kind == "pause", now_ts)}
         if kind == "broadcast":
             return {"op": "broadcast.send", **self._broadcast_apply(conn, target, rparams, act_key, now_ts)}
         return self._holder_execute(conn, actor, position, target, rparams, now, now_ts)
@@ -356,8 +346,7 @@ class HandoverOperations:
             self._workspace_check(conn, target, rparams)
             return
         if kind == "project_archive":
-            if (actor != self._request_user() and not self._is_governance(conn, actor)
-                    and not self._can_manage_project(conn, actor, target)):
+            if not self._runs_office(conn, actor) and not self._can_manage_project(conn, actor, target):
                 raise self.CoreError("forbidden", "只有本项目经理或组织管理者能申请归档或恢复",
                                      en="Only the project manager or Office governance can request archiving or restoration")
             archived = rparams.setdefault("archived", True)
@@ -387,6 +376,9 @@ class HandoverOperations:
         if kind == "broadcast":
             if not isinstance(rparams.get("body"), str) or not rparams["body"].strip():
                 raise self.CoreError("invalid_request", "广播需要正文 params.body", en="a broadcast needs params.body", field="body")
+            return
+        if kind in ("pause", "resume"):
+            self._pause_bindings(conn, target)
             return
         row = conn.execute("SELECT actor, generation FROM bindings WHERE binding_id=? AND state='active' AND revoked_at IS NULL",
                            (target,)).fetchone()
@@ -586,6 +578,30 @@ class HandoverOperations:
         return self._binding_revoke_apply(conn, binding_id, now_ms=self._now_ms(now_ts), now=now,
                                           vacate=vacate)
 
+    def _pause_bindings(self, conn, target):
+        """The live sessions behind a mailbox, a position or a binding ID."""
+        who = self._request_person(conn, target)
+        rows = conn.execute("SELECT binding_id, generation FROM bindings WHERE (binding_id=? OR actor=?) AND state='active'"
+                            " AND revoked_at IS NULL AND host_session_ref<>''", (who, who)).fetchall()
+        if not rows:
+            raise self.CoreError("not_found", f"{target!r} 没有在线的会话", en=f"{target!r} has no live session", field="target")
+        return [tuple(row) for row in rows]
+
+    def _pause_apply(self, conn, target, paused, now_ts):
+        """暂停：信照收，不叫醒。恢复：积压的信一起送到。与额度用完走同一处判断（`quota_state`）。"""
+        from delivery.worker import quota_bindings
+        at = due.now() if now_ts is None else now_ts
+        bindings = list({peer for binding in self._pause_bindings(conn, target) for peer in quota_bindings(conn, *binding)})
+        before = self._pending_approval_routes(conn)
+        if paused:
+            conn.executemany("INSERT OR REPLACE INTO binding_state(binding_id,generation,key,value_json,updated_at)"
+                             " VALUES(?,?,'paused','true',?)", [(*binding, at) for binding in bindings])
+        else:
+            conn.executemany("DELETE FROM binding_state WHERE binding_id=? AND generation=? AND key='paused'", bindings)
+            self._release_pending_mail(conn, bindings, at)
+        self._reroute_pending_approvals(conn, before, at)
+        return {"paused": paused, "bindings": [binding[0] for binding in bindings]}
+
     def _broadcast_apply(self, conn, subject, rparams, act_key, now_ts):
         """全员广播：同一事务里经受控的系统信发给每个有绑定的人和每个岗位。用 FYI 标明无需行动。"""
         boxes = [r[0] for r in conn.execute("SELECT actor FROM bindings WHERE state='active' AND revoked_at IS NULL"
@@ -600,16 +616,13 @@ class HandoverOperations:
                                   fact_key=key, conn=conn, now_ts=now_ts)
         return {"letter_id": sent["letter_id"], "recipients": len(boxes)}
 
-    def _request_letter(self, conn, to, ref, what, now_ts, *, approval_items=None, **fields):
+    def _request_letter(self, conn, to, ref, what, now_ts, **fields):
         """申请相关的系统信（同一事务；按 种类 + 申请号 + 收件人 去重）。`what` 是 messages.json 里 request_ 后的键。"""
-        if fields.get("kind") == "read_mail" and fields["target"] in self._principals(to, conn):
-            return
         if conn.execute("SELECT 1 FROM handover_requests WHERE request_ref=? AND kind='join' AND applicant=?", (ref, to)).fetchone():
             return                                           # 新人还没有信箱：批复不写给他
         fact, letter = self._request_notice_id(what, ref, to, fields.get("version", 1))
         self.notice_letter("request_" + what, [to], {"ref": ref, **fields}, letter_id=letter,
-                           kind="request." + what, fact_key=fact, conn=conn, now_ts=now_ts,
-                           approval_items=approval_items)
+                           kind="request." + what, fact_key=fact, conn=conn, now_ts=now_ts)
 
     @staticmethod
     def _request_notice_id(what, ref, recipient, version):
@@ -618,41 +631,42 @@ class HandoverOperations:
             fact += f":{version}"
         return fact, "request-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16]
 
-    def _request_routes(self, conn, applicant, kind, target, items, now_ts, escalated=None, *, authority, person=None):
-        """Each item goes to the first eligible tier: project manager, admin, then Boss."""
+    def _request_route(self, conn, row, authority, above=None):
+        """现在该谁批 `(第几级, 收件人)`：项目经理 → 管理员 → 老板，取第一个有人能批的一级；`above` 只看它往上。"""
+        result = json.loads(row["result_json"] or "{}")
+        try:
+            item = self._request_item(conn, row["kind"], row["position"], json.loads(row["params_json"]))
+        except self.CoreError:
+            return None, []
         operator, enabled, admins = authority
-        user = (operator,) if operator else ()
-        gov = admins if enabled else ()
-        person = person or self._request_person(conn, applicant)
-        routes = {}
-        for item in items:
-            routes[item[0]] = (None, ())
-            managers = {g["subject_ref"] for g in self._project_grants(conn, item[1], now_ts)} if item[1] else set()
-            for tier, candidates in enumerate((managers, gov, user)):
-                if tier < (escalated or {}).get(item[0], 0):
+        applicant, kind, target = row["applicant"], row["kind"], row["to_ref"]
+        person = result.get("applicant_person") or self._request_person(conn, applicant)
+        floor = result.get("tier", 0) if above is None else above + 1
+        managers = self._project_managers(conn, item[1]) if item[1] else ()
+        for tier, candidates in enumerate((managers, admins if enabled else (), (operator,) if operator else ())):
+            if tier < floor:
+                continue
+            # The final tier is the human Boss/operator, not a model session; quota
+            # exhaustion of model hosts must never hide Boss App's pending approval.
+            require_carrier = tier < 2
+            valid, holders = [], set()
+            for name in sorted(candidates):
+                holder = self._request_person(conn, name)
+                if (not holder or holder in holders or self._request_is_own(conn, name, applicant, person)
+                        or kind == "read_mail" and target in self._principals(name, conn)):
                     continue
-                # The final tier is the human Boss/operator, not a model session; quota
-                # exhaustion of model hosts must never hide Boss App's pending approval.
-                require_carrier = tier < 2
-                valid, holders = [], set()
-                for name in sorted(candidates):
-                    holder = self._request_person(conn, name)
-                    if (not holder or holder in holders or self._request_is_own(conn, name, applicant, person)
-                            or kind == "read_mail" and target in self._principals(name, conn)):
-                        continue
-                    try:
-                        self._request_hard_refusal(conn, name, kind, target)
-                    except self.CoreError:
-                        continue
-                    if require_carrier and not self._responder_available(conn, name):
-                        continue
-                    if self._item_power(conn, name, item, now_ts, authority):
-                        valid.append(name)
-                        holders.add(holder)
-                if valid:
-                    routes[item[0]] = (tier, valid)
-                    break
-        return routes
+                try:
+                    self._request_hard_refusal(conn, name, kind, target)
+                except self.CoreError:
+                    continue
+                if require_carrier and (holder in result.get("absent", ()) or not self._responder_available(conn, name)):
+                    continue
+                if self._item_power(conn, name, item, authority):
+                    valid.append(name)
+                    holders.add(holder)
+            if valid:
+                return tier, valid
+        return None, []
 
     def _responder_available(self, conn, name):
         """Check whether a verified responder has an available carrier."""
@@ -664,35 +678,22 @@ class HandoverOperations:
             "SELECT 1 FROM bindings WHERE actor=? AND state='active' AND revoked_at IS NULL",
             (name,)).fetchone() is not None
 
-    @staticmethod
-    def _request_notice_groups(routes, approved=()):
-        who = {}
-        for item, (tier, recipients) in routes.items():
-            if item not in approved:
-                for recipient in recipients:
-                    who.setdefault(recipient, {})[item] = tier
-        return who
+    def _request_notify(self, conn, row, names, now_ts, note=""):
+        item, _, _ = self._request_item(conn, row["kind"], row["position"], json.loads(row["params_json"]))
+        for name in names:
+            self._request_letter(conn, name, row["request_ref"], "pending", now_ts, applicant=row["applicant"],
+                                 item=self.notice_text(name, "request_items")[item], target=row["to_ref"],
+                                 reason=row["reason"] + note, version=row["version"])
 
-    def _request_notify(self, conn, ref, applicant, kind, target, reason, groups, now_ts, *, version=1):
-        for name, mine in sorted(groups.items()):
-            if name != applicant:
-                names = self.notice_text(name, "request_items")
-                self._request_letter(conn, name, ref, "pending", now_ts, applicant=applicant, kind=kind,
-                                     target=target, reason=reason, items=", ".join(names[i] for i in mine),
-                                     version=version, approval_items=mine)
-
-    def _pending_position_approval_routes(self, conn, now_ts, roles):
+    def _pending_position_approval_routes(self, conn, roles):
         roles = set(roles)
         if roles.intersection(self._governance_positions()):
-            return self._pending_approval_routes(conn, now_ts)
-        if not roles:
-            return ()
-        projects = {grant["project_ref"] for grant in self._project_grants(conn, now_ts=now_ts)
-                    if grant["subject_ref"] in roles}
-        return self._pending_approval_routes(conn, now_ts, projects=projects)
+            return self._pending_approval_routes(conn)
+        managers = self._project_managers(conn)
+        return self._pending_approval_routes(conn, projects={managers[role] for role in roles & managers.keys()})
 
-    def _pending_approval_routes(self, conn, now_ts, *, projects=None, from_notices=False):
-        query = "SELECT r.* FROM handover_requests r WHERE r.state='pending' AND r.decider_ref IS NULL"
+    def _pending_approval_routes(self, conn, *, projects=None):
+        query = "SELECT r.* FROM handover_requests r WHERE r.state='pending'"
         args = ()
         if projects is not None:
             if not projects:
@@ -704,75 +705,23 @@ class HandoverOperations:
                       " AND (p.position=r.position OR (r.kind='read_mail' AND p.holder=r.position))))")
             args = (refs, refs)
         rows = conn.execute(query, args).fetchall()
-        if from_notices:
-            return [(row, None) for row in rows]
         if not rows:
             return ()
         authority = self._approval_authority(conn)
-        return [(row, self._approval_route(conn, row, now_ts, authority)[1]) for row in rows]
+        return [(row, self._request_route(conn, row, authority)[1]) for row in rows]
 
-    def _approval_route(self, conn, row, now_ts, authority):
-        result = json.loads(row["result_json"] or "{}")
-        try:
-            items = self._request_items(conn, row["kind"], row["position"], json.loads(row["params_json"]), now_ts)
-        except self.CoreError:
-            return result, {}, result.get("approved") or {}
-        routes = self._request_routes(conn, row["applicant"], row["kind"], row["to_ref"], items, now_ts,
-                                      result.get("escalated"), authority=authority, person=result.get("applicant_person"))
-        return result, routes, self._valid_approvals(conn, result.get("approved") or {}, items, now_ts, authority)
-
-    def _live_approval_notices(self, conn, ref, approved, reopened):
-        # On expiry or reopening a partial decision, compare with the notice people actually saw.
-        prefix = f"request-pending:{ref}:"
-        key = "CASE WHEN json_valid(l.meta_json) THEN json_extract(l.meta_json,'$.fact_key') END"
-        groups = {}
-        for row in conn.execute(
-            "SELECT s.box,s.state,s.state_reason,s.accepted_at,l.meta_json FROM letters l JOIN letter_states s USING(letter_id)"
-            f" WHERE l.from_actor=? AND {key}>=? AND {key}<?"
-            " AND s.state_reason IS NOT 'request_rerouted' ORDER BY l.rowid",
-            (self.SYSTEM_MAIL_SENDER, prefix, prefix[:-1] + ";")):
-            items = json.loads(row["meta_json"]).get("approval_items")
-            if isinstance(items, dict) and items:
-                items = {item: tier for item, tier in items.items() if item not in approved}
-                if not items:
-                    groups.pop(row["box"], None)
-                    continue
-                if row["accepted_at"] is not None or row["state"] != "delivered" or row["state_reason"] == "replied":
-                    # A consumed notice cannot wake its approver for an item newly reopened.
-                    items = {item: tier for item, tier in items.items() if item not in reopened}
-            groups[row["box"]] = items
-        return groups
-
-    def _reroute_pending_approvals(self, conn, before, now_ts):
-        """Replace changed assignments using the existing per-box letters."""
+    def _reroute_pending_approvals(self, conn, before, now_ts, note=""):
+        """审批人变了：原来那一级的信作废，现在这一级补一封。"""
         if not before:
             return
         authority = self._approval_authority(conn)
-        for row, old_routes in before:
-            ref, previous = row["request_ref"], row["version"]
-            result, routes, approved = self._approval_route(conn, row, now_ts, authority)
-            old_approved = result.get("approved") or {}
-            reopened = old_approved.keys() - approved.keys()
-            from_notices = old_routes is None or bool(reopened)
-            old = (self._live_approval_notices(conn, ref, approved, reopened) if from_notices else
-                   self._request_notice_groups(old_routes, old_approved))
-            new = self._request_notice_groups(routes, approved)
-            if from_notices:
-                new.pop(row["applicant"], None)
-                if row["kind"] == "read_mail":
-                    new = {box: items for box, items in new.items()
-                           if row["to_ref"] not in self._principals(box, conn)}
-            changed = {box for box in old.keys() | new.keys() if old.get(box) != new.get(box)}
-            if not changed and approved == old_approved:
+        for row, old in before:
+            ref = row["request_ref"]
+            row = self._request_row(conn, ref)
+            new = self._request_route(conn, row, authority)[1]
+            changed = set(old) ^ set(new)
+            if not changed:
                 continue
-            if reopened:
-                at = due.now() if now_ts is None else now_ts
-                for box, items in new.items():
-                    if box not in changed and reopened.intersection(items):
-                        # The unaccepted notice may have left the batch while its item was approved.
-                        pending = due.get(conn, due.due_key("batch", box))
-                        if pending is None or pending["state"] != "armed" or pending["due_at"] > at:
-                            due.arm_batch(conn, box, at, now_ts=at)
             for box in changed:
                 fact, _ = self._request_notice_id("pending", ref, box, 1)
                 # Versioned facts extend the exact box key with a colon. ";" ends that prefix range.
@@ -782,17 +731,34 @@ class HandoverOperations:
                              f" AND letter_id IN (SELECT letter_id FROM letters WHERE from_actor=? AND {key}=?"
                              f" UNION ALL SELECT letter_id FROM letters WHERE from_actor=? AND {key}>=? AND {key}<?)",
                              (box, self.SYSTEM_MAIL_SENDER, fact, self.SYSTEM_MAIL_SENDER, fact + ":", fact + ";"))
-            version = previous + 1
-            conn.execute("UPDATE handover_requests SET result_json=?,updated_at=?,version=? WHERE request_ref=?",
-                         (self.canonical_json({**result, "approved": approved}), self._now(now_ts), version, ref))
-            self._request_notify(conn, ref, row["applicant"], row["kind"], row["to_ref"], row["reason"],
-                                 {box: new[box] for box in changed & new.keys()}, now_ts, version=version)
+            conn.execute("UPDATE handover_requests SET updated_at=?,version=version+1 WHERE request_ref=?",
+                         (self._now(now_ts), ref))
+            self._request_notify(conn, self._request_row(conn, ref), [box for box in new if box in changed], now_ts, note)
+
+    def _skip_absent_approver(self, conn, box, letter_id, now_ts):
+        """待批的信一直没送到：这条申请跳过这个人，找下一个能批的。没有别人能批就不动。"""
+        fact = conn.execute("SELECT CASE WHEN json_valid(meta_json) THEN json_extract(meta_json,'$.fact_key') END"
+                            " FROM letters WHERE letter_id=? AND from_actor=?",
+                            (letter_id, self.SYSTEM_MAIL_SENDER)).fetchone()
+        if fact is None or not str(fact[0]).startswith("request-pending:"):
+            return False
+        row, authority = self._request_row(conn, fact[0].split(":")[1]), self._approval_authority(conn)
+        names = self._request_route(conn, row, authority)[1]
+        result = json.loads(row["result_json"] or "{}")
+        result["absent"] = sorted({*result.get("absent", ()), self._request_person(conn, box) or box})
+        skipped = {**dict(row), "result_json": self.canonical_json(result)}
+        if row["state"] != "pending" or box not in names or not self._request_route(conn, skipped, authority)[1]:
+            return False
+        conn.execute("UPDATE handover_requests SET result_json=? WHERE request_ref=?",
+                     (skipped["result_json"], row["request_ref"]))
+        self._reroute_pending_approvals(conn, [(row, names)], now_ts)
+        return True
 
     def _holder_execute(self, conn, actor, position, target, rparams, now, now_ts):
         """holder 申请的执行（`request.create` 当场执行与 `request.decide` 批准共用，同一事务）：
         先核接任目标；带 `create` ⇒ 先建岗位（和项目）；再绑定，上岗信随绑定发出。"""
         tgt = self._holder_bind_target(conn, target, rparams, now_ts=now_ts)
-        before = self._pending_position_approval_routes(conn, now_ts, (position,))
+        before = self._pending_position_approval_routes(conn, (position,))
         made = {}
         if rparams.get("create"):
             holder = (target or "").strip().lstrip("@")
@@ -808,7 +774,7 @@ class HandoverOperations:
 
     def _handover_return_to_binding(self, conn, actor, position, act_key, digest, now_ts=None):
         """交还（产品 §2）：现任本人交还自己的岗位，直接办，什么岗位都一样（组织岗、经理岗也是）。结果是岗位空缺：
-        岗位绑定失效、现任清空；信、Work、待办和岗位上的授权都留在岗位上，新任到岗后接着办。交还不做换任
+        岗位绑定失效、现任清空；信、Work、待办和岗位的管理权都留在岗位上，新任到岗后接着办。交还不做换任
         （不绑回任何旧会话）：任命接任人是另一件事，走申请。"""
         holder = conn.execute("SELECT holder FROM position_holders WHERE position=?", (position,)).fetchone()
         if actor != position and (holder is None or holder["holder"] != actor):

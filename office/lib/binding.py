@@ -210,7 +210,7 @@ class BindingOperations:
             return {"ok": True, "binding_id": binding_id, "state": "revoked", "changed": False}
         now_ts = now_ms / 1000
         roles = (position["role"] for position in self._positions_of(conn, row["actor"]))
-        before = self._pending_position_approval_routes(conn, now_ts, roles)
+        before = self._pending_position_approval_routes(conn, roles)
         conn.execute("UPDATE bindings SET state='revoked', revoked_at=?, updated_at=?"
                      " WHERE binding_id=?", (now, now, binding_id))
         if vacate:
@@ -227,10 +227,10 @@ class BindingOperations:
             self._reroute_pending_approvals(conn, before, now_ts)
         return {"ok": True, "binding_id": binding_id, "state": "revoked", "changed": True}
 
-    def capabilities(self, actor, *, now_ts=None, conn=None):
+    def capabilities(self, actor, *, conn=None):
         """报告当前审批身份和项目管理能力。业务动作仍在提交事务里按项目验证。"""
         with nullcontext(conn) if conn is not None else self._txn(read_only=True) as conn:
             administrator = self._is_governance(conn, actor)
-            management = bool(self._managed_project_refs(conn, actor, now_ts=now_ts))
+            management = bool(self._managed_project_refs(conn, actor))
         return {"ok": True, "actor": actor, "governance": administrator,
                 "management": management, "actions": {"project.manage": management}}

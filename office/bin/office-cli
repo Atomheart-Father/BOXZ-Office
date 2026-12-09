@@ -41,7 +41,6 @@ const VERBS = {
 	"work withdraw": { tool: "office_work_withdraw", positional: ["work_ref"] },
 	"work publish": { tool: "office_work_publish", positional: ["work_ref"] },
 	"work review": { tool: "office_work_review", positional: ["work_ref"] },
-	"grant list": { tool: "office_grant_list", positional: [] },
 	"resources list": { tool: "office_resource_list", positional: [] },
 	"resources set": { tool: "office_resource_set", positional: ["resource_id", "host"] },
 };

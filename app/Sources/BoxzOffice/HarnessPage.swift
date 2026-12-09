@@ -106,9 +106,12 @@ private struct BindingCard: View {
                         mailbox(address, label: tr("个人信箱", "Personal inbox"), secondary: true)
                     }
                 }
-                if binding.quotaBlocked {
+                if binding.paused {
+                    Text(tr("已暂停收信", "Mail paused")).font(Theme.Font.small).foregroundStyle(Theme.bad)
+                } else if binding.quotaBlocked {
                     Text(tr("额度用完", "Quota exhausted")).font(Theme.Font.small).foregroundStyle(Theme.bad)
                 }
+                if case .done? = desk.actions[pauseKey]?.phase {} else { ActionBox(desk: desk, key: pauseKey) }
             }
             Spacer(minLength: 0)
             BoxMenu(title: tr("会话操作", "Session actions"), rows: actions(roles: roles, personal: personal)) { active in
@@ -124,6 +127,8 @@ private struct BindingCard: View {
         .id(thread.id)
     }
 
+    private var pauseKey: String { "pause:" + thread.primary.bindingID }
+
     private func actions(roles: [String], personal: [String]) -> [MenuRow] {
         var rows = roles.isEmpty ? [] : personal.map { address in
             MenuRow(title: personal.count == 1 ? tr("个人信箱", "Personal inbox") : address) { desk.openSeat(address) }
@@ -134,6 +139,11 @@ private struct BindingCard: View {
                 NSPasteboard.general.setString(thread.sessionRef, forType: .string)
             })
         }
+        let pause = Intent.pauseMail(bindingID: thread.primary.bindingID, paused: !thread.primary.paused)
+        rows.append(MenuRow(title: pause.title) {
+            desk.beginAction(pauseKey, pause)
+            desk.confirmAction(pauseKey)
+        })
         rows.append(MenuRow(title: tr("下线", "Take offline"), danger: true) {
             desk.askOffline(title: tr("下线 · ", "Take offline · ") + thread.title, bindings: thread.bindings)
         })

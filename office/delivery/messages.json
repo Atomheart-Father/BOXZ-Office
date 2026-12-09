@@ -60,7 +60,7 @@
     },
     "delivery_unconfirmed_vacant": {
       "subject": "岗位空缺，行动信待处理：{unit}",
-      "body": "信件 {ref} 到达已超过 20 分钟，但岗位当前没有可受理的现任。请项目授权经理安排受理。原信仍在收件箱。",
+      "body": "信件 {ref} 到达已超过 20 分钟，但岗位当前没有可受理的现任。请项目经理安排受理。原信仍在收件箱。",
       "need": "核查投递阻塞并安排受理"
     },
     "delivery_unconfirmed_quota": {
@@ -125,13 +125,8 @@
     },
     "request_pending": {
       "subject": "申请待批：{ref}",
-      "body": "{applicant} 提了申请 {ref}（{kind}，目标 {target}，版本 {version}）：{reason}\n需要你批的项：{items}\n用 office_request_decide 处理，request_ref={ref}，expected_version={version}。",
+      "body": "{applicant} 提了申请 {ref}（{item}，目标 {target}，版本 {version}）：{reason}\n用 office_request_decide 处理，request_ref={ref}，expected_version={version}。",
       "need": "批准、拒绝，或转上一级"
-    },
-    "request_to_user": {
-      "subject": "申请转给你：{ref}",
-      "body": "{applicant} 的申请 {ref}（{kind}，目标 {target}，版本 {version}）已转给你。\n申请理由：{reason}\n转办理由：{referral_reason}\n可以批准或拒绝。",
-      "need": "决定这条申请"
     },
     "request_done": {
       "subject": "申请已批准：{ref}",
@@ -145,10 +140,11 @@
       "position": "岗位与绑定",
       "project": "新建项目",
       "project_archive": "归档或恢复项目",
-      "grant": "授权",
-      "revoke": "收回授权",
+      "manager": "经理岗（管理项目）",
       "deactivate": "归档个人信箱（不撤销绑定或岗位权限）",
       "unbind": "撤销别人的绑定",
+      "pause": "暂停会话收信",
+      "resume": "恢复会话收信",
       "broadcast": "全员广播",
       "read_mail": "读信箱里点名的信",
       "join": "开个人信箱",
@@ -168,8 +164,7 @@
       "refused": "已拒绝",
       "withdrawn": "已撤回",
       "revoked": "已收回",
-      "referred": "已转办",
-      "items_handled": "中你负责的部分已处理"
+      "referred": "已转办"
     },
     "request_settled": {
       "subject": "申请{outcome}：{ref}",
@@ -303,13 +298,8 @@
     },
     "request_pending": {
       "subject": "Request to decide: {ref}",
-      "body": "{applicant} filed {ref} ({kind}, target {target}, version {version}): {reason}\nYours to approve: {items}\nUse office_request_decide with request_ref={ref}, expected_version={version}.",
+      "body": "{applicant} filed {ref} ({item}, target {target}, version {version}): {reason}\nUse office_request_decide with request_ref={ref}, expected_version={version}.",
       "need": "Approve, refuse or pass up"
-    },
-    "request_to_user": {
-      "subject": "Request passed to you: {ref}",
-      "body": "{ref} from {applicant} ({kind}, target {target}, version {version}) was passed to you.\nReason: {reason}\nPassed on because: {referral_reason}\nYou can approve or refuse it.",
-      "need": "Decide this request"
     },
     "request_done": {
       "subject": "Request approved: {ref}",
@@ -323,10 +313,11 @@
       "position": "position and binding",
       "project": "new project",
       "project_archive": "archive or restore a project",
-      "grant": "authorization",
-      "revoke": "withdraw an authorization",
+      "manager": "manager position (runs the project)",
       "deactivate": "archive a personal mailbox (bindings and positions stay)",
       "unbind": "revoke someone's binding",
+      "pause": "pause a session's mail",
+      "resume": "resume a session's mail",
       "broadcast": "broadcast to everyone",
       "read_mail": "read the named letters in a mailbox",
       "join": "open a personal mailbox",
@@ -346,8 +337,7 @@
       "refused": "refused",
       "withdrawn": "withdrawn",
       "revoked": "taken back",
-      "referred": "passed on",
-      "items_handled": "decided for your part"
+      "referred": "passed on"
     },
     "request_settled": {
       "subject": "Request {outcome}: {ref}",

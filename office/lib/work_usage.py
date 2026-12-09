@@ -133,7 +133,7 @@ class UsageOperations:
             if project_ref is not None:
                 project = conn.execute("SELECT * FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
                 holders = _positions_held(conn, actor) if project and project["visibility"] == "private" else None
-                manage = cache(lambda pr: self._can_manage_project(conn, actor, pr, now_ts))
+                manage = cache(lambda pr: self._can_manage_project(conn, actor, pr))
                 refs = [w["work_ref"] for w in conn.execute("SELECT * FROM work WHERE project_ref=?", (project_ref,))
                         if may_read_work(conn, actor, w, project, management=manage, holders=holders)]
                 where, params = "work_ref IN (SELECT value FROM json_each(?)) AND ", (json.dumps(refs),)
@@ -207,7 +207,7 @@ class UsageOperations:
             if project_ref is None and actor == self._request_user():
                 return {"ok": True, "project_ref": None, "latest": None, "releases": [],
                         "windows": self._release_windows(conn, operator=True)}
-            managed = self._managed_project_refs(conn, actor, now_ts=now_ts)
+            managed = self._managed_project_refs(conn, actor)
             if not managed or (project_ref is not None and project_ref not in managed):
                 raise not_releaser(actor)
             if project_ref is None:
@@ -223,7 +223,7 @@ class UsageOperations:
                     releases.append({k: row[k] for k in row.keys() if k != "work_refs_json"})
                     if len(releases) == 5:
                         break
-            members = {actor} | {r["subject_ref"] for r in self._project_grants(conn, project_ref, now_ts)}
+            members = {actor, *self._project_managers(conn, project_ref)}
             members.update(r[0] for r in conn.execute(
                 "SELECT position FROM position_holders WHERE project_ref=?"
                 " UNION SELECT assignee_ref FROM work WHERE project_ref=?"

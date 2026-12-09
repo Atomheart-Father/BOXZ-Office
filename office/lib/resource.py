@@ -247,7 +247,7 @@ class ResourceOperations:
     def _inventory_scope(self, conn, actor, project_ref, workspace_ref):
         operator = actor == self._request_user()
         if project_ref is None:
-            if workspace_ref is not None or (not operator and not self._is_governance(conn, actor)):
+            if workspace_ref is not None or not self._runs_office(conn, actor):
                 raise self.CoreError("forbidden", "全局资源需要老板或在任管理员权限",
                                      en="Global resources require the Office operator or an active administrator")
             return None, {}, None, True
@@ -554,7 +554,7 @@ class ResourceOperations:
         skill_scan = {"candidates": 0, "compared": 0, "bytes": 0, "elapsed_ms": 0, "groups": []}
         with self._txn(read_only=True) as conn:
             workspace, refs, selected, writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
-            discover = actor == self._request_user() or self._is_governance(conn, actor)
+            discover = self._runs_office(conn, actor)
             pending = _mcp_pending(conn)
         rows = []
         if workspace is not None or project_ref is None:
@@ -638,7 +638,7 @@ class ResourceOperations:
             workspace, _, _, writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
             if not writable:
                 raise self.CoreError("conflict", "需要该项目独有的工作区", en="This change requires a workspace exclusive to the project")
-            discover = actor == self._request_user() or self._is_governance(conn, actor)
+            discover = self._runs_office(conn, actor)
         rows, controls = self._resource_catalog(workspace, writable, discover_sources=discover)
         is_mcp = any(row["id"] == resource_id and row["kind"] == "mcp" for row in rows)
         found = controls.get((resource_id, host))
@@ -649,7 +649,7 @@ class ResourceOperations:
                 checked, _, _, still_writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
                 if checked != workspace or not still_writable:
                     raise unknown()
-                if discover and actor != self._request_user() and not self._is_governance(conn, actor):
+                if discover and not self._runs_office(conn, actor):
                     raise self.CoreError("stale", "资源来源权限已变化，请刷新",
                                          en="Resource source access changed; refresh")
                 replay, _ = self.storage.action_replay(conn, actor, op, act_key, params)

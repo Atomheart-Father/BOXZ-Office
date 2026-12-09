@@ -144,8 +144,7 @@ def _native_send_version_error(req, binding):
 def build_handlers(core, *, notify=None, begin_round=None, warn=None):
     """Register each deadline's handler once for scheduling and settlement."""
     out = {"wait_deadline": worker_mod.WaitDeadlineHandler(core=core),
-           "idle_work": worker_mod.IdleWorkHandler(core=core),
-           "grant_expiry": worker_mod.GrantExpiryHandler(core=core)}
+           "idle_work": worker_mod.IdleWorkHandler(core=core)}
     periodic = work_periodic.Deadline(core)
     out.update({work_periodic.RUN: periodic, work_periodic.DIGEST: periodic})
     if begin_round is not None:
@@ -970,8 +969,6 @@ class Officed:
 
     def _start_waker(self):
         event_backlog = self._expire_host_events()
-        if "grant_expiry" in self.handlers:
-            self.core._restore_grant_deadlines()
         # 启动时先把最早的**绝对** due_at 算出来：否则 `_next_due_at` 是 None，循环会无限等待，
         # 而这段时间里没有人会 notify —— 重启后已经到期的行就再也醒不过来。
         self._rearm()
@@ -1235,8 +1232,6 @@ class Officed:
         # 交给投递层去**转态**：`worker.drain` 每行一个写事务，返回动作在提交之后才执行。
         # daemon 自己不写 due 行 —— 否则唤醒路径就成了第二个转态者。
         outcome = self._drain(rows, now_ts=now)
-        if any(row["kind"] == "grant_expiry" for row in rows):
-            self._reconcile_assistants()
         versions = {r['due_key']: int(r['version']) for r in rows}
         for item in outcome.get('handled', []):
             key = item['due_key']
@@ -1364,7 +1359,8 @@ class Officed:
                 seen_incidents.add((orig_unit, orig_ref))
                 incidents.append((orig_unit, orig_ref, orig_reason))
             else:
-                if unit == operator or (unit, ref) in seen_incidents:
+                if (unit == operator or (unit, ref) in seen_incidents
+                        or self.core._skip_absent_approver(conn, unit, ref, at)):
                     continue
                 seen_incidents.add((unit, ref))
                 incidents.append((unit, ref, reason))
@@ -1764,8 +1760,10 @@ def main(argv=None):
         sessions = [b for b in daemon._bindings if b.actor in who and b.host_session_ref
                     and (b.actor == unit or role is None or role["host_session_ref"] == b.host_session_ref)
                     and worker_mod.quota_bindings(conn, b.binding_id, b.generation)]
-        if sessions and all(worker_mod.quota_blocked(conn, b.binding_id, b.generation) for b in sessions):
-            return {"reason": "quota_blocked"}
+        quotas = [worker_mod.quota_state(conn, b.binding_id, b.generation) for b in sessions]
+        if quotas and all(quota["blocked"] for quota in quotas):
+            # Nobody needs an alert about a session that was paused on purpose.
+            return {"reason": "paused" if any(quota.get("paused") for quota in quotas) else "quota_blocked"}
         at = time.time()
         daemon.core._recover_rounds(conn, unit, at, unsent_only=True)
         cfg = daemon.core._config()

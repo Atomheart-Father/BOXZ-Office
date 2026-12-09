@@ -39,7 +39,7 @@
 | `office_work_get` | 打开一件 Work，看目标、材料和可用动作。助手的回执已经答了问题就直接用。临时工的交付被退回后由经理接手。复审时把 review_compare_to 交给 office_work_read 看改动。 | `work_ref*`, `history`, `material`, `source`, `cursor` |
 | `office_work_create` | 在和用户共用的待办清单里记一件。用户的一个需求就是一件 Work，现在做不了的用 planned=true。填 parent_work_ref 和 temporary=true，便宜的临时工就在后台做其中一块，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。 | `project_ref`, `parent_work_ref`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
 | `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能用 references，要续做就另建一件并关联。待审的先退回或撤回再改。 | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `reason`, `on`, `note` |
-| `office_work_publish` | 存稿或交付成果。达到要求才用 final=true 正式交付，有审核人时邮局会送审。退回后在原 Work 改好再交。回执 notification 里的人邮局已经通知，不用再写信。 | `work_ref*`, `expected_version`, `files*`, `note`, `replaces`, `final`, `cycle`, `issue` |
+| `office_work_publish` | 存稿或交付成果。达到要求才用 final=true 正式交付，有审核人时邮局会送审。退回后在原 Work 改好再交。回执 notification 里的人邮局已经通知，不用再写信。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_withdraw` | 撤回自己还没审的提交。 | `work_ref*`, `sub_ref*` |
 | `office_work_read` | 读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。 | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | 按 Work 的要求判断这份提交。已有的证据直接用，重点查实质风险。复审先看上次的问题和这次的改动。只为影响交付的问题退回，并写清怎么复查。 | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |
@@ -52,7 +52,6 @@
 | `office_request_create` | 提申请：开信箱、上岗、建项目、要权限等。你有权的当场办好，其余送给能批的人。想上岗，先用 office_lookup 找到项目，再提 kind=holder。 | `kind*`, `target`, `reason*`, `position`, `params`, `create`, `operation_ref` |
 | `office_request_list` | 列自己的申请和你能批的申请。 | `state`, `limit`, `cursor` |
 | `office_request_decide` | 处理送到你这里的申请，或收回自己的。 | `request_ref*`, `decision*`, `reason`, `expected_version` |
-| `office_grant_list` | 列你能看到的授权。 | `project_ref`, `subject_ref`, `include_revoked` |
 | `office_handover_return` | 交还自己的岗位。信、Work 和待办留在岗位上。 | `position*` |
 
 ### 岗位

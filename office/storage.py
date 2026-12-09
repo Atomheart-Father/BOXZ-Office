@@ -21,7 +21,11 @@ from pathlib import Path
 
 
 SCHEMA_VERSION = "office-core/5"
-_ROUND_CONTENT_VERSION = "ALTER TABLE round_ref ADD COLUMN content_version INTEGER"
+#: Columns newer than the base schema; opening a database adds the missing ones.
+_ADDED_COLUMNS = {
+    ("round_ref", "content_version"): "ALTER TABLE round_ref ADD COLUMN content_version INTEGER",
+    ("position_holders", "manager"): "ALTER TABLE position_holders ADD COLUMN manager INTEGER",
+}
 PROJECT_ARCHIVE_PREFIX = "project.archived:"
 HOST_EVENT_RETENTION = 7 * 24 * 60 * 60
 _HOST_EVENT_FLOOR_KEY = "host_progress_floor"
@@ -319,14 +323,6 @@ CREATE TABLE IF NOT EXISTS projects(
 CREATE TABLE IF NOT EXISTS project_refs(
   project_ref TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
   PRIMARY KEY(project_ref, kind, ref));
-CREATE TABLE IF NOT EXISTS grants(
-  grant_ref TEXT PRIMARY KEY, subject_ref TEXT NOT NULL, project_ref TEXT,
-  scope_json TEXT NOT NULL, actions_json TEXT NOT NULL,
-  granted_by TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT,
-  version INTEGER NOT NULL, revoked_at TEXT, revoked_by TEXT);
-CREATE TABLE IF NOT EXISTS grant_events(
-  seq INTEGER PRIMARY KEY AUTOINCREMENT, grant_ref TEXT NOT NULL, event TEXT NOT NULL,
-  detail_json TEXT NOT NULL, actor TEXT NOT NULL, acted_at TEXT NOT NULL);
 -- ★ W403（§3.3d）：待批申请表。一条申请 = 一个未来动作：换任职人（holder）或发授权（grant）。
 --   批准人由判权当场决定（不存"谁能批"的名单）；result_json 记执行结果（失败也要记）。
 CREATE TABLE IF NOT EXISTS handover_requests(
@@ -459,7 +455,6 @@ CREATE INDEX IF NOT EXISTS work_creator ON work(created_by);
 CREATE INDEX IF NOT EXISTS work_project_order ON work(project_ref, created_at, work_ref);
 CREATE INDEX IF NOT EXISTS subs_work_state ON subs(work_ref, state, seq);
 CREATE INDEX IF NOT EXISTS reviews_work_decision ON reviews(work_ref, decision);
-CREATE INDEX IF NOT EXISTS grants_subject ON grants(subject_ref, revoked_at);
 CREATE INDEX IF NOT EXISTS project_refs_kind_ref ON project_refs(kind, ref);
 -- W436 v15: delivery-round facts share this database and schema owner; no separate round.db schema.
 -- Existing rows are not rewritten. The partial unique index preserves one active attempt per (box, ref).
@@ -649,24 +644,36 @@ def snapshot_facts(snap, refs=()):
             "artifacts": len(objects)}
 
 
+def _has_column(conn, table, column):
+    return any(col[1] == column for col in conn.execute(f"PRAGMA table_info({table})"))
+
+
+def _managers_from_grants(conn):
+    """Management used to be a separate grant to a position; carry the live ones over once."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grants'").fetchone():
+        conn.execute("UPDATE position_holders SET manager=1 WHERE EXISTS (SELECT 1 FROM grants g"
+                     " WHERE g.subject_ref=position AND g.project_ref=position_holders.project_ref AND g.revoked_at IS NULL"
+                     " AND g.expires_at IS NULL AND json(g.actions_json)=json_array('project.manage'))")
+        conn.execute("UPDATE handover_requests SET state='withdrawn' WHERE state='pending' AND kind IN ('grant','revoke')")
+
+
 def _schema_definitions_match(conn):
-    """Require the definitions created by Office, rather than guessing SQL equivalence."""
+    """Require Office's columns and indexes. A column added by an upgrade sits in another place, so tables compare by column."""
     query = "SELECT name,type,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL"
-    with contextlib.closing(sqlite3.connect(":memory:")) as expected:
-        tables, indexes = _schema_groups(SCHEMA)
-        for stmt in (*tables, *indexes):
-            expected.execute(stmt)
-        for definition in _DERIVED_INDEXES.values():
-            expected.execute(definition)
-        if any(col[1] == "content_version" for col in conn.execute("PRAGMA table_info(round_ref)")):
-            expected.execute(_ROUND_CONTENT_VERSION)
-        wanted = {row[0]: row[1:] for row in expected.execute(query)}
     found = {row[0]: row[1:] for row in conn.execute(query)}
     found.pop(_RETIRED_INDEX, None)
-    for name in _DERIVED_INDEXES.keys() - found.keys():
-        del wanted[name]
-    if any(found.get(name) != definition for name, definition in wanted.items()):
-        return False
+
+    def columns(db, table):
+        return {col[1:] for col in db.execute(f"PRAGMA table_info({table})")}
+
+    with contextlib.closing(sqlite3.connect(":memory:")) as expected:
+        tables, indexes = _schema_groups(SCHEMA)
+        for stmt in (*tables, *indexes, *(sql for name, sql in _DERIVED_INDEXES.items() if name in found)):
+            expected.execute(stmt)
+        wanted = {row[0]: row[1:] for row in expected.execute(query)}
+        if any(not columns(expected, name) <= columns(conn, name) if definition[0] == "table"
+               else found.get(name) != definition for name, definition in wanted.items()):
+            return False
     return not any(name not in wanted and kind in ("trigger", "index") and table in wanted
                    for name, (kind, table, _) in found.items())
 
@@ -848,9 +855,13 @@ class Storage:
     def _ensure_schema_extensions(self):
         conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         try:
-            # Nullable for existing rounds. A body hash alone cannot identify a revised copy.
-            if not any(col[1] == "content_version" for col in conn.execute("PRAGMA table_info(round_ref)")):
-                conn.execute(_ROUND_CONTENT_VERSION)
+            conn.execute("BEGIN IMMEDIATE")
+            for (table, column), definition in _ADDED_COLUMNS.items():
+                if not _has_column(conn, table, column):
+                    conn.execute(definition)
+                    if column == "manager":
+                        _managers_from_grants(conn)
+            conn.commit()
             for definition in _DERIVED_INDEXES.values():
                 conn.execute(definition)
             conn.execute("DROP INDEX IF EXISTS " + _RETIRED_INDEX)

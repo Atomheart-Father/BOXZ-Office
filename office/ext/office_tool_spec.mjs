@@ -106,14 +106,14 @@ export const OFFICE_TOOLS = [
 			work_ref: WORK,
 			expected_version: WORK_VERSION,
 			files: A({ anyOf: [STRING, object({ path: STRING, op: { type: "string", enum: ["write", "delete"] } }, ["path"])] },
-				"要交的文件，路径相对本 Work 的工作区，如 export.py。删除用 {path, op:\"delete\"}。没有文件就填 []，结论写在 note。",
-				"Paths relative to this Work's workspace, e.g. export.py. Delete with {path, op:\"delete\"}. With no file, pass [] and put the result in note."),
+				"要交的文件，路径相对本 Work 的工作区，如 export.py。删除用 {path, op:\"delete\"}。没有文件就不填，结论写在 note。",
+				"Paths relative to this Work's workspace, e.g. export.py. Delete with {path, op:\"delete\"}. With no file, leave it out and put the result in note."),
 			note: S("先说这版能直接用什么，再说怎么验的、还有什么没解决。", "What is ready to use, how it was checked, and what is unresolved."),
 			replaces: S("要换掉的待审终稿编号。", "Your pending final submission that this replaces."),
 			final: B("true 正式交付，否则只存稿。", "true delivers; otherwise only a draft is saved."),
 			cycle: I("周期 Work 来信里的轮次。", "Run number from the recurring Work letter.", { minimum: 1 }),
 			issue: B("这一轮有异常，立刻叫经理。", "This run found a problem: wake the manager."),
-		}, ["work_ref", "files"]),
+		}, ["work_ref"]),
 	write("office_work_withdraw", "work.withdraw",
 		"撤回自己还没审的提交。", "Withdraw your submission before it is reviewed.",
 		{ work_ref: WORK, sub_ref: SUBMISSION }, ["work_ref", "sub_ref"]),
@@ -209,19 +209,19 @@ export const OFFICE_TOOLS = [
 	write("office_request_create", "request.create",
 		"提申请：开信箱、上岗、建项目、要权限等。你有权的当场办好，其余送给能批的人。想上岗，先用 office_lookup 找到项目，再提 kind=holder。",
 		"Apply for a mailbox, position, project or authority. What you may already do is done at once; the rest goes to whoever can approve it. To take a position, find the project with office_lookup, then use kind=holder.", {
-			kind: S("join 开个人信箱，只填 reason。holder 任职。project 建项目。project_archive 归档或恢复项目。grant、revoke 授予或收回项目管理权。retire 撤岗。deactivate 归档个人信箱。unbind 解除会话绑定。workspace 登记工作区。read_mail 读别人的信。broadcast 广播。",
-				"join: open a personal mailbox, reason only. holder: appoint. project: create. project_archive: archive or restore. grant, revoke: project management authority. retire: close a position. deactivate: archive a personal mailbox. unbind: release a session. workspace: register a directory. read_mail: read someone's letters. broadcast: announce.",
-				{ enum: ["join", "holder", "project", "project_archive", "grant", "revoke", "retire", "deactivate", "unbind", "workspace", "read_mail", "broadcast"] }),
-			target: S("holder、deactivate：个人信箱，unbind：绑定编号，不填都指自己。project、grant：经理岗位。project_archive：项目。revoke：授权编号。read_mail：信箱。workspace：工作区名。broadcast：标题。",
-				"holder, deactivate: a mailbox; unbind: a binding ID; each defaults to you. project, grant: the manager position. project_archive: the project. revoke: the grant ID. read_mail: the mailbox. workspace: its name. broadcast: the title."),
+			kind: S("join 开个人信箱，只填 reason。holder 任职。project 建项目。project_archive 归档或恢复项目。manager 让已有岗位管它的项目，或不再管。retire 撤岗。deactivate 归档个人信箱。unbind 解除会话绑定。pause、resume 暂停或恢复某个会话收信，暂停时信留着、不叫醒。workspace 登记工作区。read_mail 读别人的信。broadcast 广播。",
+				"join: open a personal mailbox, reason only. holder: appoint. project: create. project_archive: archive or restore. manager: make an existing position manage its project, or stop. retire: close a position. deactivate: archive a personal mailbox. unbind: release a session. pause, resume: hold a session's mail without waking it, or let it through again. workspace: register a directory. read_mail: read someone's letters. broadcast: announce.",
+				{ enum: ["join", "holder", "project", "project_archive", "manager", "retire", "deactivate", "unbind", "pause", "resume", "workspace", "read_mail", "broadcast"] }),
+			target: S("holder、deactivate：个人信箱，unbind：绑定编号，pause、resume：信箱或 @岗位，不填都指自己。project、manager：经理岗位。project_archive：项目。read_mail：信箱。workspace：工作区名。broadcast：标题。",
+				"holder, deactivate: a mailbox; unbind: a binding ID; pause, resume: a mailbox or @position; each defaults to you. project, manager: the manager position. project_archive: the project. read_mail: the mailbox. workspace: its name. broadcast: the title."),
 			reason: S("理由。", "Why."),
 			position: S("holder、retire：岗位名。", "holder, retire: the position."),
 			params: { type: "object", description: [
-				"project：{name, workspace_refs, description?, visibility?}。project_archive：{archived}。grant：{scope:[\"prj-2\"], actions:[\"project.manage\"], expires_at?}。retire：{cancel_work?}。workspace：{path, project_ref?}，改指已有的加 expected_path 写原路径。read_mail：{letter_ids}。broadcast：{body}。",
-				"project: {name, workspace_refs, description?, visibility?}. project_archive: {archived}. grant: {scope:[\"prj-2\"], actions:[\"project.manage\"], expires_at?}. retire: {cancel_work?}. workspace: {path, project_ref?}, plus expected_path (the current path) to repoint one. read_mail: {letter_ids}. broadcast: {body}."] },
+				"project：{name, workspace_refs, description?, visibility?}。project_archive：{archived}。manager：{manager:false} 表示不再管。retire：{cancel_work?}。workspace：{path, project_ref?}，改指已有的加 expected_path 写原路径。read_mail：{letter_ids}。broadcast：{body}。",
+				"project: {name, workspace_refs, description?, visibility?}. project_archive: {archived}. manager: {manager:false} to stop. retire: {cancel_work?}. workspace: {path, project_ref?}, plus expected_path (the current path) to repoint one. read_mail: {letter_ids}. broadcast: {body}."] },
 			create: { type: "object", description: [
-				"holder 要新建岗位时填。已有项目的岗位：{position:{project_ref:\"prj-2\"}}，组织岗位填 null。连项目一起建：position=promo.lead，create={position:{}, project:{name:\"推广\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}。",
-				"For holder, to create the position. In an existing project: {position:{project_ref:\"prj-2\"}}; null for an organization role. With its project: position=promo.lead, create={position:{}, project:{name:\"Promotion\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}."] },
+				"holder 要新建岗位时填。已有项目的岗位：{position:{project_ref:\"prj-2\"}}，经理岗加 manager:true，组织岗位填 null。连项目一起建：position=promo.lead，create={position:{}, project:{name:\"推广\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}。",
+				"For holder, to create the position. In an existing project: {position:{project_ref:\"prj-2\"}}, plus manager:true if it manages the project; null for an organization role. With its project: position=promo.lead, create={position:{}, project:{name:\"Promotion\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}."] },
 			operation_ref: OPERATION_REF,
 		}, ["kind", "reason"]),
 	read("office_request_list", "request.list",
@@ -233,18 +233,12 @@ export const OFFICE_TOOLS = [
 	write("office_request_decide", "request.decide",
 		"处理送到你这里的申请，或收回自己的。", "Decide a request sent to you, or take back your own.", {
 			request_ref: S("申请编号。", "Request ID."),
-			decision: S("approve 批准，refuse 拒绝，escalate 转上一级，to_user 直接转 Boss，withdraw 收回自己的申请，revoke 撤销已批的读信。",
-				"approve; refuse; escalate to the next tier; to_user for Boss; withdraw your own; revoke an approved read_mail.",
-				{ enum: ["approve", "refuse", "escalate", "to_user", "withdraw", "revoke"] }),
+			decision: S("approve 批准，refuse 拒绝，escalate 交上一级，withdraw 收回自己的申请，revoke 撤销已批的读信。",
+				"approve; refuse; escalate to the next tier; withdraw your own; revoke an approved read_mail.",
+				{ enum: ["approve", "refuse", "escalate", "withdraw", "revoke"] }),
 			reason: S("理由。", "Why."),
 			expected_version: I("你看到的申请版本。", "The request version you read."),
 		}, ["request_ref", "decision"]),
-	read("office_grant_list", "grant.list",
-		"列你能看到的授权。", "List the grants you can see.", {
-			project_ref: PROJECT,
-			subject_ref: S("只看授给这个人或岗位的。", "Only those given to this person or position."),
-			include_revoked: B("false 只看还有效的。", "false lists only those still in force."),
-		}),
 	write("office_handover_return", "handover.return",
 		"交还自己的岗位。信、Work 和待办留在岗位上。", "Give up a position you hold. Its mail, Work and to-dos stay with it.",
 		{ position: POSITION }, ["position"]),
@@ -332,14 +326,15 @@ function localize(node, idx) {
 export const toolSpecs = (locale = DEFAULT_LOCALE) => OFFICE_TOOLS.map((t) => localize(t, index(locale)));
 
 const MANAGER = ["你是邮局里的经理 %s。", "You are a manager in Office: %s. "];
+const IF_MANAGER = ["经理看这里：", "For managers: "];
 const WORKFLOW = [
-	"Work 是你和用户共用的待办清单。当经理时，用户提了需求，动手前先用 office_work_create(objective) 记一件，标题用用户的话，现在做不了的另记一件并加 planned=true。要翻很多材料的杂活和调研，像子代理一样派给临时工：再建一件，填 parent_work_ref 和 temporary=true。互不相干的一次派几件，派出去的不用自己再做。手上有别的就接着做，没有就结束本轮，回执会叫醒你。开工和收工时看一眼清单，时机到了的接着做。设计、代码、判断和一两步的小活自己做。整套回归交常驻助理。返工沿用原单。周期检查等人决定时可暂停。",
-	"Work is the to-do list you share with the user. As a manager, before starting on a request, record it with office_work_create(objective) in their words, and anything that must wait with planned=true. It is also your subagent (parent_work_ref, temporary=true): use it for research and reading-heavy chores. Send independent ones together and leave that part to them. Carry on with the rest or end the turn; the receipt wakes you. Glance at the list when you start and finish, and pick up what is ready. Keep design, code, judgement and one-step jobs. Full regression goes to a standing assistant. Revisions stay on the same Work. Pause recurring checks while waiting for a decision.",
+	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。有一部分要以后做的，那部分再记一件，加 planned=true。2. 再动手。查资料、读很多材料的活派给临时工，和子代理一样，不占你的上下文：再记一件，填 parent_work_ref 和 temporary=true。互不相干的一次派几件，派出去的不用自己再做，没别的事就结束本轮，回执会叫醒你。3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。返工沿用原单。周期检查等人决定时可暂停。",
+	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. If part of it is for later, record that part as a second Work with planned=true. 2. Do the task. Research and reading-heavy chores go to a temporary worker, like a subagent, to save your context: another Work with parent_work_ref and temporary=true. Send independent ones together and leave that part to them. With nothing else to do, end the turn; the receipt wakes you. 3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. Revisions stay on the same Work. Pause recurring checks while waiting for a decision.",
 ];
 
 /** What a host tells the model at startup. `context` is the caller's office.context when already known. */
 export function workInstructions(locale, context) {
 	const idx = index(locale);
 	const seats = context?.capabilities?.management ? context.positions.map((p) => "@" + p.role).join(", ") : "";
-	return (seats && MANAGER[idx].replace("%s", seats)) + WORKFLOW[idx];
+	return (seats ? MANAGER[idx].replace("%s", seats) : IF_MANAGER[idx]) + WORKFLOW[idx];
 }
