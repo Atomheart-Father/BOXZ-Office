@@ -16,7 +16,8 @@
 
 import net from "node:net";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { normLocale } from "./office_tool_spec.mjs";
@@ -356,14 +357,59 @@ export function nativeDescriptor(home, surface, ref) {
  */
 export function claudeSessionRef(home, id, env = process.env) {
 	const bound = (ref) => { const file = nativeDescriptor(home, "claude", ref); return file && existsSync(file); };
+	const window = claudeWindow(home, env);
+	if (bound(id)) { window?.remember(id); return id; }
 	const { CLAUDE_CODE_HOST_SESSION_ID: host, CLAUDE_CODE_ACCOUNT_UUID: account, CLAUDE_CODE_ORGANIZATION_UUID: org } = env;
-	if (bound(id) || ![host, account, org].every((part) => /^[\w-]+$/.test(part ?? ""))) return id;
-	try {
-		const record = JSON.parse(readFileSync(join(homedir(), "Library/Application Support/Claude/claude-code-sessions",
-			account, org, `${host}.json`), "utf8"));
-		if (record.cliSessionId === id) return [...record.priorCliSessionIds].reverse().find(bound) ?? id;
-	} catch { /* no usable Desktop record: the conversation keeps its own ID */ }
-	return id;
+	if ([host, account, org].every((part) => /^[\w-]+$/.test(part ?? ""))) {
+		try {
+			const record = JSON.parse(readFileSync(join(homedir(), "Library/Application Support/Claude/claude-code-sessions",
+				account, org, `${host}.json`), "utf8"));
+			const prior = record.cliSessionId === id && [...record.priorCliSessionIds].reverse().find(bound);
+			if (prior) return prior;
+		} catch { /* no usable Desktop record */ }
+	}
+	// /clear starts another conversation in the same Claude process. The window holds the post, so the binding stays.
+	const kept = window?.recall();
+	return kept && bound(kept) ? kept : id;
+}
+
+/**
+ * The Claude process that started this hook, named by pid and start time so that a reused pid is another window.
+ * It notes which bound session that window last ran. Only a direct child of the process CLAUDE_PID names counts:
+ * the variable is inherited by everything a session starts. The MCP server keeps its start-up session ID across
+ * /clear and needs no note.
+ */
+function claudeWindow(home, env) {
+	const pid = Number(env.CLAUDE_PID);
+	const birth = pid > 1 && pid === process.ppid && processBirth(pid);
+	if (!birth) return null;
+	const file = join(dirname(nativeDescriptor(home, "claude", "00000000-0000-0000-0000-000000000000")), ".claude-wake", `window-${pid}`);
+	const recall = () => { try { const [b, ref] = readFileSync(file, "utf8").split("\n"); return b === birth ? ref : ""; } catch { return ""; } };
+	return {
+		recall,
+		remember(ref) {
+			if (recall() === ref) return;
+			try { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileSync(file, `${birth}\n${ref}`, { mode: 0o600 }); }
+			catch { /* without the note, /clear in this window loses its post, as before */ }
+		},
+	};
+}
+
+/** Whether the Claude process is a headless `claude -p` run. Such a run does not start its prompt until every
+ * SessionStart hook has returned, async ones included. */
+export function claudeHeadless(env = process.env) {
+	const pid = Number(env.CLAUDE_PID);
+	const r = pid > 1 && pid === process.ppid ? spawnSync("/bin/ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8" }) : null;
+	return r?.status === 0 && /(^|\s)(-p|--print)(\s|$)/.test(r.stdout.trim());
+}
+
+const births = new Map();
+function processBirth(pid) {
+	if (!births.has(pid)) {
+		const r = spawnSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8" });
+		births.set(pid, r.status === 0 ? r.stdout.trim() : "");
+	}
+	return births.get(pid);
 }
 
 export function resolveLocale(home, explicit = "") {

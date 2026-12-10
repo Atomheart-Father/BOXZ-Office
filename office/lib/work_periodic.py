@@ -525,7 +525,7 @@ def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, over
         lines.extend(_evidence(sub_ref, files[:3], max(0, len(files) - 3), zh))
     title = f"{'周期 Work 异常' if zh else 'Recurring Work issue'} · {ref}"
     return _letter(core, conn, ref, unit, ISSUE, occurrence, title, "\n".join(lines),
-                   "处理异常" if zh else "Handle the issue", at, sub_ref=sub_ref)
+                   "处理异常，不用回信" if zh else "Handle the issue; no reply needed", at, sub_ref=sub_ref)
 
 
 def _notify_overdue(core, conn, work, state, at):

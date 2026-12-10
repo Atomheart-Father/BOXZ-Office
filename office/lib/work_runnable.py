@@ -12,6 +12,7 @@ SKIP_NOT_MINE = "not_current_holder"      # 承办/审核写的是别人或已�
 SKIP_DEPENDENCY = "dependency_open"       # 还有 waits_for 没完成
 SKIP_WAITING = "waiting"                  # 明确写了等待说明
 SKIP_WAITING_REVIEW = "waiting_for_review"  # 球在审核人手上
+SKIP_HELPER = "helper_in_flight"          # 名下的帮手还在干，交回或报异常时会叫醒承办人
 SKIP_SELF_REVIEW = "self_review"          # 自己交的，不能自己审
 SKIP_UNIT = "unit_not_mine"               # 问的那个投递单元不是本人的任职
 
@@ -61,6 +62,22 @@ def _open_dependencies(conn, work_refs):
                 "   AND w.work_ref IN (%s)" % marks, tuple(chunk)).fetchall():
             if r["target_state"] != WORK_DONE:
                 out.setdefault(r["work_ref"], []).append(r["target_work_ref"])
+    return out
+
+
+def _helpers_in_flight(conn, work_refs):
+    """这些 Work 里名下还有帮手在干的：帮手交回或报异常时邮局会叫醒承办人，这段时间承办人是在等结果。"""
+    out = set()
+    for chunk in _chunks(list(work_refs)):
+        marks = ",".join("?" * len(chunk))
+        out.update(r[0] for r in conn.execute(
+            "SELECT DISTINCT r.target_work_ref FROM work_relations r JOIN work c ON c.work_ref = r.work_ref"
+            " WHERE r.relation = 'belongs_to' AND r.removed_at IS NULL AND r.target_work_ref IN (%s)"
+            "   AND ((c.state IN (?, ?) AND NOT EXISTS(SELECT 1 FROM meta p WHERE p.k='work.periodic:'||c.work_ref"
+            "         AND json_extract(p.v,'$.paused')))"
+            "     OR (c.state = ? AND EXISTS(SELECT 1 FROM meta m WHERE m.k='work.once:'||c.work_ref"
+            "         AND json_extract(m.v,'$.status')='running')))" % marks,
+            (*chunk, *WORK_OPEN, WORK_PLANNED)).fetchall())
     return out
 
 
@@ -177,6 +194,7 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
     holders = {unit} if unit is not None else _holders(conn, actor)
     rows = _open_rows(conn, holders, preview=preview_limit is not None)
     deps = _open_dependencies(conn, [r["work_ref"] for r in rows])
+    helpers = _helpers_in_flight(conn, [r["work_ref"] for r in rows if r["state"] == WORK_OPEN[0]])
 
     skipped = {}
     def skip(code):
@@ -197,6 +215,9 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
         # 宁可少报一次有活，也不误唤醒一个正在等的人。
         if row["state"] == WORK_OPEN[0] and row["waiting_json"]:
             skip(SKIP_WAITING)
+            continue
+        if row["state"] == WORK_OPEN[0] and ref in helpers and row["assignee_ref"] in holders:
+            skip(SKIP_HELPER)
             continue
         runnable_rows.append(row)
 

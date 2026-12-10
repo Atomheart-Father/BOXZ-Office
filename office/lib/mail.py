@@ -615,12 +615,19 @@ class MailOperations:
                 from delivery.selection import unresolved_refs
                 unresolved = letter_id in unresolved_refs(conn, box, only=(letter_id,))
                 prerequisite = {}
-                if (not cursor and row["from_actor"] == self.SYSTEM_MAIL_SENDER
-                        and self._system_kind(row["meta_json"]) == "work.unblocked"):
+                kind = (self._system_kind(row["meta_json"])
+                        if not cursor and row["from_actor"] == self.SYSTEM_MAIL_SENDER else None)
+                if kind in ("work.assigned", "work.unblocked"):
                     meta = json.loads(row["meta_json"] or "{}")
-                    if meta.get("sub_ref"):
+                    if kind == "work.unblocked" and meta.get("sub_ref"):
                         from lib.work_once import prerequisite_result
                         prerequisite = prerequisite_result(self, conn, actor, box, meta, now_ts)
+                    # One read is enough to start: no second call to open the Work.
+                    prerequisite.update(self._work_notice_brief(conn, actor, meta.get("work_ref")))
+                elif kind == "work.cycle_issue":
+                    # The manager's usual next step is to pause or change the schedule: give the version it needs.
+                    meta = json.loads(row["meta_json"] or "{}")
+                    prerequisite = self._work_notice_brief(conn, actor, meta.get("work_ref"), version_only=True)
                 return {"ok": True, "box": box, "state": st["state"], "letter": {
                     "letter_id": row["letter_id"], "from": row["from_actor"],
                     "created_at": row["created_at"], "subject": c["subject"], "need": c["need"],
@@ -817,7 +824,10 @@ class MailOperations:
             return bool(holders) and not (holders <= blocked_actors)
 
         def project_managers(project_ref, blocked_actors):
-            return [name for name in cls._project_managers(conn, project_ref) if eligible(name, blocked_actors)]
+            """The project's managers who can take over, the one this position reports to first."""
+            names = [name for name in cls._project_managers(conn, project_ref) if eligible(name, blocked_actors)]
+            up = pos["reports_to"].strip() if pos is not None and isinstance(pos["reports_to"], str) else ""
+            return sorted(names, key=lambda name: name != up)
 
         pos = conn.execute("SELECT project_ref, reports_to FROM position_holders WHERE position=?",
                            (unit,)).fetchone()
@@ -997,7 +1007,8 @@ class MailOperations:
             and not cls._delivery_manager_timed_out(conn, m, unit, orig_ref, now, win, _seen_alerts=_seen_alerts)
         ]
         fallback = not available
-        targets = available if available else ([op] if op and op != unit else [])
+        # One at a time: the superior, then the next manager once that one has not answered, then the user.
+        targets = available[:1] if available else ([op] if op and op != unit else [])
         return {"managers": managers, "available": available, "fallback": fallback, "boss_taken": False,
                 "targets": targets, "operator": op}
 

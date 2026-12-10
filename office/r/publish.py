@@ -112,7 +112,25 @@ class _Where:
             return (f"建议：工作目录下已有 `{base}`，写 `{base}` 就是 {p + '/' if p else ''}{base}",
                     f"suggestion: the working directory already holds `{base}`; write `{base}` to submit it as "
                     f"{p + '/' if p else ''}{base}")
+        found = self._only_below(rel, base)
+        if found:                                               # written from a subfolder the session works in
+            return (f"建议：工作目录里叫这个名字的文件只有 `{found}`，写 `{found}`",
+                    f"suggestion: the only file by that name in the working directory is `{found}`; write `{found}`")
         return None
+
+    def _only_below(self, rel, base, cap=20000):
+        """The one file below the working directory whose path ends with `rel`; None if several, none, or too many to look at."""
+        hits, seen = [], 0
+        for folder, dirs, names in os.walk(self.root):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d.casefold() != "_priv"]
+            seen += len(names)
+            if base in names:
+                path = os.path.relpath(os.path.join(folder, base), self.root).replace(os.sep, "/")
+                if path.endswith("/" + rel):
+                    hits.append(path)
+            if len(hits) > 1 or seen > cap:
+                return None
+        return hits[0] if hits else None
 
 
 def _check_rel(rel, where):

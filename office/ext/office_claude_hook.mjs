@@ -3,7 +3,7 @@ import {basename, dirname, join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import {createInterface} from 'node:readline';
-import {claudeSessionRef, nativeDescriptor} from './office_socket.mjs';
+import {claudeHeadless, claudeSessionRef, nativeDescriptor} from './office_socket.mjs';
 import {reportClaudeUsage} from './office_claude_usage.mjs';
 import {handleSerialDelivery, captureBatch, authorizeBatch, good, nonempty} from './office_serial_delivery.mjs';
 import messages from '../delivery/messages.json' with {type: 'json'};
@@ -102,6 +102,8 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(re
   };
   try {
     const input = JSON.parse(readFileSync(0, 'utf8'));
+    // A headless run would not start its prompt while this waited. Its Stop hook waits for mail instead.
+    if (mode === 'wait' && input.hook_event_name === 'SessionStart' && claudeHeadless()) process.exit(0);
     const sessionRef = claudeSessionRef(null, input.session_id);
     descriptorPath = nativeDescriptor(null, 'claude', sessionRef);
     const parent = process.ppid;
