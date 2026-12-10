@@ -95,13 +95,16 @@ def _dependency_fact(relation, run_id, unit, visible, assignment):
     return f"work-dependency:{relation}:{occurrence}:{assignment}:{int(visible)}:{unit}"
 
 
-def notify_failure(core, conn, run, now_ts=None):
+def notify_failure(core, conn, run, now_ts=None, *, by=None):
     ref = run["work_ref"]
     cancelled = run["status"] == "cancelled"
     run_id = run.get("run_id")
     if not cancelled and not run_id:
         return
+    own = core._principals(by, conn) if by else ()
     for relation, (parent, unit, visible, assignment, kind) in dependency_waiters(core, conn, ref, cancelled=cancelled).items():
+        if cancelled and kind == "belongs_to" and unit in own:
+            continue  # Whoever cancelled their own helper already knows.
         fact = _dependency_fact(relation, None if cancelled else run_id, unit, visible, assignment)
         zh = core._locale_of(core._config(), unit) == "zh"
         if not visible:
@@ -419,10 +422,10 @@ def waiting_failures(conn, work_ref, *, include_waiters=False):
             (RUN_PREFIX, work_ref, include_waiters, work_ref, include_waiters, work_ref, work_ref))]
 
 
-def notify_waiting_failures(core, conn, work_ref, now_ts=None):
+def notify_waiting_failures(core, conn, work_ref, now_ts=None, *, by=None):
     runs = {run["work_ref"]: run for run in waiting_failures(conn, work_ref, include_waiters=True)}
     for run in runs.values():
-        notify_failure(core, conn, run, now_ts)
+        notify_failure(core, conn, run, now_ts, by=by)
 
 
 def can_run(core, conn, actor, work, *, cycle=None):
@@ -824,8 +827,10 @@ class Assistant:
             self.publish(run, work["version"], scope, workspace, output, files, report, ctx, source, blocked=blocked)
         except (ValueError, OSError, KeyError, RuntimeError, subprocess.TimeoutExpired,
                 self.core.CoreError, work_flow.ResultRefused) as exc:
-            if isinstance(exc, (RunError, once_hosts.HostError)):
-                reason, report = str(exc), report or getattr(exc, "detail", None)
+            if isinstance(exc, RunError):  # Its detail says what Office found; the worker's own text follows.
+                reason, report = str(exc), "\n\n".join(filter(None, (exc.detail, report))) or None
+            elif isinstance(exc, once_hosts.HostError):
+                reason, report = str(exc), report or exc.detail
             elif isinstance(exc, OSError):
                 reason = "host_io_failed" if reason == "host_failed" else reason
         finally:
@@ -950,8 +955,8 @@ class Assistant:
         if not source.startswith("git:"):
             # A file edited in place in the project is already delivered; only attachments are collected.
             files = [file for file in files if (output / file).is_file() or not (workspace / file).is_file()]
-        if any(not (output / file).is_file() for file in files):
-            raise RunError("missing_output")
+        if missing := [file for file in files if not (output / file).is_file()]:
+            raise RunError("missing_output", "Files named but not found: " + ", ".join(missing)[:200])
         with path.open("x", encoding="utf-8") as handle:
             handle.write(f"Source: {source}\n\n{report}\n")
         response = self.endpoint.dispatch({
@@ -967,7 +972,9 @@ class Assistant:
 
 
 class RunError(RuntimeError):
-    pass
+    def __init__(self, reason, detail=None):
+        super().__init__(reason)
+        self.detail = detail
 
 
 def assistant_env():
@@ -1035,7 +1042,12 @@ def prompt_for(work, inputs, workspace, index, *, revision=None):
         contract["cycle"] = periodic["active"]
         if inputs and inputs[0].get("periodic_previous"):
             contract["previous_result"] = {"sub_ref": inputs[0]["sub_ref"]}
-        contract["cycle_instruction"] = "Continue from the previous result. Report an exception as Blocked with its evidence."
+        # After an issue the manager is already acting. Their restart or fix is not a second issue.
+        told = ("Your previous run already reported a problem and the manager has been told. A restart or change the "
+                "manager made since then is expected: report again only if the problem is still there or a new one "
+                "appeared. " if periodic.get("last_issue") else "")
+        contract["cycle_instruction"] = ("Continue from the previous result. " + told + "If this run found a problem the manager must "
+                                         "act on (the Work may call it issue=true), start your reply with Blocked: and give the evidence.")
     contract["source_workspace"] = str(workspace)
     contract["source_version"] = f"git:{revision}" if revision else "live (may change)"
     materials = {"references": work["references"], "upstream_deliveries": inputs}
@@ -1065,7 +1077,8 @@ def prompt_for(work, inputs, workspace, index, *, revision=None):
             "Use the pinned upstream submissions for facts about earlier work. Open note_path for a truncated note's full text. " + lookup +
             "Reply with Done: or Blocked:, then give the answer itself in one short paragraph: conclusion, important gaps, "
             "and source. Do not put this message in a file. If the Work calls for attachments, write them privately and "
-            "list their relative paths on a final line, for example Files: [\"report.md\"].\n\n" +
+            "list their relative paths on a final line, for example Files: [\"report.md\"]. Never list files you edited "
+            "in source_workspace there.\n\n" +
             json.dumps(contract, ensure_ascii=False))
 
 
@@ -1107,6 +1120,8 @@ def decode_report(raw):
             return valid_report(*(reply.get(k) for k in ("status", "report", "files")))
     start = re.sub(r"^#{1,6}[ \t]+", "", text)
     states = r"done|blocked|完成|已完成|受阻|阻塞"
+    # Managers brief a recurring check in the publish tool's word for a problem. A worker that repeats it means Blocked.
+    start = re.sub(r"(?i)^(?:\*\*)?issue[ \t]*=[ \t]*true(?:\*\*)?[ \t]*[:：—–-]*[ \t]*", "Blocked: ", start)
     start = re.sub(rf"^\*\*({states})([:：]?)\*\*", r"\1\2", start, flags=re.IGNORECASE)
     handoff = re.match(rf"(?is)^({states})(?:[ \t]*[:：][ \t]*|[ \t]*\r?\n)(.+)$", start)
     if not handoff and re.search(r"\b(?:quota reached|quota exhausted|quota exceeded)\b", text, re.IGNORECASE):

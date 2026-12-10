@@ -10,7 +10,7 @@
     "tool_batch": "邮局送达以下信件编号：",
     "work_assigned": {
       "subject": "新 Work：{work_ref}",
-      "body": "你被派了一件 Work：{work_ref}\n目标：{detail}\n先用 office_work_get 读取现状，完成并按要求提交；要等外部输入就用 Work 的 wait 状态。",
+      "body": "你被派了一件 Work：{work_ref}\n目标：{detail}\n验收和岗位经验（如有）随读信结果的 work 一起返回，直接开工，完成后按要求提交。要材料或历史再用 office_work_get；要等外部输入就用 Work 的 wait 状态。",
       "need": "开始并提交这件 Work"
     },
     "work_unblocked": {
@@ -183,7 +183,7 @@
     "tool_batch": "Office delivered these letters:",
     "work_assigned": {
       "subject": "New work: {work_ref}",
-      "body": "You have been assigned {work_ref}.\nObjective: {detail}\nRead the current requirements with office_work_get, then complete and submit the work. Record a wait if blocked.",
+      "body": "You have been assigned {work_ref}.\nObjective: {detail}\nReading this letter also returns the acceptance and position knowledge, if any, under work: start right away and submit when done. Use office_work_get for materials or history. Record a wait if blocked.",
       "need": "Start and submit the work"
     },
     "work_unblocked": {

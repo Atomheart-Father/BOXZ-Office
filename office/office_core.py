@@ -1042,7 +1042,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             notice_kind = "work.blocked"
         self._record_work_notification(conn, actor, "work.update", fields["act_key"], result, sent, notice_kind)
         if action in ("assign", "references", "start", "cancel"):
-            work_once.notify_waiting_failures(self, conn, work_ref, now_ts)
+            work_once.notify_waiting_failures(self, conn, work_ref, now_ts, by=actor if action == "cancel" else None)
         self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=work_ref, now_ts=now_ts)
         self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
         return result
@@ -1310,6 +1310,21 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             if compact and not detailed:
                 work_business.compact_materials(result)
             return result
+
+    def _work_notice_brief(self, conn, actor, work_ref, *, version_only=False):
+        """读派工信时带上开工要用的验收和岗位经验：与开 Work 同一份事实，按读信人此刻的权限取。
+        周期异常信只带当前版本：经理下一步多半是暂停或改排期。"""
+        try:
+            work = work_business.get(conn, actor, work_ref=work_ref, person=self._request_person(conn, actor),
+                                     can_manage=partial(self._can_manage_project, conn, actor))
+        except (CoreError, work_flow.ResultRefused):
+            return {}
+        if version_only:
+            return {"work": {"work_ref": work_ref, "work_version": work["version"]}}
+        if not work["waiting"]:
+            self._work_knowledge(conn, work)
+        brief = {key: work[key] for key in ("acceptance", "position_knowledge") if work.get(key)}
+        return {"work": {"work_ref": work_ref, "work_version": work["version"], **brief}} if brief else {}
 
     def _work_knowledge(self, conn, result):
         actions = result["available_actions"]
@@ -2385,7 +2400,10 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             return {'decision': 'quota_blocked'}
         runnable = work_runnable.runnable_work(
             conn, actor, person=self._request_person(conn, actor), now_ts=at)
-        managers = self._monitor_work_managers(conn, runnable['items'])
+        # Nobody is asked to chase themselves.
+        own = {position['role'] for position in self._positions_of(conn, actor)}
+        managers = {manager: projects for manager, projects
+                    in self._monitor_work_managers(conn, runnable['items']).items() if manager not in own}
         due.fire(conn, 'idle_work', row['subject_ref'], expected_version=row['version'], now_ts=at)
         if runnable['count'] and managers:
             state['idle_facts'] = {}

@@ -237,6 +237,9 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 			observe(res);
 			if (Number.isInteger(res?.version)) return { ...res, work_version: res.version };
 		}
+		// An assignment or issue letter carries the Work it is about: no second read before writing to it.
+		if (tool.op === "letter.read" && res?.letter?.work)
+			observe({ work_ref: res.letter.work.work_ref, version: res.letter.work.work_version });
 		if (tool.op === "work.list" && Array.isArray(res?.items)) return { ...res, items: res.items.map(previewWork) };
 		return res;
 	}

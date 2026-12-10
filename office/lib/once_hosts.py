@@ -340,13 +340,16 @@ def pi(child, prompt, stream=None, *, provider, model):
     if (selected.get("provider"), selected.get("id")) != (provider, model):
         raise HostError("model_unavailable")
     send(child, {"id": "work", "type": "prompt", "message": prompt})
-    answers, last = [], None
+    answers, last, turns = [], None, []
     for event in events:
         kind = event.get("type")
-        if kind == "agent_end":
+        if kind == "message_end" and (event.get("message") or {}).get("role") == "assistant":
+            turns.append(event["message"])  # Pi totals a run only when it ends; a stopped run is billed by its turns.
+        elif kind == "agent_end":
             current = [m for m in event.get("messages", ()) if m.get("role") == "assistant"]
             answers.extend(current)
             last = current[-1] if current else None
+            turns = []
         elif kind == "agent_settled":
             usage = sum_usage("pi", (m.get("usage") for m in answers))
             if event.get("aborted") or not last or last.get("stopReason") != "stop":
@@ -356,7 +359,7 @@ def pi(child, prompt, stream=None, *, provider, model):
         elif event.get("id") == "work" and (event.get("success") is False
                                              or (event.get("data") or {}).get("disposition") == "handled"):
             raise HostError("model_failed", detail=error_text(event))
-    raise HostError("host_ended", sum_usage("pi", (m.get("usage") for m in answers)))
+    raise HostError("host_ended", sum_usage("pi", (m.get("usage") for m in answers + turns)))
 
 
 def print_result(child, prompt, stream=None, *, host):
