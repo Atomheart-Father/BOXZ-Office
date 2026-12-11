@@ -36,18 +36,17 @@ def frame_for(action: dict, *, at: float | None = None) -> dict:
         raise ValueError("unknown wake action kind: %r" % (kind,))
     frame = {"v": FRAME_VERSION, "kind": kind, "unit": action.get("unit"),
              "due_key": action.get("due_key"), "at": float(at if at is not None else time.time())}
-    if kind == "batch_round":
-        body = action.get("text")
-        if not isinstance(body, str) or not body:
-            # A batch frame without its text cannot be carried out, so it is never written.
-            raise ValueError("batch_round frame needs the body delivery wrote")
-        frame.update({"refs": list(action.get("refs") or ()),
-                      # 正文由投递层写（`delivery.round.batch_text`），帧只搬运它。
-                      "text": body,
-                      "locale": action.get("locale", "zh"),
-                      # 这一帧对应的是哪一版到期行。回执按它做 CAS：帧写出之后又被重新 arm
-                      # （又来一封信）时，旧帧的回执不能把新那一版一起清掉。
-                      "due_version": action.get("due_version")})
+    body = action.get("text")
+    if not isinstance(body, str) or not body:
+        # A batch frame without its text cannot be carried out, so it is never written.
+        raise ValueError("batch_round frame needs the body delivery wrote")
+    frame.update({"refs": list(action.get("refs") or ()),
+                  # 正文由投递层写（`delivery.round.batch_text`），帧只搬运它。
+                  "text": body,
+                  "locale": action.get("locale", "zh"),
+                  # 这一帧对应的是哪一版到期行。回执按它做 CAS：帧写出之后又被重新 arm
+                  # （又来一封信）时，旧帧的回执不能把新那一版一起清掉。
+                  "due_version": action.get("due_version")})
     return frame
 
 
@@ -79,5 +78,4 @@ def wake_host(*, box_dir_for):
     def dispatch(action: dict) -> str:
         frame = frame_for(action)
         return write_frame(box_dir_for(frame["unit"]), frame)
-    dispatch.frame_path = lambda unit, kind, key: frame_path(box_dir_for(unit), kind, key)
     return dispatch

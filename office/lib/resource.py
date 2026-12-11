@@ -7,7 +7,7 @@ import time
 from functools import cache
 from pathlib import Path
 
-from lib import host_discovery, local_mcp, managed_mcp, managed_skills, mcp_native, native_resources
+from lib import host_discovery, local_mcp, managed_mcp, managed_skills, native_resources
 from storage import PROJECT_ARCHIVE_PREFIX, read_workspace_map
 
 # Keep the stored key used by earlier versions. Both directions share the same pending scopes.

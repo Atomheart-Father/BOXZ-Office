@@ -67,10 +67,13 @@ function toolResult(res) {
 	return out;
 }
 
+// Claude hides MCP tools until searched, and every search is one more request. These stay in view: the to-do
+// list for when the user speaks, and what each wake needs (read the letter, open its Work, deliver).
+const CLAUDE_IN_VIEW = new Set(["office_work_create", "office_letter_read", "office_work_get", "office_work_publish"]);
+
 function mcpTool(spec) {
 	const tool = { name: spec.name, description: spec.description, inputSchema: spec.parameters };
-	// Claude hides MCP tools until searched. The to-do list has to be in view when the user speaks.
-	if (surface === "claude" && spec.op === "work.create") tool._meta = { "anthropic/alwaysLoad": true };
+	if (surface === "claude" && CLAUDE_IN_VIEW.has(spec.name)) tool._meta = { "anthropic/alwaysLoad": true };
 	return tool;
 }
 

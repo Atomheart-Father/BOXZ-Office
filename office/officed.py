@@ -413,6 +413,25 @@ class Officed:
                 if (not re.fullmatch(r"employee-[0-9a-f]{32}", actor or "")
                         or type(generation) is not int or generation < 2):
                     return {"ok": False, "code": "invalid_request", "message": "Incomplete rejoin parameters"}
+
+                def reopen(instance):
+                    """Swap this session's binding in memory for a fresh one and hand back its descriptor."""
+                    self._bindings[:] = [b for b in self._bindings if b.binding_id != expected_binding]
+                    for key, b in list(self._by_digest.items()):
+                        if b.binding_id == expected_binding:
+                            del self._by_digest[key]
+                    ctx = self.ep.bind_and_open(expected_binding, actor, generation, instance,
+                                                host_session_ref=session_ref, surface=surface)
+                    binding = Binding(binding_id=expected_binding, actor=actor, generation=generation,
+                                      instance=instance, ctx=ctx, token=self._fresh_token(),
+                                      host_session_ref=session_ref)
+                    self._write_descriptor([binding])
+                    self._bindings.append(binding)
+                    self._by_digest[_digest(binding.token)] = binding
+                    return {"ok": True, "result": {"actor": actor, "binding_id": expected_binding,
+                                                   "generation": generation, "host_session_ref": session_ref,
+                                                   "descriptor": str(self.descriptor_path_for(binding))}}
+
                 items, supply = read_bindings(self.bindings_path, with_document=True)
                 matches = [it for it in items if it.get("binding_id") == expected_binding
                            and it.get("actor") == actor and same_session(it.get("host_session_ref") or "")]
@@ -452,22 +471,7 @@ class Officed:
                         and len(matches) == 1
                         and int(matches[0].get("generation") or 0) == generation
                         and same_session(matches[0].get("host_session_ref") or "")):
-                    instance = matches[0].get("instance") or current["instance"]
-                    self._bindings[:] = [b for b in self._bindings if b.binding_id != expected_binding]
-                    for key, b in list(self._by_digest.items()):
-                        if b.binding_id == expected_binding:
-                            del self._by_digest[key]
-                    ctx = self.ep.bind_and_open(expected_binding, actor, generation, instance,
-                                                host_session_ref=session_ref, surface=surface)
-                    binding = Binding(binding_id=expected_binding, actor=actor, generation=generation,
-                                      instance=instance, ctx=ctx, token=self._fresh_token(),
-                                      host_session_ref=session_ref)
-                    self._write_descriptor([binding])
-                    self._bindings.append(binding)
-                    self._by_digest[_digest(binding.token)] = binding
-                    return {"ok": True, "result": {"actor": actor, "binding_id": expected_binding,
-                                                   "generation": generation, "host_session_ref": session_ref,
-                                                   "descriptor": str(self.descriptor_path_for(binding))}}
+                    return reopen(matches[0].get("instance") or current["instance"])
                 if len(matches) != 1 or int(matches[0].get("generation") or 0) >= generation:
                     return {"ok": False, "code": "conflict", "message": "The original binding can no longer be restored"}
                 if not current or current["state"] != "revoked" or current["actor"] != actor:
@@ -491,20 +495,7 @@ class Officed:
                     os.replace(temp, self.bindings_path)
                 finally:
                     temp.unlink(missing_ok=True)
-                self._bindings[:] = [b for b in self._bindings if b.binding_id != expected_binding]
-                for key, b in list(self._by_digest.items()):
-                    if b.binding_id == expected_binding:
-                        del self._by_digest[key]
-                ctx = self.ep.bind_and_open(expected_binding, actor, generation, instance,
-                                            host_session_ref=session_ref, surface=surface)
-                binding = Binding(binding_id=expected_binding, actor=actor, generation=generation,
-                                  instance=instance, ctx=ctx, token=self._fresh_token(), host_session_ref=session_ref)
-                self._write_descriptor([binding])
-                self._bindings.append(binding)
-                self._by_digest[_digest(binding.token)] = binding
-                return {"ok": True, "result": {"actor": actor, "binding_id": expected_binding,
-                                               "generation": generation, "host_session_ref": session_ref,
-                                               "descriptor": str(self.descriptor_path_for(binding))}}
+                return reopen(instance)
             with self.core._txn(read_only=True) as conn:
                 query = "SELECT binding_id,actor,op,generation,instance,host_session_ref FROM binding_events WHERE "
                 if surface == "pi":
@@ -1359,7 +1350,7 @@ class Officed:
                 seen_incidents.add((orig_unit, orig_ref))
                 incidents.append((orig_unit, orig_ref, orig_reason))
             else:
-                if (unit == operator or (unit, ref) in seen_incidents
+                if (unit == operator or (unit, ref) in seen_incidents or self.core._asks_nothing(row)
                         or self.core._skip_absent_approver(conn, unit, ref, at)):
                     continue
                 seen_incidents.add((unit, ref))

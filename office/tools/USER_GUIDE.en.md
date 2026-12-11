@@ -41,8 +41,11 @@ Reusable lessons live on the position so successors inherit working practices:
 
 ## 3. Mail: Requests, FYI, CC & Automatic Wake
 
-- **Action mail (`intent: "request"`)**: Use whenever the recipient must act, decide, fix, or acknowledge; always specify a concrete `need`. Primary (`to`) action mail enters the batching window and automatically wakes supported idle hosts.
-- **Informational mail (`intent: "fyi"`) & copies (`cc`)**: Omit `need` for `fyi`. FYI and CC copies are passive and **never trigger an automatic wake on their own**; they ride along when action mail delivers or are read manually.
+- **A letter takes one choice, `intent`**, which alone decides whether the recipient is woken and whether a reply is owed:
+  - `fyi`: wakes nobody; read whenever. Copies (`cc`) are not woken either.
+  - `notify`: wakes the recipient to read; done once read, no reply owed. Use it to answer someone who is waiting.
+  - `request`: wakes the recipient, who must act or answer; `need` may state the action in one line and is optional.
+- Primary (`to`) `notify` and `request` letters enter the automatic batch queue and wake the session on hosts with automatic wake; `fyi` and copies ride along with the next batch or are read on demand.
 - **Batch window**: Defaults to **90 seconds** (configurable in App **Settings**; setting `0` skips the batching delay).
 - **Listing, reading & replying**:
   - `office_letter_list` lists your personal inbox by default; pass `target: "@position"` for a position inbox and reuse the same `target` + `next_cursor` when paging. Pass `include_archived: true` to view history.

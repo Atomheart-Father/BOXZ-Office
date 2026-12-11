@@ -17,6 +17,9 @@ class ResultRefused(Exception):
         super().__init__(message)
         self.code, self.message, self.en, self.detail = code, message, en, detail
 
+    def text(self, locale="zh"):
+        return self.en if locale == "en" and self.en else self.message
+
 
 def require_text(value, what, *, limit=None):
     """"必须是字符串且非空"那一句（`_check_shape` 与 `_resolve_person` 共用这一份）。"""
@@ -70,9 +73,12 @@ def require_registered_scopes(conn, project_ref, scopes):
         (project_ref,)).fetchall()}
     for s in scopes:
         if registered and s != project_ref and not scope_covers(registered, s):
+            # Name what would work: a guess that fails otherwise turns into a request to register it.
             raise ResultRefused("out_of_scope",
-                                "工作区 %r 不属于项目 %s 的已登记范围" % (s, project_ref),
-                                en="%r is not a registered workspace of %s" % (s, project_ref),
+                                "工作区 %r 不属于项目 %s 的已登记范围；已登记：%s"
+                                % (s, project_ref, "、".join(sorted(registered))),
+                                en="%r is not a registered workspace of %s; registered: %s"
+                                   % (s, project_ref, ", ".join(sorted(registered))),
                                 project_ref=project_ref, scope=s,
                                 reason_code="workspace_not_registered")
 

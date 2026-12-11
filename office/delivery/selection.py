@@ -64,7 +64,7 @@ def _item(row, origins, *, formal_only=False):
             "meta": meta, "alert_origin": origins.get(ref)}
 
 
-def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_reserved=False, now=None,
+def candidates(conn, box, *, only=None, own_round=None, include_reserved=False, now=None,
                formal_only=False, _seen_alerts=()):
     """This box's deliverable letters, oldest first, as plain dicts."""
     keep = set(only) if only is not None else None
@@ -79,9 +79,7 @@ def candidates(conn, box, *, only=None, exclude=None, own_round=None, include_re
         (" AND s.letter_id IN (SELECT value FROM json_each(?))" if keep is not None else "") +
         # Sorted in Python: `created_at` holds both text and epoch rows, which SQLite orders apart.
         " ORDER BY s.letter_id", (box,) if keep is None else (box, json.dumps(sorted(keep)))).fetchall()
-    drop = set(exclude or ())
-    if not include_reserved:
-        drop.update(_reserved_refs(conn, box, own_round))
+    drop = set() if include_reserved else set(_reserved_refs(conn, box, own_round))
     rows = [row for row in rows if row["letter_id"] not in drop]
     if formal_only:
         prepared = {item["ref"]: item for row in rows
@@ -199,7 +197,7 @@ def own_alert_only(conn, session, refs, box, *, items=None):
 
 
 
-def _has_cc(conn, box, *, only=None, exclude=None):
+def _has_cc(conn, box, *, only=None):
     """Whether a CC copy exists for the cc_wait answer, without loading the long CC history."""
     sql = ("SELECT 1 FROM letter_states s WHERE s.box=? AND s.state='delivered'"
            " AND s.accepted_at IS NULL AND s.category='cc'")
@@ -210,20 +208,15 @@ def _has_cc(conn, box, *, only=None, exclude=None):
             return False
         sql += " AND s.letter_id IN (SELECT value FROM json_each(?))"
         args.append(json.dumps(sorted(values)))
-    if exclude:
-        values = [ref for ref in exclude if isinstance(ref, str) and ref]
-        if values:
-            sql += " AND s.letter_id NOT IN (SELECT value FROM json_each(?))"
-            args.append(json.dumps(sorted(values)))
     return conn.execute(sql + " LIMIT 1", args).fetchone() is not None
 
 
-def select(conn, box, *, window, batch, now=None, only=None, exclude=None):
-    """`{deliver, carry, hold_until, reason, unread, would_deliver}` — the one selection answer."""
+def select(conn, box, *, window, batch, now=None, only=None):
+    """`{deliver, carry, hold_until, reason, unread}` — the one selection answer."""
     at = time.time() if now is None else float(now)
     window = max(0.0, float(window))
     batch = max(0, int(batch))
-    items = candidates(conn, box, only=only, exclude=exclude, now=at)
+    items = candidates(conn, box, only=only, now=at)
     # A row whose `created_at` cannot be read as a time cannot be given a window, so it must not be
     # sent on a guess. It is named in `bad_created_at` — visible in the log and to whoever fixes the
     # row — instead of being sorted to 1970 and pushed to the front of the queue.
@@ -253,7 +246,7 @@ def select(conn, box, *, window, batch, now=None, only=None, exclude=None):
     if in_round:
         return {"deliver": [], "carry": [], "hold_until": None, "reason": "unread_reminder",
                 "unread": True, "in_round": in_round}
-    if _has_cc(conn, box, only=only, exclude=exclude):
+    if _has_cc(conn, box, only=only):
         return _with_bad({"deliver": [], "carry": [], "hold_until": None, "reason": "cc_wait",
                           "unread": False}, bad)
     return _with_bad({"deliver": [], "carry": [], "hold_until": None, "reason": "receipts_wait",

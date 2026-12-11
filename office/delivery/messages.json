@@ -6,7 +6,10 @@
     "unavailable_letter": "- %s｜（这封信此刻读不到，请先查清再处理）",
     "letter": "- %s｜%s｜%s｜需要：%s",
     "unspecified_need": "（未写）",
-    "read_instruction": "先用 office_letter_read 逐封读正文。需要回信时用 office_letter_send，在 reply_to 填原信编号。",
+    "no_reply_need": "不用回复",
+    "no_reply_join": "；",
+    "read_instruction": "先用 office_letter_read 逐封读正文。",
+    "reply_instruction": "需要回信时用 office_letter_send，在 reply_to 填原信编号。",
     "tool_batch": "邮局送达以下信件编号：",
     "work_assigned": {
       "subject": "新 Work：{work_ref}",
@@ -179,7 +182,10 @@
     "unavailable_letter": "- %s | Currently unavailable",
     "letter": "- %s | %s | %s | Action: %s",
     "unspecified_need": "None specified",
-    "read_instruction": "Read with office_letter_read. To reply, set reply_to to the original letter ID.",
+    "no_reply_need": "no reply needed",
+    "no_reply_join": "; ",
+    "read_instruction": "Read with office_letter_read.",
+    "reply_instruction": " To reply, set reply_to to the original letter ID.",
     "tool_batch": "Office delivered these letters:",
     "work_assigned": {
       "subject": "New work: {work_ref}",
