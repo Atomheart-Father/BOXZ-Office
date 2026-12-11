@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 // Antigravity CLI (agy acp) native-session adapter for BOXZ OFFICE.
 // Core remains the sole owner of selection, authorization, durable delivery, and settlement.
-import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, openSync, readFileSync, readSync, fstatSync, watch, closeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { nativeDescriptor, openControlledEndpoint } from "./office_socket.mjs";
 import { createRoundClient, releaseVersion } from "./office_round.mjs";
 import { createWakeLoop, writeReceiptStore } from "./office_wake_loop.mjs";
@@ -746,117 +745,4 @@ export function createAgyAdapter({
 		sessions,
 		internalPrompts,
 	};
-}
-
-function parseCliArgs(argv) {
-	let home = process.env.POSTOFFICE_HOME || "";
-	let agyBin = process.env.OFFICE_AGY_BIN || "agy";
-	let appDataDir = "antigravity-cli";
-	let geminiDir = ".gemini";
-	const agyArgs = [];
-	let passthrough = false;
-	for (let i = 0; i < argv.length; i += 1) {
-		const arg = argv[i];
-		if (passthrough) { agyArgs.push(arg); continue; }
-		if (arg === "--") { passthrough = true; continue; }
-		if (arg === "--home" && i + 1 < argv.length) { home = argv[++i]; continue; }
-		if (arg.startsWith("--home=")) { home = arg.slice("--home=".length); continue; }
-		if (arg === "--agy" && i + 1 < argv.length) { agyBin = argv[++i]; continue; }
-		if (arg.startsWith("--agy=")) { agyBin = arg.slice("--agy=".length); continue; }
-		if ((arg === "--app-data-dir" || arg === "--app_data_dir") && i + 1 < argv.length) {
-			appDataDir = argv[++i];
-			agyArgs.push("--app-data-dir", appDataDir);
-			continue;
-		}
-		if ((arg === "--gemini-dir" || arg === "--gemini_dir") && i + 1 < argv.length) {
-			geminiDir = argv[++i];
-			agyArgs.push("--gemini-dir", geminiDir);
-			continue;
-		}
-		agyArgs.push(arg);
-	}
-	return { home, agyBin, appDataDir, geminiDir, agyArgs };
-}
-
-export function runAgyProxy(argv = process.argv.slice(2)) {
-	const cfg = parseCliArgs(argv);
-	if (!cfg.home) {
-		process.stderr.write("office_agy: --home DIR (or POSTOFFICE_HOME) is required\n");
-		process.exit(2);
-	}
-	const childArgs = ["acp", "--stdio", ...cfg.agyArgs.filter((a) => a !== "--stdio" && a !== "acp")];
-	const child = spawn(cfg.agyBin, childArgs, { stdio: ["pipe", "pipe", "inherit"] });
-	const pendingClient = new Map();
-	const writeToAcp = (obj) => {
-		if (!child.stdin || child.stdin.destroyed) throw new Error("agy acp stdin unavailable");
-		child.stdin.write(JSON.stringify(obj) + "\n");
-	};
-	const writeToClient = (obj) => {
-		process.stdout.write(JSON.stringify(obj) + "\n");
-	};
-	const adapter = createAgyAdapter({
-		home: cfg.home,
-		acpSend: writeToAcp,
-		acpPid: () => child.pid || process.pid,
-		geminiDir: cfg.geminiDir,
-		appDataDir: cfg.appDataDir,
-	});
-
-	let clientBuf = "";
-	process.stdin.setEncoding("utf8");
-	process.stdin.on("data", (chunk) => {
-		clientBuf += chunk;
-		let nl;
-		while ((nl = clientBuf.indexOf("\n")) >= 0) {
-			const line = clientBuf.slice(0, nl).trim();
-			clientBuf = clientBuf.slice(nl + 1);
-			if (!line) continue;
-			let msg;
-			try { msg = JSON.parse(line); } catch { continue; }
-			const out = adapter.handleClientRequest(msg);
-			if (out?.id !== undefined && typeof out.method === "string") pendingClient.set(out.id, out);
-			try { writeToAcp(out); } catch (err) {
-				if (out?.id !== undefined) writeToClient({ jsonrpc: "2.0", id: out.id, error: { code: -32603, message: String(err?.message || err) } });
-			}
-		}
-	});
-
-	let acpBuf = "";
-	child.stdout.setEncoding("utf8");
-	child.stdout.on("data", (chunk) => {
-		acpBuf += chunk;
-		let nl;
-		while ((nl = acpBuf.indexOf("\n")) >= 0) {
-			const line = acpBuf.slice(0, nl).trim();
-			acpBuf = acpBuf.slice(nl + 1);
-			if (!line) continue;
-			let msg;
-			try { msg = JSON.parse(line); } catch { continue; }
-			const verdict = adapter.handleAcpMessage(msg, pendingClient);
-			if (msg.id !== undefined && !msg.method) pendingClient.delete(msg.id);
-			if (verdict.forward) writeToClient(verdict.message);
-		}
-	});
-
-	let shuttingDown = false;
-	function shutdown(code = 0) {
-		if (shuttingDown) return;
-		shuttingDown = true;
-		void adapter.closeAll().finally(() => {
-			if (child.exitCode === null && !child.killed) child.kill("SIGTERM");
-			process.exit(code);
-		});
-	}
-	process.stdin.on("end", () => shutdown(0));
-	process.on("SIGTERM", () => shutdown(0));
-	process.on("SIGINT", () => shutdown(0));
-	child.on("exit", (code) => shutdown(code ?? 0));
-	child.on("error", (err) => {
-		process.stderr.write(`office_agy: failed to start ${cfg.agyBin}: ${err.message}\n`);
-		shutdown(1);
-	});
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-	runAgyProxy();
 }

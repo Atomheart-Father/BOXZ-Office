@@ -7,7 +7,6 @@ WORK_DONE = "Done"
 TODO_PREVIEW_LIMIT = 20
 
 #: 被滤掉的原因码。值就是返回值里 `skipped` 的键，外部（看门狗、页面）不要另起词。
-SKIP_CLOSED = "closed"                    # 已经 Done/Cancelled：不再有责任
 SKIP_NOT_MINE = "not_current_holder"      # 承办/审核写的是别人或已换任
 SKIP_DEPENDENCY = "dependency_open"       # 还有 waits_for 没完成
 SKIP_WAITING = "waiting"                  # 明确写了等待说明
@@ -204,9 +203,6 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
     runnable_rows = []
     for row in rows:
         ref = row["work_ref"]
-        if row["state"] not in WORK_OPEN:
-            skip(SKIP_CLOSED)
-            continue
         # 依赖先判：它是不靠人的事实，和"谁该动"无关。
         if deps.get(ref):
             skip(SKIP_DEPENDENCY)
@@ -267,19 +263,13 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
             action = "publish"
 
         count += 1
-        if preview_limit is not None:
-            if len(items) < preview_limit:
-                item = {"work_ref": ref, "action": action, "state": row["state"],
-                        "project_ref": row["project_ref"], "objective": row["objective"],
-                        "version": row["version"]}
-                if action == "review":
-                    item["sub_ref"] = sub["sub_ref"]
-                items.append(item)
+        if preview_limit is not None and len(items) >= preview_limit:
             continue
         item = {"work_ref": ref, "action": action, "state": row["state"],
                 "project_ref": row["project_ref"], "objective": row["objective"],
-                "version": row["version"], "assignee": row["assignee_ref"],
-                "reviewer": row["reviewer_ref"]}
+                "version": row["version"]}
+        if preview_limit is None:
+            item.update(assignee=row["assignee_ref"], reviewer=row["reviewer_ref"])
         if action == "review":
             item["sub_ref"] = sub["sub_ref"]
         items.append(item)

@@ -27,7 +27,7 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 |---|---|---|
 | `office_letter_list` | List an inbox, newest first; yours by default. Never resend delivery_unresolved letters yourself. | `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_read` | Read a letter. Reading is not handling it. | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
-| `office_letter_send` | Write a letter. Use request when the recipient must act or confirm; fyi and cc wake nobody. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work. | `to`, `subject*`, `intent*`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
+| `office_letter_send` | Write a letter with one intent: fyi wakes nobody; notify wakes the recipient to read, no reply owed; request wakes them and they must act or answer. To answer someone who is waiting, use notify. Don't send one that only acknowledges. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work. | `to`, `subject*`, `intent*`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | Change or retract a letter you sent, before delivery begins. | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
 | `office_letter_archive` | File a letter. This is only tidying: it handles nothing and notifies nobody. Settled letters are filed for you. | `letter_id*`, `unit` |
 

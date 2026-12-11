@@ -28,7 +28,7 @@ class RoundOperations:
     """Round facts and their state transitions, on Core's transaction primitives."""
 
     def round_begin(self, actor, *, channel, unit=None, proto=None, deadline=None,
-                    only_refs=None, exclude_refs=None, expected_refs=None, due_version=None, owner_token=None):
+                    only_refs=None, expected_refs=None, due_version=None, owner_token=None):
         """Select current file-backed candidates and create a delivery round atomically in Core.
 
         The caller owns the per-unit delivery lock. Core owns the authorization recheck, lifecycle
@@ -47,13 +47,12 @@ class RoundOperations:
         if deadline is not None and (type(deadline) is not int or deadline <= 0):
             raise self.CoreError("invalid_request", "deadline must be a positive integer",
                                  en="deadline must be a positive integer", field="deadline")
-        for field, values in (("only_refs", only_refs), ("exclude_refs", exclude_refs), ("expected_refs", expected_refs)):
+        for field, values in (("only_refs", only_refs), ("expected_refs", expected_refs)):
             if values is not None and (not isinstance(values, list)
                                        or any(not isinstance(ref, str) or not ref for ref in values)):
                 raise self.CoreError("invalid_request", f"{field} must be a list of non-empty strings",
                                      en=f"{field} must be a list of non-empty strings", field=field)
         only = set(only_refs) if only_refs is not None else None
-        excluded = set(exclude_refs or ())
         target_box = actor if unit is None else unit
         if not isinstance(target_box, str) or not target_box.strip():
             raise self.CoreError("invalid_request", "unit must be a non-empty string when supplied",
@@ -80,8 +79,7 @@ class RoundOperations:
                         raise self._refuse_unit_not_carried(target_box)
                 window, batch = self._selection_timing(conn)
                 plan = selection_mod.select(conn, target_box, window=window, batch=batch,
-                                            only=None if only is None else sorted(only),
-                                            exclude=sorted(excluded) or None)
+                                            only=None if only is None else sorted(only))
                 deliver = list(plan.get("deliver") or [])
                 carry = list(plan.get("carry") or [])
                 unread = bool(plan.get("unread"))
@@ -97,7 +95,6 @@ class RoundOperations:
                     answer = {"ok": True, "created": 0, "box": target_box,
                               "deliver": [], "carry": [], "hold_until": plan.get("hold_until"),
                               "reason": plan.get("reason"),
-                              "would_deliver": list(plan.get("would_deliver") or []),
                               "unread_reminder": unread}
                     for extra in ("rest", "in_round"):
                         if plan.get(extra):
@@ -677,8 +674,6 @@ class RoundOperations:
                         or not conn.execute("SELECT 1 FROM round_ref WHERE token=? AND harness_ref=?",
                                             (token, harness_ref)).fetchone()):
                     raise self.CoreError("invalid_request", "A native mail receipt is required")
-            conn.execute("UPDATE round_ref SET dup_risk=1 WHERE token=? AND ref_state='superseded'",
-                         (token,))
             for item in frozen:
                 if self._record_round_letter_accept(conn, actor, unit, item["ref"], row["channel"], now,
                                                     frozen=item) is None:

@@ -161,16 +161,16 @@ export const OFFICE_TOOLS = [
 		}),
 
 	write("office_letter_send", "letter.send",
-		"写信。要对方做事或确认用 request；fyi 和抄送不叫醒人。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。",
-		"Write a letter. Use request when the recipient must act or confirm; fyi and cc wake nobody. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work.", {
+		"写信。答复正在等你的人用 notify。只是说“收到”的信不用发。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。",
+		"Write a letter. To answer someone who is waiting, use notify. Don't send one that only acknowledges. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work.", {
 			to: S("信箱或 @岗位，用 office_lookup 查。回给原发件人时不用填。", "Mailbox or @position from office_lookup. Omit to reply to the sender."),
 			subject: S("事由，一行。", "Subject, one line."),
-			intent: S("迟看、漏看都没事才用 fyi。", "fyi only if it can safely be read late or missed.", { enum: ["fyi", "request"] }),
-			need: S("request 必填：对方要做什么。", "Required for request: what the recipient should do."),
+			intent: S("fyi：不叫醒，对方有空再看。notify：叫醒对方来看，不用回。request：叫醒，对方要办事或答复。", "fyi: wakes nobody, read whenever. notify: wakes them to read, no reply owed. request: wakes them, they must act or answer.", { enum: ["fyi", "notify", "request"] }),
+			need: S("只有 request 用，可不填：要对方办什么、答什么，一行。回信不填就是不用再回。", "request only, optional: what they must do or answer, one line. A reply without it owes nothing back."),
 			body: S("先写结论，附 Work 或成果编号。", "Conclusion first, with the Work or artifact reference."),
 			reply_to: S("要回的信。回给原发件人后，原信自动归档。", "The letter you answer. It is filed once its sender gets the reply."),
 			keep_open: B("原信的事还没完，先不归档。", "The original still needs action; keep it open."),
-			cc: A(STRING, "抄送的信箱或 @岗位。", "Mailboxes or @positions to copy."),
+			cc: A(STRING, "抄送的信箱或 @岗位，不叫醒。", "Mailboxes or @positions to copy; not woken."),
 			operation_ref: OPERATION_REF,
 		}, ["subject", "intent", "body"]),
 	read("office_letter_list", "letter.read",
@@ -328,8 +328,8 @@ export const toolSpecs = (locale = DEFAULT_LOCALE) => OFFICE_TOOLS.map((t) => lo
 const MANAGER = ["你是邮局里的经理 %s。", "You are a manager in Office: %s. "];
 const IF_MANAGER = ["经理看这里：", "For managers: "];
 const WORKFLOW = [
-	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。有一部分要以后做的，那部分再记一件，加 planned=true。2. 再动手。查资料、读很多材料的活派给临时工，和子代理一样，不占你的上下文：再记一件，填 parent_work_ref 和 temporary=true。互不相干的一次派几件，派出去的不用自己再做，没别的事就结束本轮，回执会叫醒你。3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。返工沿用原单。周期检查等人决定时可暂停。",
-	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. If part of it is for later, record that part as a second Work with planned=true. 2. Do the task. Research and reading-heavy chores go to a temporary worker, like a subagent, to save your context: another Work with parent_work_ref and temporary=true. Send independent ones together and leave that part to them. With nothing else to do, end the turn; the receipt wakes you. 3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. Revisions stay on the same Work. Pause recurring checks while waiting for a decision.",
+	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。有一部分要以后做的，那部分再记一件，加 planned=true。2. 再动手。查资料、读很多材料的活派给临时工，和子代理一样，不占你的上下文：再记一件，填 parent_work_ref 和 temporary=true。互不相干的一次派几件，派出去的不用自己再做，没别的事就结束本轮，回执会叫醒你。自己几分钟能做完的不要派：派一次要写任务、等回执、读结果，比自己做还费。3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。返工沿用原单。周期检查等人决定时可暂停。",
+	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. If part of it is for later, record that part as a second Work with planned=true. 2. Do the task. Research and reading-heavy chores go to a temporary worker, like a subagent, to save your context: another Work with parent_work_ref and temporary=true. Send independent ones together and leave that part to them. With nothing else to do, end the turn; the receipt wakes you. Do not hand off what you can finish in a few minutes: each handoff costs you a brief, a wait and a read. 3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. Revisions stay on the same Work. Pause recurring checks while waiting for a decision.",
 ];
 
 /** What a host tells the model at startup. `context` is the caller's office.context when already known. */

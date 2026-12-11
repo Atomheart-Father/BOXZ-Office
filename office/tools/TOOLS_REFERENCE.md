@@ -27,7 +27,7 @@
 |---|---|---|
 | `office_letter_list` | 列收件箱，新的在前，默认个人箱。delivery_unresolved 的信不要自己重发。 | `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_read` | 读一封信。读过不等于办完。 | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
-| `office_letter_send` | 写信。要对方做事或确认用 request；fyi 和抄送不叫醒人。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。 | `to`, `subject*`, `intent*`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
+| `office_letter_send` | 写信，intent 三选一：fyi 不叫醒；notify 叫醒对方来看、不用回；request 叫醒且要对方办事或答复。答复正在等你的人用 notify，只是说“收到”的信不用发。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。 | `to`, `subject*`, `intent*`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | 投递开始前，改或撤回自己发的信。 | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
 | `office_letter_archive` | 归档来信，只是整理，不算办完，也不通知谁。办结的信会自动归档。 | `letter_id*`, `unit` |
 

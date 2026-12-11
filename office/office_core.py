@@ -24,7 +24,7 @@ from delivery import due as delivery_due
 from lib import watchdog
 from lib.binding import BindingOperations
 from lib.handover import HandoverOperations
-from lib.mail import MailOperations, informational_need
+from lib.mail import MailOperations
 from lib.position import PositionOperations
 from lib.resource import ResourceOperations
 from lib.round import RoundOperations
@@ -195,8 +195,6 @@ def check_box_name(name, field="mailbox"):
 
 
 LOCALES = ("zh", "en")
-DEFAULT_LOCALE = "en"
-
 
 
 _TXN_CORE = contextvars.ContextVar("office_txn_core", default=None)
@@ -1819,7 +1817,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
 
         The endpoint has already turned `to` + `cc` into `recipients` and derived `letter_id` from `act_key`.
         """
-        need = self._letter_send_need(intent, need)
+        need, no_reply = self._letter_send_need(intent, need, replying=bool(reply_to))
         boxes = self._check_letter(actor, letter_id, subject, body, recipients, need)
         digest_of_body = hashlib.sha256(body.encode("utf-8")).hexdigest()
         with self._txn() as conn:
@@ -1828,7 +1826,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 "letter_id": letter_id, "subject": subject, "need": need or "", "body_sha256": digest_of_body,
                 "recipients": sorted([r["box"], r.get("logical_address") or "", r.get("category") or "to"]
                                      for r in recipients),
-                "reply_to": reply_to, "keep_open": bool(keep_open)})
+                "reply_to": reply_to, "keep_open": bool(keep_open), **({"no_reply": True} if no_reply else {})})
             if replay is not None:
                 return replay
             self._check_deliverable(conn, recipients)
@@ -1839,7 +1837,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             conn.execute(
                 "INSERT INTO letters(letter_id, from_actor, created_at, subject, body,"
                 " body_sha256, need, meta_json) VALUES(?,?,?,?,?,?,?,?)",
-                (letter_id, actor, now, subject, body, digest_of_body, need or "", None))
+                (letter_id, actor, now, subject, body, digest_of_body, need or "",
+                 '{"no_reply": true}' if no_reply else None))
             conn.executemany(
                 "INSERT INTO letter_states(letter_id, box, state, logical_address,"
                 " updated_at, category) VALUES(?,?,'delivered',?,?,?)",
@@ -2092,24 +2091,29 @@ class Core(BindingOperations, PositionOperations, MailOperations,
     NATIVE_ATTEMPT_KEY = "native_attempts"
     NATIVE_ATTEMPT_KEEP = 8
 
-    def _attempt_book(self, conn, binding):
-        """读这条绑定**代次**下的尝试小表（不写；没有就是空表）。小表只有这一处读写口。"""
-        row = conn.execute(
-            "SELECT value_json FROM binding_state WHERE binding_id=? AND generation=? AND key=?",
-            (binding[0], int(binding[1]), self.NATIVE_ATTEMPT_KEY)).fetchone()
+    @staticmethod
+    def _binding_state(conn, binding, key):
+        """One named piece of what Office keeps about a session; missing or unreadable reads as empty."""
+        row = conn.execute("SELECT value_json FROM binding_state WHERE binding_id=? AND generation=? AND key=?",
+                           (binding[0], int(binding[1]), key)).fetchone()
         try:
-            seen = json.loads(row["value_json"]) if row is not None else {}
+            value = json.loads(row[0]) if row and row[0] else {}
         except (TypeError, ValueError):
             return {}
-        return seen if isinstance(seen, dict) else {}
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _save_binding_state(conn, binding, key, value, at):
+        conn.execute("INSERT INTO binding_state(binding_id,generation,key,value_json,updated_at) VALUES(?,?,?,?,?)"
+                     " ON CONFLICT(binding_id,generation,key) DO UPDATE SET value_json=excluded.value_json,"
+                     "updated_at=excluded.updated_at", (binding[0], int(binding[1]), key, canonical_json(value), at))
+
+    def _attempt_book(self, conn, binding):
+        """这条绑定**代次**下的尝试小表（没有就是空表）。"""
+        return self._binding_state(conn, binding, self.NATIVE_ATTEMPT_KEY)
 
     def _attempt_save(self, conn, binding, seen):
-        conn.execute(
-            "INSERT INTO binding_state(binding_id, generation, key, value_json, updated_at)"
-            " VALUES(?,?,?,?,?) ON CONFLICT(binding_id, generation, key) DO UPDATE SET"
-            "   value_json=excluded.value_json, updated_at=excluded.updated_at",
-            (binding[0], int(binding[1]), self.NATIVE_ATTEMPT_KEY,
-             json.dumps(seen, ensure_ascii=False, sort_keys=True), time.time()))
+        self._save_binding_state(conn, binding, self.NATIVE_ATTEMPT_KEY, seen, time.time())
 
     def _native_attempt(self, conn, binding, *, kind, attempt_id, ts, turn_id=None):
         """Record the start of one native attempt."""
@@ -2151,20 +2155,11 @@ class Core(BindingOperations, PositionOperations, MailOperations,
     HOST_EVENT_KINDS = ("tool_start", "tool_progress", "tool_end", "turn_start", "turn_end", "session_idle", "session_end", "quota", "loaded",
                         "model_progress", "round.started", "round.accepted")
 
-    @staticmethod
-    def _monitor_state(conn, binding):
-        row = conn.execute("SELECT value_json FROM binding_state WHERE binding_id=? AND generation=? AND key='turn_monitor'", binding).fetchone()
-        try:
-            state = json.loads(row[0]) if row else {}
-        except (TypeError, ValueError):
-            return {}
-        return state if isinstance(state, dict) else {}
+    def _monitor_state(self, conn, binding):
+        return self._binding_state(conn, binding, "turn_monitor")
 
-    @staticmethod
-    def _save_monitor(conn, binding, state, at):
-        conn.execute("INSERT INTO binding_state(binding_id,generation,key,value_json,updated_at) VALUES(?,?,'turn_monitor',?,?)"
-                     " ON CONFLICT(binding_id,generation,key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
-                     (*binding, canonical_json(state), at))
+    def _save_monitor(self, conn, binding, state, at):
+        self._save_binding_state(conn, binding, "turn_monitor", state, at)
 
     def _monitor_turn_closed(self, conn, binding, turn):
         state = self._monitor_state(conn, binding)
@@ -2537,12 +2532,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         """
         at = time.time() if now_ts is None else float(now_ts)
         prev = self.loaded_version(conn, binding[0])
-        conn.execute(
-            "INSERT INTO binding_state(binding_id, generation, key, value_json, updated_at)"
-            " VALUES(?,?,?,?,?) ON CONFLICT(binding_id, generation, key)"
-            " DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-            (binding[0], int(binding[1]), self.LOADED_KEY,
-             canonical_json({"version": version, "at": at}), at))
+        self._save_binding_state(conn, binding, self.LOADED_KEY, {"version": version, "at": at}, at)
         return {"version": version, "previous": prev["version"],
                 "changed": prev["version"] != version}
 
@@ -2589,16 +2579,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         if owner:
             actor = owner["actor"]
         at = time.time() if now_ts is None else float(now_ts)
-        row = conn.execute(
-            "SELECT value_json FROM binding_state WHERE binding_id=? AND generation=? AND key='quota'",
-            (binding[0], binding[1])).fetchone()
-        state = {}
-        if row is not None and row["value_json"]:
-            try:
-                parsed = json.loads(row["value_json"])
-                state = parsed if isinstance(parsed, dict) else {}
-            except (ValueError, TypeError):
-                state = {}
+        state = self._binding_state(conn, binding, "quota")
         was_blocked = bool(state.get("blocked"))
         episode = int(state.get("episode") or 0)
         if type(state.get("recovered_at")) in (int, float) and float(ts) <= state["recovered_at"]:
@@ -2626,19 +2607,14 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         if not decision.notify:
             if was_blocked and watchdog.quota_decision(False, status=status, limit_window=limit_window, reason=reason).blocked:
                 state["observed_at"] = max(float(ts), float(state.get("observed_at", 0)))
-                conn.execute("UPDATE binding_state SET value_json=?, updated_at=? WHERE binding_id=? AND generation=? AND key='quota'",
-                             (canonical_json(state), at, *binding))
+                self._save_binding_state(conn, binding, "quota", state, at)
             return out
         before = (self._pending_approval_routes(conn)
                   if decision.blocked and not was_blocked else ())
         state = {"blocked": decision.blocked, "episode": episode,
                  "status": status, "limit_window": limit_window, "observed_at": float(ts),
                  "recovered_at": state.get("recovered_at")}
-        conn.execute(
-            "INSERT INTO binding_state(binding_id, generation, key, value_json, updated_at)"
-            " VALUES(?,?,'quota',?,?) ON CONFLICT(binding_id, generation, key)"
-            " DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-            (binding[0], binding[1], canonical_json(state), at))
+        self._save_binding_state(conn, binding, "quota", state, at)
         self._reroute_pending_approvals(conn, before, now_ts)
         return out
 
@@ -2649,20 +2625,12 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         # stale/repeated events and still-blocked peers must not pre-scan every pending request.
         recovering = []
         for peer in peers:
-            row = conn.execute("SELECT value_json FROM binding_state WHERE binding_id=? AND generation=? AND key='quota'",
-                               peer).fetchone()
-            if not row:
-                continue
-            try:
-                state = json.loads(row["value_json"] or "{}")
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(state, dict) or not state.get("blocked") or state.get("observed_at") is None:
+            state = self._binding_state(conn, peer, "quota")
+            if not state.get("blocked") or state.get("observed_at") is None:
                 continue
             if closed:
                 state["closed_at"] = max(float(ts), float(state.get("closed_at") or 0))
-                conn.execute("UPDATE binding_state SET value_json=?, updated_at=? WHERE binding_id=? AND generation=? AND key='quota'",
-                             (canonical_json(state), float(ts), *peer))
+                self._save_binding_state(conn, peer, "quota", state, float(ts))
                 continue
             last = max(float(state["observed_at"]), float(state.get("closed_at") or 0))
             if float(ts) <= last or (started_ts is not None and float(started_ts) <= last):
@@ -2675,8 +2643,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         for peer, state in recovering:
             state["blocked"] = False
             state["recovered_at"] = float(ts)
-            conn.execute("UPDATE binding_state SET value_json=?, updated_at=? WHERE binding_id=? AND generation=? AND key='quota'",
-                         (canonical_json(state), float(ts), *peer))
+            self._save_binding_state(conn, peer, "quota", state, float(ts))
         self._reroute_pending_approvals(conn, before, at)
         self._release_pending_mail(conn, peers, at)
         return True

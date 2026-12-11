@@ -1075,10 +1075,10 @@ def prompt_for(work, inputs, workspace, index, *, revision=None):
             "Follow source_workspace's AGENTS.md or CLAUDE.md if it has one. "
             + ("" if revision else "If the Work calls for changes there, edit its files directly and name them in your reply. ") +
             "Use the pinned upstream submissions for facts about earlier work. Open note_path for a truncated note's full text. " + lookup +
-            "Reply with Done: or Blocked:, then give the answer itself in one short paragraph: conclusion, important gaps, "
-            "and source. Do not put this message in a file. If the Work calls for attachments, write them privately and "
-            "list their relative paths on a final line, for example Files: [\"report.md\"]. Never list files you edited "
-            "in source_workspace there.\n\n" +
+            f"Reply with Done: or Blocked:, then the answer in at most {work_business.HANDOFF_NOTE_CHARS} characters, "
+            "all the receipt shows: conclusion, important gaps, source. Do not put this message in a file. Write "
+            "further detail or attachments privately and list their relative paths on a final line, for example "
+            "Files: [\"report.md\"]. Never list files you edited in source_workspace there.\n\n" +
             json.dumps(contract, ensure_ascii=False))
 
 

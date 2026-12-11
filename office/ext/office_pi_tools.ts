@@ -5,7 +5,7 @@ import { createOfficeTools, validateArgs } from "./office_tools.mjs";
 import { createOfficeSocket, isReconnectRefusal, officeHome, openControlledEndpoint, requestJoin, resolveLocale } from "./office_socket.mjs";
 import { renderToolResult } from "./office_result.mjs";
 import { piEndpointIdentity } from "./office_pi_session.mjs";
-import { toolSpecs, TOOL_NAMES } from "./office_tool_spec.mjs";
+import { toolSpecs, TOOL_NAMES, workInstructions } from "./office_tool_spec.mjs";
 import TOOL_TEXT from "./office_tool_text.json" with { type: "json" };
 
 export default function officePiTools(pi: any, options: { scope?: "join" | "full"; home?: string; session?: (ctx: any) => {ref: string; session_ref: string} } = {}) {
@@ -15,6 +15,10 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 	const mine = new Set<string>(TOOL_NAMES);
 
 	let live: { key: string; office: any; socket: any } | undefined;
+	// What Office says about this session, asked before each run: the guidance names a manager's position.
+	let context: any;
+	const GUIDED = "office_work_create";
+	const guidance = () => [workInstructions(locale(), context)];
 	const closeLive = () => {
 		const l = live;
 		live = undefined;
@@ -71,6 +75,8 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 				label: spec.name,
 				description: full ? spec.description : TOOL_TEXT._office_join.description[locale()],
 				parameters: spec.parameters as never,
+				// Pi has no startup instructions like an MCP host; a tool's guidelines are its place for them.
+				...(full && spec.name === GUIDED ? { promptGuidelines: guidance() } : {}),
 				async execute(_toolCallId: string, params: Record<string, unknown>, _signal: any, _update: any, ctx: any) {
 					if (!full) {
 						const invalid = validateArgs(spec, params ?? {});
@@ -93,5 +99,18 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 		try { pi.setActiveTools([...new Set([...active.filter(n => !mine.has(n)), ...names])]); } catch { /* as above */ }
 	}
 	register(true);
-	try { pi.on?.("before_agent_start", () => register(false)); } catch { }
+	try {
+		pi.on?.("before_agent_start", async (event: any, ctx: any) => {
+			if (full && !current(ctx).error) {
+				const read = live!.socket.handle({ op: "office.context", include_todo: false })
+					.then((res: any) => res?.result ?? res, () => undefined);
+				context = await Promise.race([read, new Promise((late) => setTimeout(late, 1500))]) ?? context;
+			}
+			register(false);
+			// Pi collected this run's guidelines before asking us. Put the same text there, or the prompt
+			// changes on the second run and the whole conversation is read again uncached.
+			const collected = event?.systemPromptOptions?.toolGuidelines;
+			if (full && collected) collected[GUIDED] = guidance();
+		});
+	} catch { }
 }

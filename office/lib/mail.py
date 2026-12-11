@@ -15,6 +15,8 @@ _WORK_NOTICE_SYSTEMS = {
     "work.blocked", "work.delegated", "work.assigned", "work.returned", "work.unblocked", "work.stage_accepted",
     "work.review_requested", "work.unassigned", "work.review_unassigned", "work.cancelled", "work.accepted",
 }
+#: Work notices that only have to be read: the Work is over for this reader, or was taken away.
+_READ_ONLY_NOTICES = ("accepted", "cancelled", "unassigned", "review_unassigned")
 _APPROVAL_NOTICES = {"request.pending": "request-pending", "request.to_user": "request-to_user"}
 
 NEED_PURE_NEG = frozenset({"仅告知", "无需回复", "无需单独回复", "不用回复", "无需操作", "无需处理",
@@ -52,18 +54,25 @@ def letter_fields(row, state, fields=("subject", "need", "body")):
 
 
 class MailOperations:
-    def _letter_send_need(self, intent, need):
-        if intent is None:
-            return need
-        if intent == "fyi" and (need is None or (isinstance(need, str) and informational_need(need))):
-            return "FYI"
-        if (intent == "request" and isinstance(need, str) and need.strip()
-                and not informational_need(need)):
-            return need
-        raise self.CoreError("invalid_request",
-                             "intent 选 fyi（省略 need，说明写在正文）或 request（need 填实际行动）",
-                             en="Choose intent=fyi (omit need, put details in the body) or intent=request (state the action in need)",
-                             field="intent")
+    def _letter_send_need(self, intent, need, replying=False):
+        """The sender's one choice → (stored need, no_reply). `intent` decides; no pairing is refused.
+
+        fyi wakes nobody. notify wakes the recipient and leaves nothing owed. request wakes and expects
+        an action or an answer. A request that asks for nothing is a notify: its need only says
+        "no reply needed", or it is a reply that states no need.
+        """
+        if intent is None or (need is not None and not isinstance(need, str)):
+            return need, False
+        if intent not in ("fyi", "notify", "request"):
+            raise self.CoreError("invalid_request", "intent 只有 fyi、notify、request",
+                                 en="intent is one of fyi, notify, request", field="intent")
+        if intent == "fyi":
+            return "FYI", False
+        text = (need or "").strip()
+        asks = bool(text) and not informational_need(text)
+        if intent == "notify" or (text and not asks) or (replying and not text):
+            return (text if asks else ""), True
+        return text, False
 
     def _arm_batch_due(self, conn, recipients, *, touched, now_ts, need, informational=None):
         """Register or keep **one** `due(batch)` per logical unit, in this transaction."""
@@ -242,7 +251,7 @@ class MailOperations:
             meta = json.loads(raw)
         except ValueError:
             return True
-        return not isinstance(meta, dict) or bool(set(meta) - {"export_headers"})
+        return not isinstance(meta, dict) or bool(set(meta) - {"export_headers", "no_reply"})
 
     @staticmethod
     def _merge_export_headers(conn, letter_id, heads):
@@ -318,7 +327,8 @@ class MailOperations:
             klass = "work_notice"
         elif any(h.startswith("回执：") for h in own_heads):
             klass = "receipt"
-        elif (informational_need(letter_fields(row, st, ("need",))["need"],
+        elif (meta.get("no_reply")
+              or informational_need(letter_fields(row, st, ("need",))["need"],
                                  system=row["from_actor"] == cls.SYSTEM_MAIL_SENDER)
               or meta.get("system") in ("position.welcome", "position.duties_updated", "work.once", "work.cycle", "work.digest")
               and row["from_actor"] == cls.SYSTEM_MAIL_SENDER):
@@ -884,6 +894,17 @@ class MailOperations:
         return alert if isinstance(alert, dict) else {}
 
     @classmethod
+    def _asks_nothing(cls, row):
+        """A system notice that only has to be read. Left unread, there is nothing for a manager to chase."""
+        if not row or row["from_actor"] != cls.SYSTEM_MAIL_SENDER:
+            return False
+        try:
+            system = json.loads(row["meta_json"] or "{}").get("system")
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return isinstance(system, str) and system.startswith("work.") and system[5:] in _READ_ONLY_NOTICES
+
+    @classmethod
     def _delivery_takeover_fact(cls, row, facts, box, operator, state=None):
         """A current, unaccepted fallback alert in the operator's own box, or False.
 
@@ -1367,7 +1388,7 @@ class MailOperations:
             wait_key = str(click.get("fact_key") or "").partition(":delegated")[0]
             if not f or f.get("state") != cls.WORK_ACTIVE or f.get("assignee") != box or f.get("wait_key") != wait_key:
                 return verdict(True, "work_obsolete")
-        if notice in ("accepted", "cancelled", "unassigned", "review_unassigned"):
+        if notice in _READ_ONLY_NOTICES:
             if (notice == "unassigned" and f.get("assignee") == box
                     or notice == "review_unassigned" and f.get("state") == "Submitted" and f.get("reviewer") == box):
                 return verdict(True, "work_obsolete")
