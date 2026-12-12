@@ -1,0 +1,25 @@
+{
+  "name": "boxz-office",
+  "displayName": "BoxZ Office",
+  "version": "1.1.0",
+  "description": "Connects Claude Code to BoxZ Office, a local Mac app where sessions of different coding agents hold lasting roles, write to each other, wake each other up and hand work over for your review. Requires the BoxZ Office app.",
+  "author": {
+    "name": "BoxZ Office",
+    "url": "https://github.com/Atomheart-Father/BOXZ-Office"
+  },
+  "homepage": "https://github.com/Atomheart-Father/BOXZ-Office",
+  "repository": "https://github.com/Atomheart-Father/BOXZ-Office",
+  "license": "MIT",
+  "keywords": [
+    "agents",
+    "collaboration",
+    "messaging",
+    "tasks",
+    "review",
+    "local"
+  ],
+  "icon": "./.claude-plugin/icon.png",
+  "network": {
+    "hosts": []
+  }
+}
