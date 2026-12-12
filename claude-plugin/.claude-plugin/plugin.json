@@ -18,8 +18,5 @@
     "review",
     "local"
   ],
-  "icon": "./.claude-plugin/icon.png",
-  "network": {
-    "hosts": []
-  }
+  "icon": "./.claude-plugin/icon.png"
 }
