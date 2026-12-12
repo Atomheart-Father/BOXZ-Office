@@ -1,0 +1,135 @@
+// What the model reads for one Office tool result (01_DESIGN §5.4). Presentation only: the machine code
+// decides the guidance; the human message from Core is shown as-is; nothing is re-derived from text.
+// One language per session. The one normalisation lives in `office_tool_spec.mjs`: an unresolved
+// language is the company default (`DEFAULT_LOCALE`), never a hard-coded Chinese fallback.
+import { DEFAULT_LOCALE, normLocale } from "./office_tool_spec.mjs";
+// The refusal sentences for both languages live beside this module, keyed by the stable code.
+// Which sentence is *decided* here; only where the words live moved. Same load-time import as
+// `office_tool_text.json`: no loader, no fs read.
+import RESULT_TEXT from "./office_result_text.json" with { type: "json" };
+
+const GUIDE = Object.fromEntries(
+	Object.entries(RESULT_TEXT.guide).map(([k, e]) => [k, [e.zh, e.en]]));
+
+const NO_ENDPOINT_STATE = Object.fromEntries(
+	Object.entries(RESULT_TEXT.no_endpoint_state).map(([k, e]) => [k, [e.zh, e.en]]));
+
+// Fields the model never acts on: the adapter's concurrency baseline (the integer Work version), digests,
+// Binding/source bookkeeping and legacy fields from older Office servers.
+// Letter ids and times are not bookkeeping: they stay.
+const INTERNAL = new Set(["ok", "sub_digest", "binding",
+	"sources", "navigation", "epoch_at_submit", "body_sha256"]);
+const QUIET_FALSE = new Set(["has_more", "truncated", "waiting"]);
+// an empty list that answers a question ("nothing", "no role here", "nothing you can do") stays visible
+const KEEP_EMPTY = new Set(["items", "your_roles", "available_actions", "work_participants"]);
+
+/** The success payload as the model reads it: same keys and values, minus internal and empty fields. */
+export function compact(v) {
+	if (Array.isArray(v)) return v.map(compact).filter((x) => x !== undefined);
+	if (v && typeof v === "object") {
+		const out = {};
+		for (const [k, x] of Object.entries(v)) {
+			if (INTERNAL.has(k) || (k === "acted_at_ts" && v.acted_at)) continue;
+			if (k === "version" && Number.isInteger(x) && typeof v.work_ref === "string"
+				&& !Object.hasOwn(v, "request_ref")) continue;   // Work CAS version, managed by the tool adapter
+			if (x === false && QUIET_FALSE.has(k)) continue;
+			const c = compact(x);
+			if (c === undefined) continue;
+			const rosterPositions = k === "positions" && Array.isArray(v.work_participants);
+			if (!KEEP_EMPTY.has(k) && !rosterPositions
+				&& ((Array.isArray(c) && !c.length) || (isPlain(c) && !Object.keys(c).length))) continue;
+			out[k] = c;
+		}
+		return out;
+	}
+	if (v === null || v === undefined || v === "") return undefined;
+	return v;
+}
+const isPlain = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+
+export function renderToolResult(result, locale = DEFAULT_LOCALE, options = {}) {
+	const idx = normLocale(locale) === "en" ? 1 : 0;
+	if (result && result.ok === false) {
+		const code = result.error ?? "error";
+		const head = idx ? `Not done: ${code}` : `未完成：${code}`;
+		const lines = [head];
+		const {message_en: english, message_zh: chinese, ...fields} = result;
+		const localizedMessage = (idx ? english : chinese) || result.message;
+		// the wire message is "code: text"; the head line already names the code
+		const endpointGuide = code === "no_controlled_endpoint" && NO_ENDPOINT_STATE[result.state]?.[idx];
+		const msg = !endpointGuide && localizedMessage ? String(localizedMessage).replace(new RegExp(`^${code}: `), "") : "";
+		if (msg) lines.push(msg);
+		const g = endpointGuide || GUIDE[code]?.[idx];
+		if (g) lines.push(g);
+		const d = result.detail;
+		// detail values the message already names are not repeated
+		const extra = d && typeof d === "object"
+			? Object.fromEntries(Object.entries(d).filter(([k, x]) => k !== "reason_code" && !msg.includes(String(x))))
+			: {};
+		if (Object.keys(extra).length) lines.push(JSON.stringify(extra));
+		if (result.reason_code) lines.push(`reason_code=${result.reason_code}`);
+		const details = { ...fields, message: endpointGuide || localizedMessage };
+		return { content: [{ type: "text", text: lines.join("\n") }], details, isError: true };
+	}
+	const shown = compact(result ?? null);
+	// The CLI can carry a Work CAS token between processes.  Only that top-level
+	// integer is restored; compact() still removes internal and nested bookkeeping.
+	if (options.keepWorkVersion && isPlain(shown) && isPlain(result)
+		&& Number.isInteger(result.version)) shown.version = result.version;
+	// No indentation: the layout carries no information for the model and is paid on every call.
+	// Field set and order are unchanged -- this is the one place the text shape is decided, and both
+	// entries (CLI and MCP) print exactly this.
+	return { content: [{ type: "text", text: JSON.stringify(shown ?? null) }], details: shown };
+}
+
+/**
+ * The three outcomes one call can end in, and the only place they are decided.
+ *
+ * The CLI, the MCP server and the hosts all need the same answer to "what happened", and the two
+ * wrong answers are expensive in opposite directions: reading an unknown as a refusal means the
+ * letter is sent again (a duplicate), reading it as success means it is never sent (a loss).
+ *
+ *   ok       — Core answered; `result` is the business payload.
+ *   refused  — Core explicitly refused: `code` + `message` say why and what to do next.
+ *   unknown  — the transport cannot say whether the write happened.
+ *
+ * `sent === false` is the transport's own fact, not a judgement: it means no frame ever left this
+ * process, so "refused because nothing was reachable" is provable and is NOT an empty result.
+ */
+export const OUTCOMES = { ok: "ok", refused: "refused", unknown: "unknown" };
+
+//: Transport failures. WHICH state they belong to depends on `sent`: before a frame is written the
+//: line simply was not reachable (nothing happened), after it is written the outcome is unknown.
+const TRANSPORT_UNKNOWN = new Set(["socket_error", "socket_closed"]);
+//: Refusals that are really "there is no line": nothing was sent because there was nowhere to send.
+const UNREACHABLE = new Set(["no_controlled_endpoint", "no_socket_path", "no_core_handler"]);
+
+/** Which of the three outcomes one result is. Unknown codes are refusals, never silently "ok". */
+export function outcomeOf(result) {
+	if (!result || typeof result !== "object" || Array.isArray(result)) return OUTCOMES.unknown;
+	if (result.ok !== false) return OUTCOMES.ok;
+	const code = result.error ?? result.code ?? "";
+	if (code === "outcome_unknown" || code === "unknown" || code === "internal")
+		return result.sent === false ? OUTCOMES.refused : OUTCOMES.unknown;
+	// A connect failure and a post-write failure are the same code but opposite facts: only the
+	// second one can have created the letter, so only the second one is `unknown`.
+	if (TRANSPORT_UNKNOWN.has(code)) return result.sent === false ? OUTCOMES.refused : OUTCOMES.unknown;
+	return OUTCOMES.refused;
+}
+
+/**
+ * Exit code for one result: 0 ok / 2 refused / 3 nothing was sent / 4 unknown.
+ *
+ * 3 and 2 are separate because "the line is not reachable" is not "the request was refused", and 4
+ * forbids an automatic retry (the caller must re-send the same request, or verify).
+ */
+export function exitCodeOf(result) {
+	const state = outcomeOf(result);
+	if (state === OUTCOMES.ok) return 0;
+	if (state === OUTCOMES.unknown) return 4;
+	const code = (result && (result.error ?? result.code)) ?? "";
+	// 3 is "the line is not there", not "we refused something before sending it": a validation or
+	// A validation refusal can also have `sent: false` and still be a real answer.
+	if (result && result.sent === false && (UNREACHABLE.has(code) || TRANSPORT_UNKNOWN.has(code))) return 3;
+	return 2;
+}
