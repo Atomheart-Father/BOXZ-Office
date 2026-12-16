@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5 六宿主接入与行为差异
+# BOXZ OFFICE 1.1 Preview 5.1 六宿主接入与行为差异
 
 [English](HOSTS.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)
 

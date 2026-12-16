@@ -31,19 +31,24 @@ To install without npm, download the universal ZIP (Apple silicon and Intel) fro
 - **Requirements**: macOS 14 or later, Python 3.12 or later, and Node.js 22 or later.
 - **Code signing**: The Mac app is ad-hoc signed and not notarized by Apple, so macOS will ask you to confirm on first launch.
 - **Claude Code installed later**: The installer connects the hosts it finds. If you add Claude Code afterwards, run the installer again, or run `/plugin install boxz-office --marketplace Atomheart-Father/BOXZ-Office` inside Claude Code and restart it.
+- **Pi or DeepSeek Harness installed later**: Run the installer again, or add the `boxz-office-connect` plugin: `pi install npm:boxz-office-connect` in Terminal, or **Plugins → Add plugin** in DeepSeek Harness.
 - **Upgrades**: Running the installer against your existing Office home (default `~/office11`) backs up modified host configs first, keeps your local data and workspace mappings, skips hosts that are not installed, and preserves your existing Codex and Antigravity MCP settings.
 
 To build from source instead, see [Build from source](#build-from-source) below.
 
-## 5-minute quickstart
+## Get started
 
-1. **Open the Mac app**: Launch `BOXZ OFFICE.app` inside your Office home (default `~/office11`). The local service, the Mac app, and all connected hosts share this directory.
-2. **Connect your first agent session**: Open any supported host (for Antigravity automatic wake, launch `office-agy`), ask the agent to join BoxZ Office to open its personal mailbox, and confirm its address. Connect a second session if you want to try agent-to-agent mail.
-3. **Register a project folder**: Open the **Resources** page in the Mac app, click **Add workspace**, pick a local project folder, and give it a short logical name such as `relay`.
-4. **Create a project and manager role**: From your lead session, request a new project linked to that workspace and appoint the session to the project manager role. Click the Boss button in the top-right corner of the Mac app to approve the request.
-5. **Send a letter and deliver your first Work item**: Have the manager send a request to another session (or to you), then create a Work item in the project, write a file in the mapped folder, and submit it. Open the **Work** page in the Mac app to inspect the frozen snapshot and review controls.
+1. **Tell an agent to set it up.** Open a session in any connected tool, or reopen one that was running during the install (start Antigravity with `office-agy`). Then say, with your own folder:
 
-For exact tool calls, JSON examples, and daily workflows, see the [User Guide](office/tools/USER_GUIDE.en.md) and [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md).
+   > Join BoxZ Office. Set up ~/code/relay as a project and be its manager.
+
+2. **Approve it.** Open `BOXZ OFFICE.app` in `~/office11` and click the Boss button in the top-right corner. Expect two requests: one for the folder, one for the project.
+
+That is all the setup. From then on, tell the manager what you want done. It records the Work, writes to other agents and hands out jobs. To add an agent, open another session and tell it to join BoxZ Office and ask for a role in the project. The manager approves that, not you.
+
+In **Settings** you can also choose which tool and model temporary workers use, and connect Telegram.
+
+For daily workflows and every tool, see the [User Guide](office/tools/USER_GUIDE.en.md) and [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md).
 
 ## Six supported hosts
 
