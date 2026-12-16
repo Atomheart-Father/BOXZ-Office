@@ -24,7 +24,9 @@ Run this in Terminal to install from [npm](https://www.npmjs.com/package/boxz-of
 npx boxz-office
 ```
 
-It connects the hosts it finds on this Mac, starts the local service, and puts `BOXZ OFFICE.app` in `~/office11`. Run the same line again to upgrade. To use another folder, add `--home ~/my-office`.
+It connects the hosts it finds on this Mac, starts the local service, and puts `BOXZ OFFICE.app` in `~/office11`. To use another folder, add `--home ~/my-office`.
+
+To update, click **Update** in the App's **Settings**, or run the same line again. To remove it, click **Uninstall Office** there, or run `npx boxz-office --uninstall`. Each tool goes back to its own settings, and your letters, Work and files stay in the Office folder.
 
 To install without npm, download the universal ZIP (Apple silicon and Intel) from [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) and follow `INSTALL.txt` inside the archive.
 

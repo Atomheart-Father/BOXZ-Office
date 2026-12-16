@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5.1 User Guide
+# BOXZ OFFICE 1.1 Preview 5.2 User Guide
 
 [中文](USER_GUIDE.md) · [Back to README](../../README.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
@@ -201,4 +201,8 @@ Mail passes through Telegram's servers. The key stays on this Mac. While the Mac
   ```
   `--routine-backup` keeps the latest 3 snapshots in `backups/routine`. A data snapshot contains the database, artifacts, and workspace map. To restore the original agent sessions, stop the source service, preserve the matching `config.json`, `bindings.json`, and local data directories, then follow the [runtime recovery instructions](README_deploy_release.md).
 - **Pause daemon only**: Quit the App and run `launchctl bootout "gui/$(id -u)/com.agent-postoffice.officed"` (keeps all business data). Remove `~/Library/LaunchAgents/com.agent-postoffice.officed.plist` if you also want to stop auto-start at login.
-- **Remove host entries**: Inspect `backups/install-*/paths.json` and remove only BOXZ OFFICE's own entries from each host config so later user edits are preserved. Stopping the daemon or removing host entries never deletes your Office home data or project workspaces.
+- **Update**: **Settings → Installation** in the App shows your version and the latest one on npm. Opening Settings asks npm for that number and sends nothing about you. **Update** runs `npx boxz-office` for you and reopens the App. Then reopen the AI windows you have open.
+- **Uninstall**: Click **Uninstall Office** in the same place, or run `npx boxz-office --uninstall` (add `--home <folder>` if you chose another one). It stops the service, takes Office's own entries out of each tool, and removes the App and the `office-cli` and `office-agy` commands. Everything you set yourself stays, and the settings files are first copied to `backups/uninstall-*`.
+  - Letters, Work and files stay in the Office home. Installing again picks them up. To delete them, move that folder to the Trash.
+  - Skills and MCP servers you switched on keep working. Other versions of a Skill that you swapped out are in `shared-resources/skill-versions`.
+  - Two things are left for you: the `boxz-office` or `boxz-office-connect` plugin if you added it inside a tool yourself, and `experimental.location_idle_timeout` in the OpenCode workspace you chose for Office.
