@@ -2,10 +2,11 @@
 // what an answer looks like. Without a delivered endpoint a call answers `no_controlled_endpoint`.
 
 import { createOfficeTools, validateArgs } from "./office_tools.mjs";
-import { createOfficeSocket, isReconnectRefusal, officeHome, openControlledEndpoint, requestJoin, resolveLocale } from "./office_socket.mjs";
+import { createOfficeSocket, isReconnectRefusal, officeHome, openControlledEndpoint, requestJoin, resolveLocale, sameEndpoint } from "./office_socket.mjs";
 import { renderToolResult } from "./office_result.mjs";
 import { piEndpointIdentity } from "./office_pi_session.mjs";
-import { toolSpecs, TOOL_NAMES, workInstructions } from "./office_tool_spec.mjs";
+import { toolSpecs, TOOL_NAMES } from "./office_tool_spec.mjs";
+import { managerGuide } from "./office_host.mjs";
 import TOOL_TEXT from "./office_tool_text.json" with { type: "json" };
 
 export default function officePiTools(pi: any, options: { scope?: "join" | "full"; home?: string; session?: (ctx: any) => {ref: string; session_ref: string} } = {}) {
@@ -14,11 +15,10 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 	const locale = () => resolveLocale(home);
 	const mine = new Set<string>(TOOL_NAMES);
 
-	let live: { key: string; office: any; socket: any } | undefined;
-	// What Office says about this session, asked before each run: the guidance names a manager's position.
-	let context: any;
+	let live: { endpoint: any; office: any; socket: any } | undefined;
 	const GUIDED = "office_work_create";
-	const guidance = () => [workInstructions(locale(), context)];
+	const guide = managerGuide(locale);
+	const guidance = () => [guide.text()].filter(Boolean);
 	const closeLive = () => {
 		const l = live;
 		live = undefined;
@@ -44,11 +44,10 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 			closeLive();
 			return {error: 'no_controlled_endpoint', state: 'not_connected'};
 		}
-		const key = [located.socketPath, e.actor, e.bindingId, e.generation, e.instance].join("\u0000");
-		if (live && live.key === key) return { office: live.office };
+		if (live && sameEndpoint(live.endpoint, e)) return { office: live.office };
 		closeLive();
 		const socket = createOfficeSocket({ socketPath: located.socketPath, tokenFile: located.tokenFile });
-		live = { key, socket, office: createOfficeTools({ endpoint: e, core: socket, locale }) };
+		live = { endpoint: e, socket, office: createOfficeTools({ endpoint: e, core: socket, locale }) };
 		return { office: live.office };
 	}
 
@@ -101,11 +100,7 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 	register(true);
 	try {
 		pi.on?.("before_agent_start", async (event: any, ctx: any) => {
-			if (full && !current(ctx).error) {
-				const read = live!.socket.handle({ op: "office.context", include_todo: false })
-					.then((res: any) => res?.result ?? res, () => undefined);
-				context = await Promise.race([read, new Promise((late) => setTimeout(late, 1500))]) ?? context;
-			}
+			if (full && !current(ctx).error) await guide.ask(live!.socket);
 			register(false);
 			// Pi collected this run's guidelines before asking us. Put the same text there, or the prompt
 			// changes on the second run and the whole conversation is read again uncached.

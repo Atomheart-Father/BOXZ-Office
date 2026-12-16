@@ -2,7 +2,7 @@ import {createHash, randomUUID} from "node:crypto";
 import {closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeSync} from "node:fs";
 import {dirname, join} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
-import {isCreated, hasCreatedFact} from "./office_round.mjs";
+import {captureRound, isOwner, isTransient, isWakeTaken} from "./office_round.mjs";
 
 // Core selects and owns each batch. The native adapter only chooses a safe
 // point to hand it over, reports receipt, and separately reports execution end.
@@ -33,15 +33,10 @@ export function writeReceiptStore(path, store) {
   }
 }
 
-export function hostMonitorKey(endpoint) {
-  return createHash("sha256").update(JSON.stringify([
-    endpoint.authorityRef, endpoint.bindingId, endpoint.generation, endpoint.instance,
-  ])).digest("hex");
-}
-
 export function hostMonitorStore({path, endpoint}, diagFailure = () => {}) {
   const binding = [endpoint.bindingId, endpoint.generation, endpoint.instance];
-  const key = hostMonitorKey(endpoint), directory = join(dirname(path), ".host-monitor");
+  const key = createHash("sha256").update(JSON.stringify([endpoint.authorityRef, ...binding])).digest("hex");
+  const directory = join(dirname(path), ".host-monitor");
   const events = [], written = new Set(), files = new Map();
   function track(file, batch) {
     files.set(file, batch);
@@ -169,7 +164,7 @@ export function createWakeLoop({
       if (host.receiptFromCore) {
         const prior = await client.roundState(saved.unit, saved.token);
         if (prior?.reason_code === "unit_not_carried") { state.unavailableReceiptUnits.add(saved.unit); continue; }
-        if (isTransientReceipt(prior)) { retry = retrySoon = true; continue; }
+        if (isTransient(prior)) { retry = retrySoon = true; continue; }
         text = prior?.payloads?.find(p => p.ref === saved.anchorRef && p.attempt_key === saved.attemptKey)?.text;
       }
       if (typeof text !== "string" || sha256Text(text) !== saved.batchSha256) continue;
@@ -209,7 +204,7 @@ export function createWakeLoop({
       while (!state.stopped && monitorEvents.length) {
         const [kind, at, fields] = monitorEvents[0];
         const result = await client.hostEvent(kind, at, monitorBinding ? {...fields, monitor_binding:monitorBinding} : fields);
-        if (!result || (!result.credential_changed && isTransientReceipt(result))) {
+        if (!result || (!result.credential_changed && isTransient(result))) {
           monitorRetryAt = performance.now() + Math.max(cfg.backoffBaseMs, Math.min(cfg.waitMs, 2000));
           return true;
         }
@@ -250,101 +245,41 @@ export function createWakeLoop({
     left.length === right.length && left.every((value, i) => value === right[i]);
 
   async function settleUnsent(unit, token, detail, ctx) {
-    try {
-      const result = await client.settle(unit, token, "rejected", undefined);
-      if (result && (result.state === "rejected" || result.result === "rejected")) {
-        diag(`batch rejected before host dispatch: ${detail}`, ctx);
-        return true;
-      }
-      diagFailure(`pre-send rejection was not confirmed: ${detail}`, ctx);
-    } catch (e) {
-      diagFailure(`pre-send rejection failed (${detail}): ${String((e && e.message) || e)}`, ctx);
+    const result = await client.settle(unit, token, "rejected");
+    if (result?.state === "rejected" || result?.result === "rejected") {
+      diag(`batch rejected before host dispatch: ${detail}`, ctx);
+      return true;
     }
+    diagFailure(`pre-send rejection was not confirmed: ${detail}`, ctx);
     return false;
   }
 
   async function handleWake(ctx, frame, appendAtBoundary) {
-    const {unit, text, due_key: dueKey, due_version: dueVersion, refs: frameRefs} = frame;
+    const {unit, text, due_key: dueKey, due_version: dueVersion} = frame;
     const owner = state.ownerTokens.get(unit);
     if (state.inflightRound || !owner) return;
-    let batch;
-    try {
-      batch = await client.begin(unit, frame.kind, frame, owner.owner_token);
-    } catch (e) {
-      diagFailure(`round.begin outcome unknown: ${e.message}`, ctx);
-      return cfg.backoffBaseMs;
+    const sessionFile = sessionFileFor(ctx);
+    const instanceId = String(host.instanceId(ctx) || "");
+    if (!sessionFile || !instanceId) {
+      diagFailure("the host session has no identity; no round opened", ctx);
+      return cfg.backoffMaxMs;
     }
-    if (!hasCreatedFact(batch?.created) || batch.refused) {
-      if (state.ownerTokens.get(unit) === owner && staleOwner(batch)) {
+    const round = await captureRound(client, {unit, channel: frame.kind, frame, owner: owner.owner_token,
+      attemptKey: token => `${owner.binding_id}|${owner.binding_gen}|${instanceId}|pi-token-${token}`});
+    if (round.stale) return frameBackoff();
+    const {token, anchor: anchorRef, refs: selectedRefs, attempt: attemptKey} = round;
+    if (!round.ok) {
+      if (staleOwner(round.refusal) && state.ownerTokens.get(unit) === owner) {
         state.ownerTokens.delete(unit);
         return frameBackoff();
       }
-      diagFailure(`round.begin refused or did not confirm the batch for ${unit}`, ctx);
-      return cfg.backoffBaseMs;
-    }
-    if (!isCreated(batch.created)) {
-      return frameBackoff();
+      diagFailure(`no message sent for ${unit}: ${round.reason}${round.refusal?.code ? ` (${round.refusal.code})` : ""}`, ctx);
+      if (!token) return cfg.backoffBaseMs;
+      await settleUnsent(unit, token, round.reason, ctx);
+      return cfg.backoffMaxMs;
     }
     state.frameFailures = 0;
-    const token = batch.token;
-    if (typeof token !== "string" || !token) {
-      diagFailure("round.begin created a batch without a token; retain unknown", ctx);
-      return cfg.backoffMaxMs;
-    }
-    if (state.stopped) { await settleUnsent(unit, token, "host stopped before payload", ctx); return 0; }
-    const deliver = batch.deliver;
-    const carry = batch.carry;
-    const selectedRefs = Array.isArray(deliver) && Array.isArray(carry) ? [...deliver, ...carry] : [];
-    const contentHashes = batch.content_sha256;
-    const hashesComplete = contentHashes && typeof contentHashes === "object"
-      && Object.keys(contentHashes).length === selectedRefs.length
-      && selectedRefs.every((ref) => typeof ref === "string" && /^[a-f0-9]{64}$/i.test(contentHashes[ref] || ""));
-    const refsUnique = new Set(selectedRefs).size === selectedRefs.length;
-    const refsSameSource = frameRefs.length === selectedRefs.length
-      && new Set(frameRefs).size === frameRefs.length && frameRefs.every(ref => selectedRefs.includes(ref));
-    const sessionFile = sessionFileFor(ctx);
-    let instanceId = "";
-    try { instanceId = typeof host.instanceId === "function" ? String(host.instanceId(ctx) || "") : ""; }
-    catch { instanceId = ""; }
-    const {binding_id: bindingId, binding_gen: bindingGen} = owner;
-    const gaps = [];
-    if (!Array.isArray(deliver) || !deliver.length || typeof deliver[0] !== "string" || !deliver[0]) gaps.push("deliver");
-    if (!Array.isArray(carry)) gaps.push("carry");
-    if (!selectedRefs.length) gaps.push("refs_empty");
-    if (!refsUnique) gaps.push("refs_dup");
-    if (!refsSameSource) gaps.push("frame_refs_vs_frozen");
-    if (!hashesComplete) gaps.push("content_sha256");
-    if (typeof text !== "string" || !text.length) gaps.push("text");
-    if (!instanceId) gaps.push("instance_id");
-    if (!sessionFile) gaps.push("session_file");
-    if (gaps.length) {
-      await settleUnsent(unit, token, `round.begin payload/identity projection incomplete: ${gaps.join(",")}`, ctx);
-      return cfg.backoffMaxMs;
-    }
-    if (typeof client.recordPayload !== "function" || typeof host.triggerTurn !== "function") {
-      await settleUnsent(unit, token, "payload recorder or Pi custom-message sender missing", ctx);
-      return cfg.backoffMaxMs;
-    }
-
-    const anchorRef = deliver[0];
-    const requestKey = `pi-token-${token}`;
-    // Approved attempt-key order: Core binding id/gen, Pi's session instance_id, then request key.
-    const attemptKey = `${bindingId}|${bindingGen}|${instanceId}|${requestKey}`;
     const batchSha256 = sha256Text(text);
-    let payload;
-    try {
-      payload = await client.recordPayload(unit, token, anchorRef, attemptKey, text);
-    } catch (e) {
-      diagFailure(`round.record_payload failed; no message sent: ${String(e?.message || e)}`, ctx);
-      await settleUnsent(unit, token, "round.record_payload failed", ctx);
-      return cfg.backoffMaxMs;
-    }
-    if (!payload || payload.recorded !== true || payload.text_available !== true
-        || payload.text_matches !== true || payload.conflict !== false) {
-      diagFailure("round.record_payload did not pass the hard pre-send gate; no message sent", ctx);
-      await settleUnsent(unit, token, "payload capture gate refused", ctx);
-      return cfg.backoffMaxMs;
-    }
     if (state.stopped) { await settleUnsent(unit, token, "host stopped before dispatch", ctx); return 0; }
     if (!appendAtBoundary && !host.acceptWhileBusy && hostUnavailable()) {
       await settleUnsent(unit, token, "the host cannot start a round now", ctx);
@@ -394,18 +329,12 @@ export function createWakeLoop({
   // frame is never acknowledged: it stays armed and comes back.
   async function tick(ctx, waitMs = cfg.waitMs) {
     if (state.stopped) return 0;
-    let got, failure;
     state.awaitingFrames = true;
-    try {
-      got = await client.awaitFrames({waitMs, skip: [...state.awaitSkip]});
-    } catch (e) {
-      failure = String(e?.message || e);
-    } finally {
-      state.awaitingFrames = false;
-    }
+    const got = await client.awaitFrames({waitMs, skip: [...state.awaitSkip]});
+    state.awaitingFrames = false;
     if (state.stopped) return 0;
     if (!got || got.ok === false) {
-      diagFailure(failure ? `wake wait failed: ${failure}` : `wake wait refused/unknown: ${got?.code || "no_result"}`, ctx);
+      diagFailure(`wake wait refused/unknown: ${got?.code || "no_result"}`, ctx);
       const wait = Math.min(cfg.backoffMaxMs, cfg.backoffBaseMs * 2 ** Math.min(state.awaitFailures, 6));
       state.awaitFailures += 1;
       return wait;
@@ -468,11 +397,9 @@ export function createWakeLoop({
     if (state.stopped) return false;
     const owner = state.ownerTokens.get(box);
     if (!owner) return;
-    let prior;
-    try { prior = await client.roundState(undefined, cur.token); }
-    catch { return; }
+    const prior = await client.roundState(undefined, cur.token);
     // Missing proof waits for the existing receipt flush; explicit mismatches retire the observation.
-    if (!prior || isTransientReceipt(prior)) return;
+    if (!prior || isTransient(prior)) return;
     if (!pendingNativeRound(prior, owner) || prior.token !== cur.token || prior.send_id !== cur.associationId
         || !prior.payloads?.some(p => p.ref === cur.anchorRef && p.attempt_key === cur.attemptKey && p.text === cur.text
           && p.payload_sha256 === cur.batchSha256 && p.binding_id === owner.binding_id
@@ -493,7 +420,7 @@ export function createWakeLoop({
     const owner = state.ownerTokens.get(box);
     if (!owner) { onRetry?.(); return false; }
     const prior = await client.roundState(undefined, undefined, nativeId);
-    if (isTransientReceipt(prior)) {
+    if (isTransient(prior)) {
       onRetry?.();
       return false;
     }
@@ -524,10 +451,6 @@ export function createWakeLoop({
     return true;
   }
 
-  function isTransientReceipt(result) {
-    return result?.unknown || result?.credential_changed || ["busy", "outcome_unknown", "internal"].includes(result?.code);
-  }
-
   async function submittedExact(text, ctx, nativeMessageId) {
     return admitExact({text, nativeMessageId}, ctx);
   }
@@ -540,13 +463,8 @@ export function createWakeLoop({
       if (host.conditionalOwner && (!prior || prior.ok === false || (prior.registered !== false && !Number.isInteger(prior.owner_gen))))
         throw new Error("round.owner.show did not confirm the current generation");
       const owner = await client.ownerRegister(unit, host.conditionalOwner ? (prior.registered ? prior.owner_gen : 0) : undefined);
-      const personal = state.ownerTokens.get(box);
-      if (owner?.actor !== box || owner.box !== unit || !owner.owner_token || !owner.binding_id
-          || !Number.isInteger(owner.binding_gen) || owner.binding_gen <= 0 || !owner.instance
-          || (personal && (owner.binding_id !== personal.binding_id || owner.binding_gen !== personal.binding_gen
-                           || owner.instance !== personal.instance))) {
+      if (!isOwner(owner, {actor:box, unit, seat:state.ownerTokens.get(box)}))
         throw new Error("round.owner.register did not confirm this session's identity");
-      }
       state.ownerTokens.set(unit, owner);
       diag(`Core round owner registered for unit=${unit}`, ctx);
       host.ownerRegistered?.(unit, ctx);
@@ -617,18 +535,10 @@ export function createWakeLoop({
     }
     diagFailure(`${reason}; retain the Office batch as unknown`, ctx);
     if (cur.accepted) return false;
-    try {
-      const result = await client.settle(cur.unit, cur.token, "unknown", cur.harnessRef);
-      const recorded = Boolean(result && result.ok !== false && result.token === cur.token &&
-        (result.state === "unknown" || result.result === "unknown"));
-      if (!recorded) {
-        diagFailure("round.settle(unknown) was not confirmed", ctx);
-      }
-      return recorded;
-    } catch (e) {
-      diagFailure(`round.settle(unknown) failed: ${String(e?.message || e)}`, ctx);
-      return false;
-    }
+    const result = await client.settle(cur.unit, cur.token, "unknown", cur.harnessRef);
+    const recorded = result?.token === cur.token && (result.state === "unknown" || result.result === "unknown");
+    if (!recorded) diagFailure("round.settle(unknown) was not confirmed", ctx);
+    return recorded;
   }
 
   function matchesMessage(message, cur) {
@@ -667,31 +577,27 @@ export function createWakeLoop({
     // explicitly marked as derived and is never described as a Pi run/session id.
     const harnessRef = nativeMessageId || `content_time:${fallback.session_file}|${fallback.submitted_at}|${fallback.batch_sha256}`;
     cur.harnessRef = harnessRef;
-    try {
-      const admission = await client.recordAdmission(cur.unit, cur.token, harnessRef, fallback, beforeEnqueue, cur.associationId);
-      if (admission?.rejected || admission?.reason === "stale_frame") {
-        if (state.inflightRound === cur) state.inflightRound = null;
-        return false;
-      }
-      if (!admission || admission.refused || !hasRecorded(admission)) {
-        throw new Error("round.record_admission returned no usable receipt");
-      }
-      cur.admissionRecorded = true;
+    const admission = await client.recordAdmission(cur.unit, cur.token, harnessRef, fallback, beforeEnqueue, cur.associationId);
+    if (admission?.rejected || admission?.reason === "stale_frame") {
+      if (state.inflightRound === cur) state.inflightRound = null;
+      return false;
+    }
+    cur.admissionRecorded = hasRecorded(admission) && !admission.refused;
+    if (cur.admissionRecorded) {
       diag("exact batch matched the host submission; admission recorded; awaiting the native start", ctx);
       return true;
-    } catch (e) {
-      const detail = String(e?.message || e);
-      if (beforeEnqueue) {
-        state.inflightRound = null;
-        await settleUnsent(cur.unit, cur.token, `native pre-enqueue admission failed: ${detail}`, ctx);
-        return false;
-      }
-      diagFailure(`matched batch admission awaits native start: ${detail}`, ctx);
-      return true;
     }
+    const detail = admission?.code || admission?.reason || "no receipt";
+    if (beforeEnqueue) {
+      state.inflightRound = null;
+      await settleUnsent(cur.unit, cur.token, `native pre-enqueue admission failed: ${detail}`, ctx);
+      return false;
+    }
+    diagFailure(`matched batch admission awaits native start: ${detail}`, ctx);
+    return true;
   }
 
-  async function agentStart(ctx, info) {
+  async function agentStart(ctx) {
     state.busy = true;
     if (piLate) {
       if (piLate.sawStart || piLate.sessionFile !== sessionFileFor(ctx)) return false;
@@ -752,35 +658,22 @@ export function createWakeLoop({
 
   async function ackFrame({unit, dueKey, dueVersion}, ctx) {
     if (!dueKey) return true;
-    try {
-      const ack = await client.wakeAck(unit, dueKey, dueVersion);
-      if (ack?.code === "not_found" || (ack?.result ?? ack)?.taken === true) return true;
-      diagFailure(`wake.ack did not take the frame: ${ack?.code || "pending"} due_key=${dueKey}`, ctx);
-    } catch (e) {
-      diagFailure(`wake.ack outcome unknown: ${String((e && e.message) || e)} due_key=${dueKey}`, ctx);
-    }
+    const ack = await client.wakeAck(unit, dueKey, dueVersion);
+    if (isWakeTaken(ack)) return true;
+    diagFailure(`wake.ack did not take the frame: ${ack?.code || "pending"} due_key=${dueKey}`, ctx);
     return false;
   }
 
   async function reportUsage(entries, actKey) {
-    try {
-      const out = await client.usageRecord(entries, actKey);
-      if (out && out.ok === false) diagFailure(`usage.record refused: ${out.code || "?"}`);
-      return out;
-    } catch (e) {
-      diagFailure(`usage.record outcome unknown: ${String((e && e.message) || e)}`);
-      return { ok: false, unknown: true };
-    }
+    const out = await client.usageRecord(entries, actKey);
+    if (out?.ok === false) diagFailure(`usage.record refused: ${out.code || "?"}`);
+    return out;
   }
 
   async function reportAttemptStarted(attemptKey, ctx) {
-    try {
-      const ev = await client.hostEvent("round.started", Math.floor(Date.now() / 1000), {attempt_id: attemptKey});
-      if (ev && ev.ok === false) diagFailure(`round.started refused: ${ev.code || "?"}`, ctx);
-      else diag("native attempt started (round.started)", ctx);
-    } catch (e) {
-      diagFailure(`round.started outcome unknown: ${String((e && e.message) || e)}`, ctx);
-    }
+    const ev = await client.hostEvent("round.started", Math.floor(Date.now() / 1000), {attempt_id: attemptKey});
+    if (ev?.ok === false) diagFailure(`round.started refused: ${ev.code || "?"}`, ctx);
+    else diag("native attempt started (round.started)", ctx);
   }
 
   function turnClosed(turnId) {
@@ -1009,8 +902,8 @@ export function createWakeLoop({
     lateNativeRunning: () => state.runningBatches.some(batch => batch.lateReceipt && batch.sawStart && !batch.end),
     canRetire: () => (!monitorEvents.length || monitorSaved) && !state.inflightRound
       && !state.runningBatches.some(batch => !batch.restored || batch.end || batch.ackPending),
-    agentStart: (ctx, info) => lifecycleBoundary(
-      "agent_start", ctx, () => agentStart(ctx, info)),
+    agentStart: (ctx) => lifecycleBoundary(
+      "agent_start", ctx, () => agentStart(ctx)),
     agentSettled: (event, ctx) => lifecycleBoundary(
       "agent_settled", ctx, () => agentSettled(event, ctx)),
     insertAtToolBoundary,

@@ -3,6 +3,25 @@ import Foundation
 /// 决策入口的状态机（纯逻辑，不碰界面和网络，单测直接测）。
 /// key = "decide:HR-2" / "reply:<信号>" / "review:<sub_ref>"：一个意图一个 key。
 
+/// The three letters there are, the same choice every session has.
+public enum LetterKind: String, CaseIterable, Sendable, Codable {
+    case request, notify, fyi
+    public var title: String {
+        switch self {
+        case .request: tr("请求", "Request")
+        case .notify: tr("通知", "Notify")
+        case .fyi: tr("告知", "FYI")
+        }
+    }
+    public var hint: String {
+        switch self {
+        case .request: tr("叫醒对方，要它办事或答复", "Wakes them to act or answer")
+        case .notify: tr("叫醒对方看一下，不用回", "Wakes them to read it; no reply needed")
+        case .fyi: tr("不叫醒，对方有空再看", "Does not wake them; they read it when free")
+        }
+    }
+}
+
 /// 一次决策意图：发出去的内容在这里定死，重试时一个字都不改（幂等键对应的就是这一份内容）。
 public enum Intent: Equatable, Sendable, Codable {
     case decide(ref: String, version: Int, decision: RequestDecision)
@@ -30,11 +49,6 @@ public enum Intent: Equatable, Sendable, Codable {
         switch self { case .reply(let to, _): to; case .compose(let to): to; default: nil }
     }
 
-    public var needRequired: Bool {
-        if case .compose = self { return true }
-        return false
-    }
-
     public var needsText: Bool {
         switch self {
         case .compose, .positionDuties: true
@@ -57,7 +71,7 @@ public enum Intent: Equatable, Sendable, Codable {
         switch self {
         case .decide(_, _, let d): d == .approve ? tr("同意", "Approve") : tr("拒绝", "Refuse")
         case .adminApproval(let enabled): enabled ? tr("开启管理员审批", "Enable admin approval") : tr("停用管理员审批", "Disable admin approval")
-        case .batchWindow(let seconds, _): tr("合批时间 \(seconds) 秒", "Batch window: \(seconds) seconds")
+        case .batchWindow(let seconds, _): tr("攒信时间 \(seconds) 秒", "Batch window: \(seconds) seconds")
         case .assistantProfile: tr("保存临时工设置", "Save temporary worker settings")
         case .reply: tr("回信", "Reply")
         case .archive: tr("归档", "Archive")
@@ -92,10 +106,8 @@ public struct ActionState: Equatable, Sendable {
     public var subject = ""
     public var text = ""
     public var need = ""
-    public var outgoingNeed: String {
-        if case .reply = intent, need.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "FYI" }
-        return need
-    }
+    /// What a letter asks. A reply keeps .request: with nothing in `need` the Office sends it as a notify, so it still wakes.
+    public var kind = LetterKind.request
     /// 一个意图一个键；重试沿用，被明确拒绝后改后重发才换新键。
     public var actKey: String
     public var mayHaveCommitted = false
@@ -161,7 +173,7 @@ public struct ActionBook: Equatable, Sendable {
         switch a.phase { case .editing, .unknown, .notConnected: break; default: return false }
         if a.intent.textRequired, a.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
         if a.intent.recipient != nil, a.subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
-        if a.intent.needRequired, a.need.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        if case .compose = a.intent, a.kind == .request, a.need.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
         return true
     }
 

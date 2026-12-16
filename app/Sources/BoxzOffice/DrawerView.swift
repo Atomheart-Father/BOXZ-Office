@@ -43,8 +43,8 @@ struct DrawerView: View {
 
     private var footer: String? {
         guard case .inbox = desk.drawer, desk.inboxTab == .letters, let box = desk.inbox.value else { return nil }
-        return tr("要回复 \(bounded(box.waiting, atLeast: !box.waitingIsExact))",
-                  "To reply \(bounded(box.waiting, atLeast: !box.waitingIsExact))")
+        return tr("要处理 \(bounded(box.waiting, atLeast: !box.waitingIsExact))",
+                  "To handle \(bounded(box.waiting, atLeast: !box.waitingIsExact))")
     }
 
     @ViewBuilder private var content: some View {
@@ -113,6 +113,7 @@ private struct LetterLine: View {
     var canReply = true
     var archived = false
     @State private var expanded = false
+    private var subject: String { letter.system ? PersonLabel.naming(letter.subject, holders: holders) : letter.subject }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -124,7 +125,7 @@ private struct LetterLine: View {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right").font(Theme.Font.small)
-                    Text(letter.subject).font(Theme.Font.f14).lineLimit(1)
+                    Text(subject).font(Theme.Font.f14).lineLimit(1)
                 }
                 .foregroundStyle(Theme.ink2).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
@@ -132,14 +133,17 @@ private struct LetterLine: View {
             HStack(spacing: 8) {
                 if let kind = Self.kind(letter) { Chip(text: kind, style: letter.needsReply && canReply ? .red : .plain) }      // 红只给"等老板回"的信；别人信箱里的不红
                 if letter.system { Chip(text: tr("系统", "System")) }
-                if letter.deliveryUnresolved == true { Chip(text: tr("投递结果未决", "Delivery unresolved"), style: .dashed) }
-                if letter.letterClass != "notice" {
-                    Text(letter.accepted.map { $0 ? tr("已受理", "Accepted") : tr("未受理", "Not accepted") } ?? tr("受理 未知", "Acceptance unknown")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                if letter.deliveryUnresolved == true { Chip(text: tr("没确认送到", "Delivery unconfirmed"), style: .dashed) }
+                if canReply {
+                    // Your own box: you are reading it. Only a trouble letter you took over needs saying.
+                    if letter.needsReply && letter.accepted == true { Text(tr("已接手", "Taken over")).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
+                } else if !["fyi", "notify"].contains(letter.letterClass) {
+                    Text(letter.accepted.map { $0 ? tr("已收到", "Received") : tr("还没收到", "Not received yet") } ?? tr("是否收到未知", "Receipt unknown")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
                 }
             }
             .padding(.top, 4)
             if expanded {
-                LetterBody(reads: desk.reads, letterID: letter.id, target: target, archived: archived)
+                LetterBody(reads: desk.reads, letterID: letter.id, holders: letter.system ? holders : nil, target: target, archived: archived)
                     .id(letter.contentVersion).padding(.top, 8)
             }
             let key = "reply:" + letter.id
@@ -147,27 +151,26 @@ private struct LetterLine: View {
             let takeoverKey = "takeover:" + letter.id
             if canReply {
                 HStack(spacing: 8) {
-                    if letter.deliveryTakeover == true && desk.actions[takeoverKey] == nil {
-                        BoxButton(title: tr("接手", "Take over")) {
-                            desk.beginAction(takeoverKey, .takeover(letterID: letter.id), subject: letter.subject)
+                    if letter.deliveryTakeover == true {
+                        ActionStart(desk: desk, key: takeoverKey) {
+                            BoxButton(title: tr("接手", "Take over")) {
+                                desk.beginAction(takeoverKey, .takeover(letterID: letter.id), subject: subject)
+                            }
                         }
-                        HeldMark(desk: desk, key: takeoverKey)
                     }
-                    if letter.needsReply && !letter.system && desk.actions[key] == nil {
-                        BoxButton(title: tr("回信", "Reply")) {
-                            desk.beginAction(key, .reply(to: letter.from, replyTo: letter.id), subject: "Re: " + letter.subject)
+                    if letter.needsReply && !letter.system {
+                        ActionStart(desk: desk, key: key) {
+                            BoxButton(title: tr("回信", "Reply")) {
+                                desk.beginAction(key, .reply(to: letter.from, replyTo: letter.id), subject: letter.subject.hasPrefix("Re: ") ? letter.subject : "Re: " + letter.subject)
+                            }
                         }
-                        HeldMark(desk: desk, key: key)
                     }
-                    if desk.actions[archiveKey] == nil {
+                    ActionStart(desk: desk, key: archiveKey) {
                         BoxButton(title: tr("归档", "Archive")) {
-                            desk.beginAction(archiveKey, .archive(letterID: letter.id), subject: letter.subject)
+                            desk.beginAction(archiveKey, .archive(letterID: letter.id), subject: subject)
                         }
-                        HeldMark(desk: desk, key: archiveKey)
                     }
                 }.padding(.top, 6)
-            }
-            if canReply {
                 ActionBox(desk: desk, key: key)
                 ActionBox(desk: desk, key: archiveKey)
                 ActionBox(desk: desk, key: takeoverKey)
@@ -180,14 +183,16 @@ private struct LetterLine: View {
 
     /// 只给认得的类；不认识的类不画标签（不默认成"告知"）。
     static func kind(_ l: LetterRow) -> String? {
-        if l.needsReply { return tr("要回复", "To reply") }
-        switch l.letterClass { case "notice": return tr("告知", "FYI"); case "receipt": return tr("回执", "Receipt"); default: return nil }
+        if l.needsReply { return l.system ? tr("要处理", "To handle") : tr("要回复", "To reply") }
+        return LetterKind(rawValue: l.letterClass).flatMap { $0 == .request ? nil : $0.title }
     }
 }
 
 private struct LetterBody: View {
     let reads: OfficeReads
     let letterID: String
+    /// 只有邮局自己写的通知才换名字；同事写的信原样显示。
+    let holders: [String: [String]]?
     let target: String?
     let archived: Bool
     @State private var page: Panel<LetterPage> = .loading
@@ -214,7 +219,7 @@ private struct LetterBody: View {
                         }
                     }
                 }
-                Text(verbatim: current.text).font(Theme.Font.body).textSelection(.enabled)
+                Text(verbatim: holders.map { PersonLabel.naming(current.text, holders: $0) } ?? current.text).font(Theme.Font.body).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if page.value == nil, case .done = page {
@@ -252,13 +257,8 @@ private struct SeatDrawer: View {
         let key = "compose:" + addr
         // 抽屉头已经写了名字；这里只在地址和名字不一样时补一行地址，同一个名字不写第二遍。
         if addr != desk.seatName(addr) { Text(addr).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3).padding(.bottom, 8) }
-        if desk.actions[key] == nil {
-            HStack(spacing: 8) {
-                BoxButton(title: tr("写信", "Write")) {
-                    desk.beginAction(key, .compose(to: addr))
-                }
-                HeldMark(desk: desk, key: key)
-            }
+        ActionStart(desk: desk, key: key) {
+            BoxButton(title: tr("写信", "Write")) { desk.beginAction(key, .compose(to: addr)) }
         }
         ActionBox(desk: desk, key: key)
         if addr.hasPrefix("@") || desk.hosts.value?.bindings.contains(where: { $0.position == addr }) == true {
@@ -284,13 +284,12 @@ private struct PositionDuties: View {
                     ExpandableText(text: role.duties.joined(separator: "\n"))
                 }
                 if let reportsTo = role.reportsTo { KV(k: tr("汇报给", "Reports to"), v: "@" + reportsTo) }
-                if role.canEdit, desk.actions[key] == nil {
-                    HStack(spacing: 8) {
+                if role.canEdit {
+                    ActionStart(desk: desk, key: key) {
                         BoxButton(title: tr("编辑职责", "Edit duties")) {
                             desk.beginAction(key, .positionDuties(position: address, expected: role.duties),
                                              text: role.duties.joined(separator: "\n"))
                         }
-                        HeldMark(desk: desk, key: key)
                     }
                 }
             }
@@ -321,9 +320,7 @@ private struct MailboxContents: View {
     var body: some View {
         let key = "archive-completed:" + (inbox.value?.box ?? target ?? "")
         let panel = readsPage ? page : inbox
-        let count = panel.value.flatMap { box -> String? in target == nil && !archived
-            ? (box.complete ? "\(box.letters.count(where: { !$0.isRequestNotice }))" : nil)
-            : "\(box.count)" }
+        let count = panel.value.map { "\($0.count)" }
         VStack(alignment: .leading, spacing: 0) {
             Sec(title: tr("信箱", "Mailbox"), count: count)
             HStack(spacing: 8) {
@@ -345,10 +342,9 @@ private struct MailboxContents: View {
             }.padding(.bottom, 8)
             ActionBox(desk: desk, key: key)
             PanelBody(panel: panel) { box in
-                let rows = target == nil && !archived ? box.letters.filter { !$0.isRequestNotice } : box.letters
-                if rows.isEmpty { Text(tr("0 封", "0 letters")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 10) }
+                if box.letters.isEmpty { Text(tr("0 封", "0 letters")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 10) }
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(rows) {
+                    ForEach(box.letters) {
                         LetterLine(desk: desk, letter: $0, holders: desk.holders, target: target,
                                    canReply: target == nil && !archived, archived: archived)
                     }
@@ -438,18 +434,17 @@ private struct ProjectDetailView: View {
             }
             .buttonStyle(.plain).focusRing()
           }
-          HStack {
-              if desk.projectCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadProjectWork(cursor: nil) } } }
-              if list.hasMore, let next = list.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadProjectWork(cursor: next) } } }
-          }.padding(.top, 12)
+          PageButtons(cursor: desk.projectCursor, next: list.nextCursor, go: loadWork).padding(.top, 12)
         }
         if case .done = desk.projectWork, desk.projectWork.fact != nil {
             HStack {
-                BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadProjectWork(cursor: desk.projectCursor) } }
-                if desk.projectCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadProjectWork(cursor: nil) } } }
+                BoxButton(title: tr("重试", "Retry")) { loadWork(desk.projectCursor) }
+                PageButtons(cursor: desk.projectCursor, next: nil, go: loadWork)
             }.padding(.top, 12)
         }
     }
+
+    private func loadWork(_ cursor: String?) { Task { await desk.loadProjectWork(cursor: cursor) } }
 
     @ViewBuilder private func group(_ title: String, _ rows: [Party], manager: Bool = false) -> some View {
         Sec(title: title, count: "\(rows.count)")
@@ -523,13 +518,11 @@ private struct WorkDetailView: View {
             }
         }
         if w.state == .planned, w.version > 0,
-           detail.availableActions?.contains("update:start") == true, desk.actions[startKey] == nil {
-            HStack(spacing: 8) {
+           detail.availableActions?.contains("update:start") == true {
+            ActionStart(desk: desk, key: startKey) {
                 BoxButton(title: tr("开始 Work", "Start Work")) {
                     desk.beginAction(startKey, .startWork(workRef: w.ref, version: w.version))
                 }
-                HeldMark(desk: desk, key: startKey)
-
             }
         }
         ActionBox(desk: desk, key: startKey)
@@ -546,20 +539,7 @@ private struct WorkDetailView: View {
     }
 
     private func assistantStatus(_ status: String, reason: String?) -> String {
-        if status == "blocked" {
-            if reason == "host_unresponsive" { return tr("宿主超时无响应", "Host stopped responding") }
-            if reason == "upstream_unavailable" || reason == "upstream_changed" {
-                return tr("上游固定成果无法读取", "Pinned upstream result unavailable")
-            }
-            if reason == "model_failed" { return tr("模型报错", "The model returned an error") }
-            if reason == "quota_exhausted" { return tr("模型额度用尽", "Model quota exhausted") }
-            if reason == "model_unavailable" { return tr("所选模型不可用", "Selected model unavailable") }
-            if reason == "host_cleanup_pending" { return tr("等待清理会话", "Session cleanup pending") }
-            if reason == "host_authentication_required" { return tr("宿主需要登录", "Sign in to the host") }
-            if reason == "host_permission_denied" { return tr("宿主操作被权限拒绝", "Host action was denied") }
-            if reason == "host_io_failed" { return tr("宿主本地读写失败", "Host could not read or write locally") }
-            if reason == "missing_output" { return tr("交付清单有缺失文件", "A declared deliverable is missing") }
-        }
+        if status == "blocked", let known = assistantTrouble(reason) { return known }
         return switch status {
         case "running": tr("运行中", "Running")
         case "delivered": tr("已交付", "Delivered")
@@ -663,18 +643,15 @@ private struct WorkDetailView: View {
     @ViewBuilder private var review: some View {
         if let sub = detail.reviewable {
             let key = "review:" + sub.ref
-            if desk.actions[key] == nil {
-                HStack(spacing: 8) {
-                    BoxButton(title: tr("通过", "Accept")) {
-                        desk.beginAction(key, .review(workRef: detail.row.ref, subRef: sub.ref, decision: .accept))
-                    }
-                    BoxButton(title: tr("退回", "Return")) {
-                        desk.beginAction(key, .review(workRef: detail.row.ref, subRef: sub.ref, decision: .return))
-                    }
-                    HeldMark(desk: desk, key: key)
+            ActionStart(desk: desk, key: key) {
+                BoxButton(title: tr("通过", "Accept")) {
+                    desk.beginAction(key, .review(workRef: detail.row.ref, subRef: sub.ref, decision: .accept))
                 }
-                .padding(.top, 10)
+                BoxButton(title: tr("退回", "Return")) {
+                    desk.beginAction(key, .review(workRef: detail.row.ref, subRef: sub.ref, decision: .return))
+                }
             }
+            .padding(.top, 10)
             ActionBox(desk: desk, key: key)
         }
     }

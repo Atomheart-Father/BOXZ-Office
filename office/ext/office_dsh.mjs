@@ -3,17 +3,16 @@
 import {randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
-import {nativeDescriptor, openControlledEndpoint, createOfficeSocket, isReconnectRefusal, requestJoin, resolveLocale} from './office_socket.mjs';
+import {nativeDescriptor, openNativeEndpoint, createOfficeSocket, isReconnectRefusal, requestJoin, resolveLocale, sameEndpoint} from './office_socket.mjs';
 import {toolSpecs} from './office_tool_spec.mjs';
 import {createOfficeTools, validateArgs} from './office_tools.mjs';
 import {renderToolResult} from './office_result.mjs';
-import {createRoundClient, releaseVersion} from './office_round.mjs';
+import {createRoundClient, isTransient, releaseVersion} from './office_round.mjs';
 import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
+import {hostError, httpStatus, managerGuide, receiptRef, usageEntry} from './office_host.mjs';
 
 export const name = 'office-dsh';
-export const inject = ['agents', 'sessions', 'sessionPersistence', 'tools'];
-const workReceipts = new Map([['office_work_publish', 'sub_ref'], ['office_work_review', 'review_ref']]);
-const tokenCount = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+export const inject = ['agents', 'sessions', 'sessionPersistence', 'tools', 'systemPrompt'];
 const recordType = 'plugin:office/receipt';
 
 export function dshMissingReceiptCandidates(events) {
@@ -64,16 +63,14 @@ export function createDshUsageObserver(report) {
     if (type === 'assistant/message') {
       pending = undefined;
       if (surfaceOp !== 'append' || message?.source?.kind !== 'model' || !message.id || !Number.isFinite(time)) return;
-      const input = tokenCount(usage?.inputTokens);
-      const tokens = {in: input === undefined ? undefined : input + (tokenCount(usage?.cacheWriteTokens) ?? 0),
-        out: tokenCount(usage?.outputTokens), cache: usage && tokenCount(usage.cacheReadTokens ?? 0)};  // DSH omits it when nothing was cached
-      if (!Object.values(tokens).some(Boolean)) return;
+      const entry = usageEntry({id:message.id, at:time / 1000, model:message.source.model, input:usage?.inputTokens,
+        cacheWrite:usage?.cacheWriteTokens, output:usage?.outputTokens, cache:usage && (usage.cacheReadTokens ?? 0)});  // DSH omits it when nothing was cached
+      if (!entry) return;
       const calls = new Map();
       for (const block of message.content) {
-        if (block.type === 'tool-call' && workReceipts.has(block.name)) calls.set(block.id, workReceipts.get(block.name));
+        if (block.type === 'tool-call') calls.set(block.id, block.name);
       }
-      pending = {turn, step, calls, refs: new Set(),
-        entry:{entry_id:message.id, at:time / 1000, model:message.source.model, tokens}};
+      pending = {turn, step, calls, refs: new Set(), entry};
       return;
     }
     if (!pending || pending.turn !== turn || pending.step !== step) return;
@@ -84,12 +81,9 @@ export function createDshUsageObserver(report) {
       report([entry], `usage:dsh:${entry.entry_id}`);
     } else if (type === 'tool/result' && surfaceOp === 'append' && message?.isError === false) {
       const callId = message.toolCallId;
-      const key = pending.calls.get(callId);
-      if (!key || message.source?.kind !== 'tool' || message.source.callId !== callId) return;
-      try {
-        const ref = JSON.parse(message.content[0]?.text)?.[key];
-        if (typeof ref === 'string' && ref) pending.refs.add(ref);
-      } catch { /* A native result without a parsed Office receipt stays unassigned. */ }
+      if (!pending.calls.has(callId) || message.source?.kind !== 'tool' || message.source.callId !== callId) return;
+      const ref = receiptRef(pending.calls.get(callId), message.content[0]?.text);
+      if (ref) pending.refs.add(ref);
     }
   };
 }
@@ -99,11 +93,6 @@ export function turnOutcome(reason) {
   if (reason?.kind === 'error') return 'failed';
   if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') return 'cancelled';
   return 'interrupted';
-}
-
-export function quotaExhausted(reason) {
-  return reason?.kind === 'error' &&
-    (reason.error?.code === 'QUOTA' || reason.error?.code === 'ACCOUNT_QUOTA' || reason.error?.status === 402);
 }
 
 export async function apply(ctx, config) {
@@ -147,7 +136,7 @@ export async function apply(ctx, config) {
       }
       const invalid = validateArgs(joinTool, args);
       if (invalid) return invalid;
-      if (args.kind !== 'join' || Object.keys(args).some(key => key !== 'kind' && key !== 'reason'))
+      if (args.kind !== 'join')
         throw new Error(locale() === 'zh' ? '请先提交 Office 接入申请：kind 填 join，并填写 reason。' : 'Join Office first with kind: join and a reason.');
       const result = await requestJoin(config.home, {surface:'dsh', ref}, args.reason);
       if (result?.ok && ctx.agents.get(agent.id) === agent) attach(agent);
@@ -160,15 +149,17 @@ export async function apply(ctx, config) {
   function attach(agent) {
     const ref = String(agent.id);
     if (unloading || active.has(ref) || retiring.has(ref)) return;
-    const file = nativeDescriptor(config.home, 'dsh', ref);
-    const endpoint = openControlledEndpoint({descriptor:file, envDescriptor:''});
-    if (!endpoint.ok || endpoint.endpoint.hostSessionRef !== ref || endpoint.endpoint.bindingId !== `dsh-${ref}`) return;
+    const endpoint = openNativeEndpoint(config.home, 'dsh', ref);
+    if (!endpoint.ok) return;
     const session = ctx.sessions.get(agent.id);
     if (!session) return;
     const client = createRoundClient({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
     const socket = createOfficeSocket({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
     const office = createOfficeTools({endpoint:endpoint.endpoint, core:socket, locale});
     for (const spec of specs()) if (spec.name !== joinTool.name) register(agent, spec, args => office.callTool(spec.name,args));
+    const guide = managerGuide(locale);
+    void guide.ask(socket);
+    agent.ctx.systemPrompt.section({name:'office', order:agent.ctx.systemPrompt.getSectionOrder('MCP_SERVERS'), interpolate:false, text:guide.text});
     let chain = Promise.resolve(), pendingId = '', completedTurn, turnActive = false;
     const officeTurns = new Map();
     let resumePending = agent.inbox.nextTurn.some(message => message.source?.kind === 'office-mail');
@@ -196,8 +187,7 @@ export async function apply(ctx, config) {
         for (const nativeRef of pendingEnds.keys()) {
           if (!current()) return false;
           const result = await client.endNative(nativeRef);
-          if (result?.unknown || result?.credential_changed ||
-              ['busy', 'internal', 'outcome_unknown'].includes(result?.code)) continue;
+          if (isTransient(result)) continue;
           if (result?.ok === false) diagFailure(`endNative recovery refused: ${result.code || 'unknown'}`);
           if (!(result?.recorded?.length)) {
             // The native run was never registered with Core (begun/unknown). Reuse the
@@ -255,16 +245,11 @@ export async function apply(ctx, config) {
       turnActive = start;
       const reason = event.data.reason;
       const outcome = turnOutcome(reason);
-      const rawStatus = reason?.kind === 'error' ? reason.error?.status : undefined;
-      const status = Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : undefined;
-      const at = event.time / 1000, events = [];
-      if (!start && quotaExhausted(reason)) events.push(['quota', at,
-        {reason:'quota_exhausted', ...(status ? {status} : {}), turn_id:turnId, act_key:`dsh:quota:${ref}:${event.seq}`}]);
-      events.push([start ? 'turn_start' : 'turn_end', at,
-        {turn_id:turnId, act_key:`dsh:${ref}:${event.seq}`,
-         ...(start ? {process_pid:process.pid} : {outcome,...(status ? {status} : {})})}]);
+      const failed = outcome === 'failed' ? {...httpStatus(reason.error?.status), ...hostError(reason.error?.code, reason.error?.message)} : {};
       completedTurn = !start && outcome === 'completed' ? turnId : undefined;
-      await loop.reportMonitor(...events);
+      void guide.ask(socket);
+      await loop.reportMonitor([start ? 'turn_start' : 'turn_end', event.time / 1000,
+        {turn_id:turnId, act_key:`dsh:${ref}:${event.seq}`, ...(start ? {process_pid:process.pid} : {outcome, ...failed})}]);
     }
     function tool({type, data, time}) {
       const start = type === 'tool/call';
@@ -323,8 +308,8 @@ export async function apply(ctx, config) {
         watchers.delete(ref);
         return;
       }
-      const next = openControlledEndpoint({descriptor:nativeDescriptor(config.home, 'dsh', ref)});
-      if (!next.ok || next.endpoint.generation <= item.endpoint.generation) return;
+      const next = openNativeEndpoint(config.home, 'dsh', ref);
+      if (!next.ok || sameEndpoint(item.endpoint, next.endpoint)) return;
       clearInterval(timer);
       watchers.delete(ref);
       void detach(agent).then(() => attach(agent));

@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 4.2 Tools & CLI Reference
+# BOXZ OFFICE 1.1 Preview 5 Tools & CLI Reference
 
 [中文](TOOLS_REFERENCE.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
@@ -27,7 +27,7 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 |---|---|---|
 | `office_letter_list` | List an inbox, newest first; yours by default. Never resend delivery_unresolved letters yourself. | `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_read` | Read a letter. Reading is not handling it. | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
-| `office_letter_send` | Write a letter with one intent: fyi wakes nobody; notify wakes the recipient to read, no reply owed; request wakes them and they must act or answer. To answer someone who is waiting, use notify. Don't send one that only acknowledges. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work. | `to`, `subject*`, `intent*`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
+| `office_letter_send` | Write a letter. A new letter needs one intent: fyi wakes nobody; notify wakes the recipient to read, no reply owed; request wakes them and they must act or answer. Leave intent out of a reply: that wakes the recipient if they asked for an answer, and otherwise does not. Don't send one that only acknowledges. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work. | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | Change or retract a letter you sent, before delivery begins. | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
 | `office_letter_archive` | File a letter. This is only tidying: it handles nothing and notifies nobody. Settled letters are filed for you. | `letter_id*`, `unit` |
 
@@ -38,7 +38,7 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 | `office_work_list` | Find Work; look for an existing one before creating another. role=managed with a project adds its planning notes. | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | Open a Work: goal, materials and available actions. If a helper's receipt answers your question, use it. A manager takes over a temporary worker's returned delivery. For re-review, pass review_compare_to to office_work_read. | `work_ref*`, `history`, `material`, `source`, `cursor` |
 | `office_work_create` | Add to the to-do list you share with the user. One request from them is one Work; planned=true if it must wait. With parent_work_ref and temporary=true, a low-cost worker does a piece of it in the background, like a subagent: use it for chores, checks and research. Leave that piece to it: carry on or end the turn, and its receipt wakes you. Full regression or work needing role knowledge goes to a standing assistant. | `project_ref`, `parent_work_ref`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | Change an open Work, one action per call. Closed Work accepts only references; for follow-up, create a related Work. Return or withdraw a pending submission before changing what was agreed. | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `reason`, `on`, `note` |
+| `office_work_update` | Change an open Work, one action per call. Closed Work accepts only references; for follow-up, create a related Work. Return or withdraw a pending submission before changing what was agreed. | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
 | `office_work_publish` | Save a draft or deliver. Use final=true once the result meets the Work's acceptance; Office notifies the reviewer, if any. After a return, fix and publish on the same Work. Anyone listed under notification has already been told. | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_withdraw` | Withdraw your submission before it is reviewed. | `work_ref*`, `sub_ref*` |
 | `office_work_read` | Read the files in a submission. With compare_to, see what changed: omit path for the list, then pass one for detail. | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
@@ -68,7 +68,7 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 | Tool | Purpose | Fields |
 |---|---|---|
 | `office_usage_read` | Model usage, yours or a project's. | `project_ref`, `group_by`, `limit`, `cursor` |
-| `office_release_status` | Which Office version each window loaded, with quota and delivery state. | `project_ref` |
+| `office_release_status` | Which Office version each window loaded, with quota and delivery state. outdated=true still runs an old version and needs reopening; running=false has exited and can be ignored. | `project_ref` |
 | `office_resource_list` | List local Skills and MCP servers. | `project_ref`, `workspace_ref` |
 | `office_resource_set` | Turn a local Skill or MCP server on or off. If told an archived workspace is offline, reconnect it and disable again. | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
 
@@ -89,7 +89,7 @@ office_work_review({ work_ref: "prj-1/W1", sub_ref: "prj-1/W1/S2", decision: "ac
 Wait and continue:
 
 ```js
-office_work_update({ work_ref: "prj-1/W2", action: "wait", reason: "Waiting for the API key", on: "vendor" })
+office_work_update({ work_ref: "prj-1/W2", action: "wait", note: "Waiting for the API key", on: "vendor" })
 office_coord_respond({ item: "<letter ID of the blocked notice>", choice: "delegate" })
 office_work_update({ work_ref: "prj-1/W2", action: "continue", note: "Key received" })
 ```

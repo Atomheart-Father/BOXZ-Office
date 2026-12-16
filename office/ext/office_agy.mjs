@@ -6,13 +6,12 @@ import { existsSync, openSync, readFileSync, readSync, fstatSync, watch, closeSy
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { nativeDescriptor, openControlledEndpoint } from "./office_socket.mjs";
-import { createRoundClient, releaseVersion } from "./office_round.mjs";
+import { openNativeEndpoint, sameEndpoint } from "./office_socket.mjs";
+import { createRoundClient, isTransient, releaseVersion } from "./office_round.mjs";
 import { createWakeLoop, writeReceiptStore } from "./office_wake_loop.mjs";
+import { hostError, httpStatus, receiptRef, usageEntry } from "./office_host.mjs";
 
 export const AGY_SESSION_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const WORK_RECEIPTS = new Map([["office_work_publish", "sub_ref"], ["office_work_review", "review_ref"]]);
-const tokenCount = (n) => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 const sha256Text = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 const eventSeconds = () => (performance.timeOrigin + performance.now()) / 1000;
 
@@ -43,7 +42,7 @@ function transcriptIndex(session) {
 		const key = `${file.dev}:${file.ino}`;
 		let index = session.transcriptIndex;
 		if (!index || index.key !== key || file.size < index.offset) {
-			index = session.transcriptIndex = { key, offset: 0, partial: Buffer.alloc(0), step: -1, inputs: new Map() };
+			index = session.transcriptIndex = { key, offset: 0, partial: Buffer.alloc(0), step: -1, answer: "", inputs: new Map() };
 		}
 		const wanted = new Set([...Object.values(session.attached?.store.submissions || {}),
 			...session.clientPrompts.values()].map((s) => s.textSha256).filter(Boolean));
@@ -63,6 +62,7 @@ function transcriptIndex(session) {
 				try { event = JSON.parse(line.toString("utf8")); } catch { continue; }
 				if (!Number.isInteger(event?.step_index)) continue;
 				index.step = Math.max(index.step, event.step_index);
+				if (event.type === "PLANNER_RESPONSE") index.answer = String(event.content ?? "").trim().slice(0, 100);
 				if (event.type !== "USER_INPUT") continue;
 				const hash = sha256Text(extractUserRequest(event.content));
 				if (!wanted.has(hash)) continue;
@@ -89,68 +89,29 @@ function processEnded(pid) {
 	return false;
 }
 
-function extractHttpStatus(text, rpcError) {
-	const direct = rpcError?.data?.status ?? rpcError?.status;
-	if (Number.isInteger(direct) && direct >= 100 && direct <= 599) return direct;
-	const m = /\b(?:Error|status|HTTP)\s+(\d{3})\b/i.exec(String(text || rpcError?.message || ""));
-	if (!m) return undefined;
-	const code = Number(m[1]);
-	return code >= 100 && code <= 599 ? code : undefined;
-}
-
 export function turnOutcome(rpcResponse) {
 	if (rpcResponse?.error) {
-		const msg = String(rpcResponse.error.message || "ACP prompt error");
-		return { outcome: "failed", aborted: true, status: extractHttpStatus(msg, rpcResponse.error), reason: msg };
+		const { message, status, data } = rpcResponse.error;
+		return { outcome: "failed", aborted: true, ...httpStatus(data?.status ?? status),
+			...hostError(data?.reason ?? data?.status, message || "ACP prompt error") };
 	}
 	const stopReason = rpcResponse?.result?.stopReason;
 	if (stopReason === "cancelled") return { outcome: "cancelled", aborted: true };
 	if (stopReason === "end_turn") return { outcome: "completed", aborted: false };
-	return { outcome: "interrupted", aborted: true, reason: typeof stopReason === "string" ? stopReason : undefined };
+	return { outcome: "interrupted", aborted: true };
 }
 
-export function quotaError(rpcResponse) {
-	const err = rpcResponse?.error;
-	if (!err) return null;
-	const status = extractHttpStatus("", err);
-	if (status === 402 || /ACCOUNT_QUOTA|PAYMENT_REQUIRED/i.test(String(err.data?.reason || err.data?.status || ""))) {
-		return { reason: "quota_exhausted", ...(status ? { status } : {}) };
-	}
-	return null;
-}
-
-export function usageEntryFromTurn({ entryId, usage, model, ref, at = Date.now() / 1000 }) {
-	if (!usage || typeof usage !== "object") return null;
-	const input = tokenCount(usage.inputTokens);
-	const output = tokenCount(usage.outputTokens);
-	const tokens = {
-		in: input,
-		out: output,
-		cache: tokenCount(usage.cachedReadTokens),
-	};
-	if (!Object.values(tokens).some(Boolean)) return null;
-	return {
-		entry_id: entryId, at, tokens,
-		...(typeof model === "string" && model ? { model } : {}),
-		...(typeof ref === "string" && ref ? { ref } : {}),
-	};
-}
-
-export function injectOfficeMcp(mcpServers, { home, nodePath = process.execPath, mcpServerPath, name = "office" } = {}) {
+export function injectOfficeMcp(mcpServers, { home, nodePath = process.execPath, mcpServerPath, name = "office", sessionId } = {}) {
 	const list = Array.isArray(mcpServers) ? mcpServers.slice() : [];
 	if (!home || !mcpServerPath) return list;
 	if (list.some((item) => item && typeof item === "object" && item.name === name)) return list;
-	list.push({ name, command: nodePath, args: [mcpServerPath, "--agy-native", "--home", home], env: [] });
+	list.push({ name, command: nodePath, args: [mcpServerPath, "--agy-native", "--home", home],
+		env: sessionId ? [{ name: "OFFICE_STARTUP_SESSION", value: sessionId }] : [] });
 	return list;
 }
 
 function parseWorkReceiptRef(update) {
-	const rawName = String(update?.name || update?.title || "");
-	let key = "";
-	for (const [tool, field] of WORK_RECEIPTS) {
-		if (rawName === tool || rawName.endsWith(`_${tool}`) || rawName.includes(tool)) { key = field; break; }
-	}
-	if (!key || update?.status === "failed" || update?.status === "error") return "";
+	if (update?.status === "failed" || update?.status === "error") return "";
 	const candidates = [];
 	if (typeof update?.rawOutput === "string") candidates.push(update.rawOutput);
 	if (Array.isArray(update?.content)) {
@@ -159,13 +120,7 @@ function parseWorkReceiptRef(update) {
 			if (typeof text === "string") candidates.push(text);
 		}
 	}
-	for (const text of candidates) {
-		try {
-			const parsed = JSON.parse(text);
-			if (typeof parsed?.[key] === "string" && parsed[key].trim()) return parsed[key].trim();
-		} catch { /* ignore non-JSON output */ }
-	}
-	return "";
+	return candidates.map((text) => receiptRef(update?.name || update?.title, text)).find(Boolean) ?? "";
 }
 
 function readReceiptStore(path) {
@@ -316,6 +271,15 @@ export function createAgyAdapter({
 		});
 	}
 
+	/**
+	 * AGY's own words, when the last thing shown did not come from the model. With no allowance left it ends the
+	 * turn normally and puts its notice where the answer would be; only the transcript tells the two apart.
+	 */
+	function hostNotice(session, said) {
+		const answer = said?.trim() ? transcriptIndex(session)?.answer : undefined;
+		return answer !== undefined && !(answer && said.includes(answer)) ? said : "";
+	}
+
 	function activePrompt(session) {
 		const office = session.officePrompts.find((entry) => !entry.ended);
 		const client = session.clientPrompts.values().next().value;
@@ -364,25 +328,12 @@ export function createAgyAdapter({
 		const att = session.attached;
 		if (!att || session.closed) return;
 		const { turnId, refs } = entry;
-		const quota = quotaError(rpcResponse);
-		const events = [];
-		if (quota) events.push(["quota", at, {
-			...quota, turn_id: turnId, act_key: `agy:quota:${turnId}`,
-		}]);
-		events.push(["turn_end", at, {
-			turn_id: turnId,
-			outcome: out.outcome,
-			...(out.status ? { status: out.status } : {}),
-			act_key: `agy:turn_end:${turnId}`,
-		}]);
-		await att.loop.reportMonitor(...events);
+		const { aborted, ...end } = out;
+		await att.loop.reportMonitor(["turn_end", at, { turn_id: turnId, ...end, act_key: `agy:turn_end:${turnId}` }]);
 		session.completedTurn = out.outcome === "completed" ? turnId : "";
-		const usage = usageEntryFromTurn({
-			entryId: turnId,
-			usage: rpcResponse?.result?.usage,
-			model: entry.model ?? session.model,
-			ref: refs?.size === 1 ? [...refs][0] : undefined,
-		});
+		const counts = rpcResponse?.result?.usage;
+		const usage = usageEntry({ id: turnId, at: Date.now() / 1000, model: entry.model ?? session.model, refs,
+			input: counts?.inputTokens, output: counts?.outputTokens, cache: counts?.cachedReadTokens });
 		if (usage) await att.loop.reportUsage([usage], `usage:agy:${turnId}`);
 	}
 
@@ -417,7 +368,7 @@ export function createAgyAdapter({
 			if (!prior?.token || !payload) {
 				if (prior?.reason_code === "unit_not_carried" || prior?.code === "not_found") continue;
 				pending = true;
-				retrySoon ||= prior?.code === "busy" || prior?.unknown === true;
+				retrySoon ||= isTransient(prior);
 				continue;
 			}
 			entries.push({ type: "custom", customType: "office.receipt", data: {
@@ -433,11 +384,8 @@ export function createAgyAdapter({
 	function attach(sessionId) {
 		const session = sessions.get(sessionId);
 		if (!session || session.closing || session.closed || session.attached) return Boolean(session?.attached);
-		const file = nativeDescriptor(officeHome, "agy", sessionId);
-		const endpoint = openControlledEndpoint({ descriptor: file, envDescriptor: "" });
-		if (!endpoint.ok || endpoint.endpoint.hostSessionRef !== sessionId || endpoint.endpoint.bindingId !== `agy-${sessionId}`) {
-			return false;
-		}
+		const endpoint = openNativeEndpoint(officeHome, "agy", sessionId);
+		if (!endpoint.ok) return false;
 		const client = createRoundClient({ socketPath: endpoint.socketPath, tokenFile: endpoint.tokenFile });
 		const receiptFile = join(officeHome, endpoint.endpoint.actor, `.agy-receipts-${sessionId}.json`);
 		const store = readReceiptStore(receiptFile);
@@ -536,17 +484,9 @@ export function createAgyAdapter({
 			try {
 				if (session.closing || session.closed || !session.attached) return false;
 				if (session.clientPrompts.size > 0 || session.officePrompts.length > 0) return false;
-				const file = nativeDescriptor(officeHome, "agy", sessionId);
-				const next = openControlledEndpoint({ descriptor: file, envDescriptor: "" });
-				if (!next.ok || next.endpoint.hostSessionRef !== sessionId
-					|| next.endpoint.bindingId !== `agy-${sessionId}`) return false;
-				const old = session.attached.endpoint;
-				const candidate = next.endpoint;
-				// bindingId/hostSessionRef were validated above; a higher generation or a new
-				// instance under the same binding is the native window's new endpoint.
-				const newer = candidate.generation > old.generation
-					|| (candidate.generation === old.generation && candidate.instance !== old.instance);
-				if (!newer) return false;
+				const next = openNativeEndpoint(officeHome, "agy", sessionId);
+				if (!next.ok) return false;
+				if (sameEndpoint(session.attached.endpoint, next.endpoint)) return false;
 				const att = session.attached;
 				att.loop.stop();
 				session.attached = null;
@@ -586,7 +526,7 @@ export function createAgyAdapter({
 		const { method, params } = msg;
 		if (method === "session/new" || method === "session/load" || method === "session/resume") {
 			const nextParams = { ...(params || {}), mcpServers: injectOfficeMcp(params?.mcpServers, {
-				home: officeHome, nodePath, mcpServerPath, name: officeServerName }) };
+				home: officeHome, nodePath, mcpServerPath, name: officeServerName, sessionId: params?.sessionId }) };
 			return { ...msg, params: nextParams };
 		}
 		if (method === "session/prompt" && typeof params?.sessionId === "string" && msg.id !== undefined) {
@@ -612,6 +552,8 @@ export function createAgyAdapter({
 		const att = session.attached;
 		if (!att || session.closed) return;
 		const out = turnOutcome(msg);
+		const notice = out.outcome === "completed" && hostNotice(session, entry.said);
+		if (notice) out.error = notice;
 		if (entry.nativeId) {
 			entry.startedAt ??= at;
 			const sub = att.store.submissions[entry.nativeId];
@@ -657,6 +599,8 @@ export function createAgyAdapter({
 		// Only the response keyed to this ACP invocation can finish that Office batch.
 		if (msg.id !== undefined && !msg.method && internalPrompts.has(msg.id)) {
 			const { session, entry } = internalPrompts.get(msg.id);
+			entry.said = session.said;
+			session.said = "";
 			internalPrompts.delete(msg.id);
 			entry.ended = true;
 			const at = eventSeconds();
@@ -681,6 +625,8 @@ export function createAgyAdapter({
 				const session = sessions.get(req.params.sessionId);
 				const entry = session?.clientPrompts.get(msg.id);
 				if (entry) {
+					entry.said = session.said;
+					session.said = "";
 					session.clientPrompts.delete(msg.id);
 					const at = eventSeconds();
 					enqueue(session, async () => {
@@ -713,9 +659,11 @@ export function createAgyAdapter({
 						}
 					}
 					const text = kind === "agent_message_chunk" ? update.content?.text : "";
-					if (typeof text === "string" && text.trim()) {
-						if (active.nativeId && active.started) void session.attached?.loop.modelProgress({ turnId: active.turnId });
-					}
+					if (kind === "tool_call") session.said = "";
+					if (typeof text === "string") session.said = `${session.said ?? ""}${text}`.slice(0, 2000);
+					// Only a thought is surely the model: AGY's own notices arrive as messages.
+					if (kind === "agent_thought_chunk" && active.nativeId && active.started)
+						void session.attached?.loop.modelProgress({ turnId: active.turnId });
 					if (kind === "tool_call" || kind === "tool_call_update") {
 						const ref = parseWorkReceiptRef(update);
 						if (ref) active.refs.add(ref);

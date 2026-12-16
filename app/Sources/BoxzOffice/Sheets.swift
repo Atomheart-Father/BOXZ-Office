@@ -7,9 +7,10 @@ private struct ContentHeight: PreferenceKey {
 }
 
 /// 居中的确认框（不是抽屉）：1px ink 描边、无圆角无阴影，后面压一层 scrim。点 scrim 不关（确认类的框不能误关）。
-struct ConfirmFrame<Content: View>: View {
+struct ConfirmFrame<Content: View, Footer: View>: View {
     let title: String
     @ViewBuilder let content: Content
+    @ViewBuilder let footer: Footer
     @State private var contentH: CGFloat = 0
     var body: some View {
         ZStack {
@@ -24,6 +25,7 @@ struct ConfirmFrame<Content: View>: View {
                 }
                 .frame(height: min(contentH, 420))
                 .onPreferenceChange(ContentHeight.self) { contentH = $0 }
+                HStack(spacing: 8) { footer }
             }
             .padding(24).frame(maxWidth: 560)
             .background(Theme.paper, ignoresSafeAreaEdges: [])
@@ -40,44 +42,48 @@ struct OfflineConfirm: View {
 
     var body: some View {
         ConfirmFrame(title: draft.title) {
-            Text(tr("将申请解除 \(draft.bindings.count) 个绑定", "Will request removal of \(draft.bindings.count) \(pl(draft.bindings.count, "binding"))")).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.bottom, 6)
-            if draft.bindings.contains(where: { $0.generation == nil }) { Text(tr("绑定代次未知，请刷新后确认", "Binding generation unknown; refresh before confirming")).font(Theme.Font.small) }
+            if !desk.offlineStarted {
+                Text(tr("下线后，这些会话不再收信，名下的岗位变成空缺。信和没做完的 Work 都留着，等人接手。对话本身不会关。",
+                        "These sessions stop receiving mail and their positions become vacant. Letters and open Work stay for whoever takes over. The conversations stay open."))
+                    .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize(horizontal: false, vertical: true).padding(.bottom, 6)
+            }
+            if draft.bindings.contains(where: { $0.generation == nil }) { Text(tr("会话信息不完整，请刷新后再试", "Session details are incomplete; refresh and try again")).font(Theme.Font.small) }
             if desk.offlineStarted { tally.padding(.bottom, 8) }
             ForEach(draft.bindings) { b in
                 let key = "unbind:" + b.bindingID
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 10) {
                         Text(desk.seatName(b.mailbox)).font(Theme.Font.bodyBold).lineLimit(1)
-                        Text(b.bindingID).font(Theme.Font.mono).foregroundStyle(Theme.ink3).lineLimit(1)
-                        if let generation = b.generation { Text(tr("代次 \(generation)", "Generation \(generation)")).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
+                        Text(hostName(b.harness)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
                     }
                     if let a = desk.actions[key] { status(a, key) }
-                    if desk.offlineFinished { Text(onlineStatus(b)).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
+                    if desk.offlineFinished, isOnline(b) { Text(tr("仍在线", "Still online")).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
                 }
                 .padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .bottom) { Rule() }
             }
-            HStack(spacing: 8) {
-                if !desk.offlineStarted {
-                    BoxButton(title: tr("确认下线", "Confirm"), primary: true, disabled: draft.bindings.contains { $0.generation == nil }) { desk.confirmOffline() }
-                    BoxButton(title: tr("取消", "Cancel")) { desk.closeOffline() }
-                } else {
-                    BoxButton(title: tr("关闭", "Close"), disabled: !desk.offlineFinished && desk.hasSendingOffline) { desk.closeOffline() }
-                }
+        } footer: {
+            if !desk.offlineStarted {
+                BoxButton(title: tr("确认下线", "Confirm"), primary: true, disabled: draft.bindings.contains { $0.generation == nil }) { desk.confirmOffline() }
+                BoxButton(title: tr("取消", "Cancel")) { desk.closeOffline() }
+            } else {
+                BoxButton(title: tr("关闭", "Close"), disabled: !desk.offlineFinished && desk.hasSendingOffline) { desk.closeOffline() }
             }
-            .padding(.top, 16)
         }
     }
 
     /// 重读后这个绑定还在活动列表里吗（以后端重读为准）。
-    private func onlineStatus(_ b: HostBinding) -> String {
-        desk.hosts.text { $0.bindings.contains { $0.bindingID == b.bindingID } ? tr("绑定仍在", "Binding remains") : tr("绑定已解除", "Binding removed") }
+    private func isOnline(_ b: HostBinding) -> Bool {
+        desk.hosts.value?.bindings.contains { $0.bindingID == b.bindingID } == true
     }
 
     /// 按每项的确切回执分类。
     private var tally: some View {
         let counts = OfflineSummary(phases: draft.bindings.map { desk.actions["unbind:" + $0.bindingID]?.phase })
-        return Text(tr("已下线 \(counts.done) · 待批准 \(counts.pending) · 已受理 \(counts.accepted) · 被拒 \(counts.refused) · 未知 \(counts.unknown) · 发送中 \(counts.sending) · 未发 \(counts.unsent)", "Offline \(counts.done) · Pending \(counts.pending) · Accepted \(counts.accepted) · Refused \(counts.refused) · Unknown \(counts.unknown) · Sending \(counts.sending) · Not sent \(counts.unsent)"))
+        let parts = [(counts.done, tr("已下线", "Offline")), (counts.pending, tr("待批准", "Pending")), (counts.accepted, tr("已受理", "Accepted")),
+                     (counts.refused, tr("被拒", "Refused")), (counts.unknown, tr("未知", "Unknown")), (counts.sending, tr("发送中", "Sending")),
+                     (counts.unsent, tr("未发", "Not sent"))]
+        return Text(parts.filter { $0.0 > 0 }.map { "\($0.1) \($0.0)" }.joined(separator: " · "))
             .font(Theme.Font.small.weight(.semibold)).monospacedDigit()
     }
 

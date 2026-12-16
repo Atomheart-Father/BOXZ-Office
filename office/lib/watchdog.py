@@ -4,6 +4,7 @@ The delivery worker owns the durable due row. It checks the row version and
 applies the decision in the same transaction as any system letter.
 """
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -34,6 +35,28 @@ class ToolObservation:
 class QuotaDecision:
     blocked: bool
     notify: bool
+
+
+#: How each provider says the allowance is used up, as a code or in a sentence. The one list for every host.
+#: A plain rate limit (429, "try again in a moment") is not here: it passes without anyone's help.
+_SPENT_CODE = re.compile(r"\b(?:insufficient_quota|ACCOUNT_QUOTA|QUOTA|PAYMENT_REQUIRED|usageLimitExceeded|provider\.go-limit)\b")
+_SPENT_TEXT = re.compile(
+    r"credit balance is too low|insufficient[ _](?:\w+ )?(?:balance|credits?|funds?)\b|\bquota (?:reached|exhausted)\b"
+    r"|\b(?:hit|reached|exceeded) (?:your |the )?(?:(?:weekly|monthly|5-hour) (?:usage )?|usage )limit\b|\busage limit (?:hit|reached|exceeded)\b|使用上限", re.IGNORECASE)
+_STATUS = re.compile(r"^\s*(?:Upstream status )?([1-5]\d\d)\s*:|\b(?:Error|status|HTTP)\s+([1-5]\d\d)\b", re.IGNORECASE)
+
+
+def host_error(status=None, error=None):
+    """Read the host's own words for a failed turn: (HTTP status, whether the quota is used up, which window)."""
+    text = error if isinstance(error, str) else ""
+    if status is None and (found := _STATUS.search(text)):
+        status = int(found[1] or found[2])
+    spent = status == 402 or bool(_SPENT_CODE.search(text) or _SPENT_TEXT.search(text))
+    window = None
+    if spent:
+        window = ("five_hour" if re.search(r"5[- ]hour|5\s*小时", text, re.IGNORECASE)
+                  else "weekly" if re.search(r"weekly|每周", text, re.IGNORECASE) else None)
+    return status, spent, window
 
 
 def quota_decision(

@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 4.2 统一发布与安装说明
+# BOXZ OFFICE 1.1 Preview 5 统一发布与安装说明
 
 暂存需 Git、Node、Bun、Python 3.12+，构建 macOS App 另需 Xcode。安装只使用当前用户和所选 Office home。
 
@@ -46,4 +46,4 @@ office-agy
 
 两种入口均使用 `office_request_create` 的 `kind: join` 登记并沿用既有 Office 权限。自动唤醒与 Office MCP 持久授权已在 Antigravity CLI 1.5.20 上隔离验收。
 
-只收到排队证据、崩溃前没能核实原生受理的信会保留为待核，Office 不会自动重发。AGY 1.5.19 会将部分真实提供方错误（包括 HTTP 402）作为普通聊天文本发送，并返回 `end_turn`。Office 只根据 ACP 的结构化错误确认额度耗尽，这类错误可能只显示在 AGY 原窗。
+只收到排队证据、崩溃前没能核实原生受理的信会保留为待核，Office 不会自动重发。AGY 1.5.19 会把部分提供方错误当作普通聊天文本发送，并返回 `end_turn`；对话记录里模型没有作答时，Office 会看这段文本是不是额度用完，其余错误只显示在 AGY 原窗。

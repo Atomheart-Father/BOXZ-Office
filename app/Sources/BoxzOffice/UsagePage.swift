@@ -56,7 +56,7 @@ struct UsagePage: View {
         if items.allSatisfy(\.isTemporary) { return tr("合计", "Total") }
         let n = items.filter(\.isThread).count, u = items.count - n
         let t = tr("\(n) 个线程", "\(n) \(pl(n, "thread"))")
-        return u == 0 ? t : (n == 0 ? tr("\(u) 条无绑定记录", "\(u) unbound \(pl(u, "record"))") : t + tr(" · \(u) 条无绑定记录", " · \(u) unbound"))
+        return u == 0 ? t : (n == 0 ? tr("\(u) 条找不到会话", "\(u) unbound \(pl(u, "record"))") : t + tr(" · \(u) 条找不到会话", " · \(u) unbound"))
     }
 
     @ViewBuilder private var stats: some View {

@@ -5,6 +5,7 @@ import position_knowledge
 import work_result
 import work_runnable
 from delivery import coord
+from delivery.selection import delivery_projection
 from storage import PROJECT_ARCHIVE_PREFIX
 
 
@@ -30,9 +31,14 @@ class PositionOperations:
 
     def _positions_of(self, conn, actor):
         """"这人在哪些岗位"的唯一一份：本人是现任（`position_holders.holder`），或本人就是这个岗位的会话（actor = 岗位名）。"""
-        rows = conn.execute("SELECT position FROM position_holders WHERE holder=? OR position=? ORDER BY position",
-                            (actor, actor)).fetchall()
-        return [{"role": r["position"], "holder": actor} for r in rows]
+        return sorted(work_result.principals(conn, actor) - ({actor} if not self._is_position_address(conn, actor) else set()))
+
+    def _shown_as(self, conn, who):
+        """Office 自己写的通知里怎么称呼一个人：他的第一个岗位（先项目岗位，再组织岗位），没有岗位就用原来的 ID。"""
+        row = conn.execute("SELECT position FROM position_holders WHERE (holder=? OR position=?) AND NOT EXISTS"
+                           " (SELECT 1 FROM meta WHERE k=?||project_ref) ORDER BY position=? DESC, project_ref IS NULL, position LIMIT 1",
+                           (who, who, PROJECT_ARCHIVE_PREFIX, who)).fetchone()
+        return "@" + row["position"] if row else who
 
     def position_profile(self, actor, *, position, now_ts=None):
         self._check_actor(actor)
@@ -141,7 +147,7 @@ class PositionOperations:
         person = (person or "").strip().lstrip("@")
         if self._is_position_address(conn, person) or not self._is_registered_principal(person, conn):
             raise self.CoreError("not_found", "%r 不是已登记的个人" % person, en="%r is not a registered person" % person)
-        held = ",".join(p["role"] for p in self._positions_of(conn, person)) or None
+        held = ",".join(self._positions_of(conn, person)) or None
         conn.execute("INSERT OR IGNORE INTO box_archive(box, reason, by_ref, at, position_ref, act_key) VALUES(?,?,?,?,?,?)",
                      (person, "归档个人信箱", actor, self._now(now_ts), held, act_key))
         return {"ok": True, "person": person, "position_ref": held}
@@ -218,7 +224,11 @@ class PositionOperations:
         self._reroute_pending_approvals(conn, before, now_ts)
         coord.reroute_blocked(self, conn, project, now_ts)
 
-    def _position_create_fields(self, conn, spec):
+    def _position_create_fields(self, conn, position, spec):
+        if (position in ("office", self.SYSTEM_MAIL_SENDER, self._request_user())
+                or conn.execute("SELECT 1 FROM bindings WHERE actor=? AND binding_id<>?", (position, position)).fetchone()):
+            raise self.CoreError("conflict", "%r 已是别人的信箱地址，换一个岗位名" % position,
+                                 en="%r is already somebody's mailbox; choose another position name" % position, field="position")
         duties, up = spec.get("duties") or [], spec.get("reports_to")
         if isinstance(up, str):
             up = up.strip().lstrip("@")
@@ -234,8 +244,8 @@ class PositionOperations:
         """申请里的 `create`：同一事务写岗位（职责 / 汇报岗 + 现任），再按需建项目。绑定与上岗信由调用方接着做。"""
         self._check_box_name(position, "position")
         spec, proj = create.get("position") or {}, create.get("project")
-        duties, up = self._position_create_fields(conn, spec)
-        if conn.execute("SELECT 1 FROM position_holders WHERE position=?", (position,)).fetchone():
+        duties, up = self._position_create_fields(conn, position, spec)
+        if self._is_position_address(conn, position):
             raise self.CoreError("conflict", "岗位 %r 已存在，不能再创建" % position,
                                  en="Position %r already exists" % position, position=position)
         if proj is not None and not proj.get("owner_ref"):      # 谁负责由申请写明，不替申请人默认
@@ -303,14 +313,14 @@ class PositionOperations:
         runnable = work_runnable.runnable_work(conn, who, position, person=who, now_ts=now_ts)
         from delivery import coord
         from lib import work_periodic
-        from delivery.selection import candidates, FORMAL_KINDS
+        from delivery.selection import candidates
         at = work_periodic.due.now() if now_ts is None else now_ts
         seat = conn.execute("SELECT project_ref FROM position_holders WHERE position=?", (position,)).fetchone()
         if seat and seat["project_ref"]:
             work_periodic.retarget_pending(self, conn, at, project=seat["project_ref"], handover=position)
         notices = {(row["meta"].get("work_ref"), row["meta"].get("system"))
                    for row in candidates(conn, position)
-                   if row["created_at"] is not None and row["kind"] in FORMAL_KINDS}
+                   if row["created_at"] is not None and row["wakes"]}
         for item in runnable["items"]:
             event = "review_requested" if item["action"] == "review" else "assigned"
             if event == "assigned" and (periodic := work_periodic.read(conn, item["work_ref"])):
@@ -325,7 +335,7 @@ class PositionOperations:
             pending_delegated = {
                 row["meta"].get("work_ref")
                 for row in candidates(conn, position, include_reserved=True)
-                if row["created_at"] is not None and row["kind"] in FORMAL_KINDS
+                if row["created_at"] is not None and row["wakes"]
                 and row["meta"].get("system") == "work.delegated"
             }
             for facts in waits:
@@ -350,8 +360,7 @@ class PositionOperations:
         with self._txn(read_only=True) as conn:
             full_directory = (roster or project_search) and self._runs_office(conn, actor)
             include_archived = full_directory and (project_ref is not None or project_search)
-            held = work_result._positions_held(conn, actor)
-            allowed_positions = held | {actor}
+            allowed_positions = work_result.principals(conn, actor)
             matching_positions = [name for name in allowed_positions if query and query == name.casefold()]
             contact_projects = {row["project_ref"] for row in conn.execute(
                 "SELECT project_ref FROM position_holders WHERE position IN (SELECT value FROM json_each(?))",
@@ -382,7 +391,7 @@ class PositionOperations:
                         "SELECT project_ref, assignee_ref, reviewer_ref, state, COUNT(*) AS count FROM work"
                         " WHERE project_ref=? GROUP BY assignee_ref, reviewer_ref, state", (ref,)))
                 if restricted:
-                    works = [w for w in works if work_result.may_read_work(conn, actor, w, project, holders=held)]
+                    works = [w for w in works if work_result.may_read_work(conn, actor, w, project, holders=allowed_positions)]
                 directory_only = restricted and not works
                 if directory_only and not full_directory:
                     continue
@@ -421,6 +430,9 @@ class PositionOperations:
                             name = contact["to"].removeprefix("@")
                             for state in ("Active", "Submitted"):
                                 contact[state.lower() + "_work_count"] = None if restricted else counts.get((name, state), 0)
+                            # A vacant position has no session to report its waiting mail.
+                            if not restricted and contact["kind"] == "position" and not contact["holder"]:
+                                contact["delivery_pending"] = delivery_projection(conn, name)["pending"]
                         summary.update(work_visibility="none" if directory_only else ("limited" if restricted else "full"),
                                        active_work_count=None if directory_only else totals["Active"],
                                        submitted_work_count=None if directory_only else totals["Submitted"],
@@ -526,10 +538,10 @@ class PositionOperations:
             self.storage.record_action(conn, actor, "knowledge.update", act_key, digest, result, now_ts)
             return result
 
-    def position_summaries(self, conn, positions):
+    def position_summaries(self, conn, actor):
         """`office.context` 的岗位摘要：每个**本人在任**的岗位加上职责与通用经验（别的岗位不碰）。"""
-        return [{**p, **position_knowledge.summary(conn, p["role"], self._position_spec(conn, p["role"]))}
-                for p in positions]
+        return [{"role": role, "holder": actor, **position_knowledge.summary(conn, role, self._position_spec(conn, role))}
+                for role in self._positions_of(conn, actor)]
 
     def _position_welcome(self, conn, position, recipient, change, now_ts):
         summary = position_knowledge.summary(conn, position, self._position_spec(conn, position), include_classified=False)

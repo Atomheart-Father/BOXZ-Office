@@ -324,7 +324,7 @@ class ResourceOperations:
         row["sources"] = sorted({str(_skill_source(item).resolve())
                                  for item in measured if _skill_source(item) is not None})
         row["versions"] = [{"id": row["id"], "content_sha": measured[0]["content_sha"],
-                            "content_bytes": sum(item.get("content_bytes", 0) for item in measured),
+                            "content_bytes": measured[0].get("content_bytes", 0),
                             "sources": row["sources"],
                             "source_workspace": measured[0].get("source_workspace")}]
         row["version_selection_required"] = False
@@ -556,6 +556,7 @@ class ResourceOperations:
             workspace, refs, selected, writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
             discover = self._runs_office(conn, actor)
             pending = _mcp_pending(conn)
+            missing = self._missing_workspaces(conn, project_ref, refs)
         rows = []
         if workspace is not None or project_ref is None:
             rows, _ = self._resource_catalog(workspace, writable, discover_sources=discover,
@@ -573,7 +574,17 @@ class ResourceOperations:
                 row["managed_control"]["pending_global"] = True
         return {"items": rows, "workspace_refs": list(refs), "workspace_paths": {ref: str(root) for ref, root in refs.items()},
                 "workspace_ref": selected, "shared_workspace": bool(workspace and not writable),
-                "skill_scan": skill_scan}
+                **({"missing_workspaces": missing} if missing else {}), "skill_scan": skill_scan}
+
+    def _missing_workspaces(self, conn, project_ref, present):
+        """Registered folders that are no longer there: the App can only repoint or remove them."""
+        if project_ref is None or conn.execute("SELECT 1 FROM meta WHERE k=?||?",
+                                               (PROJECT_ARCHIVE_PREFIX, project_ref)).fetchone():
+            return {}
+        mapping = read_workspace_map(self.home, conn)
+        return {ref: mapping.get(ref) or "" for (ref,) in conn.execute(
+            "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace' ORDER BY ref", (project_ref,))
+            if ref not in present}
 
     def resource_mcp_scan(self, actor, *, project_ref=None, workspace_ref=None, act_key):
         """Explicit local MCP scan: read host files, register portable definitions."""
@@ -593,8 +604,7 @@ class ResourceOperations:
                         raise self.CoreError("conflict", "项目没有已映射的本机工作区",
                                              en="The project has no mapped local workspace")
                     if not writable:
-                        raise self.CoreError("conflict", "需要该项目独有的工作区",
-                                             en="This change requires a workspace exclusive to the project")
+                        raise self._shared_workspace()
                     workspaces = []
                 else:
                     blocked = self._resource_config_roots()
@@ -606,14 +616,17 @@ class ResourceOperations:
                                     for other_project, other_root in mapped if other_project != project)
                     ]
             if workspace is not None and managed_mcp._project_targets_global(workspace, cache):
-                raise self.CoreError("conflict", "需要该项目独有的工作区",
-                                     en="This change requires a workspace exclusive to the project")
+                raise self._shared_workspace()
             if project_ref is None:
                 workspaces = [root for root in workspaces
                               if not managed_mcp._project_targets_global(root, cache)]
             result = local_mcp.scan(self.home, workspace=workspace, workspaces=workspaces, cache=cache, pending=pending)
         return {"ok": True, **result, "project_ref": project_ref,
                 "workspace_ref": selected}
+
+    def _shared_workspace(self):
+        return self.CoreError("conflict", "需要该项目独有的工作区",
+                              en="This change requires a workspace exclusive to the project")
 
     def resource_visibility(self, actor, *, resource_id, host, enabled, expected_enabled, act_key,
                             project_ref=None, workspace_ref=None):
@@ -637,7 +650,7 @@ class ResourceOperations:
         with self._txn(read_only=True) as conn:
             workspace, _, _, writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
             if not writable:
-                raise self.CoreError("conflict", "需要该项目独有的工作区", en="This change requires a workspace exclusive to the project")
+                raise self._shared_workspace()
             discover = self._runs_office(conn, actor)
         rows, controls = self._resource_catalog(workspace, writable, discover_sources=discover)
         is_mcp = any(row["id"] == resource_id and row["kind"] == "mcp" for row in rows)
@@ -774,8 +787,11 @@ class ResourceOperations:
                         write_receipt(conn, {"rolled_back": True})
                 except sqlite3.Error:
                     raise unknown() from exc
-                raise self.CoreError("conflict", "托管资源未更改，原配置已保留",
-                                     en="Managed resource was not changed. Previous settings are intact.") from exc
+                failed = {host: str(value).partition(": ")[2] or str(value)
+                          for host, value in (getattr(control, "warnings", None) or {"": exc}).items()}
+                detail = "; ".join(f"{host}: {text}" if host else text for host, text in failed.items())
+                raise self.CoreError("conflict", f"没有改动，原来的设置都在。原因：{detail}",
+                                     en=f"Nothing changed; the previous settings are intact. Reason: {detail}") from exc
             except (self.CoreError, sqlite3.Error, OSError, TypeError, AttributeError, ValueError,
                     managed_skills.NameConflict) as exc:
                 raise unknown() from exc

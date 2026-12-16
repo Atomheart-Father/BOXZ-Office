@@ -28,14 +28,17 @@ def require_text(value, what, *, limit=None):
                             en="%s must be a non-empty string" % what, field=what)
 
 
-def _positions_held(conn, actor):
-    """这个会话此刻当前任职的岗位 —— **唯一**的取值处（读权、承办、可续问的都是这一份）。
+def is_position(conn, name):
+    """A registered position may be vacant."""
+    return isinstance(name, str) and bool(name.strip()) and conn.execute(
+        "SELECT 1 FROM position_holders WHERE position=?", (name,)).fetchone() is not None
 
-    只认 `position_holders` 的现任（一岗一行，`holder` 就是当前事实）：没有"候选人"这一步。
-    """
-    return {r["position"] for r in
-            conn.execute("SELECT position FROM position_holders WHERE holder=?", (actor,)).fetchall()
-            if r["position"]}
+
+def principals(conn, actor):
+    """Everyone this session answers for: itself and the positions it holds now.
+
+    The only place that decides it. Reading, carrying, reviewing and managing Work all ask here."""
+    return {actor, *(row[0] for row in conn.execute("SELECT position FROM position_holders WHERE holder=?", (actor,)))}
 
 
 def _chunks(refs, size=200):
@@ -81,6 +84,51 @@ def require_registered_scopes(conn, project_ref, scopes):
                                    % (s, project_ref, ", ".join(sorted(registered))),
                                 project_ref=project_ref, scope=s,
                                 reason_code="workspace_not_registered")
+
+
+def _scope_list(conn, prow, scope):
+    """交付范围：没给就用这个项目**已登记的工作区**（`project_refs` 里 kind=workspace）。
+
+    不在这一层编一个目录名：范围是"能交付到哪"的判据，猜错会让正常交付被拒
+    （`repo/app/r.md` 不在 `['prj-1']` 之下）。一个都没登记时退回项目引用本身。
+    """
+    if scope is None:
+        rows = conn.execute("SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'"
+                            " ORDER BY ref", (prow["project_ref"],)).fetchall()
+        scope = [r["ref"] for r in rows] or [prow["project_ref"]]
+    if isinstance(scope, str):
+        scope = [scope]
+    if not isinstance(scope, (list, tuple)) or not scope:
+        raise ResultRefused("invalid_request", "scope 必须是非空列表或字符串",
+                            en="scope must be a non-empty list or a string", field="scope")
+    out = []
+    for s in scope:
+        if not isinstance(s, str) or not s.strip():
+            raise ResultRefused("invalid_request", "scope 每项必须是非空字符串",
+                                en="each scope item must be a non-empty string", field="scope")
+        out.append(s.strip())
+    require_registered_scopes(conn, prow["project_ref"], out)
+    return out
+
+
+def _scopes(row):
+    """这件 Work 的交付范围：多范围列有值就用它，否则退回单个 `scope_ref`。
+
+    NULL 表示"当时只有一个范围"，与"范围为空"不是同一件事，所以绝不返回空列表。
+    """
+    return json.loads(row["resource_scope_json"] or "null") or [row["scope_ref"]]
+
+
+def _outside_scope(scope, change_set):
+    # Old Work scopes may carry surrounding slashes. Artifact refs are relative.
+    scopes = {s.strip("/") for s in scope if s and s.strip("/")}
+    outside = []
+    for item in change_set:
+        if isinstance(item, dict):
+            ref = item.get("ref") or ""
+            if not scope_covers(scopes, ref.lstrip("/")):
+                outside.append(ref)
+    return outside
 
 
 def current_submissions(conn, work_refs, *, verify=True):
@@ -186,8 +234,9 @@ def check_ref_shape(ref, *, what="ref", path=True):
     """Validate logical references and the stricter subset used as artifact paths."""
     require_text(ref, what, limit=200)
     if "\n" in ref or ref != ref.strip() or (not path and any(ch.isspace() for ch in ref)):
-        raise ResultRefused("invalid_request", "%s 不能含换行或首尾空格" % what,
-                            en="%s must not contain line breaks or outer spaces" % what, field=what)
+        zh, en = ("换行或首尾空格", "line breaks or outer spaces") if path else ("空格或换行", "spaces or line breaks")
+        raise ResultRefused("invalid_request", "%s 不能含%s" % (what, zh),
+                            en="%s must not contain %s" % (what, en), field=what)
     if ref.startswith("/") or ref.endswith("/"):
         raise ResultRefused("invalid_request", "%s 不能以 / 开头或结尾" % what,
                             en="%s must not start or end with /" % what, field=what)
@@ -306,22 +355,32 @@ def record_result(conn, actor, *, work_ref, change_set, store_root, epoch, act_k
             "final": bool(final), "change_set": verified}
 
 
-def may_read_work(conn, actor, row, prow, *, management=None, holders=None):
-    """**唯一**的"这个人读不读得到这件 Work"。"""
-    if prow is None or row is None:
+def _project_row(conn, project_ref, *, or_none=False):
+    """取项目行。`or_none=True` 时项目不在就给 None，由调用方决定要不要拒绝。"""
+    prow = conn.execute("SELECT * FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
+    if prow is None and not or_none:
+        raise ResultRefused("not_found", "项目 %r 不存在" % project_ref,
+                            en="project %r does not exist" % project_ref, project_ref=project_ref)
+    return prow
+
+
+def may_read_work(conn, actor, row, prow=None, *, management=None, holders=None):
+    """**唯一**的"这个人读不读得到这件 Work"。`prow` 只是省一次查询，不给就在这里取。"""
+    if row is None:
+        return False
+    prow = prow or _project_row(conn, row["project_ref"], or_none=True)
+    if prow is None:
         return False
     if (prow["visibility"] or "shared") != "private":
         return True
     if holders is None:
-        holders = _positions_held(conn, actor)
-    if actor in (row["assignee_ref"], row["reviewer_ref"]):
-        return True
+        holders = principals(conn, actor)
     if row["assignee_ref"] in holders or row["reviewer_ref"] in holders:
         return True
     return management is not None and management(row["project_ref"])
 
 
-def require_read_work(conn, actor, row, prow, *, management=None, holders=None):
+def require_read_work(conn, actor, row, prow=None, *, management=None, holders=None):
     """读权那道门：判据只有 `may_read_work` 一处，这句话也只有一处。"""
     if not may_read_work(conn, actor, row, prow, management=management, holders=holders):
         raise ResultRefused("forbidden", "读不到这件 Work",
@@ -398,8 +457,7 @@ def _readable_submission(conn, actor, work_ref, sub_ref, management, holders):
             raise ResultRefused("invalid_request", "需要 work_ref 或 sub_ref",
                                 en="work_ref or sub_ref is required", field="work_ref")
         row = _work_row(conn, work_ref)
-    prow = conn.execute("SELECT * FROM projects WHERE project_ref=?", (row["project_ref"],)).fetchone()
-    require_read_work(conn, actor, row, prow, management=management, holders=holders)
+    require_read_work(conn, actor, row, management=management, holders=holders)
     if work_ref is not None and work_ref != row["work_ref"]:
         raise ResultRefused("invalid_request", "sub_ref 须属于指定的 Work",
                             en="sub_ref must belong to the given Work", field="sub_ref")

@@ -334,6 +334,16 @@ export function splitFlags(argv) {
 	return { values, rest };
 }
 
+const ENDPOINT_FIELDS = ["actor", "bindingId", "generation", "instance", "hostSessionRef", "authorityRef", "socketPath", "tokenFile"];
+
+/** Whether a connection opened for `a` still serves `b`. Any difference means Office issued this session a new one. */
+export const sameEndpoint = (a, b) => Boolean(a && b && ENDPOINT_FIELDS.every((key) => a[key] === b[key]));
+
+/** A saved descriptor file name back to its path, or "" when it is not one of ours. */
+export const endpointHint = (home, name) =>
+	typeof name === "string" && /^(?:[A-Za-z0-9_.-]+|~[a-f0-9]{64})\.endpoint\.json$/.test(name)
+		? join(officeHome(home), "sock", name) : "";
+
 export function nativeDescriptor(home, surface, ref) {
 	if (typeof ref !== "string") return "";
 	const native = surface === "opencode" ? /^ses_[A-Za-z0-9]+$/ : surface === "dsh" ?
@@ -423,6 +433,13 @@ export function resolveLocale(home, explicit = "") {
 	return "en";
 }
 
+/** The endpoint Office wrote for this very session. A file that names another session is refused. */
+export function openNativeEndpoint(home, surface, ref) {
+	const located = openControlledEndpoint({ descriptor: nativeDescriptor(home, surface, ref), envDescriptor: "" });
+	return !located.ok || (located.endpoint.hostSessionRef === ref && located.endpoint.bindingId === `${surface}-${ref}`)
+		? located : { ok: false, error: "endpoint_untrusted", message: "The Office endpoint belongs to another session.", sent: false };
+}
+
 export function openSession({ home, box, descriptor, locale, nativeSession } = {}) {
 	const root = officeHome(home);
 	const lang = resolveLocale(root, locale);
@@ -434,10 +451,7 @@ export function openSession({ home, box, descriptor, locale, nativeSession } = {
 	const outside = home && t && !(t === d || t.startsWith(d + sep));
 	let located;
 	if (nativeSession) {
-		const { surface, ref } = nativeSession;
-		located = openControlledEndpoint({ descriptor: nativeDescriptor(root, surface, ref), envDescriptor: "" });
-		if (located.ok && (located.endpoint.hostSessionRef !== ref || located.endpoint.bindingId !== `${surface}-${ref}`))
-			located = { ok: false, error: "endpoint_untrusted", message: "The Office endpoint belongs to another session.", sent: false };
+		located = openNativeEndpoint(root, nativeSession.surface, nativeSession.ref);
 	} else {
 		located = openControlledEndpoint({ home: root, box, descriptor, envDescriptor: outside ? "" : inherited });
 	}

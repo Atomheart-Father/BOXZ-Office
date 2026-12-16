@@ -15,17 +15,7 @@ SKIP_HELPER = "helper_in_flight"          # 名下的帮手还在干，交回或
 SKIP_SELF_REVIEW = "self_review"          # 自己交的，不能自己审
 SKIP_UNIT = "unit_not_mine"               # 问的那个投递单元不是本人的任职
 
-#: 当前持岗的取值处只有 `work_result._positions_held` 一处：读权、承办、可续问的是同一句。
-from work_result import _chunks, _positions_held, current_submissions  # noqa: E402,F401
-
-
-def _holders(conn, actor):
-    """这个会话此刻**替谁**承办：本人 + 本人现任的岗位。
-
-    `unit` 不在这里 —— 它是"问哪个单元的队"，不是身份。把它当身份加进来，任何人只要在参数里
-    写一个岗位地址就能领走那个岗位的全部待办，这正是受控入口不允许的自报身份。
-    """
-    return {actor} | _positions_held(conn, actor)
+from work_result import _chunks, current_submissions, principals  # noqa: E402,F401
 
 
 def _open_rows(conn, holders, *, preview=False):
@@ -93,9 +83,9 @@ def is_draft_submission(state, sub_final):
     return state in (WORK_PLANNED, WORK_OPEN[0]) and not bool(sub_final)
 
 
-def can_replace_submission(state, sub_final, submitter):
-    """Whether the current holder may publish over an existing effective submission."""
-    return submitter is True or is_draft_submission(state, sub_final)
+def can_replace_submission(state, submission, submitter):
+    """Whether the current holder may publish: nothing is pending, it is a draft, or it is their own."""
+    return submission is None or submitter is True or is_draft_submission(state, submission["final"])
 
 
 def can_review_submission(state, submission, submitter):
@@ -187,10 +177,10 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
         if not isinstance(unit, str) or not unit:
             raise ValueError("runnable_work takes a non-empty unit or None")
         # 只能替本人或本人现任的岗位回答（与 `letter.accept` 的单元合同同一口径）。
-        if unit != actor and unit not in _positions_held(conn, actor):
+        if unit not in principals(conn, actor):
             return {"actor": actor, "unit": unit, "count": 0, "items": [],
                     "skipped": {SKIP_UNIT: 1}, "at": now_ts}
-    holders = {unit} if unit is not None else _holders(conn, actor)
+    holders = {unit} if unit is not None else principals(conn, actor)
     rows = _open_rows(conn, holders, preview=preview_limit is not None)
     deps = _open_dependencies(conn, [r["work_ref"] for r in rows])
     helpers = _helpers_in_flight(conn, [r["work_ref"] for r in rows if r["state"] == WORK_OPEN[0]])
@@ -256,8 +246,7 @@ def runnable_work(conn, actor, unit=None, *, now_ts=None, person=None, preview_l
             if not mine:
                 skip(SKIP_NOT_MINE)
                 continue
-            if sub is not None and not can_replace_submission(
-                    row["state"], sub["final"], submitter_states.get((ref, sub["sub_ref"]))):
+            if not can_replace_submission(row["state"], sub, sub and submitter_states.get((ref, sub["sub_ref"]))):
                 skip(SKIP_NOT_MINE)
                 continue
             action = "publish"

@@ -33,8 +33,8 @@ struct WorkPage: View {
                     }
                     if case .done = desk.mainWork, desk.mainWork.fact != nil {
                         HStack {
-                            BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadMainWork(cursor: desk.mainWorkCursor) } }
-                            if desk.mainWorkCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadMainWork(cursor: nil) } } }
+                            BoxButton(title: tr("重试", "Retry")) { loadWork(desk.mainWorkCursor) }
+                            PageButtons(cursor: desk.mainWorkCursor, next: nil, go: loadWork)
                         }
                     }
                     RecurringWorkSection(desk: desk, project: tab)
@@ -80,15 +80,13 @@ struct WorkPage: View {
                     if let note = workVisibility.note { Text(note) }
                 }
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize()
-                if desk.mainWorkCursor != nil {
-                    BoxButton(title: tr("首页", "First")) { Task { await desk.loadMainWork(cursor: nil) } }
-                }
-                if list.hasMore, let next = list.nextCursor {
-                    BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadMainWork(cursor: next) } }
-                }
+                PageButtons(cursor: desk.mainWorkCursor, next: list.nextCursor, go: loadWork)
             }
         }
     }
+
+    private func loadWork(_ cursor: String?) { Task { await desk.loadMainWork(cursor: cursor) } }
+    private func loadReviews(_ cursor: String?) { Task { await desk.loadReviews(cursor: cursor) } }
 
     /// 待你审核的活：点一件打开抽屉，通过 / 退回在那里（原来的审核入口）。
     private var reviewList: some View {
@@ -97,29 +95,15 @@ struct WorkPage: View {
               VStack(alignment: .leading, spacing: 0) {
               if page.items.isEmpty { Text(tr("本页没有可审核的 Work", "No reviewable Work on this page")).foregroundStyle(Theme.ink3) }
               ForEach(page.items) { w in
-                Button { desk.openWork(w.ref) } label: {
-                    HStack(spacing: 12) {
-                        WorkMark(state: w.state)
-                        Text(w.ref).font(Theme.Font.mono)
-                        Text(w.objective).font(Theme.Font.f14).lineLimit(1)
-                        Spacer(minLength: 0)
-                        Text(workAssigneeName(w, desk: desk)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                    }
-                    .padding(.vertical, 9).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).focusRing()
-                .overlay(alignment: .bottom) { Rule() }
+                WorkLine(row: w, trailing: workAssigneeName(w, desk: desk)) { desk.openWork(w.ref) }
               }
-              HStack {
-                  if desk.reviewCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadReviews(cursor: nil) } } }
-                  if let next = page.nextCursor, page.hasMore { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadReviews(cursor: next) } } }
-              }.padding(.top, 12)
+              PageButtons(cursor: desk.reviewCursor, next: page.nextCursor, go: loadReviews).padding(.top, 12)
               }
             }
             if case .done = desk.reviews, desk.reviews.fact != nil {
                 HStack {
-                    BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadReviews(cursor: desk.reviewCursor) } }
-                    if desk.reviewCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadReviews(cursor: nil) } } }
+                    BoxButton(title: tr("重试", "Retry")) { loadReviews(desk.reviewCursor) }
+                    PageButtons(cursor: desk.reviewCursor, next: nil, go: loadReviews)
                 }.padding(.top, 12)
             }
         }
@@ -421,4 +405,26 @@ struct FlowLayout: Layout {
 @MainActor
 func workAssigneeName(_ work: WorkRow, desk: DeskModel) -> String {
     work.temporaryWorker ? tr("临时工", "Temporary worker") : desk.seatName(work.assignee)
+}
+
+/// One Work on one line: what it is, then who or when. Opens the Work.
+struct WorkLine: View {
+    let row: WorkRow
+    let trailing: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                WorkMark(state: row.state)
+                Text(row.ref).font(Theme.Font.mono)
+                Text(row.objective).font(Theme.Font.f14).lineLimit(1)
+                Spacer(minLength: 0)
+                Text(trailing).font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize()
+            }
+            .padding(.vertical, 9).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focusRing()
+        .overlay(alignment: .bottom) { Rule() }
+    }
 }

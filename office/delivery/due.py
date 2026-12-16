@@ -384,8 +384,8 @@ def settle_tool_deadline(conn, *, call, due_version: int, observation,
             "letter_id": notify(conn, fired) if first else None}
 
 
-def batch_units_for(recipients, *, touched=None, informational=False) -> list:
-    """The logical units that need a `due(batch)` after one letter, in the caller's order."""
+def batch_units_for(recipients, *, touched=None) -> list:
+    """The logical units that need a `due(batch)` after one letter that wakes, in the caller's order."""
     units, seen = [], set()
     for r in recipients or ():
         if not isinstance(r, dict):
@@ -402,14 +402,12 @@ def batch_units_for(recipients, *, touched=None, informational=False) -> list:
             continue
         seen.add(unit)
         units.append(unit)
-    if informational:
-        return []
     return units
 
 
-def arm_batch_for_recipients(conn, recipients, *, touched=None, informational=False,
+def arm_batch_for_recipients(conn, recipients, *, touched=None,
                              now_ts: float | None = None, owner_ref=None) -> list:
-    """`batch_units_for` + `arm_batch`, so the letter writer states its intent in one call."""
+    """`batch_units_for` + `arm_batch`, in one call."""
     at = now() if now_ts is None else float(now_ts)
-    units = batch_units_for(recipients, touched=touched, informational=informational)
+    units = batch_units_for(recipients, touched=touched)
     return [arm_batch(conn, unit, at, owner_ref=owner_ref, now_ts=at) for unit in units]

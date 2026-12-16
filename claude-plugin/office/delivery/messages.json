@@ -9,11 +9,11 @@
     "no_reply_need": "不用回复",
     "no_reply_join": "；",
     "read_instruction": "先用 office_letter_read 逐封读正文。",
-    "reply_instruction": "需要回信时用 office_letter_send，在 reply_to 填原信编号。",
+    "reply_instruction": "需要回信时用 office_letter_send，在 reply_to 填原信编号。只是答复就不填 intent，要对方接着办事填 request。",
     "tool_batch": "邮局送达以下信件编号：",
     "work_assigned": {
       "subject": "新 Work：{work_ref}",
-      "body": "你被派了一件 Work：{work_ref}\n目标：{detail}\n验收和岗位经验（如有）随读信结果的 work 一起返回，直接开工，完成后按要求提交。要材料或历史再用 office_work_get；要等外部输入就用 Work 的 wait 状态。",
+      "body": "你被派了一件 Work：{work_ref}\n目标：{detail}\n验收和岗位经验（如有）随读信结果的 work 一起返回，直接开工，完成后按要求提交。交付说明会自动送给派活的人，不用另写信汇报。要材料或历史再用 office_work_get；要等外部输入就用 Work 的 wait 状态。",
       "need": "开始并提交这件 Work"
     },
     "work_unblocked": {
@@ -57,54 +57,54 @@
       "need": "审核当前提交"
     },
     "delivery_unconfirmed": {
-      "subject": "投递超时：{unit}",
-      "body": "信件 {ref} 到期 20 分钟仍未确认受理。请检查该单元的原生会话或额度状态。原信仍在收件箱。",
-      "need": "核查投递阻塞并安排受理"
+      "subject": "信还没送到：{unit}",
+      "body": "信件 {ref} 等了 20 分钟，{unit} 还没收到。看看它的会话是不是关着，或者额度用完了。信还在它的收件箱里，会话恢复后会自动送。",
+      "need": "看看它为什么收不到信"
     },
     "delivery_unconfirmed_vacant": {
-      "subject": "岗位空缺，行动信待处理：{unit}",
-      "body": "信件 {ref} 到达已超过 20 分钟，但岗位当前没有可受理的现任。请项目经理安排受理。原信仍在收件箱。",
-      "need": "核查投递阻塞并安排受理"
+      "subject": "岗位空着，信没人收：{unit}",
+      "body": "信件 {ref} 等了 20 分钟，{unit} 现在没人在岗。安排人上岗，信会自动送到。",
+      "need": "安排人上岗"
     },
     "delivery_unconfirmed_quota": {
-      "subject": "额度阻断，行动信待处理：{unit}",
-      "body": "信件 {ref} 到达已超过 20 分钟，宿主额度阻断中。请处理额度或安排恢复。原信仍在收件箱。",
-      "need": "核查投递阻塞并安排受理"
+      "subject": "对方没额度，信没送到：{unit}",
+      "body": "信件 {ref} 等了 20 分钟，{unit} 的额度用完了。额度恢复后信会自动送。",
+      "need": "等额度恢复，或改派急活"
     },
     "quota": {
-      "subject": "额度受限：{actor}",
-      "body": "{actor} 的宿主报告额度耗尽（status={status}，窗口={window}），自动投递已暂停，待办保留。请按用户授权决定套餐安排；承办人可在原宿主继续。",
-      "need": "统筹"
+      "subject": "额度用完：{actor}",
+      "body": "{actor} 的额度用完了，邮局先不叫醒它，信照收。它恢复后信会自动补送。",
+      "need": "等额度恢复，或改派急活"
     },
     "turn_failed": {
-      "subject": "宿主回合失败：{actor}",
-      "body": "{actor} 的宿主报告回合最终失败：{reason}。请核查并协调处理。",
-      "need": "统筹"
+      "subject": "会话出错停了：{actor}",
+      "body": "{actor} 这一轮出错停了：{reason}。它手上的活可能停着。",
+      "need": "让它接着做，或改派"
     },
     "turn_interrupted": {
-      "subject": "回合中断，有 Work 待处理：{actor}",
-      "body": "{actor} 的宿主报告回合中断，原因未核实，仍有可办 Work。请核查是否需要协调。",
-      "need": "统筹"
+      "subject": "会话中断，活没做完：{actor}",
+      "body": "{actor} 这一轮被中断了，原因不明。它手上还有能做的 Work。",
+      "need": "让它接着做，或改派"
     },
     "idle_work": {
-      "subject": "空闲且有可办 Work：{actor}",
-      "body": "{actor} 的宿主报告空闲，当前仍有可办 Work。请核查并协调。",
-      "need": "统筹"
+      "subject": "停下了，活没做完：{actor}",
+      "body": "{actor} 已经停下来，手上还有能做的 Work。",
+      "need": "问问它，或改派"
     },
     "tool_stall": {
       "subject": "可能卡住了：{actor}",
-      "body": "{actor} 有命令一直没结束，约半小时没有动静，它也没在做别的事。请核查。",
-      "need": "统筹"
+      "body": "{actor} 有一条命令一直没结束，约半小时没有动静，它也没在做别的事。",
+      "need": "看看那条命令，需要就让它停掉"
     },
     "work_blocked": {
-      "subject": "阻塞待统筹：{work_ref}",
-      "body": "{work_ref} 被承办人 {assignee} 声明阻塞。\n目标：{objective}\n等待理由：{reason}\n等待对象：{on}\n可解环的人：{who}\n先读 office_work_get，再决定改派、催办或取消。",
-      "need": "统筹解除这件 Work 的阻塞"
+      "subject": "Work 被卡住：{work_ref}",
+      "body": "{work_ref} 被承办人 {assignee} 声明阻塞。\n目标：{objective}\n等待理由：{reason}\n等待对象：{on}\n能解开的人：{who}\n先读 office_work_get，再决定改派、催办或取消。",
+      "need": "解开这件 Work 的阻塞"
     },
     "work_blocked_unmanaged": {
-      "subject": "阻塞待统筹：{work_ref}",
-      "body": "{project_ref} 有待统筹的阻塞，但没有有效的项目管理授权。请恢复授权并交给负责经理。",
-      "need": "恢复此项目的管理授权并安排阻塞统筹"
+      "subject": "Work 被卡住：{work_ref}",
+      "body": "{project_ref} 有受阻的 Work，现在没有经理能接手（空缺、没额度或暂停收信）。请安排一位经理。",
+      "need": "给项目安排能接手的经理"
     },
     "work_still_blocked": {
       "subject": "阻塞仍未解除：{work_ref}",
@@ -113,8 +113,8 @@
     },
     "work_still_blocked_unmanaged": {
       "subject": "阻塞仍未解除：{work_ref}",
-      "body": "{work_ref} 的等待已到截止时间，仍被阻塞。当前没有有效的项目管理授权，请恢复授权并交给负责经理。",
-      "need": "恢复此项目的管理授权并安排阻塞统筹"
+      "body": "{work_ref} 的等待已到截止时间，仍被阻塞，现在没有经理能接手。请安排一位经理。",
+      "need": "给项目安排能接手的经理"
     },
     "work_delegated": {
       "subject": "请接手一处阻塞：{work_ref}",
@@ -128,19 +128,47 @@
     },
     "request_pending": {
       "subject": "申请待批：{ref}",
-      "body": "{applicant} 提了申请 {ref}（{item}，目标 {target}，版本 {version}）：{reason}\n用 office_request_decide 处理，request_ref={ref}，expected_version={version}。",
+      "body": "{applicant} 提了申请 {ref}。\n{item}：{target}\n理由：{reason}",
       "need": "批准、拒绝，或转上一级"
+    },
+    "request_how": "\n用 office_request_decide 处理，request_ref={ref}，expected_version={version}。",
+    "telegram": {
+      "paired": "连上了。给你的信和待批的申请会发到这里。",
+      "help": "回信：直接回复那封信。\n审批：点信下面的按钮。\n写给某个岗位：发 /contacts 打开通讯录，点一下就能写。记得地址，也可以直接发“@岗位 内容”。",
+      "contacts": "通讯录",
+      "office": "邮局",
+      "pick": "写给谁？点一下。",
+      "manager": "经理",
+      "vacant": "空缺",
+      "write": "写给 {to}：直接回复这条消息。",
+      "need": "需要：",
+      "approve": "同意",
+      "refuse": "拒绝",
+      "cancel": "取消",
+      "confirm": "确认",
+      "confirm_approve": "要同意 {ref} 吗？想写原因，就直接回复这条消息。",
+      "confirm_refuse": "要拒绝 {ref} 吗？想写原因，就直接回复这条消息。",
+      "cancelled": "没有处理 {ref}。",
+      "done": "{ref} 已同意并执行。",
+      "refused": "{ref} 已拒绝。",
+      "pending": "已记下你的同意。{ref} 还有项没批完。",
+      "use_buttons": "请先点“同意”或“拒绝”。想写原因，就回复随后那条确认消息。",
+      "sent": "已发出。",
+      "text_only": "现在只认文字。"
     },
     "request_done": {
       "subject": "申请已批准：{ref}",
-      "body": "{ref} 已由 {by} 批准并执行。"
+      "body": "{ref} 已由 {by} 批准并执行。",
+      "need": "接着做之前等批的事"
     },
     "request_refused": {
       "subject": "申请被拒绝：{ref}",
-      "body": "{ref} 被 {by} 拒绝。原因：{reason}"
+      "body": "{ref} 被 {by} 拒绝。原因：{reason}",
+      "need": "看原因，再决定怎么办"
     },
     "request_items": {
-      "position": "岗位与绑定",
+      "holder": "任职",
+      "retire": "撤掉岗位",
       "project": "新建项目",
       "project_archive": "归档或恢复项目",
       "manager": "经理岗（管理项目）",
@@ -185,11 +213,11 @@
     "no_reply_need": "no reply needed",
     "no_reply_join": "; ",
     "read_instruction": "Read with office_letter_read.",
-    "reply_instruction": " To reply, set reply_to to the original letter ID.",
+    "reply_instruction": " To reply, set reply_to to the original letter ID. Leave intent out if you only answer; use request if they must act next.",
     "tool_batch": "Office delivered these letters:",
     "work_assigned": {
       "subject": "New work: {work_ref}",
-      "body": "You have been assigned {work_ref}.\nObjective: {detail}\nReading this letter also returns the acceptance and position knowledge, if any, under work: start right away and submit when done. Use office_work_get for materials or history. Record a wait if blocked.",
+      "body": "You have been assigned {work_ref}.\nObjective: {detail}\nReading this letter also returns the acceptance and position knowledge, if any, under work: start right away and submit when done. Your delivery note goes to whoever assigned it, so no separate report letter is needed. Use office_work_get for materials or history. Record a wait if blocked.",
       "need": "Start and submit the work"
     },
     "work_unblocked": {
@@ -233,44 +261,44 @@
       "need": "Review the current submission"
     },
     "delivery_unconfirmed": {
-      "subject": "Delivery overdue: {unit}",
-      "body": "Letter {ref} is still unaccepted 20 minutes after it was due. Check that unit's native session or quota. The letter remains in its inbox.",
-      "need": "Inspect blocked delivery and arrange handling"
+      "subject": "Mail not received: {unit}",
+      "body": "Letter {ref} has waited 20 minutes and {unit} has not received it. Its session may be closed or out of quota. The letter stays in its inbox and is delivered once the session is back.",
+      "need": "Find out why it gets no mail"
     },
     "delivery_unconfirmed_vacant": {
-      "subject": "Vacant position with pending action mail: {unit}",
-      "body": "Letter {ref} has waited over 20 minutes and the position has no incumbent. Ask the project-authorized manager to arrange handling. The letter remains in its inbox.",
-      "need": "Inspect blocked delivery and arrange handling"
+      "subject": "Nobody holds the position: {unit}",
+      "body": "Letter {ref} has waited 20 minutes and nobody holds {unit}. Appoint someone and the letter is delivered.",
+      "need": "Appoint someone"
     },
     "delivery_unconfirmed_quota": {
-      "subject": "Quota-blocked action mail: {unit}",
-      "body": "Letter {ref} has waited over 20 minutes while the host is quota-blocked. Resolve or restore quota. The letter remains in its inbox.",
-      "need": "Inspect blocked delivery and arrange handling"
+      "subject": "Out of quota, mail waiting: {unit}",
+      "body": "Letter {ref} has waited 20 minutes because {unit} is out of quota. It is delivered once quota returns.",
+      "need": "Wait for quota, or reassign urgent work"
     },
     "quota": {
-      "subject": "Quota exhausted: {actor}",
-      "body": "{actor} is out of quota (status={status}, window={window}). Automatic delivery is paused and pending mail is kept. Arrange the plan as the user authorized; the assignee can continue in the same host.",
-      "need": "Coordinate"
+      "subject": "Out of quota: {actor}",
+      "body": "{actor} is out of quota. Office has stopped waking it and keeps its mail, which is delivered once it recovers.",
+      "need": "Wait for quota, or reassign urgent work"
     },
     "turn_failed": {
-      "subject": "Turn failed: {actor}",
-      "body": "The host reports that a turn of {actor} failed: {reason}. Check it and coordinate.",
-      "need": "Coordinate"
+      "subject": "Session stopped on an error: {actor}",
+      "body": "A turn of {actor} failed: {reason}. Its work may be standing still.",
+      "need": "Have it continue, or reassign"
     },
     "turn_interrupted": {
-      "subject": "Turn interrupted with open Work: {actor}",
-      "body": "The host reports an interrupted turn of {actor}, cause unverified. Runnable Work remains. Check whether it needs coordinating.",
-      "need": "Coordinate"
+      "subject": "Session interrupted, work unfinished: {actor}",
+      "body": "A turn of {actor} was interrupted, cause unknown. It still has Work it can do.",
+      "need": "Have it continue, or reassign"
     },
     "idle_work": {
-      "subject": "Idle with runnable Work: {actor}",
-      "body": "The host reports {actor} idle while runnable Work remains. Check it and coordinate.",
-      "need": "Coordinate"
+      "subject": "Stopped with work unfinished: {actor}",
+      "body": "{actor} has stopped and still has Work it can do.",
+      "need": "Ask it, or reassign"
     },
     "tool_stall": {
       "subject": "May be stuck: {actor}",
-      "body": "{actor} has a command that has not ended and has been quiet for about half an hour, and nothing else is happening. Check it.",
-      "need": "Coordinate"
+      "body": "{actor} has a command that has not ended and has been quiet for about half an hour, and nothing else is happening.",
+      "need": "Look at the command and have it stopped if needed"
     },
     "work_blocked": {
       "subject": "Work blocked: {work_ref}",
@@ -279,8 +307,8 @@
     },
     "work_blocked_unmanaged": {
       "subject": "Work blocked: {work_ref}",
-      "body": "{project_ref} has blocked Work and no one is authorized to manage the project. Restore the authorization and hand this to the manager.",
-      "need": "Restore project management and have the blocked Work coordinated"
+      "body": "{project_ref} has blocked Work and no manager can take it now: vacant, out of quota or paused. Arrange one.",
+      "need": "Arrange a manager who can take this project"
     },
     "work_still_blocked": {
       "subject": "Still blocked: {work_ref}",
@@ -289,8 +317,8 @@
     },
     "work_still_blocked_unmanaged": {
       "subject": "Still blocked: {work_ref}",
-      "body": "{work_ref} is still blocked past its deadline and no one is authorized to manage the project. Restore the authorization and hand this to the manager.",
-      "need": "Restore project management and have the blocked Work coordinated"
+      "body": "{work_ref} is still blocked past its deadline and no manager can take it now. Arrange one.",
+      "need": "Arrange a manager who can take this project"
     },
     "work_delegated": {
       "subject": "Please unblock: {work_ref}",
@@ -304,30 +332,58 @@
     },
     "request_pending": {
       "subject": "Request to decide: {ref}",
-      "body": "{applicant} filed {ref} ({item}, target {target}, version {version}): {reason}\nUse office_request_decide with request_ref={ref}, expected_version={version}.",
+      "body": "{applicant} filed {ref}.\n{item}: {target}\nReason: {reason}",
       "need": "Approve, refuse or pass up"
+    },
+    "request_how": "\nUse office_request_decide with request_ref={ref}, expected_version={version}.",
+    "telegram": {
+      "paired": "Connected. Letters and requests for you arrive here.",
+      "help": "To answer a letter, reply to it.\nTo decide a request, use its buttons.\nTo write to a position: send /contacts and tap it. If you know the address, send \"@position message\".",
+      "contacts": "Contacts",
+      "office": "Office",
+      "pick": "Who do you want to write to?",
+      "manager": "manager",
+      "vacant": "vacant",
+      "write": "To write to {to}, reply to this message.",
+      "need": "Needed: ",
+      "approve": "Approve",
+      "refuse": "Refuse",
+      "cancel": "Cancel",
+      "confirm": "Confirm",
+      "confirm_approve": "Approve {ref}? To give a reason, reply to this message.",
+      "confirm_refuse": "Refuse {ref}? To give a reason, reply to this message.",
+      "cancelled": "{ref} was left undecided.",
+      "done": "{ref} approved and carried out.",
+      "refused": "{ref} refused.",
+      "pending": "Your approval is recorded; {ref} still has items to decide.",
+      "use_buttons": "Press Approve or Refuse first. To give a reason, reply to the message that follows.",
+      "sent": "Sent.",
+      "text_only": "Only text works for now."
     },
     "request_done": {
       "subject": "Request approved: {ref}",
-      "body": "{by} approved {ref} and it was carried out."
+      "body": "{by} approved {ref} and it was carried out.",
+      "need": "Continue what was waiting for this approval"
     },
     "request_refused": {
       "subject": "Request refused: {ref}",
-      "body": "{by} refused {ref}. Reason: {reason}"
+      "body": "{by} refused {ref}. Reason: {reason}",
+      "need": "Read the reason and decide what next"
     },
     "request_items": {
-      "position": "position and binding",
-      "project": "new project",
-      "project_archive": "archive or restore a project",
-      "manager": "manager position (runs the project)",
-      "deactivate": "archive a personal mailbox (bindings and positions stay)",
-      "unbind": "revoke someone's binding",
-      "pause": "pause a session's mail",
-      "resume": "resume a session's mail",
-      "broadcast": "broadcast to everyone",
-      "read_mail": "read the named letters in a mailbox",
-      "join": "open a personal mailbox",
-      "workspace": "register a workspace folder"
+      "holder": "Appointment",
+      "retire": "Close a position",
+      "project": "New project",
+      "project_archive": "Archive or restore a project",
+      "manager": "Manager position (runs the project)",
+      "deactivate": "Archive a personal mailbox (bindings and positions stay)",
+      "unbind": "Revoke someone's binding",
+      "pause": "Pause a session's mail",
+      "resume": "Resume a session's mail",
+      "broadcast": "Broadcast to everyone",
+      "read_mail": "Read the named letters in a mailbox",
+      "join": "Open a personal mailbox",
+      "workspace": "Register a workspace folder"
     },
     "position_duties": {
       "subject": "Duties updated: @{position}",

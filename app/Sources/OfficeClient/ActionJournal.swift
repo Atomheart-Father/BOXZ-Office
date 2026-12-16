@@ -9,14 +9,17 @@ public struct ActionJournal {
         var subject: String
         var text: String
         var need: String
+        var kind: LetterKind?
         var actKey: String
         init(_ a: ActionState) {
-            intent = a.intent; subject = a.subject; text = a.text; need = a.need
+            intent = a.intent; subject = a.subject; text = a.text; need = a.need; kind = a.kind
             actKey = a.actKey
         }
         var action: ActionState {
             var a = ActionState(intent: intent, subject: subject, text: text, need: need, actKey: actKey,
                                 phase: .unknown(detail: tr("上次发送结果未知", "Previous result unknown")))
+            // Saved by an App that had no choice of kind: it wrote FYI, or left a reply's need blank.
+            a.kind = kind ?? (["", "FYI"].contains(need.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) ? .fyi : .request)
             a.mayHaveCommitted = true
             return a
         }
@@ -28,26 +31,32 @@ public struct ActionJournal {
         let digest = SHA256.hash(data: Data((actor + "\0" + endpointIdentity).utf8)).map { String(format: "%02x", $0) }.joined()
         file = directory.appendingPathComponent(digest + ".json")
     }
-    private func locked<T>(_ body: () throws -> T) throws -> T {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let fd = open(file.path + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_uid == getuid(), (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_mode & 0o077 == 0, flock(fd, LOCK_EX) == 0 else { throw POSIXError(.EACCES) }
-        defer { flock(fd, LOCK_UN) }
-        return try body()
-    }
-    private func read() throws -> [String: ActionState] {
-        let fd = open(file.path, O_RDONLY | O_NOFOLLOW)
+    /// 打开一个只属于本人的普通文件；不存在时返回 nil（仅限不创建的打开）。
+    private func openPrivate(_ path: String, _ flags: Int32) throws -> Int32? {
+        let fd = open(path, flags | O_NOFOLLOW, 0o600)
         if fd < 0 {
-            if errno == ENOENT { return [:] }
+            if errno == ENOENT, flags & O_CREAT == 0 { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_uid == getuid(), (info.st_mode & S_IFMT) == S_IFREG,
               info.st_mode & 0o077 == 0 else { close(fd); throw POSIXError(.EACCES) }
+        return fd
+    }
+    private func openLock(_ path: String) throws -> Int32 {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard let fd = try openPrivate(path, O_RDWR | O_CREAT) else { throw POSIXError(.EIO) }
+        return fd
+    }
+    private func locked<T>(_ body: () throws -> T) throws -> T {
+        let fd = try openLock(file.path + ".lock")
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw POSIXError(.EACCES) }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+    private func read() throws -> [String: ActionState] {
+        guard let fd = try openPrivate(file.path, O_RDONLY) else { return [:] }
         let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: true).readToEnd() ?? Data()
         return try JSONDecoder().decode([String: Entry].self, from: data).mapValues(\.action)
     }
@@ -89,14 +98,9 @@ public struct ActionJournal {
 
     /// 同入口只允许一个进程持有在途尝试；进程退出自动释放，不阻塞其他入口。
     public func attempt(_ key: String, action: ActionState, send: () -> WriteOutcome) throws -> Attempt {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        let fd = open(file.path + "." + digest + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let fd = try openLock(file.path + "." + digest + ".lock")
         defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_uid == getuid(), (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_mode & 0o077 == 0 else { throw POSIXError(.EACCES) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             if errno == EWOULDBLOCK || errno == EAGAIN { return .busy }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

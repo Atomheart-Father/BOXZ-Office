@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 4.2 工具与 CLI 参考
+# BOXZ OFFICE 1.1 Preview 5 工具与 CLI 参考
 
 [English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [宿主接入与行为差异](HOSTS.md)
 
@@ -27,7 +27,7 @@
 |---|---|---|
 | `office_letter_list` | 列收件箱，新的在前，默认个人箱。delivery_unresolved 的信不要自己重发。 | `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_read` | 读一封信。读过不等于办完。 | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
-| `office_letter_send` | 写信，intent 三选一：fyi 不叫醒；notify 叫醒对方来看、不用回；request 叫醒且要对方办事或答复。答复正在等你的人用 notify，只是说“收到”的信不用发。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。 | `to`, `subject*`, `intent*`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
+| `office_letter_send` | 写信，写新信必填 intent，三选一：fyi 不叫醒；notify 叫醒对方来看、不用回；request 叫醒且要对方办事或答复。回信不用填：对方要过答复就会叫醒他，否则不叫醒。只是说“收到”的信不用发。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。 | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | 投递开始前，改或撤回自己发的信。 | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
 | `office_letter_archive` | 归档来信，只是整理，不算办完，也不通知谁。办结的信会自动归档。 | `letter_id*`, `unit` |
 
@@ -38,7 +38,7 @@
 | `office_work_list` | 查 Work，接到要求先看有没有原单。role=managed 加项目可看管理清单和统筹经验。 | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | 打开一件 Work，看目标、材料和可用动作。助手的回执已经答了问题就直接用。临时工的交付被退回后由经理接手。复审时把 review_compare_to 交给 office_work_read 看改动。 | `work_ref*`, `history`, `material`, `source`, `cursor` |
 | `office_work_create` | 在和用户共用的待办清单里记一件。用户的一个需求就是一件 Work，现在做不了的用 planned=true。填 parent_work_ref 和 temporary=true，便宜的临时工就在后台做其中一块，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。 | `project_ref`, `parent_work_ref`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能用 references，要续做就另建一件并关联。待审的先退回或撤回再改。 | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `reason`, `on`, `note` |
+| `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能用 references，要续做就另建一件并关联。待审的先退回或撤回再改。 | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
 | `office_work_publish` | 存稿或交付成果。达到要求才用 final=true 正式交付，有审核人时邮局会送审。退回后在原 Work 改好再交。回执 notification 里的人邮局已经通知，不用再写信。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_withdraw` | 撤回自己还没审的提交。 | `work_ref*`, `sub_ref*` |
 | `office_work_read` | 读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。 | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
@@ -68,7 +68,7 @@
 | 工具 | 用途 | 字段 |
 |---|---|---|
 | `office_usage_read` | 看自己或项目的模型用量。 | `project_ref`, `group_by`, `limit`, `cursor` |
-| `office_release_status` | 看各窗口加载的邮局版本、额度和投递情况。 | `project_ref` |
+| `office_release_status` | 看各窗口加载的邮局版本、额度和投递情况。outdated=true 的还在用旧版，要重开；running=false 的进程已退出，不用管。 | `project_ref` |
 | `office_resource_list` | 列本机 Skills 和 MCP。 | `project_ref`, `workspace_ref` |
 | `office_resource_set` | 开关一个本机 Skill 或 MCP。若提示归档的工作区离线，接回后再关一次。 | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
 
@@ -89,7 +89,7 @@ office_work_review({ work_ref: "prj-1/W1", sub_ref: "prj-1/W1/S2", decision: "ac
 等待与解除：
 
 ```js
-office_work_update({ work_ref: "prj-1/W2", action: "wait", reason: "等对方给接口密钥", on: "供应商" })
+office_work_update({ work_ref: "prj-1/W2", action: "wait", note: "等对方给接口密钥", on: "供应商" })
 office_coord_respond({ item: "<阻塞通知的信件编号>", choice: "delegate" })
 office_work_update({ work_ref: "prj-1/W2", action: "continue", note: "密钥已到" })
 ```

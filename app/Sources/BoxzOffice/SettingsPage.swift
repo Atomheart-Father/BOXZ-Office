@@ -45,13 +45,13 @@ struct SettingsPage: View {
                     ActionBox(desk: desk, key: "admin-approval")
                     if desk.adminApproval.value?.hasApprover == false {
                         row(tr("管理员会话", "Admin session"), sub: nil) {
-                            Text(tr("请先绑定管理员会话", "Assign an admin session first"))
+                            Text(tr("请先让一个会话担任管理员", "Assign an admin session first"))
                                 .font(Theme.Font.body).foregroundStyle(Theme.ink2)
                         }
                     }
                 }
                 section(tr("投递", "Delivery")) {
-                    row(tr("合批时间", "Batch window"), sub: nil) {
+                    row(tr("攒信时间", "Batch window"), sub: nil) {
                         if let current = desk.batchWindowSeconds {
                             batchWindowField(current)
                         } else {
@@ -59,7 +59,7 @@ struct SettingsPage: View {
                         }
                     }
                     if desk.batchWindowSeconds != nil {
-                        Text(tr("0 秒跳过合批等待。", "Set to 0 to skip the batching delay."))
+                        Text(tr("新信先攒这么久，再一起送。填 0 就马上送。", "New letters wait this long, then arrive together. Set to 0 to send at once."))
                             .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 8)
                     }
                     ActionBox(desk: desk, key: batchAction)
@@ -73,6 +73,7 @@ struct SettingsPage: View {
                     }
                     .onChange(of: [assistantHostDraft, assistantDraft]) { desk.cancelAction(assistantAction) }
                 }
+                section("Telegram") { TelegramSetting(desk: desk) }
                 section(tr("界面", "Interface")) {
                     row(tr("语言", "Language"), sub: nil) {
                         Segmented(options: [("zh", "中文"), ("en", "English")],
@@ -100,8 +101,8 @@ struct SettingsPage: View {
             BoxPicker(title: tr("宿主", "Host"), selection: Binding(get: { host }, set: { value in
                 assistantHostDraft = value
                 assistantDraft = value == profile.host ? profile.model : ""
-            }), options: [("", tr("关闭", "Off"))] + desk.assistantHosts.map { ($0, assistantHostName($0)) }
-                + missing.map { ($0, assistantHostName($0) + tr("（未安装）", " (uninstalled)")) })
+            }), options: [("", tr("关闭", "Off"))] + desk.assistantHosts.map { ($0, hostName($0)) }
+                + missing.map { ($0, hostName($0) + tr("（未安装）", " (uninstalled)")) })
             .disabled(waiting != nil)
         }
         if !host.isEmpty {
@@ -138,7 +139,7 @@ struct SettingsPage: View {
                 get: { batchDraft?.text ?? String(current) },
                 set: { batchDraft = (batchDraft?.expected ?? current, $0) }
             ))
-            .accessibilityLabel(tr("合批秒数", "Batch window in seconds"))
+            .accessibilityLabel(tr("攒信秒数", "Batch window in seconds"))
             .textFieldStyle(.plain).font(Theme.Font.mono)
             .multilineTextAlignment(.trailing)
             .padding(8).frame(width: 88)
@@ -188,11 +189,20 @@ struct SettingsPage: View {
     }
 
     private func row<C: View>(_ label: String, sub: String?, @ViewBuilder _ trailing: () -> C) -> some View {
+        SettingRow(label: label, sub: sub) { trailing() }
+    }
+}
+
+struct SettingRow<C: View>: View {
+    let label: String
+    let sub: String?
+    @ViewBuilder let trailing: C
+    var body: some View {
         HStack(spacing: 0) {
             Text(label).font(Theme.Font.bodyBold).frame(width: 198, alignment: .leading)
             if let sub { Text(sub).font(Theme.Font.f14).foregroundStyle(Theme.ink2) }
             Spacer(minLength: 16)
-            trailing()
+            trailing
         }
         .frame(minHeight: 70)
         .overlay(alignment: .bottom) { Rule() }
@@ -200,7 +210,7 @@ struct SettingsPage: View {
 }
 
 /// 分段按钮（设计稿 .seg）：44 高，选中的是 ink 实心。
-private struct Segmented: View {
+struct Segmented: View {
     let options: [(String, String)]
     @Binding var selection: String
     var disabled: Set<String> = []
@@ -218,9 +228,4 @@ private struct Segmented: View {
             }
         }
     }
-}
-
-func assistantHostName(_ host: String) -> String {
-    ["codex": "Codex", "claude": "Claude Code", "pi": "Pi", "opencode": "OpenCode",
-     "dsh": "DeepSeek Harness", "agy": "Antigravity CLI"][host] ?? host
 }

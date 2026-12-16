@@ -1,0 +1,54 @@
+// What every host adapter reports in the same shape. An adapter copies what its host said; Core decides what it means.
+
+import { managerInstructions } from "./office_tool_spec.mjs";
+
+/** Who Office says this session is, or undefined when it does not answer at once. */
+export function askContext(core) {
+	const read = core.handle({ op: "office.context", include_todo: false }).then((res) => res?.result ?? res, () => undefined);
+	return Promise.race([read, new Promise((late) => { setTimeout(late, 1500).unref?.(); })]);
+}
+
+/** A manager's guidance for a host that builds its prompt for each run. Ask before the run, then read the text. */
+export function managerGuide(locale) {
+	let context;
+	return {
+		async ask(core) { const now = await askContext(core); if (now?.positions) context = now; },
+		text: () => managerInstructions(locale(), context),
+	};
+}
+
+/** The host's own code and words for a failed turn. Whether that means the quota is used up is Core's call. */
+export function hostError(...parts) {
+	const text = parts.filter((part) => typeof part === "string" || Number.isInteger(part)).join(": ").slice(0, 600);
+	return text ? { error: text } : {};
+}
+
+export const httpStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599 ? { status: value } : {};
+
+const RECEIPT_FIELDS = { office_work_publish: "sub_ref", office_work_review: "review_ref" };
+
+/** The submission or review a finished tool call made, from its result as an object or as text; "" for anything else. */
+export function receiptRef(tool, result) {
+	const name = Object.keys(RECEIPT_FIELDS).find((known) => String(tool ?? "").includes(known));
+	if (!name) return "";
+	let body = result;
+	if (typeof body === "string") try { body = JSON.parse(body); } catch { return ""; }   // a refusal is prose
+	const ref = body?.ok !== false && body?.[RECEIPT_FIELDS[name]];
+	return typeof ref === "string" ? ref.trim() : "";
+}
+
+const count = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
+
+/**
+ * One model call's usage, from the host's own message id and counts, or null when it counted nothing.
+ * Tokens written to the cache are input, and reasoning is output. A call that produced exactly one Work
+ * receipt belongs to that receipt.
+ */
+export function usageEntry({ id, at, model, refs, input, cacheWrite, output, reasoning, cache }) {
+	const add = (base, extra) => count(base) === undefined ? undefined : count(base) + (count(extra) ?? 0);
+	const tokens = { in: add(input, cacheWrite), out: add(output, reasoning), cache: count(cache) };
+	if (!id || !Object.values(tokens).some(Boolean)) return null;
+	const [ref] = refs?.size === 1 ? refs : [];
+	return { entry_id: id, tokens, ...(Number.isFinite(at) ? { at } : {}),
+		...(typeof model === "string" && model ? { model } : {}), ...(ref ? { ref } : {}) };
+}

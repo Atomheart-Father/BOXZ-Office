@@ -63,6 +63,7 @@ struct ResourcesPage: View {
     @State private var pendingSharedPath: String?
     @State private var pendingSharedExpected: String?
     @State private var confirmingSharedChange = false
+    @State private var pendingRemoval: String?
     @State private var unknownWorkspace: (ref: String, path: String, expectedPath: String?, project: String?, key: String)?
     @State private var selectedVersions: [String: String] = [:]
 
@@ -122,13 +123,6 @@ struct ResourcesPage: View {
             scanFeedback
             PanelBody(panel: inventory) { result in
                 VStack(alignment: .leading, spacing: 0) {
-                    if result.sharedWorkspace {
-                        Text(tr("这个工作区的资源设置只读。", "Resource settings for this workspace are read-only."))
-                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.bottom, 12)
-                    } else if project != nil && result.workspaceRef == nil {
-                        Text(tr("这个项目没有已映射的本机工作区。", "This project has no mapped local workspace."))
-                            .font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                    }
                     let readOnly = result.sharedWorkspace || (project != nil && result.workspaceRef == nil)
                     resourceList("Skills", items: result.items(ofKind: "skill"),
                                  workspace: result.workspaceRef, expanded: $skillsOpen, readOnly: readOnly)
@@ -180,6 +174,17 @@ struct ResourcesPage: View {
             Text(tr("修改该共享目录会同时影响共用它的项目。",
                     "Changing this shared folder also affects every project using it."))
         }
+        .confirmationDialog(tr("移除工作区“\(pendingRemoval ?? "")”？", "Remove workspace “\(pendingRemoval ?? "")”?"),
+                            isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
+                            titleVisibility: .visible, presenting: pendingRemoval) { ref in
+            Button(tr("取消", "Cancel"), role: .cancel) {}
+            Button(tr("移除", "Remove"), role: .destructive) {
+                submitWorkspace(ref: ref, path: "", expectedPath: nil, remove: true)
+            }
+        } message: { _ in
+            Text(tr("只从这个项目里移除，文件夹和里面的文件都不动。",
+                    "This only takes it out of the project. The folder and its files stay."))
+        }
     }
 
     /// 扫描范围写在按钮下面，避免把「全局」和「当前项目工作区」混成一个动作。
@@ -217,10 +222,16 @@ struct ResourcesPage: View {
                         Chip(text: tr("跳过 \(summary.skipped)", "Skipped \(summary.skipped)"),
                              style: summary.skipped > 0 ? .dashed : .plain)
                     }
-                    if summary.conflicts > 0 || summary.skipped > 0 {
-                        Text(tr("冲突或跳过的条目未登记，原设置保持不变。修改宿主配置中的同名条目后，点右上角刷新重试。",
-                                "Conflicting or skipped entries were not added; existing settings are unchanged. Edit the same-name entry in the host configuration, then choose Refresh in the top bar."))
+                    if summary.conflicts > 0 {
+                        Text(tr("冲突的条目未登记，原设置保持不变。修改宿主配置中的同名条目后，点右上角刷新重试。",
+                                "Conflicting entries were not added; existing settings are unchanged. Edit the same-name entry in the host configuration, then choose Refresh in the top bar."))
                             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                    }
+                    let skipped = scanReport?.skipped.compactMap { item in skipReason(item.reason).map { "\(item.name)（\($0)）" } } ?? []
+                    if !skipped.isEmpty {
+                        let names = Array(Set(skipped)).sorted().joined(separator: tr("、", ", "))
+                        Text(tr("没有登记，留在原处：", "Left where they are: ") + names)
+                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 if let report = scanReport, !report.conflicts.isEmpty {
@@ -230,6 +241,17 @@ struct ResourcesPage: View {
             .padding(.top, 8)
         } else if let scanNotice {
             Text(scanNotice).font(Theme.Font.small).foregroundStyle(Theme.ink2).padding(.top, 8)
+        }
+    }
+
+    /// 邮局自己的条目和工具插件自带的不用说明。
+    private func skipReason(_ code: String) -> String? {
+        switch code {
+        case "credentials": tr("带密钥或私有参数", "keys or private arguments")
+        case "external": tr("外网地址", "external address")
+        case "host-relative-launch": tr("只有原来的工具能启动", "only its own tool can start it")
+        case "invalid": tr("写法不认识", "unrecognised format")
+        default: nil
         }
     }
 
@@ -276,7 +298,7 @@ struct ResourcesPage: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(tr("本机目录", "Local folder")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
             if let project {
-                Text(mappedPath ?? tr("未映射", "Not mapped"))
+                Text(mappedPath ?? tr("还没选文件夹", "No folder yet"))
                     .font(Theme.Font.small).foregroundStyle(Theme.ink2)
                     .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                     .help(project)
@@ -294,12 +316,28 @@ struct ResourcesPage: View {
                 BoxButton(title: tr("修改目录", "Change folder"), disabled: editing) {
                     chooseWorkspaceFolder(change: workspace, expectedPath: mappedPath)
                 }
+                if project != nil {
+                    BoxButton(title: tr("移除", "Remove"), disabled: editing) { pendingRemoval = workspace }
+                }
             }
             BoxButton(title: tr("新增工作区", "Add workspace"), disabled: editing) {
                 chooseWorkspaceFolder(change: nil, expectedPath: nil)
             }
         }
         .padding(.bottom, 8)
+        ForEach((inventory.value?.missingWorkspaces ?? [:]).sorted { $0.key < $1.key }, id: \.key) { ref, path in
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(tr("文件夹不在了：\(ref)", "Folder not found: \(ref)")).font(Theme.Font.small).foregroundStyle(Theme.bad)
+                Text(path).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                Spacer(minLength: 8)
+                BoxButton(title: tr("修改目录", "Change folder"), disabled: editing) {
+                    chooseWorkspaceFolder(change: ref, expectedPath: path)
+                }
+                BoxButton(title: tr("移除", "Remove"), disabled: editing) { pendingRemoval = ref }
+            }
+            .padding(.bottom, 8)
+        }
     }
 
     private var scanScopeText: String {
@@ -314,19 +352,19 @@ struct ResourcesPage: View {
         guard inventory.value != nil else {
             return tr("扫描范围：\(projectName)（读取工作区…）", "Scan scope: \(projectName) (loading workspace…)")
         }
-        return tr("扫描范围：\(projectName)（无已映射工作区）", "Scan scope: \(projectName) (no mapped workspace)")
+        return tr("扫描范围：\(projectName)（还没有工作区）", "Scan scope: \(projectName) (no workspace yet)")
     }
 
     private var scanBlockedReason: String? {
         guard project != nil else { return nil }
         guard let inventory = inventory.value else { return nil }
         if inventory.workspaceRef == nil {
-            return tr("这个项目没有已映射的本机工作区，无法扫描。",
-                      "This project has no mapped local workspace, so it cannot be scanned.")
+            return tr("这个项目还没有工作区，先在这里新增一个。",
+                      "This project has no workspace yet. Add one here first.")
         }
         if inventory.sharedWorkspace {
-            return tr("这个工作区的资源设置只读，不能登记扫描结果。",
-                      "Resource settings are read-only in this workspace, so scan results cannot be registered here.")
+            return tr("这个文件夹被几个项目共用，或放着全局设置，这里只能看，不能改。",
+                      "Several projects share this folder, or it holds global settings, so it is read-only here.")
         }
         return nil
     }
@@ -370,12 +408,12 @@ struct ResourcesPage: View {
         } else {
             pendingWorkspacePath = url.path
             // 逻辑名不能含空白（Core 的 check_ref 规则）；默认把目录名里的空白换成连字符，仍可在弹窗里改。
-            newWorkspaceName = url.lastPathComponent.replacingOccurrences(of: " ", with: "-")
+            newWorkspaceName = url.lastPathComponent.split(whereSeparator: \.isWhitespace).joined(separator: "-")
             addingWorkspace = true
         }
     }
 
-    private func submitWorkspace(ref: String, path: String, expectedPath: String?) {
+    private func submitWorkspace(ref: String, path: String, expectedPath: String?, remove: Bool = false) {
         let ref = ref.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ref.isEmpty else {
             error = tr("请填写工作区逻辑名", "Enter a workspace name")
@@ -383,22 +421,26 @@ struct ResourcesPage: View {
         }
         editing = true
         error = nil
+        reloadNotice = nil
         let writes = desk.writes, project = project
         let actKey = workspaceActKey(reusing: unknownWorkspace, ref: ref, path: path,
                                      expectedPath: expectedPath, project: project)
         Task {
             let result = await Task.detached {
                 writes.setWorkspace(ref: ref, path: path, projectRef: project,
-                                    reason: tr("从 App 选择工作区目录", "Choose workspace directory from the App"),
-                                    expectedPath: expectedPath, actKey: actKey)
+                                    reason: remove ? tr("从 App 移除工作区", "Remove the workspace from the App")
+                                        : tr("从 App 选择工作区目录", "Choose workspace directory from the App"),
+                                    expectedPath: expectedPath, remove: remove, actKey: actKey)
             }.value
             switch result {
             case .done(let done):
                 unknownWorkspace = nil
+                if project != nil, project == self.project, done.state != "pending" { workspace = remove ? nil : ref }
                 reload()
                 reloadNotice = done.state == "pending"
                     ? tr("工作区申请已提交，等待批准。", "Workspace request submitted; waiting for approval.")
-                    : tr("工作区映射已更新。", "Workspace mapping updated.")
+                    : remove ? tr("工作区“\(ref)”已移除，文件没有动。", "Workspace “\(ref)” removed; its files are untouched.")
+                    : tr("工作区文件夹已更新。", "Workspace folder updated.")
             case .refused(_, let message, _, _), .notConnected(let message):
                 unknownWorkspace = nil
                 error = message
@@ -614,7 +656,7 @@ struct ResourcesPage: View {
             parts.append(tr("待应用", "Not applied"))
         } else if item.hasMatchedHost || item.managedControl?.canToggle == true {
             // 可写且不需要同步，说明清单已经接受了当前意图；不再只凭缺省字段猜。
-            parts.append(tr("已应用", "Applied"))
+            parts.append(item.managedControl?.enabled == false ? tr("已关闭", "Off") : tr("已应用", "Applied"))
         }
         if !readOnly, item.action != nil, !item.unavailableHosts.isEmpty {
             let names = item.unavailableHosts.map(hostName).joined(separator: ", ")
@@ -631,6 +673,7 @@ struct ResourcesPage: View {
               intent.project == project, intent.workspace == selectedWorkspace else { return }
         editing = true
         error = nil
+        reloadNotice = nil
         let workspaceSelection = workspace
         let workspace = intent.workspace
         let project = project, writes = desk.writes, reads = desk.reads
@@ -644,7 +687,7 @@ struct ResourcesPage: View {
                                                 project: project, workspace: workspace, actKey: intent.key) {
                 case .done(let done):
                     let detail = done.warnings.sorted { $0.key < $1.key }
-                        .map { "\(hostName($0.key)): \($0.value)" }.joined(separator: "\n")
+                        .map { "\(hostName($0.key)): \(switchResultText($0.value))" }.joined(separator: "\n")
                     return (nil, false, done.partial ? (detail.isEmpty ? tr("部分宿主未完成", "Some hosts were not updated")
                         : tr("已更新。未更新的：\n", "Updated. Not updated:\n") + detail) : nil)
                 case .refused(_, let message, _, _), .notConnected(let message):
@@ -679,6 +722,14 @@ struct ResourcesPage: View {
             error = message
             show(result, project: project, workspace: workspaceSelection)
             editing = false
+        }
+    }
+
+    private nonisolated func switchResultText(_ raw: String) -> String {
+        switch raw {
+        case "unsupported": tr("不支持", "Not supported")
+        case "unsupported: can only be switched off globally": tr("只能在全局关", "Can only be switched off globally")
+        default: raw.replacing(#/^(?:conflict|error): /#, with: "")
         }
     }
 

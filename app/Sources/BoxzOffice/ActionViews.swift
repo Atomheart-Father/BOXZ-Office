@@ -49,9 +49,9 @@ struct ActionBox: View {
 
     @ViewBuilder private func editor(_ a: ActionState) -> some View {
         Text(a.intent.title).font(Theme.Font.bodyBold)
-        if case .decide(let ref, let version, _) = a.intent {
-            if let request, request.ref == ref, request.version == version { requestParameters(request) }
-            else { Text(tr("申请版本已变化，请重新读取", "The request changed; reload it")).font(Theme.Font.small) }
+        // The row above already shows what is being decided; only a newer version needs saying.
+        if case .decide(let ref, let version, _) = a.intent, request?.ref != ref || request?.version != version {
+            Text(tr("申请版本已变化，请重新读取", "The request changed; reload it")).font(Theme.Font.small)
         }
         if case .archive(let id) = a.intent {
             Text(tr("归档信件：", "Archive letter: ") + id + (a.subject.isEmpty ? "" : " · " + a.subject))
@@ -60,14 +60,27 @@ struct ActionBox: View {
         if let to = a.intent.recipient {
             Text(tr("收件人 \(to)", "To \(to)")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
             field(tr("主题", "Subject"), text: Binding(get: { desk.actions[key]?.subject ?? "" }, set: { desk.actions[key]?.subject = $0 }), lines: 1)
-            let needHint = a.intent.needRequired
-                ? tr("需要对方做什么（必填，可写 FYI）", "What you need from them (required, or FYI)")
-                : tr("需要对方做什么（留空则仅告知）", "What you need from them (blank sends as FYI)")
-            field(needHint, text: Binding(get: { desk.actions[key]?.need ?? "" }, set: { desk.actions[key]?.need = $0 }), lines: 1)
+            let composing = if case .compose = a.intent { true } else { false }
+            if composing {
+                Picker(tr("这封信", "This letter"), selection: Binding(get: { desk.actions[key]?.kind ?? .request }, set: { desk.actions[key]?.kind = $0 })) {
+                    ForEach(LetterKind.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden()
+                Text(a.kind.hint).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+            }
+            if a.kind == .request {
+                field(composing ? tr("需要对方做什么（必填）", "What you need from them (required)")
+                                : tr("还要对方做什么（可不写）", "Anything else you need from them (optional)"),
+                      text: Binding(get: { desk.actions[key]?.need ?? "" }, set: { desk.actions[key]?.need = $0 }), lines: 1)
+            }
         }
         if a.intent.needsText {
-            let hint = a.intent.textRequired ? tr("必填", "Required") : tr("原因（可不写）", "Reason (optional)")
-            let placeholder = if case .positionDuties = a.intent { tr("每行一条职责", "One duty per line") } else { hint }
+            let placeholder = switch a.intent {
+            case .positionDuties: tr("每行一条职责", "One duty per line")
+            case .review: tr("退回原因（必填）", "Why you return it (required)")
+            case .decide: tr("原因（可不写）", "Reason (optional)")
+            default: tr("正文（必填）", "Message (required)")
+            }
             field(placeholder,
                   text: Binding(get: { desk.actions[key]?.text ?? "" }, set: { desk.actions[key]?.text = $0 }),
                   lines: 3)
@@ -123,13 +136,12 @@ struct RequestList: View {
     @ObservedObject var desk: DeskModel
     var body: some View {
         VStack(alignment: .leading) {
-        if desk.requestCursor != nil { BoxButton(title: tr("回到首页", "First page")) { Task { await desk.loadRequests(cursor: nil) } } }
+        PageButtons(cursor: desk.requestCursor, next: desk.requests.value?.nextCursor) { cursor in Task { await desk.loadRequests(cursor: cursor) } }
         if case .done = desk.requests, desk.requests.value == nil { BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadRequests(cursor: desk.requestCursor) } } }
         PanelBody(panel: desk.requests) { page in
             VStack(alignment: .leading, spacing: 0) {
                 if page.items.isEmpty { Text(tr("无", "None")).font(Theme.Font.body).foregroundStyle(Theme.ink3) }
                 ForEach(page.items) { RequestRow(desk: desk, request: $0) }
-                if let next = page.nextCursor { BoxButton(title: tr("下一页", "Next page")) { Task { await desk.loadRequests(cursor: next) } } }
             }
         }
         }
@@ -141,13 +153,13 @@ enum Labels {
     static func requestKind(_ k: String) -> String {
         switch k {
         case "manager": tr("经理岗", "Manager position")
-        case "holder": tr("岗位持有人", "Position holder")
+        case "holder": tr("任职", "Appointment")
         case "retire": tr("撤销岗位", "Retire position")
         case "project": tr("项目", "Project")
         case "project_archive": tr("项目归档或恢复", "Archive or restore project")
-        case "workspace": tr("工作区映射", "Workspace mapping")
+        case "workspace": tr("工作区文件夹", "Workspace folder")
         case "join": tr("恢复上线 / 会话加入", "Rejoin / Session join")
-        case "unbind": tr("解除会话绑定", "Release session")
+        case "unbind": tr("会话下线", "Take session offline")
         case "pause": tr("暂停收信", "Pause mail")
         case "resume": tr("恢复收信", "Resume mail")
         case "deactivate": tr("归档个人信箱", "Archive personal mailbox")
@@ -159,6 +171,34 @@ enum Labels {
     /// 提交状态：认得的才译，不认得的原样显示。
     static func submissionState(_ s: String) -> String {
         switch s { case "effective": tr("生效", "Effective"); case "accepted": tr("已通过", "Accepted"); case "returned": tr("已退回", "Returned"); case "replaced": tr("已替换", "Replaced"); default: s }
+    }
+}
+
+/// What starts an action: gone while the action is open in its ActionBox.
+struct ActionStart<Buttons: View>: View {
+    @ObservedObject var desk: DeskModel
+    let key: String
+    @ViewBuilder let buttons: Buttons
+    var body: some View {
+        if desk.actions[key] == nil {
+            HStack(spacing: 8) {
+                buttons
+                HeldMark(desk: desk, key: key)
+            }
+        }
+    }
+}
+
+/// Paging for a list that remembers where it is: back to the first page, on to the next.
+struct PageButtons: View {
+    let cursor: String?
+    let next: String?
+    let go: (String?) -> Void
+    var body: some View {
+        HStack(spacing: 8) {
+            if cursor != nil { BoxButton(title: tr("回到首页", "First page")) { go(nil) } }
+            if let next { BoxButton(title: tr("下一页", "Next page")) { go(next) } }
+        }
     }
 }
 
@@ -190,7 +230,10 @@ private struct RequestRow: View {
             }
             let target = r.target == r.applicant ? nil : r.target
             let position = r.position == r.target ? nil : r.position
-            Text(desk.seatName(r.applicant) + (target.map { " → " + desk.seatName($0) } ?? "") + (position.map { "  " + $0 } ?? ""))
+            // Who asks, for whom, for which position. A session asking to join is named as on the hosts page.
+            let names = [r.applicant, target].compactMap { $0 }.map(desk.seatName) + (position.map { ["@" + $0] } ?? [])
+            Text(r.kind == "join" ? hostName(r.applicant.components(separatedBy: "-").first) + " · " + r.applicant.suffix(6)
+                 : names.joined(separator: " → "))
                 .font(Theme.Font.bodyBold).lineLimit(2)
             if !r.reason.isEmpty { Text(r.reason).font(Theme.Font.f14).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true) }
             if !r.details.isEmpty { Text(r.details.joined(separator: " · ")).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
@@ -200,15 +243,14 @@ private struct RequestRow: View {
                     Text(body).font(Theme.Font.f14).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if canApprove && desk.actions[key] == nil {
-                HStack(spacing: 8) {
+            if canApprove {
+                ActionStart(desk: desk, key: key) {
                     BoxButton(title: tr("同意", "Approve")) {
                         desk.beginAction(key, .decide(ref: r.ref, version: r.version, decision: .approve))
                     }
                     BoxButton(title: tr("拒绝", "Refuse")) {
                         desk.beginAction(key, .decide(ref: r.ref, version: r.version, decision: .refuse))
                     }
-                    HeldMark(desk: desk, key: key)
                 }
                 .padding(.top, 4)
             }
@@ -222,7 +264,7 @@ private struct RequestRow: View {
 
 @ViewBuilder private func requestParameters(_ request: PendingRequest) -> some View {
     if request.kind == "deactivate" {
-        Text(tr("归档个人信箱后不再接收新信，历史信仍可读；会话绑定和岗位授权不会撤销。", "The personal mailbox stops receiving new mail; existing mail remains readable. Session bindings and position authority remain active."))
+        Text(tr("归档个人信箱后不再接收新信，历史信仍可读；会话仍然在线，岗位也不变。", "The personal mailbox stops receiving new mail; existing mail remains readable. The session stays online and keeps its positions."))
             .font(Theme.Font.f14.weight(.semibold))
     }
     if let cancel = request.cancelWork {

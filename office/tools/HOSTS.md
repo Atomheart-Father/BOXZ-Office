@@ -1,10 +1,10 @@
-# BOXZ OFFICE 1.1 Preview 4.2 六宿主接入与行为差异
+# BOXZ OFFICE 1.1 Preview 5 六宿主接入与行为差异
 
 [English](HOSTS.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md)
 
 BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿主的原生接入通道、空闲唤醒、忙时插入、授权边界与资源投影存在差异。所有宿主均通过 `office_request_create({ "kind": "join", "reason": "..." })` 开通个人信箱，身份由受控端点注入。
 
-> **工具说明刷新**：MCP 协议为 `listChanged=false`，运行中的客户端不会自动收到新工具说明；**说明文字在重连或重载后更新，工具返回与系统信即时生效**。工作区映射用 `office_request_create(kind="workspace")`：新增留空 `params.expected_path`（撞名拒绝），确认改指已有映射时传原路径 `params.expected_path`（并发改动以 `workspace_changed` 拒绝）。
+> **工具说明刷新**：MCP 协议为 `listChanged=false`，运行中的客户端不会自动收到新工具说明；**说明文字在重连或重载后更新，工具返回与系统信即时生效**。工作区映射用 `office_request_create(kind="workspace")`：新增留空 `params.expected_path`（撞名拒绝），确认改指已有映射时传原路径 `params.expected_path`（并发改动以 `workspace_changed` 拒绝），移除传 `params={project_ref, remove:true}`（不删文件）。
 
 ---
 
@@ -33,6 +33,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 ### Claude Code
 - **配置与升级**：安装器检测 `claude` 后在 `$CLAUDE_CONFIG_DIR`（默认 `~/.claude`）写入 `office-plugin` 与 `settings.json` 钩子。升级后请**关闭窗口并以新进程 `claude --resume` 重开会话**（不要使用同进程 `/restart`，它不会重新触发 `SessionStart` 唤醒等待钩子），再用 `office_whoami` 核对版本。
 - **行为说明**：空闲时自动唤醒原会话；忙时通过 `PostToolBatch` 钩子在当前工具批次返回后注入合批信件。Claude Desktop 回退对话后自动沿用原 Office 绑定；用量统计覆盖 64 MB 尾部窗口及最近 24 小时内的子代理记录。
+- **插件库版本**：`boxz-office` 插件给先装邮局、后装 Claude Code 的人用。安装器已经接好时它自动停用，不会出现两套工具；没装邮局时只提示去哪里下载。
 
 ### Pi
 - **配置与升级**：安装器检测 `pi` 后在 `$PI_CODING_AGENT_DIR`（默认 `~/.pi/agent`）安装 `extensions/office-tools.ts`。升级后可在**原会话直接执行 `/reload`** 加载新版扩展，再用 `office_whoami` 确认 `loaded.version`。
@@ -56,12 +57,12 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 - **已知限制**：
   - 持久授权适用于 `office-agy` 为会话配置的 Office MCP。通过普通 `agy` 或外部 ACP 客户端调用时，沿用该客户端的授权流程。同名的其他 MCP 服务不会继承授权。
   - 若投递仅留有排队证据但在核实原生受理前进程异常退出，该信件会保持待核（`delivery_unresolved`），Office 不会自动重发。
-  - `agy` 1.5.19 会将部分提供方错误（包括 HTTP 402）作为普通文本输出并返回 `end_turn`；Office 仅依据 ACP 结构化错误确认额度耗尽，此类错误可能仅在 AGY 原窗口可见。
+  - `agy` 1.5.19 会将部分提供方错误（包括 HTTP 402）作为普通文本输出并返回 `end_turn`；对话记录里模型没有作答时，Office 会看这段文本是不是额度用完，是就通知经理；其余此类错误只在 AGY 原窗口可见。
 
 ---
 
 ## 升级后重载与版本核对
 
 安装器更新的是本机入口与后台服务；已经在运行中的宿主长连接可能仍停留在旧版。升级完成后：
-1. 按对应宿主原生方式重载（Pi 可在原会话用 `/reload`；Claude Code 须关闭窗口以新进程 `--resume` 重开，勿用 `/restart`；DSH 需完全重启；其余宿主按原生方式重连或重启）。
-2. 在会话中调用 `office_whoami({})` 检查 `loaded.version`，或在 App「宿主」页 / `office_release_status` 核对各绑定是否已上报新版本。未上报即视为「未知」。
+1. 按对应宿主原生方式重载（Pi 可在原会话用 `/reload`；Claude Code 须关闭窗口以新进程 `--resume` 重开，勿用 `/restart`；DSH 需完全重启；OpenCode 退出应用后还要重启它的后台服务，命令见安装结束时的提示；其余宿主按原生方式重连或重启）。
+2. 在会话中调用 `office_whoami({})` 检查 `loaded.version`，或在 App「宿主」页 / `office_release_status` 核对。还在用旧版的会标出来（`outdated=true`），进程已退出的不算（`running=false`）。未上报即视为「未知」。

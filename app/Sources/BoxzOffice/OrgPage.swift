@@ -204,7 +204,7 @@ private struct SeatRow: View {
                         if let submitted = party.submittedWorkCount, submitted > 0 { Text(tr("待审 \(submitted)", "In review \(submitted)")) }
                     } else { Text(tr("进行中 Work 未知", "Active Work unknown")) }
                 }
-                Text(pendingDeliveryText(desk.deliveryPending(mailbox)))
+                Text(pendingDeliveryText(desk.deliveryPending(mailbox) ?? party.deliveryPending))
             }
             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
             ForEach(personalMailboxes, id: \.self) { address in
@@ -244,7 +244,7 @@ private struct UnassignedBlock: View {
             Button { desk.unassignedOpen.toggle() } label: {
                 HStack(spacing: 12) {
                     Text(desk.unassignedOpen ? "−" : "+").font(Theme.Font.mono.weight(.bold)).frame(width: 14)
-                    Text(tr("未分配绑定", "Unassigned bindings")).font(Theme.Font.rowTitle)
+                    Text(tr("没有岗位的会话", "Sessions without a position")).font(Theme.Font.rowTitle)
                     Text(panel.text { "\($0.count)" }).font(Theme.Font.count).foregroundStyle(Theme.ink2)
                 }
                 .contentShape(Rectangle())

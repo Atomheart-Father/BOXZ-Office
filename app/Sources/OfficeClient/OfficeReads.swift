@@ -16,6 +16,7 @@ enum ReadOp: String {
     case hosts = "release.status"
     case usage = "usage.read"
     case resourceInventory = "resource.inventory"
+    case telegram = "telegram.status"
 }
 
 public struct NativeResourceHost: Decodable, Sendable, Identifiable {
@@ -149,6 +150,8 @@ public struct NativeResourceInventory: Decodable, Sendable {
     public let sharedWorkspace: Bool
     /// 逻辑工作区名 → 本机绝对路径；旧服务不返回 = nil。
     public var workspacePaths: [String: String]? = nil
+    /// 已登记但文件夹不在了的工作区：名 → 原路径；没有就不返回。
+    public var missingWorkspaces: [String: String]? = nil
 
     public func items(ofKind kind: String) -> [NativeResource] {
         items.filter { $0.kind == kind }
@@ -187,16 +190,8 @@ public struct LetterRow: Sendable, Equatable, Identifiable {
         self.deliveryTakeover = deliveryTakeover; self.contentVersion = contentVersion
     }
 
-    /// 申请类的系统信（只在"待批权限"里处理，信件列表不重复显示）：后端给了 system_kind 就只认那两类；
-    /// R5 上线前后端不给 system_kind（nil）：按结构判——系统发的、要回复的信（这里本来就回不了，要去"待批权限"处理）。
-    /// 不按标题猜；批准 / 拒绝的回执（不要回复）照常留在信件页。
-    public var isRequestNotice: Bool {
-        switch systemKind {
-        case "request.pending", "request.to_user": true
-        case nil: system && needsReply
-        default: false
-        }
-    }
+    /// 申请类的系统信只在"待批权限"里处理，信件列表不重复显示。批准 / 拒绝的回执照常留在信件页。
+    public var isRequestNotice: Bool { ["request.pending", "request.to_user"].contains(systemKind) }
 }
 
 extension Inbox {
@@ -215,6 +210,8 @@ public struct Party: Sendable, Equatable, Identifiable {
     public internal(set) var isVacant = false
     public internal(set) var activeWorkCount: Int? = nil
     public internal(set) var submittedWorkCount: Int? = nil
+    /// 空缺岗位没有会话，待投递数由项目明细给出。
+    public internal(set) var deliveryPending: Int? = nil
     public var id: String { to + "/" + roles.joined(separator: ",") }
 }
 
@@ -492,7 +489,8 @@ public struct OfficeReads: Sendable {
                   holder: p["holder"] as? String, roles: p["roles"] as? [String] ?? [],
                   isVacant: p["kind"] as? String == "position" && p["holder"] is NSNull,
                   activeWorkCount: p["active_work_count"] as? Int,
-                  submittedWorkCount: p["submitted_work_count"] as? Int)
+                  submittedWorkCount: p["submitted_work_count"] as? Int,
+                  deliveryPending: p["delivery_pending"] as? Int)
         }
     }
 
@@ -633,7 +631,7 @@ public struct OfficeReads: Sendable {
         args["target"] = target
         args["limit"] = 20
         args["cursor"] = cursor
-        if archived { args["archived_only"] = true }
+        if archived { args["archived_only"] = true } else if target == nil { args["without_requests"] = true }
         if withWaitingCount { args["with_waiting_count"] = true }
         return call(.letter, args) { r in
             guard let box = r["box"] as? String, let rows = r["letters"] as? [[String: Any]] else { return nil }
