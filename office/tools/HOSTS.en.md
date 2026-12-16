@@ -1,10 +1,10 @@
-# BOXZ OFFICE 1.1 Preview 4.2 Six-Host Integration & Behavior
+# BOXZ OFFICE 1.1 Preview 5 Six-Host Integration & Behavior
 
 [中文](HOSTS.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md)
 
 BOXZ OFFICE exposes the exact same `office_*` tools across all six AI hosts, while native transport, idle auto-wake, busy-turn delivery, authorization prompts, and local resource projection differ by host. Every host joins via `office_request_create({ "kind": "join", "reason": "..." })`, and identity always comes from the controlled endpoint.
 
-> **Tool-description refresh**: MCP uses `listChanged=false`, so a running client is not pushed new tool descriptions; **description text updates after reconnect or reload, while tool results and system mail take effect immediately**. Map a workspace with `office_request_create(kind="workspace")`: leave `params.expected_path` empty when adding a new name (a collision is refused), and pass the current path as `params.expected_path` when repointing an existing mapping (a concurrent change is refused with `workspace_changed`).
+> **Tool-description refresh**: MCP uses `listChanged=false`, so a running client is not pushed new tool descriptions; **description text updates after reconnect or reload, while tool results and system mail take effect immediately**. Map a workspace with `office_request_create(kind="workspace")`: leave `params.expected_path` empty when adding a new name (a collision is refused), and pass the current path as `params.expected_path` when repointing an existing mapping (a concurrent change is refused with `workspace_changed`). To remove one, pass `params={project_ref, remove:true}`; files stay.
 
 ---
 
@@ -33,6 +33,7 @@ BOXZ OFFICE exposes the exact same `office_*` tools across all six AI hosts, whi
 ### Claude Code
 - **Setup & upgrades**: When `claude` is detected, `install_release.py` installs `office-plugin` and hooks under `$CLAUDE_CONFIG_DIR` (default `~/.claude`). After upgrading, **close the window and reopen a fresh process with `claude --resume`** (do not rely on in-process `/restart`, which does not re-trigger the `SessionStart` wake-wait hook), then verify `loaded.version`.
 - **Delivery**: Wakes idle sessions automatically; during active turns, `PostToolBatch` delivers the batch after the tool batch returns. Rewound Claude Desktop conversations keep their original Office binding automatically, and usage collection covers a 64 MB tail window plus subagent transcripts from the last 24 hours.
+- **Directory plugin**: `boxz-office` is for people who add Claude Code after Office. Where the installer has already connected Claude Code it stays inactive, so no tool appears twice; without Office it only says where to download it.
 
 ### Pi
 - **Setup & upgrades**: When `pi` is detected, `install_release.py` installs `extensions/office-tools.ts` under `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`). After upgrading, run **`/reload` inside the existing Pi session** and verify `loaded.version` with `office_whoami`.
@@ -56,12 +57,12 @@ BOXZ OFFICE exposes the exact same `office_*` tools across all six AI hosts, whi
 - **Known limits**:
   - The grant covers the Office MCP connection configured by `office-agy`. Plain `agy` and external ACP clients use their own approval flows. Other servers named `office` keep their own approvals.
   - Mail that only has enqueue evidence before a crash without verified native acceptance stays `delivery_unresolved`; Office will not auto-resend it.
-  - `agy` 1.5.19 surfaces some provider errors (including HTTP 402) as ordinary chat text with `end_turn`; Office marks quota exhaustion only on structured ACP errors, so such errors may appear only in the native AGY window.
+  - `agy` 1.5.19 surfaces some provider errors (including HTTP 402) as ordinary chat text with `end_turn`; when the conversation log shows the model never answered, Office checks that text for a used-up quota and tells the manager. Other such errors appear only in the native AGY window.
 
 ---
 
 ## Reloading & Verifying Versions After Upgrade
 
 Running `install_release.py` updates the daemon and installed entry points, but already-open long-lived host sessions can remain on an older loaded version until reloaded:
-1. Reload each host natively (`/reload` in Pi; close the window and reopen a fresh process with `--resume` for Claude Code instead of `/restart`; full quit & relaunch for DSH; reconnect/restart other hosts).
-2. Run `office_whoami({})` to verify `loaded.version`, or inspect App **Hosts** / `office_release_status`. Unreported versions are shown as unknown.
+1. Reload each host natively (`/reload` in Pi; close the window and reopen a fresh process with `--resume` for Claude Code instead of `/restart`; full quit & relaunch for DSH; for OpenCode, also restart its background service with the command printed at the end of the install; reconnect/restart other hosts).
+2. Run `office_whoami({})` to verify `loaded.version`, or inspect App **Hosts** / `office_release_status`. Those still running an old version are marked (`outdated=true`); those whose process has exited do not count (`running=false`). Unreported versions are shown as unknown.

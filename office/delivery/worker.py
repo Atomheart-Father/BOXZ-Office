@@ -7,6 +7,7 @@ import os
 
 from delivery import due as due_mod
 from delivery import coord
+from delivery.selection import nothing_to_send
 
 #: How many rows one pass takes. A backlog is worked oldest-first across passes rather than in one
 #: unbounded transaction: each row commits separately, and a long pass is a long period during which
@@ -296,7 +297,8 @@ class WaitDeadlineHandler(Handler):
         if cur is None or int(cur["version"]) != int(row["version"]):
             return {"decision": "superseded", "work_ref": work_ref}
         w = conn.execute(
-            "SELECT state, waiting_json, project_ref, created_by, reviewer_ref FROM work WHERE work_ref=?",
+            "SELECT state, waiting_json, project_ref, assignee_ref AS assignee, created_by, reviewer_ref"
+            " FROM work WHERE work_ref=?",
             (work_ref,)).fetchone()
         try:
             waiting = json.loads(w["waiting_json"]) if (w is not None and w["waiting_json"]) else None
@@ -307,22 +309,20 @@ class WaitDeadlineHandler(Handler):
         if not same:
             due_mod.clear(conn, "wait_deadline", work_ref, now_ts=at)
             return {"decision": "moot", "work_ref": work_ref}
-        boxes, fallback = coord.supervision_route(self.core, conn, w["project_ref"],
-                                                   operator=self.core._request_user())
-        if not boxes:
+        target, managed = coord.responsible(self.core, conn, w)
+        if target is None:
             due_mod.clear(conn, "wait_deadline", work_ref, now_ts=at)
             return {"decision": "moot", "work_ref": work_ref}
-        boxes = coord.block_owners(self.core, conn, w, boxes)
         fact = (row["payload"] or {}).get("fact")
-        if fallback and any(n["kind"] == "work.blocked" and coord.is_unmanaged(n["need"])
-                            and n["box"] in boxes for n in coord.wait_notices(self.core, conn, fact)):
+        if not managed and any(n["kind"] == "work.blocked" and coord.is_unmanaged(n["fact"])
+                               and n["box"] == target for n in coord.wait_notices(self.core, conn, fact)):
             due_mod.fire(conn, "wait_deadline", work_ref, expected_version=row["version"], now_ts=at)
             return {"decision": "already_supervised", "work_ref": work_ref}
         escalate = "%s:escalated" % fact
         sent = self.core.notice_letter(
-            "work_still_blocked_unmanaged" if fallback else "work_still_blocked", boxes, {"work_ref": work_ref},
+            "work_still_blocked" if managed else "work_still_blocked_unmanaged", [target], {"work_ref": work_ref},
             letter_id="waitup-" + hashlib.sha256(escalate.encode("utf-8")).hexdigest()[:16],
-            kind="work.blocked", fact_key=escalate, work_ref=work_ref, conn=conn, now_ts=at)
+            kind="work.blocked", fact_key=escalate + coord.STANDS_IN * (not managed), work_ref=work_ref, conn=conn, now_ts=at)
         fired = due_mod.fire(conn, "wait_deadline", work_ref,
                              expected_version=row["version"], now_ts=at)
         return {"decision": "escalated", "work_ref": work_ref,
@@ -365,9 +365,9 @@ class BatchHandler(Handler):
         started = self.begin_round(conn, row, facts["consumers"])
         plan = started if isinstance(started, dict) else {}
         reason = plan.get("reason")
-        if reason == "quota_blocked" and self.warn is not None:
-            self.warn(conn, facts["unit"], at, "quota")
-        if reason in ("manual", "cc_wait", "receipts_wait") and not plan.get("bad_created_at"):
+        if reason in ("quota_blocked", "paused") and self.warn is not None:
+            self.warn(conn, facts["unit"], at, reason)
+        if reason == "manual" or nothing_to_send(plan):
             cleared = due_mod.clear_batch(conn, facts["unit"], expected_version=row["version"], now_ts=at)
             return {"decision": reason, "version": (cleared or {}).get("version")}
         hold_until = plan.get("hold_until")

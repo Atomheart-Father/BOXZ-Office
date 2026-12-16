@@ -49,7 +49,7 @@ class BindingOperations:
                                  f"binding {ctx['binding_id']!r} 未登记（受控入口才能登记 Binding）", en=f"binding {ctx['binding_id']!r} is not registered (only a controlled entry registers a Binding)",
                                  binding_id=ctx["binding_id"])
         if row["state"] != "active" or row["revoked_at"] is not None:
-            raise self.CoreError("forbidden", f"binding {ctx['binding_id']!r} 已撤权", en=f"binding {ctx['binding_id']!r} has been revoked",
+            raise self.CoreError("forbidden", "这个会话已经下线。用 office_request_create(kind=join, reason=…) 申请回来，批准后再试", en="This session is offline. Ask to come back with office_request_create(kind=join, reason=…), then retry once approved",
                                  binding_id=ctx["binding_id"])
         if row["actor"] != ctx["actor"]:
             raise self.CoreError("unauthorized_attempt",
@@ -209,8 +209,7 @@ class BindingOperations:
         if row["state"] == "revoked":
             return {"ok": True, "binding_id": binding_id, "state": "revoked", "changed": False}
         now_ts = now_ms / 1000
-        roles = (position["role"] for position in self._positions_of(conn, row["actor"]))
-        before = self._pending_position_approval_routes(conn, roles)
+        before = self._pending_position_approval_routes(conn, self._positions_of(conn, row["actor"]))
         conn.execute("UPDATE bindings SET state='revoked', revoked_at=?, updated_at=?"
                      " WHERE binding_id=?", (now, now, binding_id))
         if vacate:

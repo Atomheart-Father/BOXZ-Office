@@ -34,7 +34,8 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
             ? [params["manager"] as? Bool == false ? tr("不再管理项目", "Stops managing its project") : tr("管理项目", "Manages its project")]
             : []
         let workspaceFields = kind == "workspace"
-            ? [params["path"] as? String, params["project_ref"] as? String].compactMap { $0 }
+            ? [params["remove"] as? Bool == true ? tr("移除工作区", "Remove workspace") : nil,
+               params["path"] as? String, params["project_ref"] as? String].compactMap { $0 }
             : []
         let projectAction = kind == "project_archive"
             ? [params["archived"] as? Bool == false ? tr("恢复项目", "Restore project") : tr("归档项目", "Archive project")]
@@ -74,7 +75,7 @@ public struct UnresolvedDelivery: Sendable, Equatable {
     }
 }
 
-/// 一个活动绑定（release.status 的一项）。"有活动绑定"只表示已绑定；在线 / 运行中后端没有这个事实，永远是未知。
+/// 一个活动绑定（release.status 的一项）。"有活动绑定"只表示已绑定，不说明窗口开着。
 public struct HostBinding: Sendable, Equatable, Identifiable {
     public let bindingID: String
     public let actor: String
@@ -89,6 +90,8 @@ public struct HostBinding: Sendable, Equatable, Identifiable {
     public var quotaBlocked = false
     public var paused = false
     public var generation: Int? = nil
+    /// 窗口还开着，但加载的是旧版邮局。
+    public var outdated = false
     public var id: String { bindingID }
 
     public static func parse(_ r: [String: Any]) -> HostBinding? {
@@ -98,7 +101,8 @@ public struct HostBinding: Sendable, Equatable, Identifiable {
                            deliveryPending: r["delivery_pending"] as? Int,
                            deliveryAutomatic: r["delivery_automatic"] as? Int, deliveryInFlight: r["delivery_in_flight"] as? Int,
                            deliveryUnresolved: UnresolvedDelivery.parse(r["delivery_unresolved"]), quotaBlocked: (r["quota"] as? [String: Any])?["blocked"] as? Bool ?? false,
-                           paused: (r["quota"] as? [String: Any])?["paused"] as? Bool ?? false, generation: r["generation"] as? Int)
+                           paused: (r["quota"] as? [String: Any])?["paused"] as? Bool ?? false, generation: r["generation"] as? Int,
+                           outdated: r["outdated"] as? Bool ?? false)
     }
 }
 
@@ -204,7 +208,31 @@ public struct AssistantProfile: Equatable, Sendable {
     }
 }
 
+/// 手机上的 Telegram：没开 / 等手机点开始 / 连上了。密钥只往后台送，这里读不到。
+public struct TelegramStatus: Equatable, Sendable {
+    public let on: Bool
+    public let paired: Bool
+    /// 连着，但先不收也不发。
+    public let paused: Bool
+    public let bot: String
+    /// 没连上时是带一次性配对码的链接，连上以后是机器人的对话。
+    public let link: String
+    /// 最近一次连不上的原因；空 = 正常。
+    public let error: String
+
+    static func parse(_ r: [String: Any]) -> Self? {
+        guard let on = r["on"] as? Bool else { return nil }
+        guard on else { return Self(on: false, paired: false, paused: false, bot: "", link: "", error: "") }
+        guard let paired = r["paired"] as? Bool, let paused = r["paused"] as? Bool, let bot = r["bot"] as? String, let link = r["link"] as? String else { return nil }
+        return Self(on: true, paired: paired, paused: paused, bot: bot, link: link, error: r["error"] as? String ?? "")
+    }
+}
+
 extension OfficeReads {
+    public func telegram() -> Outcome<TelegramStatus> {
+        call(.telegram, [:]) { TelegramStatus.parse($0) }
+    }
+
     public func requests(cursor: String? = nil) -> Outcome<RequestPage> {
         var args: [String: Any] = ["limit": 100]
         if let cursor, let offset = Int(cursor) { args["cursor"] = offset }

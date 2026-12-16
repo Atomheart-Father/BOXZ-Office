@@ -1,13 +1,12 @@
 """Scheduling and receipts for recurring Work, on the existing due and mail ledgers."""
 import hashlib
 import json
-import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from delivery import due
 from delivery.worker import Handler
-from work_result import ResultRefused, responsible_people
+from work_result import ResultRefused
 from storage import PROJECT_ARCHIVE_PREFIX
 
 PREFIX = "work.periodic:"
@@ -42,8 +41,11 @@ def manage(core, conn, actor, project):
 
 
 def _invalid():
-    return ResultRefused("invalid_request", "请检查周期、时区和汇报设置",
-                         en="Check the recurrence, time zone and reporting settings", field="recurrence")
+    return ResultRefused(
+        "invalid_request", "周期设置不对。写法：{interval:秒} 或 {at:{time:'HH:mm',days:[0..6]},timezone}，"
+        "可加 report_every 或 report_at、temporary、recipient",
+        en="That recurrence is not valid. Write {interval:seconds} or {at:{time:'HH:mm',days:[0..6]},timezone},"
+        " optionally with report_every or report_at, temporary, recipient", field="recurrence")
 
 
 def _clock(value):
@@ -191,10 +193,11 @@ def configure(core, conn, actor, work, spec, at):
         # Forms round-trip saved recipients, including a legacy default or a former manager.
         # An unchanged address can fall back to the current manager, but a new address must be authorized.
         if unit and unit != old.get("recipient") and not core._can_manage_project(conn, unit, project):
-            raise ResultRefused("forbidden", "汇报收件人须有该项目管理权",
-                                en="Reports must go to a project manager")
+            managers = ", ".join(sorted(core._project_managers(conn, project)))
+            raise ResultRefused("forbidden", f"汇报收件人须有该项目管理权：{managers}",
+                                en=f"Reports must go to a project manager: {managers}")
         if unit or work["created_by"] == actor:
-            spec["recipient"] = _manager(core, conn, work, unit or actor, at) or ""
+            spec["recipient"] = _manager(core, conn, work, unit or actor) or ""
         state = {**(previous or {"paused": False, "sequence": 0, "reported": 0}),
                  "settings": spec, "owner": actor}
         require_executor(core, conn, work, state, at)
@@ -287,11 +290,17 @@ def list_view(conn, items):
         item["recurrence"] = by_ref[item["work_ref"]]
 
 
+def _issue_text(state):
+    """What the last run ran into, and what its assistant said beside it. A run that found a problem is told by its own report."""
+    reason, report = state.get("last_issue"), state.get("issue_report")
+    return (report, None) if report and reason == "assistant_blocked" else (reason, report)
+
+
 def view(conn, ref, state):
     row = due.get(conn, due.due_key(RUN, ref))
     return {**_view(state, row["due_at"] if row and row["state"] == "armed" else None),
             "recent": _results(conn, ref, include_blocked=True),
-            "last_issue": state.get("last_issue"),
+            "last_issue": _issue_text(state)[0],
             **({"issue_sub_ref": state["issue_sub_ref"]} if state.get("issue_sub_ref") else {})}
 
 
@@ -329,41 +338,22 @@ def _send_digest(core, conn, ref, unit, lower, cutoff, at, results, count, *, wi
                    "查看汇总结论，有待办再处理" if zh else "Read the digest and act on any outstanding issue", at)
 
 
-def _has_legacy_digest(ref, body):
-    return re.search(
-        rf"\n\n{re.escape(ref)} (?:completed \d+ runs\. Read the recent results below; no reply is needed\. "
-        r"The Work holds the full record\.|已完成 \d+ 轮。请看近期结果，读后无需回信。全部记录在原 Work。)\n",
-        body) is not None
-
-
 def _digest_bounds(core, conn, ref, occurrence):
     lower, sep, cutoff = occurrence.partition("-")
     if sep:
         return int(lower), int(cutoff)
-    # Older keys stored only their cutoff. A signed-off combined digest also closes a range.
+    # Older keys stored only their cutoff.
     cutoff = int(occurrence)
     previous = conn.execute(
         "SELECT json_extract(meta_json,'$.fact_key') FROM letters"
         " WHERE from_actor=? AND json_valid(meta_json) AND json_extract(meta_json,'$.work_ref')=?"
         " AND json_extract(meta_json,'$.system')=?", (core.SYSTEM_MAIL_SENDER, ref, REPORT))
     cutoffs = (int(row[0].rsplit(":", 1)[-1].rsplit("-", 1)[-1]) for row in previous)
-    lower = max((value for value in cutoffs if value < cutoff), default=0)
-    issues = conn.execute(
-        "SELECT l.body,json_extract(e.payload_json,'$.cycle') AS cycle FROM letters l"
-        " JOIN work_events e ON e.work_ref=? AND e.op='work.publish'"
-        " AND json_extract(e.payload_json,'$.sub_ref')=json_extract(l.meta_json,'$.sub_ref')"
-        " WHERE l.from_actor=? AND json_extract(l.meta_json,'$.system')=?"
-        " AND json_extract(l.meta_json,'$.work_ref')=? AND cycle>? AND cycle<?"
-        " AND EXISTS (SELECT 1 FROM letter_states s WHERE s.letter_id=l.letter_id AND s.accepted_at IS NOT NULL)",
-        (ref, core.SYSTEM_MAIL_SENDER, ISSUE, ref, lower, cutoff))
-    return max((row["cycle"] for row in issues if _has_legacy_digest(ref, row["body"])), default=lower), cutoff
+    return max((value for value in cutoffs if value < cutoff), default=0), cutoff
 
 
-def _hold_digest(state, lower, cutoff, withdrawn=None, *, source=None):
-    item = [lower, withdrawn]
-    if source:
-        item.append(source)
-    state.setdefault("pending_digests", {})[str(cutoff)] = item
+def _hold_digest(state, lower, cutoff, withdrawn):
+    state.setdefault("pending_digests", {})[str(cutoff)] = [lower, withdrawn]
 
 
 def _send_pending_digests(core, conn, work, state, at):
@@ -371,18 +361,7 @@ def _send_pending_digests(core, conn, work, state, at):
     if not pending or not (unit := _recipient(core, conn, work, state, at)):
         return
     ref = work["work_ref"]
-    for end, (lower, withdrawn, *legacy) in list(pending.items()):
-        if legacy:
-            [source] = legacy
-            if conn.execute("SELECT 1 FROM letter_states WHERE letter_id=? AND accepted_at IS NOT NULL",
-                            (source,)).fetchone():
-                del pending[end]
-                continue
-            if conn.execute("SELECT 1 FROM round_ref WHERE ref=? AND ref_state='active'", (source,)).fetchone():
-                continue
-            if state.get("issue_notice") == source:
-                state["issue_notice"] = _send_issue(core, conn, work, state, f"separate:{source}", at, unit, False)
-                _archive_notice(conn, source)
+    for end, (lower, withdrawn) in list(pending.items()):
         cutoff = int(end)
         results = _results(conn, ref, lower, through=cutoff)
         if results or withdrawn:
@@ -394,22 +373,18 @@ def _send_pending_digests(core, conn, work, state, at):
     return True
 
 
-def _manager(core, conn, work, requested, at):
-    project = work["project_ref"]
-    seats = set(core._project_managers(conn, project))
-    managers = sorted(seats - set(core._archived_recipients(conn, seats)))
-    if requested in managers:
-        return requested
-    people = responsible_people(conn, managers)
-    who = next((position for position in managers if people[position] == requested), None) if requested else None
-    if who:
-        return who
-    owner = conn.execute("SELECT owner_ref FROM projects WHERE project_ref=?", (project,)).fetchone()
-    return owner[0] if owner and owner[0] in managers else next(iter(managers), None)
+def _supervisors(core, conn, work, requested):
+    from delivery.coord import supervisors
+    owner = conn.execute("SELECT owner_ref FROM projects WHERE project_ref=?", (work["project_ref"],)).fetchone()
+    return supervisors(core, conn, work["project_ref"], first=(requested, owner and owner[0]), operator=core._request_user())
+
+
+def _manager(core, conn, work, requested):
+    return next((name for name, managed in _supervisors(core, conn, work, requested).items() if managed), None)
 
 
 def _recipient(core, conn, work, state, at):
-    return _manager(core, conn, work, state["settings"]["recipient"], at)
+    return _manager(core, conn, work, state["settings"]["recipient"])
 
 
 def _evidence(sub_ref, files, omitted, zh):
@@ -492,12 +467,14 @@ def completed(core, conn, work, cycle, sub_ref, note, issue, at, *, blocked=Fals
     return (sent, kind) if sent else None
 
 
-def _issue_route(core, conn, work, at, manager):
-    if manager:
-        return manager, False
-    from delivery.coord import supervision_route
-    boxes, fallback = supervision_route(core, conn, work["project_ref"], operator=core._request_user())
-    return (boxes[0], True) if fallback and boxes else (None, False)
+def _issue_route(core, conn, work, requested, *, holder=None):
+    """Who handles a problem now, the report's recipient first, and whether they stand in for a manager.
+
+    The first in line keeps a notice they already hold."""
+    route = _supervisors(core, conn, work, requested)
+    first = next(iter(route), None)
+    name = first if holder == first else core._next_in_command(conn, route)
+    return name, name is not None and not route[name]
 
 
 def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, overdue=None):
@@ -506,8 +483,8 @@ def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, over
     ref, project = work["work_ref"], work["project_ref"]
     zh = core._locale_of(core._config(), unit) == "zh"
     if fallback:
-        title = f"{'周期 Work 需要项目经理' if zh else 'Recurring Work needs a manager'} · {project}"
-        need = "给该项目安排经理岗" if zh else "Give the project a manager position"
+        title = f"{'周期 Work 没有经理接手' if zh else 'Recurring Work needs a manager'} · {project}"
+        need = "给项目安排能接手的经理" if zh else "Arrange a manager who can take this project"
         return _letter(core, conn, ref, unit, ISSUE, f"supervision:{occurrence}", title,
                        f"{project} · {need}", need, at)
     if overdue is not None:
@@ -516,8 +493,9 @@ def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, over
         title = f"{'周期 Work 未交付' if zh else 'Recurring Work overdue'} · {ref}"
         return _letter(core, conn, ref, unit, ISSUE, occurrence, title,
                        f"{ref} · {'轮次' if zh else 'Run'} {overdue}\n{need}", need, at)
-    lines = [f"{ref} · {state['last_issue']}"]
-    if report := state.get("issue_report"):
+    problem, report = _issue_text(state)
+    lines = [f"{ref} · {problem}"]
+    if report:
         lines.append(("助理说明 " if zh else "Assistant reported ") + report)
     if sub_ref := state.get("issue_sub_ref"):
         row = conn.execute("SELECT change_set_json FROM subs WHERE sub_ref=?", (sub_ref,)).fetchone()
@@ -531,7 +509,7 @@ def _send_issue(core, conn, work, state, occurrence, at, unit, fallback, *, over
 def _notify_overdue(core, conn, work, state, at):
     active = state["active"]
     cycle = active["cycle"]
-    unit, fallback = _issue_route(core, conn, work, at, _recipient(core, conn, work, state, at))
+    unit, fallback = _issue_route(core, conn, work, state["settings"]["recipient"])
     active["overdue"] = _send_issue(core, conn, work, state, f"overdue:{cycle}", at, unit, fallback, overdue=cycle) or True
     save(conn, work["work_ref"], state)
 
@@ -542,14 +520,13 @@ def _issue(core, conn, work, state, cycle, reason, at, *, sub_ref=None, report=N
     previous = _current_issue(conn, ref, state)
     changed = signature != state.get("issue_signature")
     state.update(last_issue=reason, issue_signature=signature, issue_sub_ref=sub_ref, issue_report=(report or "")[:600])
-    unit, fallback = _issue_route(core, conn, work, at, _recipient(core, conn, work, state, at))
+    unit, fallback = _issue_route(core, conn, work, state["settings"]["recipient"])
     if not (changed or not previous):
         if unit and conn.execute(
                 "SELECT 1 FROM letter_states WHERE letter_id=? AND box=? AND state_reason IS NOT 'obsolete'",
                 (previous, unit)).fetchone():
             return {"letter_id": previous, "boxes": [unit]}
         return
-    state.pop("issue_digest", None)
     _archive_notice(conn, previous)
     letter = _send_issue(core, conn, work, state, cycle, at, unit, fallback)
     state["issue_notice"] = letter
@@ -658,39 +635,8 @@ def _clear_issue(conn, ref, state, *, sub_ref=None):
                 (notice, sub_ref)).fetchone():
             return
     _archive_notice(conn, notice)
-    for field in ("issue_notice", "issue_signature", "last_issue", "issue_sub_ref", "issue_report", "issue_digest"):
+    for field in ("issue_notice", "issue_signature", "last_issue", "issue_sub_ref", "issue_report"):
         state.pop(field, None)
-
-
-def restore_pending_digests(core, conn, at, refs=None):
-    """Separate unread digests left inside issue letters by the earlier 4.1 candidate."""
-    scope, args = "", (PREFIX, PREFIX + "*", PROJECT_ARCHIVE_PREFIX)
-    if refs is not None:
-        if not refs:
-            return
-        scope = (" AND w.work_ref IN (SELECT json_extract(meta_json,'$.work_ref') FROM letters"
-                 " WHERE letter_id IN (SELECT value FROM json_each(?)) AND from_actor=?"
-                 " AND json_extract(meta_json,'$.system')=?)")
-        args += (json.dumps(refs), core.SYSTEM_MAIL_SENDER, ISSUE)
-    rows = conn.execute(
-        "SELECT w.work_ref,w.project_ref,m.v FROM meta m JOIN work w ON m.k=?||w.work_ref"
-        " WHERE m.k GLOB ? AND w.state='Active' AND (json_type(m.v,'$.issue_digest')='array'"
-        " OR json_type(m.v,'$.pending_digests')='object')"
-        " AND NOT EXISTS (SELECT 1 FROM meta WHERE k=?||w.project_ref)" + scope, args).fetchall()
-    for work in rows:
-        state = json.loads(work["v"])
-        ref = work["work_ref"]
-        if digest := state.pop("issue_digest", None):
-            notice = state.get("issue_notice")
-            pending = conn.execute("SELECT l.body FROM letters l JOIN letter_states s USING(letter_id)"
-                                   " WHERE l.letter_id=? AND s.state='delivered' AND s.accepted_at IS NULL",
-                                   (notice,)).fetchone()
-            if pending and _has_legacy_digest(ref, pending["body"]):
-                lower, cutoff, _ = digest
-                _hold_digest(state, lower, cutoff, source=notice)
-        sent = _send_pending_digests(core, conn, work, state, at)
-        if digest or sent:
-            save(conn, ref, state)
 
 
 def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=None):
@@ -744,7 +690,7 @@ def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=No
             continue
         fallback = redaction_changed = False
         if open_issue:
-            target, fallback = _issue_route(core, conn, row, at, target)
+            target, fallback = _issue_route(core, conn, row, state["settings"]["recipient"], holder=row["box"])
             redaction_changed = fallback != supervision_notice(meta["fact_key"])
         if not target:
             continue
@@ -764,7 +710,6 @@ def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=No
                 overdue = active["cycle"] if field == "overdue" else None
                 if overdue is None:
                     state.setdefault("issue_sub_ref", meta.get("sub_ref"))
-                    state.pop("issue_digest", None)
                 issue_state[field] = _send_issue(core, conn, row, state, f"handover:{letter}", at, target, fallback,
                                                   overdue=overdue)
             else:
@@ -774,7 +719,7 @@ def retarget_pending(core, conn, at, *, project=None, work_ref=None, handover=No
         elif reopen:
             conn.execute("UPDATE letter_states SET state='delivered',state_reason=NULL"
                          " WHERE letter_id=? AND box=?", (row["letter_id"], target))
-            core._arm_batch_due(conn, [{"box": target}], touched=[target], now_ts=at, need=row["need"])
+            core._arm_batch_due(conn, [{"box": target}], touched=[target], now_ts=at)
         elif not prior:
             core.system_letter(letter_id=row["letter_id"], boxes=[target], kind=meta["system"], fact_key=meta["fact_key"],
                                work_ref=row["work_ref"], sub_ref=meta.get("sub_ref"), subject=row["subject"],

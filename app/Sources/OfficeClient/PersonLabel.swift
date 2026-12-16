@@ -31,6 +31,14 @@ public struct PersonLabel: Sendable, Equatable {
         return PersonLabel(title: title, shortID: abbreviate(id), fullID: id)
     }
 
+    /// 邮局通知正文里的长 id 换成看得懂的：他的第一个岗位，没有岗位就用缩写。信件编号里夹着的不动。
+    public static func naming(_ text: String, holders: [String: [String]]) -> String {
+        text.replacing(#/(^|[^-@0-9A-Za-z_])@?(employee-[0-9a-f]{32})(?![-0-9A-Za-z_])/#) {
+            let id = String($0.output.2)
+            return $0.output.1 + (holders[id]?.first ?? abbreviate(id))
+        }
+    }
+
     /// `employee-` + 前 4 位 + `…` + 后 4 位。
     public static func abbreviate(_ id: String) -> String {
         let prefix = "employee-"

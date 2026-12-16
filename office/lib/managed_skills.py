@@ -51,23 +51,8 @@ def versions_root(office_home):
 
 def _skill_name(original):
     """保存目录名与 frontmatter 名一致，且原生发现需要的 description 存在。"""
-    fields = {}
-    try:
-        with original.open(encoding="utf-8") as lines:
-            if lines.readline() != "---\n":
-                return None
-            for line in lines:
-                if line.startswith("---"):
-                    break
-                key, sep, value = line.partition(":")
-                if sep:
-                    fields[key.strip()] = value.strip()
-    except (OSError, UnicodeError):
-        return None
-    name = fields.get("name", "")
-    if not NAME.fullmatch(name) or name != original.parent.name or not fields.get("description"):
-        return None
-    return name
+    name, description = native_resources.skill_header(original)
+    return name if description and name == original.parent.name and NAME.fullmatch(name) else None
 
 
 # ------------------------------------------------------------------ 所有权清单

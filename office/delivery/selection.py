@@ -4,30 +4,13 @@ from __future__ import annotations
 import json
 import time
 
-#: Kinds in the order the old rule used them. `formal` and `alarm` gate the window; `receipt`,
-#: `notice` and `cc` only ride. Kept as a tuple so a typo is caught here rather than becoming a
-#: silently missing letter.
-FORMAL_KINDS = ("formal", "alarm")
-RIDE_KINDS = ("receipt", "notice", "cc")
-
-
-def _meta(raw):
+def letter_meta(raw):
+    """What a letter records about itself; unreadable counts as nothing."""
     try:
         value = json.loads(raw) if raw else {}
-    except ValueError:
+    except (TypeError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
-
-
-def _kind_of(row, meta, need):
-    """One letter's kind for this box, from record facts only."""
-    if (row["category"] or "to") == "cc":
-        return "cc"
-    system = str(meta.get("system") or "")
-    if system == "alarm" or system.startswith("alarm."):
-        return "alarm"
-    from lib.mail import SYSTEM_MAIL_SENDER, informational_need
-    return "receipt" if informational_need(need, system=row["from_actor"] == SYSTEM_MAIL_SENDER) else "formal"
 
 
 def _epoch(value):
@@ -51,17 +34,15 @@ def _epoch(value):
 
 
 def _item(row, origins, *, formal_only=False):
-    from lib.mail import letter_fields
+    from lib.mail import letter_fields, letter_wakes
 
     ref = row["letter_id"]
-    meta = _meta(row["meta_json"])
-    fields = letter_fields(row, row, ("subject", "need"))
-    kind = _kind_of(row, meta, fields["need"])
-    if formal_only and kind not in FORMAL_KINDS:
+    wakes = letter_wakes(row, row)
+    if formal_only and not wakes:
         return None
-    return {"ref": ref, "kind": kind, "created_at": _epoch(row["created_at"]),
-            "subject": fields["subject"], "logical_address": row["logical_address"],
-            "meta": meta, "alert_origin": origins.get(ref)}
+    return {"ref": ref, "wakes": wakes, "created_at": _epoch(row["created_at"]),
+            "subject": letter_fields(row, row, ("subject",))["subject"], "logical_address": row["logical_address"],
+            "meta": letter_meta(row["meta_json"]), "alert_origin": origins.get(ref)}
 
 
 def candidates(conn, box, *, only=None, own_round=None, include_reserved=False, now=None,
@@ -112,7 +93,7 @@ def candidates(conn, box, *, only=None, own_round=None, include_reserved=False, 
 
 
 def _formal_and_passive(conn, box, items):
-    formal = [item for item in items if item["kind"] in FORMAL_KINDS]
+    formal = [item for item in items if item["wakes"]]
     if not any(item["alert_origin"] for item in formal):
         return formal, set()
     sessions = {row[0] for row in conn.execute(
@@ -192,7 +173,7 @@ def own_alert_only(conn, session, refs, box, *, items=None):
             return False
         origins = Core._mail_facts(conn, rows, box=box)["_alert_origins"]
         items = [_item(row, origins) for row in rows]
-    formal = [item for item in items if item["kind"] in FORMAL_KINDS]
+    formal = [item for item in items if item["wakes"]]
     return bool(formal and all(item["alert_origin"] == session for item in formal))
 
 
@@ -223,7 +204,7 @@ def select(conn, box, *, window, batch, now=None, only=None):
     bad = [item["ref"] for item in items if item["created_at"] is None]
     items = [item for item in items if item["created_at"] is not None]
     formal, passive = _formal_and_passive(conn, box, items)
-    ride = [item for item in items if item["kind"] in ("receipt", "notice")]
+    ride = [item for item in items if not item["wakes"]]
     ride.extend(item for item in items if item["ref"] in passive)
 
     due = [item for item in formal if at - item["created_at"] >= window]
@@ -269,7 +250,12 @@ def formal_refs(conn, box, refs, *, now=None, _seen_alerts=()):
     """Return actionable refs for supervision, including uncertain handoffs."""
     return [item["ref"] for item in candidates(conn, box, only=refs, include_reserved=True,
                                                now=now, _seen_alerts=_seen_alerts)
-            if item["kind"] in FORMAL_KINDS]
+            if item["wakes"]]
+
+
+def nothing_to_send(plan):
+    """Only mail that waits for a ride is left, so the schedule can rest until the next letter."""
+    return plan.get("reason") in ("cc_wait", "receipts_wait") and not plan.get("bad_created_at")
 
 
 def _with_bad(answer, bad):

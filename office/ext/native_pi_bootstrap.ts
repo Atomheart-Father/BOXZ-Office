@@ -4,7 +4,8 @@ import {sessionIdentity, piEndpointIdentity} from './office_pi_session.mjs';
 import {readDescriptor, createRoundClient, releaseVersion} from './office_round.mjs';
 import officePiTools from './office_pi_tools.ts';
 import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
-import {officeHome} from './office_socket.mjs';
+import {hostError, receiptRef, usageEntry} from './office_host.mjs';
+import {endpointHint, officeHome, sameEndpoint} from './office_socket.mjs';
 import {TOOL_NAMES} from './office_tool_spec.mjs';
 import TOOL_TEXT from './office_tool_text.json' with { type: 'json' };
 
@@ -40,8 +41,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     const id = String(ctx?.sessionManager?.getSessionId?.() || '');
     const candidate = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ? join(home, 'sock', `pi-${id}.endpoint.json`) : '';
     const supplied = selected || process.env.OFFICE_ENDPOINT_FILE || '';
-    const file = supplied || (typeof hint === 'string' && /^[A-Za-z0-9_.-]+\.endpoint\.json$/.test(hint)
-      ? join(home, 'sock', hint) : candidate);
+    const file = supplied || endpointHint(home, hint) || candidate;
     if (!file || resolve(dirname(file)) !== resolve(home, 'sock')) return;
     const d = readDescriptor(file), session = sessionRefOf(ctx);
     if (!d || !session || piEndpointIdentity(home, file, session, d) !== 'same') return;
@@ -66,7 +66,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
   let currentTurnId = '';
   const toolsInFlight = new Map<string, {turnId: string; v: number; last: string;
     started?: Promise<any>; ending?: Promise<void>; outcome?: 'ok' | 'error'}>();
-  let wakeLoopIdentity = '';
+  let wakeLoopEndpoint: any = null;
   const loadedVersion = releaseVersion(import.meta.url);
   const stopWakeLoop = () => {
     hostEvents = null;
@@ -75,7 +75,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     toolsInFlight.clear();
     try { if (wakeLoop) wakeLoop.stop(); } catch { }
     wakeLoop = null;
-    wakeLoopIdentity = '';
+    wakeLoopEndpoint = null;
   };
   const startWakeLoop = (ctx: any) => {
     const box = boxForSession(ctx);
@@ -83,9 +83,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     const endpointPath = process.env.OFFICE_ENDPOINT_FILE || '';
     const desc: any = readDescriptor(endpointPath);
     if (!desc) return;
-    const identity = JSON.stringify([box, desc.bindingId, desc.generation, desc.instance,
-      desc.hostSessionRef, desc.socketPath, desc.tokenFile, desc.authorityRef]);
-    if (wakeLoop && wakeLoopIdentity === identity) return;
+    if (wakeLoop && sameEndpoint(wakeLoopEndpoint, desc)) return;
     stopWakeLoop();
     const client: any = createRoundClient({socketPath: desc.socketPath, tokenFile: desc.tokenFile});
     try {
@@ -111,9 +109,9 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
           },
         },
       });
-      wakeLoopIdentity = identity;
+      wakeLoopEndpoint = desc;
       const loop = wakeLoop;
-      hostEvents = (kind, at, fields) => (kind === 'quota' || kind === 'turn_end') && fields.act_key
+      hostEvents = (kind, at, fields) => kind === 'turn_end' && fields.act_key
         ? loop.reportMonitor([kind, at, fields]) : client.hostEvent(kind, at, fields);
       hostClient = client;
       observe('loaded', { fields: { version: loadedVersion?.version ?? null } });
@@ -179,20 +177,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     if (message?.role !== 'assistant') return;
     finalMessage = message;
     const at = Number.isFinite(message.timestamp) ? message.timestamp / 1000 : Date.now() / 1000;
-    if (message.provider === 'zai-coding-cn' && message.stopReason === 'error'
-        && Number.isFinite(message.timestamp) && typeof message.errorMessage === 'string') {
-      try {
-        const match = /^429:\s*(\{[\s\S]*\})\s*$/.exec(message.errorMessage);
-        const error = match && JSON.parse(match[1]);
-        if (typeof error?.message !== 'string' || !error.message.includes('使用上限')) return;
-        const code = String(error.code);
-        const fiveHour = code === '1308' && /\b5\s*小时/.test(error.message);
-        if (fiveHour || (code === '1310' && /每周|每月/.test(error.message)))
-          observe('quota', {ts:at, fields:{status:429, reason:'quota_exhausted',
-            ...(fiveHour ? {limit_window:'five_hour'} : {}),
-            act_key:`pi:quota:${currentTurnId || message.timestamp}`}});
-      } catch { /* A malformed provider error is not quota evidence. */ }
-    } else if (['stop', 'length', 'toolUse'].includes(message.stopReason) && Number.isFinite(message.timestamp)
+    if (['stop', 'length', 'toolUse'].includes(message.stopReason) && Number.isFinite(message.timestamp)
         && currentTurnId && Array.isArray(message.content) && message.content.length) {
       reported(() => hostClient?.hostEvent('model_progress', at,
         {turn_id:currentTurnId, native_id:`pi:message:${currentTurnId}`}));
@@ -208,22 +193,14 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     const got = ctx?.sessionManager?.getEntry?.(entryId);
     const msg = got?.message ?? got, usage = msg?.usage;
     if (!usage || typeof usage !== 'object') return;
-    const count = (v: any) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined);
-    const input = count(usage.input);
-    const tokens = { in: input === undefined ? undefined : input + (count(usage.cacheWrite) ?? 0),
-      out: count(usage.output), cache: count(usage.cacheRead) };
-    if (!Object.values(tokens).some(Boolean)) return;
-    const entry: any = { entry_id: entryId, tokens };
     const refs = new Set<string>();
     for (const result of Array.isArray(event?.toolResults) ? event.toolResults : []) {
-      const key = result?.toolName === "office_work_publish" ? "sub_ref" : result?.toolName === "office_work_review" ? "review_ref" : "";
-      const ref = key && result?.isError === false && result.details?.ok !== false && result.details?.[key];
-      if (typeof ref === "string" && ref.trim()) refs.add(ref);
+      const ref = result?.isError === false && receiptRef(result.toolName, result.details);
+      if (ref) refs.add(ref);
     }
-    if (refs.size === 1) entry.ref = [...refs][0];
-    if (typeof msg.model === 'string' && msg.model) entry.model = msg.model;
-    if (typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)) entry.at = msg.timestamp / 1000;
-    reported(() => wakeLoop?.reportUsage?.([entry], `usage:pi:${entryId}`));
+    const entry = usageEntry({id:entryId, at:msg.timestamp / 1000, model:msg.model, refs,
+      input:usage.input, cacheWrite:usage.cacheWrite, output:usage.output, cache:usage.cacheRead});
+    if (entry) reported(() => wakeLoop?.reportUsage?.([entry], `usage:pi:${entryId}`));
   };
   on('turn_end', async (event: any, ctx: any) => {
     for (const result of event?.toolResults || []) {
@@ -261,10 +238,8 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
       const outcome = event?.aborted === true ? 'interrupted' : finalMessage?.stopReason === 'error' ? 'failed'
         : ['stop', 'length'].includes(finalMessage?.stopReason) ? 'completed' : undefined;
       if (outcome || event?.aborted === true) {
-        const status = outcome === 'failed' && typeof finalMessage?.errorMessage === 'string'
-          ? /^(?:Upstream status )?([1-5]\d\d)\s*:/i.exec(finalMessage.errorMessage)?.[1] : undefined;
         await observe('turn_end', {turnId:currentTurnId, ts:Date.now() / 1000, fields:{act_key:`pi:run_end:${runId}`, ...(outcome ? {outcome} : {}),
-          ...(outcome === 'failed' ? {reason:'provider_error'} : {}), ...(status ? {status:Number(status)} : {})}});
+          ...(outcome === 'failed' ? {reason:'provider_error', ...hostError(finalMessage.errorMessage)} : {})}});
       }
       if (outcome && outcome !== 'interrupted' && ctx?.isIdle?.() === true) await observe('session_idle', {nativeId:currentTurnId, ts:Date.now() / 1000,
         fields:{act_key:`pi:idle:${runId}`, process_pid:process.pid}});

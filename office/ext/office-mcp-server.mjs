@@ -2,11 +2,13 @@
 // The MCP server for hosts that only take MCP tools (Claude, Codex, AGY). Tools, calls, results and the wire
 // are the shared modules; identity comes from the endpoint Office issued to this session.
 
-import { OFFICE_TOOLS, toolSpecs, workInstructions } from "../ext/office_tool_spec.mjs";
+import { OFFICE_TOOLS, startupInstructions, toolSpecs } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
 import { renderToolResult } from "../ext/office_result.mjs";
-import { claudeSessionRef, isReconnectRefusal, openSession, requestJoin, resolveLocale, splitFlags } from "../ext/office_socket.mjs";
+import { claudeSessionRef, isReconnectRefusal, openSession, requestJoin, resolveLocale, sameEndpoint, splitFlags } from "../ext/office_socket.mjs";
 import { releaseVersion } from "../ext/office_round.mjs";
+import { askContext } from "../ext/office_host.mjs";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
 // Same flags, same reader as the CLI: a valueless `--home` is refused here too, instead of silently
@@ -22,11 +24,9 @@ const sessions = new Map();
 const locale = () => resolveLocale(CFG.home, CFG.locale);
 const loadedVersion = releaseVersion(import.meta.url)?.version ?? null;
 const joinTool = OFFICE_TOOLS.find(({ op }) => op === "request.create");
-const IDENTITY_FIELDS = ["actor", "bindingId", "generation", "instance", "hostSessionRef", "authorityRef", "socketPath", "tokenFile"];
 const CODEX_READ_RETRY_DELAYS_MS = [100, 200, 300, 400, 500, 500];
 const UNSENT_CONNECT_ERRORS = new Set(["ENOENT", "ECONNREFUSED"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const sameIdentity = (a, b) => Boolean(a && b && IDENTITY_FIELDS.every((k) => a[k] === b[k]));
 const isUnsentConnectError = (res) => Boolean(
 	res && res.ok === false && res.sent === false && res.error === "socket_error"
 	&& UNSENT_CONNECT_ERRORS.has(res.message)
@@ -37,7 +37,7 @@ function connect(ref) {
 	const s = openSession({ home: CFG.home, box: CFG.box, descriptor: CFG.descriptor,
 		locale: locale(), nativeSession: surface ? { surface, ref } : undefined });
 	const previous = sessions.get(key);
-	if (s.ok && previous && sameIdentity(previous.endpoint, s.endpoint)) {
+	if (s.ok && previous && sameEndpoint(previous.endpoint, s.endpoint)) {
 		void s.core.close();
 		return previous;
 	}
@@ -71,20 +71,42 @@ function toolResult(res) {
 // list for when the user speaks, and what each wake needs (read the letter, open its Work, deliver).
 const CLAUDE_IN_VIEW = new Set(["office_work_create", "office_letter_read", "office_work_get", "office_work_publish"]);
 
+// These replace, remove or end something that was there. Every other write adds to the record.
+const CLAUDE_OVERWRITES = new Set(["office_work_update", "office_work_withdraw", "office_position_duties_set",
+	"office_position_knowledge_update", "office_request_decide", "office_resource_set", "office_letter_revise",
+	"office_handover_return"]);
+
 function mcpTool(spec) {
 	const tool = { name: spec.name, description: spec.description, inputSchema: spec.parameters };
-	if (surface === "claude" && CLAUDE_IN_VIEW.has(spec.name)) tool._meta = { "anthropic/alwaysLoad": true };
+	if (surface === "claude") {
+		if (CLAUDE_IN_VIEW.has(spec.name)) tool._meta = { "anthropic/alwaysLoad": true };
+		// Claude's plugin directory requires these. Codex asks for approval by them, so it does not get them.
+		const title = spec.name.replace(/_/g, " ");
+		tool.annotations = { title: title[0].toUpperCase() + title.slice(1), readOnlyHint: !spec.write,
+			destructiveHint: CLAUDE_OVERWRITES.has(spec.name), openWorldHint: false };
+	}
 	return tool;
 }
 
 const claudeRef = () => claudeSessionRef(CFG.home, process.env.CLAUDE_CODE_SESSION_ID);
 
-/** Claude names its session at startup, so a manager hears so at once. Anything slow or absent is skipped. */
+/**
+ * The session this server was started for, as far as the host says so: Claude names it, the Antigravity adapter
+ * passes it on when a conversation is reopened, and Codex has it on the command line of a resumed one.
+ * Only the opening guidance uses it. Every call carries its own session.
+ */
+function startupRef() {
+	if (surface === "claude") return claudeRef();
+	if (surface === "agy") return process.env.OFFICE_STARTUP_SESSION;
+	const parent = spawnSync("/bin/ps", ["-p", String(process.ppid), "-o", "args="], { encoding: "utf8" });
+	return /\sresume\s.*?\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/.exec(parent.stdout ?? "")?.[1];
+}
+
+/** A manager is told so at once. Anything slow or absent is skipped. */
 async function startupContext() {
-	const core = surface === "claude" && connect(claudeRef()).core;
-	if (!core) return;
-	const read = core.handle({ op: "office.context", include_todo: false }).then((res) => res?.result ?? res, () => {});
-	return Promise.race([read, sleep(1500)]);
+	const ref = surface && startupRef();
+	const core = ref && connect(ref).core;
+	return core ? askContext(core) : undefined;
 }
 
 async function handle(msg) {
@@ -95,7 +117,7 @@ async function handle(msg) {
 				protocolVersion: "2024-11-05",
 				capabilities: { tools: { listChanged: false } },
 				serverInfo: { name: "office-tools", version: "1.1.0" },
-				instructions: workInstructions(locale(), await startupContext()),
+				instructions: startupInstructions(locale(), await startupContext()),
 			};
 		case "tools/list": {
 			// Capabilities are unknown before the first whoami, so the table is the honest full set:
@@ -126,7 +148,7 @@ async function handle(msg) {
 				for (const delayMs of CODEX_READ_RETRY_DELAYS_MS) {
 					await sleep(delayMs);
 					const next = connect(ref);
-					if (!next.office || !sameIdentity(next.endpoint, initial)) break;
+					if (!next.office || !sameEndpoint(next.endpoint, initial)) break;
 					activeSession = next;
 					res = await activeSession.office.callTool(name, params?.arguments);
 					if (!isUnsentConnectError(res)) break;

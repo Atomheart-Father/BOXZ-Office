@@ -5,10 +5,12 @@ import os
 import re
 import sqlite3
 import stat
+from itertools import groupby
 from pathlib import Path
 
 import storage
 from delivery import due
+from lib import work_flow, work_result
 
 
 class HandoverOperations:
@@ -178,10 +180,12 @@ class HandoverOperations:
         岗位归属项目只看 Core 的统一判定 `_position_management_project`，这里不另写一份。"""
         if kind == "read_mail":
             roles = ([position] if self._is_position_address(conn, position)
-                     else [row["role"] for row in self._positions_of(conn, position)])
+                     else self._positions_of(conn, position))
             projects = {self._position_management_project(conn, role) for role in roles}
             project, = projects if len(projects) == 1 else (None,)
             return kind, project, False
+        if kind == "workspace":
+            return kind, self._workspace_project(conn, position, rparams), False
         if kind not in ("holder", "retire"):
             return kind, None, kind == "broadcast"
         create = rparams.get("create") or {}
@@ -244,7 +248,7 @@ class HandoverOperations:
                         pass  # A retired/moved target or a hard refusal does not confer visibility.
                 pending = row["state"] == "pending"
                 if pending and power:
-                    routed = self._principals(actor, conn).intersection(self._request_route(conn, row, authority)[1])
+                    routed = work_result.principals(conn, actor).intersection(self._request_route(conn, row, authority)[1])
                     if not routed and (state == "pending" or self._REQUEST_TIERS[power] < result.get("tier", 0)):
                         power = None
                 if not own and not power:
@@ -256,14 +260,18 @@ class HandoverOperations:
                     **{k: row[k] for k in ("request_ref", "state", "version", "kind", "position",
                                             "applicant", "reason", "decided_by")},
                     "target": row["to_ref"],
-                    "params": {k: v for k, v in params.items() if k not in (
-                        "quotes", "session_ref", "target_session_ref", "target_instance", "target_generation",
-                        "target_binding_event", "target_binding_id",
-                        "rejoin_actor", "rejoin_prev_generation")},
+                    "params": self._request_asked(params),
                     "can_decide": bool(pending and power),
                 })
                 last_rowid = row["rowid"]
         return {"ok": True, "requests": requests, "next_cursor": next_cursor}
+
+    @staticmethod
+    def _request_asked(params):
+        """What the applicant filled in, without what Office adds to carry it out."""
+        return {k: v for k, v in params.items() if k not in (
+            "quotes", "session_ref", "target_session_ref", "target_instance", "target_generation",
+            "target_binding_event", "target_binding_id", "project_version", "rejoin_actor", "rejoin_prev_generation")}
 
     def _request_as_op(self, actor, op, kind, target, params, act_key, now_ts):
         """公开的 `project.create`（第 3 档）只提申请：管理员直办等于批了自己的申请。
@@ -285,7 +293,7 @@ class HandoverOperations:
 
     def _request_hard_refusal(self, conn, actor, kind, target, **ids):
         """硬拒绝：自己的岗位当不当经理岗，可以申请，不能自己批。"""
-        if kind == "manager" and target in self._principals(actor, conn):
+        if kind == "manager" and target in work_result.principals(conn, actor):
             raise self.CoreError("unauthorized_attempt", "自己的岗位要不要管项目，不能由自己批：这是硬拒绝",
                                  en="you cannot decide whether your own position manages a project",
                                  reason_code="self_expand", tier=3, **ids)
@@ -293,7 +301,7 @@ class HandoverOperations:
     def _request_execute(self, conn, actor, kind, position, target, rparams, now, now_ts, act_key):
         """申请的执行（`request.create` 当场执行与 `request.decide` 批准共用，同一事务）。"""
         if kind == "workspace":
-            return self._workspace_apply(conn, target, rparams)
+            return self._workspace_apply(conn, actor, target, rparams, now, act_key)
         if kind == "manager":
             manager = rparams.get("manager", True)
             project = self._check_manager_change(conn, target, manager)
@@ -364,7 +372,7 @@ class HandoverOperations:
             ids = rparams.get("letter_ids")
             if not (isinstance(ids, list) and ids and all(isinstance(i, str) and i for i in ids)):
                 raise self.CoreError("invalid_request", "letter_ids 要点名几封信", en="letter_ids must name the letters", field="letter_ids")
-            if target in self._principals(actor, conn) or self._on_duty(conn, actor, target):
+            if target in work_result.principals(conn, actor) or self._on_duty(conn, actor, target):
                 raise self.CoreError("invalid_request", "本人、本岗、下级的信箱直接读，不用申请", en="your own, your position's and your reports' mailboxes are read directly",
                                      reason_code="read_directly", field="target")
             have = {r[0] for r in conn.execute("SELECT letter_id FROM letter_states WHERE box=?", (target,))}
@@ -386,7 +394,7 @@ class HandoverOperations:
             raise self.CoreError("not_found", f"没有有效的绑定 {target!r}", en=f"There is no live binding {target!r}", field="target")
         expected = rparams.get("target_generation")
         if expected is not None and (type(expected) is not int or expected != row["generation"]):
-            raise self.CoreError("conflict", "绑定已换代，请刷新后重新确认", en="Binding generation changed; refresh and confirm again", reason_code="binding_changed", expected=expected, current=row["generation"])
+            raise self.CoreError("conflict", "会话刚有变化，请刷新后重新确认", en="This session has just changed; refresh and confirm again", reason_code="binding_changed", expected=expected, current=row["generation"])
         rparams["target_generation"] = row["generation"]
         rparams["target_binding_event"] = self._last_binding_event(conn, target)
 
@@ -415,6 +423,12 @@ class HandoverOperations:
         self.check_ref(target, "workspace_ref")
         path, project_ref = rparams.get("path"), rparams.get("project_ref")
         expected = rparams.get("expected_path")
+        if "remove" in rparams:
+            if rparams["remove"] is not True or not project_ref or path is not None or expected is not None:
+                raise self.CoreError("invalid_request", "移除工作区只填 project_ref 和 remove:true",
+                                     en="To remove a workspace, send only project_ref and remove:true", field="params")
+            self._workspace_removal(conn, target, project_ref)
+            return None, None
         if path is None and project_ref is None:
             raise self.CoreError("invalid_request", "工作区申请至少要填 path 或 project_ref",
                                  en="A workspace request needs path or project_ref", field="params")
@@ -455,8 +469,8 @@ class HandoverOperations:
                 affected = [row[0] for row in conn.execute(
                     "SELECT project_ref FROM project_refs WHERE kind='workspace' AND ref=?"
                     " ORDER BY project_ref", (target,))]
-                raise self.CoreError("conflict", "工作区名已被其他项目映射；改指请先读取并填写 expected_path",
-                                     en="This workspace name is already mapped; read it and send expected_path to repoint",
+                raise self.CoreError("conflict", "工作区 %r 已指向 %s。新增请换个名字；要换它的文件夹，用“修改目录”" % (target, old_raw),
+                                     en="Workspace %r already points to %s. To add another, use a different name; to change its folder, use Change folder" % (target, old_raw),
                                      reason_code="workspace_exists", current_path=old_raw,
                                      affected_projects=affected)
         elif old is None:
@@ -471,10 +485,12 @@ class HandoverOperations:
                                      en="There is no project %r" % project_ref, field="project_ref")
         return old, rparams.get("path")
 
-    def _workspace_apply(self, conn, target, rparams):
+    def _workspace_apply(self, conn, actor, target, rparams, now, act_key):
         """Same authority lock and SQL transaction: validate, mount, publish the map last."""
         old, resolved = self._workspace_check(conn, target, rparams)
         project_ref = rparams.get("project_ref")
+        if rparams.get("remove"):
+            return self._workspace_remove(conn, actor, target, project_ref, now, act_key)
         if project_ref:
             conn.execute("INSERT OR IGNORE INTO project_refs(project_ref, kind, ref) VALUES(?, 'workspace', ?)",
                          (project_ref, target))
@@ -486,6 +502,75 @@ class HandoverOperations:
                                      en="The workspace map write failed; retry") from exc
         return {"op": "workspace.set", "workspace_ref": target,
                 "path": resolved or old, "project_ref": project_ref}
+
+    def _workspace_project(self, conn, target, rparams):
+        """The project whose manager settles this, or None when the folder also concerns another project."""
+        from lib import resource
+        project = rparams.get("project_ref")
+        if not project or rparams.get("remove"):
+            return project
+        path = rparams.get("path") or storage.read_workspace_map(self.home, conn).get(target)
+        for other, ref, root in self._resource_workspaces(conn):
+            if other != project and (ref == target or path and root is not None and (
+                    resource._inside(root, Path(path)) or resource._inside(Path(path), root))):
+                return None
+        return project
+
+    def _workspace_removal(self, conn, target, project_ref):
+        """Open Work that lists this workspace among others and delivered nothing there: it only drops the name.
+
+        Work that has nowhere else to deliver, awaits review or already delivered there keeps the workspace.
+        """
+        refs = {row[0] for row in conn.execute(
+            "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'", (project_ref,))}
+        if target not in refs:
+            raise self.CoreError("not_found", "项目 %s 没有工作区 %r" % (project_ref, target),
+                                 en="Project %s has no workspace %r" % (project_ref, target), field="target")
+        if len(refs) == 1:
+            raise self.CoreError("conflict", "项目至少要有一个工作区；要换文件夹请用“修改目录”",
+                                 en="A project needs at least one workspace; to use another folder, choose Change folder",
+                                 reason_code="last_workspace")
+
+        def here(path):
+            return work_result.scope_covers((target,), path.strip("/"))
+        shared, busy = [], []
+        for row in conn.execute("SELECT * FROM work WHERE project_ref=? AND state NOT IN ('Done','Cancelled')"
+                                " ORDER BY created_at", (project_ref,)).fetchall():
+            scopes = work_result._scopes(row)
+            left = [scope for scope in scopes if not here(scope)]
+            if len(left) == len(scopes):
+                continue
+            delivered = any(here(str(item.get("ref") or "")) for sub in conn.execute(
+                "SELECT change_set_json FROM subs WHERE work_ref=?", (row["work_ref"],))
+                for item in work_result.change_set_of(sub[0]))
+            if left and row["state"] != "Submitted" and not delivered:
+                shared.append((row, left))
+            else:
+                busy.append(row["work_ref"])
+        if busy:
+            names = busy[:5]
+            more = len(busy) - len(names)
+            raise self.CoreError("conflict", "还有 Work 在用这个工作区：%s%s。先做完、取消或改派到别的工作区" % (
+                                     "、".join(names), " 等 %d 件" % len(busy) if more else ""),
+                                 en="Open Work still uses this workspace: %s%s. Finish it, cancel it or assign it to another workspace first" % (
+                                     ", ".join(names), " and %d more" % more if more else ""),
+                                 reason_code="workspace_in_use", works=busy)
+        return shared
+
+    def _workspace_remove(self, conn, actor, target, project_ref, now, act_key):
+        """Unregister only: files, past deliveries and host settings in the folder stay as they are."""
+        from lib import resource
+        for row, left in self._workspace_removal(conn, target, project_ref):
+            work_flow._bump(conn, row, "work.assign", {"from": row["assignee_ref"], "to": row["assignee_ref"], "scope": left},
+                            actor, now, act_key + ":" + row["work_ref"],
+                            {"scope_ref": left[0], "resource_scope_json": json.dumps(left, ensure_ascii=False)})
+        conn.execute("DELETE FROM project_refs WHERE project_ref=? AND kind='workspace' AND ref=?", (project_ref, target))
+        if not conn.execute("SELECT 1 FROM project_refs WHERE kind='workspace' AND ref=?", (target,)).fetchone():
+            conn.execute("DELETE FROM workspaces WHERE ref=?", (target,))
+        for resource_id, scopes in resource._mcp_pending(conn).items():
+            if f"{project_ref}/{target}" in scopes:
+                resource._save_mcp_pending(conn, resource._MCP_PENDING_PREFIX + resource_id, scopes - {f"{project_ref}/{target}"})
+        return {"op": "workspace.remove", "workspace_ref": target, "project_ref": project_ref}
 
     @staticmethod
     def _last_binding_event(conn, binding_id):
@@ -549,8 +634,7 @@ class HandoverOperations:
                 " AND state='revoked' AND revoked_at IS NOT NULL", (binding_id, ref)).fetchone()
             actor = revoked["actor"] if revoked else None
             archived = actor and conn.execute("SELECT 1 FROM box_archive WHERE box=?", (actor,)).fetchone()
-            is_position = actor and conn.execute(
-                "SELECT 1 FROM position_holders WHERE position=?", (actor,)).fetchone()
+            is_position = self._is_position_address(conn, actor)
             occupied = conn.execute(
                 "SELECT 1 FROM bindings WHERE host_session_ref=? AND binding_id<>? AND state='active'"
                 " AND revoked_at IS NULL AND binding_id NOT IN (SELECT position FROM position_holders)",
@@ -574,7 +658,7 @@ class HandoverOperations:
             raise self.CoreError("conflict", f"绑定 {binding_id!r} 已变（申请时代次 {rparams.get('target_generation')}，现在 {now_gen}）：这条申请不再执行，请核实后重新提",
                                  en=f"binding {binding_id!r} changed since the request (generation {rparams.get('target_generation')} then, {now_gen} now); not executed",
                                  reason_code="binding_changed", expected=rparams.get("target_generation"), current=now_gen)
-        vacate = conn.execute("SELECT 1 FROM position_holders WHERE position=?", (binding_id,)).fetchone() is not None
+        vacate = self._is_position_address(conn, binding_id)
         return self._binding_revoke_apply(conn, binding_id, now_ms=self._now_ms(now_ts), now=now,
                                           vacate=vacate)
 
@@ -619,7 +703,7 @@ class HandoverOperations:
     def _request_letter(self, conn, to, ref, what, now_ts, **fields):
         """申请相关的系统信（同一事务；按 种类 + 申请号 + 收件人 去重）。`what` 是 messages.json 里 request_ 后的键。"""
         if conn.execute("SELECT 1 FROM handover_requests WHERE request_ref=? AND kind='join' AND applicant=?", (ref, to)).fetchone():
-            return                                           # 新人还没有信箱：批复不写给他
+            return                                           # 这个会话现在没有信箱：写了也送不到
         fact, letter = self._request_notice_id(what, ref, to, fields.get("version", 1))
         self.notice_letter("request_" + what, [to], {"ref": ref, **fields}, letter_id=letter,
                            kind="request." + what, fact_key=fact, conn=conn, now_ts=now_ts)
@@ -642,18 +726,18 @@ class HandoverOperations:
         applicant, kind, target = row["applicant"], row["kind"], row["to_ref"]
         person = result.get("applicant_person") or self._request_person(conn, applicant)
         floor = result.get("tier", 0) if above is None else above + 1
-        managers = self._project_managers(conn, item[1]) if item[1] else ()
-        for tier, candidates in enumerate((managers, admins if enabled else (), (operator,) if operator else ())):
-            if tier < floor:
+        chain = self._chain_of_command(conn, item[1], operator=operator)
+        for tier, candidates in groupby(chain, key=lambda entry: entry[0]):
+            if tier < floor or tier == self.ADMIN and not enabled:
                 continue
             # The final tier is the human Boss/operator, not a model session; quota
             # exhaustion of model hosts must never hide Boss App's pending approval.
-            require_carrier = tier < 2
+            require_carrier = tier != self.USER
             valid, holders = [], set()
-            for name in sorted(candidates):
+            for _, name in candidates:
                 holder = self._request_person(conn, name)
                 if (not holder or holder in holders or self._request_is_own(conn, name, applicant, person)
-                        or kind == "read_mail" and target in self._principals(name, conn)):
+                        or kind == "read_mail" and target in work_result.principals(conn, name)):
                     continue
                 try:
                     self._request_hard_refusal(conn, name, kind, target)
@@ -668,22 +752,34 @@ class HandoverOperations:
                 return tier, valid
         return None, []
 
-    def _responder_available(self, conn, name):
-        """Check whether a verified responder has an available carrier."""
-        if self._delivery_unit_quota_blocked(conn, name):
+    @classmethod
+    def _responder_available(cls, conn, name):
+        """Whether mail to `name` wakes someone now: not vacant, not out of quota, not paused."""
+        if cls._unit_hold(conn, name):
             return False
-        if self._is_position_address(conn, name):
-            return True  # _request_person already verified the position's active carrier binding.
-        return conn.execute(
+        return cls._is_position_address(conn, name) or conn.execute(
             "SELECT 1 FROM bindings WHERE actor=? AND state='active' AND revoked_at IS NULL",
             (name,)).fetchone() is not None
 
     def _request_notify(self, conn, row, names, now_ts, note=""):
-        item, _, _ = self._request_item(conn, row["kind"], row["position"], json.loads(row["params_json"]))
+        params = json.loads(row["params_json"])
+        item, _, _ = self._request_item(conn, row["kind"], row["position"], params)
+        if item == "position":
+            item = row["kind"]
+        # Whoever decides sees the whole ask here, without looking anything up.
+        position = "@" + row["position"] if row["kind"] in ("holder", "retire") else row["position"]
+        person = None if row["kind"] == "retire" else row["to_ref"]
+        target = " → ".join(part for part in dict.fromkeys((person, position)) if part)
+        asked = self._request_asked(params)
+        if asked:
+            target += "\n" + json.dumps(asked, ensure_ascii=False)
         for name in names:
+            # The Boss decides with the buttons in the App or on the phone; a session needs the tool's name.
+            how = "" if name == self._request_user() else self.notice_text(name, "request_how").format(
+                ref=row["request_ref"], version=row["version"])
             self._request_letter(conn, name, row["request_ref"], "pending", now_ts, applicant=row["applicant"],
-                                 item=self.notice_text(name, "request_items")[item], target=row["to_ref"],
-                                 reason=row["reason"] + note, version=row["version"])
+                                 item=self.notice_text(name, "request_items")[item], target=target,
+                                 reason=row["reason"] + note + how, version=row["version"])
 
     def _pending_position_approval_routes(self, conn, roles):
         roles = set(roles)
@@ -699,8 +795,9 @@ class HandoverOperations:
             if not projects:
                 return ()
             refs = json.dumps(sorted(projects))
-            query += (" AND r.kind IN ('holder','retire','read_mail') AND ("
-                      " json_extract(r.params_json,'$.create.position.project_ref') IN (SELECT value FROM json_each(?)) OR EXISTS"
+            query += (" AND r.kind IN ('holder','retire','read_mail','workspace') AND ("
+                      " COALESCE(json_extract(r.params_json,'$.create.position.project_ref'),"
+                      " json_extract(r.params_json,'$.project_ref')) IN (SELECT value FROM json_each(?)) OR EXISTS"
                       " (SELECT 1 FROM position_holders p WHERE p.project_ref IN (SELECT value FROM json_each(?))"
                       " AND (p.position=r.position OR (r.kind='read_mail' AND p.holder=r.position))))")
             args = (refs, refs)

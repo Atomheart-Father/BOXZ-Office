@@ -19,6 +19,8 @@ const WORK = S("Work 编号，如 prj-1/W17。", "Work ID, e.g. prj-1/W17.");
 const SUBMISSION = S("提交编号，如 prj-1/W17/S2。", "Submission ID, e.g. prj-1/W17/S2.");
 const WORK_VERSION = I("office_work_get 给的 work_version。本会话读过这件 Work 就不用填。",
 	"work_version from office_work_get. Omit if this session has read the Work.", { minimum: 1 });
+//: Office checks the shape of these; a looser schema here costs every window less to carry.
+const loose = (zh, en) => ({ type: "object", description: [zh, en] });
 const POSITION = S("岗位，如 @app.dev。", "Position, e.g. @app.dev.");
 const PROJECT = S("只看这个项目。", "Only this project.");
 const LETTER = S("完整的信件编号。", "Full letter ID.");
@@ -29,10 +31,6 @@ const OPERATION_REF = S("可选的唯一编号。没收到结果时，用同一�
 const RESOURCE = object({ resource: STRING, version: STRING, sub: STRING, note: STRING }, ["resource"]);
 const RELATION = object({ work: STRING, note: STRING,
 	relation: { type: "string", enum: ["belongs_to", "modifies", "waits_for", "based_on", "references"] } }, ["work"]);
-const CLOCK = object({ time: STRING, days: { type: "array", items: { type: "integer", minimum: 0, maximum: 6 } } }, ["time", "days"]);
-const RECURRENCE = { interval: { type: "integer", minimum: 1 }, at: CLOCK, timezone: STRING,
-	report_every: { type: "integer", minimum: 1 }, report_at: CLOCK, recipient: STRING,
-	temporary: { type: "boolean" }, paused: { type: "boolean" } };
 
 export const OFFICE_TOOLS = [
 	read("office_whoami", "office.context",
@@ -58,19 +56,19 @@ export const OFFICE_TOOLS = [
 				"What the user asked for, in their words, so they recognise it at a glance. For a helper, the job to do."),
 			assignee: S("不填就是自己。交给别人时填员工或只有一人在岗的岗位。",
 				"Defaults to you. Name a person, or a role with exactly one holder, to hand it over."),
-			reviewer: S("默认 none。成果要别人判断时填一个人或岗位，要用户签收才填 boss。",
-				"Default none. Name one person or position if the result needs their judgment; boss only for the user's sign-off."),
+			reviewer: S("默认 none，小活不用审。成果要别人把关（如改代码）就在这里填那个人或岗位，不要另写信请审。要用户签收才填 boss。",
+				"Default none; small jobs need no review. If someone must check the result, such as a code change, name them here instead of asking by letter. boss only for the user's sign-off."),
 			planned: B("先记下，以后用 office_work_update 开工。", "Record it now and start it later with office_work_update."),
 			temporary: B("用 App 里选好的宿主和模型派临时工，不填 assignee。查某个 Git 版本时加引用 git:<完整 SHA>。",
 				"Launch a temporary worker on the host and model set in the App; omit assignee. To check a Git revision, add a git:<full SHA> reference."),
-			recurrence: { ...object(RECURRENCE), description: [
-				"周期执行。interval 填秒，或 at={time:'HH:mm',days:[0..6]（周一为 0）}，配 IANA 时区 timezone。report_every 按完成轮数汇报，report_at 按时间，都不填只报异常。temporary=true 用临时工。recipient 默认项目经理岗位。",
-				"Run on a schedule: interval in seconds, or at={time:'HH:mm',days:[0..6] (Monday=0)} with an IANA timezone. Report every report_every runs or at report_at; with neither, only problems. temporary=true uses a temporary worker. recipient defaults to the project manager position."] },
+			recurrence: loose(
+				"周期执行：{interval:秒} 或 {at:{time:'HH:mm',days:[0..6]},timezone:IANA 时区}，周一为 0。可加 report_every:完成轮数 或 report_at（写法同 at）定期汇报，都不填只报异常；recipient 默认项目经理岗位。",
+				"Run on a schedule: {interval:seconds} or {at:{time:'HH:mm',days:[0..6]},timezone:IANA zone}, Monday=0. Optional: report_every:runs or report_at (written like at) for regular reports, otherwise only problems; recipient, by default the project manager position."),
 			acceptance: S("怎样算做好。容易理解不一致时给个检查办法。", "What a usable result looks like, with a check if it could be read differently."),
 			references: A({ anyOf: [STRING, RESOURCE] }, "参考资料的位置，或 {resource, version?, sub?, note?}。",
 				"Materials: a location, or {resource, version?, sub?, note?}."),
-			relations: A(RELATION, "与其他 Work 的关系。照着已有成果做用 based_on，没有它就做不下去才用 waits_for。",
-				"Links to other Work: based_on for an existing result, waits_for only if blocked without it."),
+			relations: A(RELATION, "与其他 Work 的关系。接着做、测试、部署已有成果用 based_on，改它用 modifies，没有它就做不下去才用 waits_for。",
+				"Links to other Work: based_on to continue, test or deploy an existing result, modifies to change it, waits_for only if blocked without it."),
 			scope: S("项目有多个工作区时选一个，填名字，如 repo/app。", "Which workspace to deliver to if the project has several; a name such as repo/app."),
 			operation_ref: OPERATION_REF,
 		}, ["objective"]),
@@ -78,14 +76,14 @@ export const OFFICE_TOOLS = [
 		"改一件没结束的 Work，一次一个 action。已结束的只能用 references，要续做就另建一件并关联。待审的先退回或撤回再改。",
 		"Change an open Work, one action per call. Closed Work accepts only references; for follow-up, create a related Work. Return or withdraw a pending submission before changing what was agreed.", {
 			work_ref: WORK,
-			expected_version: WORK_VERSION,
+			expected_version: I("edit、schedule、cancel：office_work_get 给的 work_version。本会话读过就不用填。",
+				"edit, schedule, cancel: work_version from office_work_get. Omit if this session has read the Work.", { minimum: 1 }),
 			action: S("assign 改派，start 开工，run_once 把没开工的 Work 交给临时工，reviewer 换审核人，edit 改目标或验收，references 改引用和关系，wait 等待，continue 继续，cancel 取消，schedule 改周期。",
 				"assign; start a planned Work; run_once to hand your planned Work to a temporary worker; reviewer; edit the goal or acceptance; references; wait; continue; cancel; schedule a recurring Work.",
 				{ enum: ["assign", "start", "run_once", "reviewer", "edit", "references", "wait", "continue", "cancel", "schedule"] }),
 			assignee: S("assign：新承办人。schedule：新的常驻助理。", "assign: the new assignee. schedule: the new standing assistant."),
-			recurrence: { ...object({ ...RECURRENCE, close_cycle: { type: "integer", minimum: 1 } }), description: [
-				"schedule：新设置，或 {paused:true/false}。确认助理已停后，用 {close_cycle:N} 结束逾期的一轮。",
-				"schedule: new settings, or {paused:true|false}. {close_cycle:N} closes an overdue run once its assistant has stopped."] },
+			recurrence: loose("schedule：新设置，写法同 office_work_create，temporary 也写在里面，或 {paused:true/false}。确认助理已停后，用 {close_cycle:N} 结束逾期的一轮。",
+				"schedule: new settings, written as in office_work_create with temporary among them, or {paused:true|false}. {close_cycle:N} closes an overdue run once its assistant has stopped."),
 			scope: S("assign：交付的工作区名字。", "assign: the workspace name to deliver to."),
 			reviewer: S("reviewer：审核人或 none。Work 若在等这个决定，再用 office_coord_respond(delegate) 交回承办人。",
 				"reviewer: a reviewer or none. If the Work was waiting on this, hand it back with office_coord_respond(delegate)."),
@@ -96,13 +94,12 @@ export const OFFICE_TOOLS = [
 			remove: A({ anyOf: [RESOURCE, RELATION, object({ relation_id: { type: "integer", minimum: 1 } }, ["relation_id"])] },
 				"references：按 office_work_get 给的值移除：{resource}、{work, relation} 或 {relation_id}。",
 				"references: remove by {resource}, {work, relation} or {relation_id}, as office_work_get shows them."),
-			reason: S("wait、cancel：原因。", "wait, cancel: why."),
+			note: S("wait、continue、cancel：原因或说明。", "wait, continue, cancel: why."),
 			on: S("wait：在等的资料、Work 或人。", "wait: the material, Work or person."),
-			note: S("continue：说明。", "continue: a note."),
 		}, ["work_ref", "action"]),
 	write("office_work_publish", "work.publish",
-		"存稿或交付成果。达到要求才用 final=true 正式交付，有审核人时邮局会送审。退回后在原 Work 改好再交。回执 notification 里的人邮局已经通知，不用再写信。",
-		"Save a draft or deliver. Use final=true once the result meets the Work's acceptance; Office notifies the reviewer, if any. After a return, fix and publish on the same Work. Anyone listed under notification has already been told.", {
+		"存稿或交付成果。达到要求才用 final=true 正式交付，邮局会把交付说明送给审核人或派活的人，不用另写信汇报。退回后在原 Work 改好再交。",
+		"Save a draft or deliver. Use final=true once the result meets the Work's acceptance; Office sends your note to the reviewer or whoever assigned it, so no report letter is needed. After a return, fix and publish on the same Work.", {
 			work_ref: WORK,
 			expected_version: WORK_VERSION,
 			files: A({ anyOf: [STRING, object({ path: STRING, op: { type: "string", enum: ["write", "delete"] } }, ["path"])] },
@@ -161,18 +158,18 @@ export const OFFICE_TOOLS = [
 		}),
 
 	write("office_letter_send", "letter.send",
-		"写信。答复正在等你的人用 notify。只是说“收到”的信不用发。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。",
-		"Write a letter. To answer someone who is waiting, use notify. Don't send one that only acknowledges. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work.", {
+		"写信。只是说“收到”的信不用发。下一步是你自己的就接着做。Work 做完了不用写信汇报，交付时邮局会通知派活的人，证据补到 Work 上。回执里的 wakes 是这封信叫醒了谁。",
+		"Write a letter. Don't send one that only acknowledges. If the next step is yours, carry on. Don't report finished Work by letter: publishing it tells whoever assigned it, and evidence goes on the Work. wakes in the result is who this letter woke.", {
 			to: S("信箱或 @岗位，用 office_lookup 查。回给原发件人时不用填。", "Mailbox or @position from office_lookup. Omit to reply to the sender."),
 			subject: S("事由，一行。", "Subject, one line."),
-			intent: S("fyi：不叫醒，对方有空再看。notify：叫醒对方来看，不用回。request：叫醒，对方要办事或答复。", "fyi: wakes nobody, read whenever. notify: wakes them to read, no reply owed. request: wakes them, they must act or answer.", { enum: ["fyi", "notify", "request"] }),
+			intent: S("写新信必填。只是答复的回信不用填：对方要过答复就会叫醒他，否则不叫醒。回信里要对方接着办事，填 request。fyi：不叫醒，对方有空再看。notify：叫醒对方来看，不用回。request：叫醒，对方要办事或答复。", "For a new letter. Leave it out of a reply that only answers: that wakes the recipient if they asked for an answer, and otherwise does not. A reply that gives them something to do is a request. fyi: wakes nobody, read whenever. notify: wakes them to read, no reply owed. request: wakes them, they must act or answer.", { enum: ["fyi", "notify", "request"] }),
 			need: S("只有 request 用，可不填：要对方办什么、答什么，一行。回信不填就是不用再回。", "request only, optional: what they must do or answer, one line. A reply without it owes nothing back."),
 			body: S("先写结论，附 Work 或成果编号。", "Conclusion first, with the Work or artifact reference."),
 			reply_to: S("要回的信。回给原发件人后，原信自动归档。", "The letter you answer. It is filed once its sender gets the reply."),
 			keep_open: B("原信的事还没完，先不归档。", "The original still needs action; keep it open."),
 			cc: A(STRING, "抄送的信箱或 @岗位，不叫醒。", "Mailboxes or @positions to copy; not woken."),
 			operation_ref: OPERATION_REF,
-		}, ["subject", "intent", "body"]),
+		}, ["subject", "body"]),
 	read("office_letter_list", "letter.read",
 		"列收件箱，新的在前，默认个人箱。delivery_unresolved 的信不要自己重发。",
 		"List an inbox, newest first; yours by default. Never resend delivery_unresolved letters yourself.", {
@@ -200,8 +197,8 @@ export const OFFICE_TOOLS = [
 			body: S("新正文。", "New body."),
 		}, ["letter_id", "to", "content_version"]),
 	write("office_letter_archive", "letter.archive",
-		"归档来信，只是整理，不算办完，也不通知谁。办结的信会自动归档。",
-		"File a letter. This is only tidying: it handles nothing and notifies nobody. Settled letters are filed for you.", {
+		"归档来信，只是整理，不算办完，也不通知谁。回过的信会自动归档，通知看过就算结清，都不用再归档。",
+		"File a letter. This is only tidying: it handles nothing and notifies nobody. Never needed for letters you answered, which are filed for you, or notices, which are settled once seen.", {
 			letter_id: LETTER,
 			unit: S("收到它的信箱或 @岗位，不止一处时填。", "The mailbox or @position that received it, if several did."),
 		}, ["letter_id"]),
@@ -209,19 +206,19 @@ export const OFFICE_TOOLS = [
 	write("office_request_create", "request.create",
 		"提申请：开信箱、上岗、建项目、要权限等。你有权的当场办好，其余送给能批的人。想上岗，先用 office_lookup 找到项目，再提 kind=holder。",
 		"Apply for a mailbox, position, project or authority. What you may already do is done at once; the rest goes to whoever can approve it. To take a position, find the project with office_lookup, then use kind=holder.", {
-			kind: S("join 开个人信箱，只填 reason。holder 任职。project 建项目。project_archive 归档或恢复项目。manager 让已有岗位管它的项目，或不再管。retire 撤岗。deactivate 归档个人信箱。unbind 解除会话绑定。pause、resume 暂停或恢复某个会话收信，暂停时信留着、不叫醒。workspace 登记工作区。read_mail 读别人的信。broadcast 广播。",
-				"join: open a personal mailbox, reason only. holder: appoint. project: create. project_archive: archive or restore. manager: make an existing position manage its project, or stop. retire: close a position. deactivate: archive a personal mailbox. unbind: release a session. pause, resume: hold a session's mail without waking it, or let it through again. workspace: register a directory. read_mail: read someone's letters. broadcast: announce.",
+			kind: S("join 开个人信箱，只填 reason。holder 任职。project 建项目。project_archive 归档或恢复项目。manager 让已有岗位管它的项目，或不再管。retire 撤岗。deactivate 归档个人信箱。unbind 解除会话绑定。pause、resume 暂停或恢复某个会话收信，暂停时信留着、不叫醒。workspace 登记、改指或移除工作区。read_mail 读别人的信。broadcast 广播。",
+				"join: open a personal mailbox, reason only. holder: appoint. project: create. project_archive: archive or restore. manager: make an existing position manage its project, or stop. retire: close a position. deactivate: archive a personal mailbox. unbind: release a session. pause, resume: hold a session's mail without waking it, or let it through again. workspace: register, repoint or remove a project's folder. read_mail: read someone's letters. broadcast: announce.",
 				{ enum: ["join", "holder", "project", "project_archive", "manager", "retire", "deactivate", "unbind", "pause", "resume", "workspace", "read_mail", "broadcast"] }),
 			target: S("holder、deactivate：个人信箱，unbind：绑定编号，pause、resume：信箱或 @岗位，不填都指自己。project、manager：经理岗位。project_archive：项目。read_mail：信箱。workspace：工作区名。broadcast：标题。",
 				"holder, deactivate: a mailbox; unbind: a binding ID; pause, resume: a mailbox or @position; each defaults to you. project, manager: the manager position. project_archive: the project. read_mail: the mailbox. workspace: its name. broadcast: the title."),
 			reason: S("理由。", "Why."),
 			position: S("holder、retire：岗位名。", "holder, retire: the position."),
 			params: { type: "object", description: [
-				"project：{name, workspace_refs, description?, visibility?}。project_archive：{archived}。manager：{manager:false} 表示不再管。retire：{cancel_work?}。workspace：{path, project_ref?}，改指已有的加 expected_path 写原路径。read_mail：{letter_ids}。broadcast：{body}。",
-				"project: {name, workspace_refs, description?, visibility?}. project_archive: {archived}. manager: {manager:false} to stop. retire: {cancel_work?}. workspace: {path, project_ref?}, plus expected_path (the current path) to repoint one. read_mail: {letter_ids}. broadcast: {body}."] },
+				"project：{name, workspace_refs, description?, visibility?}。project_archive：{archived}。manager：{manager:false} 表示不再管。retire：{cancel_work?}。workspace：{path, project_ref?}，改指已有的加 expected_path 写原路径，移除填 {project_ref, remove:true}，不删文件。read_mail：{letter_ids}。broadcast：{body}。",
+				"project: {name, workspace_refs, description?, visibility?}. project_archive: {archived}. manager: {manager:false} to stop. retire: {cancel_work?}. workspace: {path, project_ref?}, plus expected_path (the current path) to repoint one, or {project_ref, remove:true} to remove one; files stay. read_mail: {letter_ids}. broadcast: {body}."] },
 			create: { type: "object", description: [
-				"holder 要新建岗位时填。已有项目的岗位：{position:{project_ref:\"prj-2\"}}，经理岗加 manager:true，组织岗位填 null。连项目一起建：position=promo.lead，create={position:{}, project:{name:\"推广\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}。",
-				"For holder, to create the position. In an existing project: {position:{project_ref:\"prj-2\"}}, plus manager:true if it manages the project; null for an organization role. With its project: position=promo.lead, create={position:{}, project:{name:\"Promotion\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}."] },
+				"holder 要新建岗位时填。已有项目的岗位：{position:{project_ref:\"prj-2\"}}，经理岗写 {position:{project_ref:\"prj-2\", manager:true}}，组织岗位 project_ref 填 null。连项目一起建：position=promo.lead，create={position:{}, project:{name:\"推广\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}。",
+				"For holder, to create the position. In an existing project: {position:{project_ref:\"prj-2\"}}, or {position:{project_ref:\"prj-2\", manager:true}} if it manages the project; project_ref null for an organization role. With its project: position=promo.lead, create={position:{}, project:{name:\"Promotion\", owner_ref:\"promo.lead\", workspace_refs:[\"promo\"]}}."] },
 			operation_ref: OPERATION_REF,
 		}, ["kind", "reason"]),
 	read("office_request_list", "request.list",
@@ -286,7 +283,7 @@ export const OFFICE_TOOLS = [
 			cursor: CURSOR,
 		}),
 	read("office_release_status", "release.status",
-		"看各窗口加载的邮局版本、额度和投递情况。", "Which Office version each window loaded, with quota and delivery state.", {
+		"看各窗口加载的邮局版本、额度和投递情况。outdated=true 的还在用旧版，要重开；running=false 的进程已退出，不用管。", "Which Office version each window loaded, with quota and delivery state. outdated=true still runs an old version and needs reopening; running=false has exited and can be ignored.", {
 			project_ref: S("管多个项目时填。", "Needed if you manage several projects."),
 		}),
 	read("office_resource_list", "resource.inventory",
@@ -332,9 +329,13 @@ const WORKFLOW = [
 	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. If part of it is for later, record that part as a second Work with planned=true. 2. Do the task. Research and reading-heavy chores go to a temporary worker, like a subagent, to save your context: another Work with parent_work_ref and temporary=true. Send independent ones together and leave that part to them. With nothing else to do, end the turn; the receipt wakes you. Do not hand off what you can finish in a few minutes: each handoff costs you a brief, a wait and a read. 3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. Revisions stay on the same Work. Pause recurring checks while waiting for a decision.",
 ];
 
-/** What a host tells the model at startup. `context` is the caller's office.context when already known. */
-export function workInstructions(locale, context) {
+/** The guidance for someone Office knows to be a manager, or "" for anyone else. Naming the position is what makes it followed. */
+export function managerInstructions(locale, context) {
 	const idx = index(locale);
 	const seats = context?.capabilities?.management ? context.positions.map((p) => "@" + p.role).join(", ") : "";
-	return (seats ? MANAGER[idx].replace("%s", seats) : IF_MANAGER[idx]) + WORKFLOW[idx];
+	return seats && MANAGER[idx].replace("%s", seats) + WORKFLOW[idx];
 }
+
+/** The same for a host that tells the model once at startup, when Office may not know the session yet. */
+export const startupInstructions = (locale, context) =>
+	managerInstructions(locale, context) || IF_MANAGER[index(locale)] + WORKFLOW[index(locale)];

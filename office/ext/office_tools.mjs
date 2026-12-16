@@ -10,16 +10,17 @@ import { outcomeOf, OUTCOMES } from "./office_result.mjs";
 
 const BY_NAME = Object.fromEntries(OFFICE_TOOLS.map((t) => [t.name, t]));
 const OPEN_STATES = ["Planned", "Active", "Submitted"];
-//: Writes that must state which version of the Work they were decided on.
-const VERSIONED = new Set(["work.update", "work.publish"]);
+/** Writes that replace, end or deliver what a Work says, so they state the version they were decided on. */
+const versioned = (op, action) => op === "work.publish"
+	|| (op === "work.update" && ["edit", "schedule", "cancel"].includes(action));
 const BUSY_RETRIES = 3;
 const BUSY_BACKOFF_MS = 200;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const TEXT = {
 	no_endpoint: [
-		"本会话还没有接上邮局。刚登记的话稍后再试，还不行就在当前宿主里重载邮局扩展，不用另开会话。",
-		"This session is not connected to Office yet. If you just joined, try again shortly; otherwise reload the Office extension in this host. A new session is not needed."],
+		"本会话还没有接上邮局。刚登记的话稍后再试，不用另开会话。",
+		"This session is not connected to Office yet. If you just joined, try again shortly. A new session is not needed."],
 	unknown_tool: ["没有这个工具。", "No such tool."],
 	version_required: [
 		"请先用 office_work_get 读这件 Work，或填上此前读到的 expected_version。",
@@ -82,11 +83,12 @@ export function validateArgs(tool, args = {}) {
 	const { properties = {}, required: always = [] } = tool.parameters ?? {};
 	const required = [...always];
 	if (tool.op === "work.create") {
-		if (args.recurrence && args.recurrence.temporary !== true) required.push("assignee");
 		// The main Work is where the worker's receipt goes.
 		if (args.temporary === true && !args.recurrence) required.push("parent_work_ref");
 	}
 	if (tool.op === "work.publish" && !args.files?.length) required.push("note");
+	// Office knows whether a reply is the answer its reader asked for; only the sender knows about a new letter.
+	if (tool.op === "letter.send" && isBlank(args.reply_to)) required.push("intent");
 	const unknown = Object.keys(args).filter((k) => !Object.hasOwn(properties, k));
 	const missing = required.filter((k) => isBlank(args[k]));
 	let invalid;
@@ -120,6 +122,9 @@ export function buildBody(tool, args) {
 	rename("reviewer", "review");
 	body.op = tool.op;
 	switch (tool.op) {
+	case "letter.send":
+		body.intent ??= "reply";
+		break;
 	case "letter.revise":
 		rename("to", "box");
 		body.box = body.box.replace(/^@/, "");
@@ -140,6 +145,9 @@ export function buildBody(tool, args) {
 			body.relations = [...relations, { work: parent, relation: "belongs_to" }];
 		break;
 	}
+	case "work.update":
+		if (body.action === "wait" || body.action === "cancel") rename("note", "reason");
+		break;
 	case "work.list":
 		body.state ??= OPEN_STATES;
 		break;
@@ -157,11 +165,15 @@ export function buildBody(tool, args) {
 	return body;
 }
 
-function previewWork(item) {
-	if (!item.objective || item.objective.length <= 80) return item;
-	const chars = Array.from(item.objective);
-	return chars.length > 80 ? { ...item, objective: chars.slice(0, 80).join("") + "…" } : item;
+function clip(text) {
+	const chars = Array.from(text ?? "");
+	return chars.length > 80 ? chars.slice(0, 80).join("") + "…" : text;
 }
+const previewWork = (item) => ({ ...item, objective: clip(item.objective) });
+//: The latest run in full, the earlier ones by how they opened: office_work_read has the rest.
+const previewRuns = (recurrence) => !recurrence?.recent ? {} : { recurrence: { ...recurrence,
+	recent: recurrence.recent.map(({ files, omitted_files, ...run }, i) =>
+		i ? { ...run, note: clip(run.note?.split("\n", 1)[0]) } : recurrence.recent[0]) } };
 
 export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCALE } = {}) {
 	const trusted = trustedFrom(endpoint);
@@ -196,15 +208,15 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 		const pending = unresolved.get(call);
 		const body = pending ?? buildBody(tool, args);
 		if (!pending) {
-			if (body.expected_version === undefined && versions.has(body.work_ref)
-				&& (VERSIONED.has(tool.op) || tool.op === "work.withdraw"))
+			const dated = versioned(tool.op, args.action);
+			if (body.expected_version === undefined && versions.has(body.work_ref) && (dated || tool.op === "work.withdraw"))
 				body.expected_version = versions.get(body.work_ref);
-			if (VERSIONED.has(tool.op) && body.expected_version === undefined)
+			if (dated && body.expected_version === undefined)
 				return refuse("work_version_required", "version_required");
 			// An operation_ref, or the Work version and fields, give the same key again after a restart.
 			const ref = args.operation_ref?.trim();
 			body.act_key = ref ? `opref:${tool.op}:${digest(ref)}`
-				: VERSIONED.has(tool.op) ? `workv:${digest(body)}` : `${trusted.actor}:${tool.op}:${randomUUID()}`;
+				: dated ? `workv:${digest(body)}` : `${trusted.actor}:${tool.op}:${randomUUID()}`;
 		}
 		const res = await send(body);
 		// Losing authority on a retry says nothing about the first attempt.
@@ -217,7 +229,9 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 		if (res.ok !== false || (res.error !== "busy" && res.sent !== false)) {
 			for (const [key, saved] of unresolved) if (saved.act_key === body.act_key) unresolved.delete(key);
 		}
-		if (res.ok !== false && (tool.op === "work.create" || body.expected_version !== undefined)) observe(res);
+		// One step past what this session read is its own change. Further on, someone else changed the Work too.
+		if (res.ok !== false && (tool.op === "work.create" || body.expected_version !== undefined
+			|| (tool.op === "work.update" && res.version <= versions.get(res.work_ref) + 1))) observe(res);
 		return res;
 	}
 
@@ -235,7 +249,7 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 		if (res?.ok === false) return res;
 		if (tool.op === "work.get") {
 			observe(res);
-			if (Number.isInteger(res?.version)) return { ...res, work_version: res.version };
+			if (Number.isInteger(res?.version)) return { ...res, ...previewRuns(res.recurrence), work_version: res.version };
 		}
 		// An assignment or issue letter carries the Work it is about: no second read before writing to it.
 		if (tool.op === "letter.read" && res?.letter?.work)

@@ -6,19 +6,20 @@ import {createInterface} from 'node:readline';
 import {claudeHeadless, claudeSessionRef, nativeDescriptor} from './office_socket.mjs';
 import {reportClaudeUsage} from './office_claude_usage.mjs';
 import {handleSerialDelivery, captureBatch, authorizeBatch, good, nonempty} from './office_serial_delivery.mjs';
+import {wakeMarker, wakeText, wakeTokens} from './office_round.mjs';
 import messages from '../delivery/messages.json' with {type: 'json'};
 
 // Claude wraps a wake in text of its own, which can change with any update. The token line is ours.
-const carriesWake = (prompt, text) => nonempty(prompt) && prompt.includes(text.split('\n', 1)[0]);
+const carriesWake = (prompt, text) => nonempty(prompt) && prompt.includes(wakeMarker(text));
 
 async function receiveLateClaudeWake(client, event, promptMatches) {
   if (event.hook_event_name !== 'UserPromptSubmit' || !nonempty(event.prompt_id)) return false;
-  const token = typeof event.prompt === 'string' && event.prompt.match(/\[Office wake ([a-f0-9]{32})\]/)?.[1];
+  const [token] = wakeTokens(event.prompt);
   if (!token) return false;
   const round = await client.roundState(undefined, token);
   if (round?.channel !== 'batch_round' || !round.send_authorized || !['begun', 'unknown'].includes(round.state)
       || round.run_state != null) return false;
-  const payload = round.payloads?.find(part => promptMatches(event.prompt, `[Office wake ${token}]\n${part.text}`));
+  const payload = round.payloads?.find(part => promptMatches(event.prompt, wakeText(token, part.text)));
   if (!payload || !(await client.recordAdmission(round.box, token, event.prompt_id))?.recorded) return false;
   return (await client.runBegin(round.box, token, undefined, event.prompt_id, payload.text))?.recorded === true;
 }

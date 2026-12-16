@@ -20,7 +20,7 @@ from lib.native_resources import ConfigConflict as ConflictError, ConfigWriteErr
 
 
 HOSTS = mcp_native.HOSTS
-NAME = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}\Z")  # a leading dash would read as a host option
 ROOT = Path("shared-resources") / "mcp"
 DSH_MARKER = mcp_native.DSH_MARKER
 
@@ -149,15 +149,18 @@ def _normalize(raw, name):
     return definition
 
 
-def _definition_path(office_home, name):
-    return Path(office_home) / ROOT / (name + ".json")
+def _definition_path(office_home, name, workspace=None):
+    """Where a shared connection is kept: for everybody, or for one workspace."""
+    folder = Path(office_home) / ROOT
+    if workspace is not None:
+        folder = folder / ".scopes" / "defs" / hashlib.sha256(str(Path(workspace).resolve()).encode()).hexdigest()[:16]
+    return folder / (name + ".json")
 
 
-def _load(office_home):
-    root = Path(office_home) / ROOT
+def _load(office_home, workspace=None):
     definitions = {}
     try:
-        paths = sorted(root.glob("*.json"))
+        paths = sorted(_definition_path(office_home, "", workspace).parent.glob("*.json"))
     except OSError:
         return definitions
     for path in paths:
@@ -172,8 +175,7 @@ def _load(office_home):
 
 
 def _load_existing(office_home, name, workspace=None):
-    path = (_definition_path(office_home, name) if workspace is None
-            else _scoped_path(office_home, workspace, name))
+    path = _definition_path(office_home, name, workspace)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -186,42 +188,8 @@ def _load_existing(office_home, name, workspace=None):
         raise ConflictError(f"{name}: existing shared definition is invalid: {exc}") from exc
 
 
-def _save_definition(office_home, definition):
-    path = _definition_path(office_home, definition["name"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    native_resources._recorded_write(path, (json.dumps(definition, ensure_ascii=False, indent=2) + "\n").encode())
-
-
-def _scoped_path(office_home, workspace, name):
-    root = Path(workspace).resolve()
-    digest = hashlib.sha256(str(root).encode()).hexdigest()[:16]
-    return (Path(office_home) / ROOT / ".scopes" / "defs"
-            / digest / (name + ".json"))
-
-
-def _load_scoped(office_home, workspace):
-    if workspace is None:
-        return {}
-    root = Path(office_home) / ROOT / ".scopes" / "defs" / hashlib.sha256(
-        str(Path(workspace).resolve()).encode()).hexdigest()[:16]
-    out = {}
-    try:
-        paths = sorted(root.glob("*.json"))
-    except OSError:
-        return out
-    for path in paths:
-        if path.name.startswith("."):
-            continue
-        try:
-            definition = _normalize(json.loads(path.read_text(encoding="utf-8")), path.stem)
-        except (OSError, ValueError, TypeError):
-            continue
-        out[definition["name"]] = definition
-    return out
-
-
-def _save_scoped(office_home, workspace, definition):
-    path = _scoped_path(office_home, workspace, definition["name"])
+def _save_definition(office_home, definition, workspace=None):
+    path = _definition_path(office_home, definition["name"], workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     native_resources._recorded_write(path, (json.dumps(definition, ensure_ascii=False, indent=2) + "\n").encode())
 
@@ -251,9 +219,7 @@ def register_scanned(office_home, definition, *, workspace=None):
         global_definition = _load_existing(office_home, name)
         if global_definition is not None and not _same_connection(global_definition, normalized):
             raise ConflictError(f"{name}: conflicts with the global connection")
-        _save_scoped(office_home, workspace, normalized)
-    else:
-        _save_definition(office_home, normalized)
+    _save_definition(office_home, normalized, workspace)
     return "registered"
 
 
@@ -321,7 +287,7 @@ def _snapshot_action(office_home, workspace, name, *, workspaces=()):
     scopes = [ws] if ws is not None else [None, *workspaces]
     paths = [_definition_path(office_home, name) if ws is None else _scope_path(office_home, ws, name)]
     if ws is not None:
-        paths.append(_scoped_path(office_home, ws, name))
+        paths.append(_definition_path(office_home, name, ws))
     global_index = native_resources.global_config_index() if ws is not None or workspaces else None
     for scope in scopes:
         # A global action can also reconcile an existing project-specific disable.
@@ -381,9 +347,7 @@ def register(office_home, definition, *, apply=False, workspace=None, workspaces
             existing = _load_existing(office_home, name)
             if existing is None:
                 raise ConflictError(f"{name}: project registration requires a global shared definition")
-            old_connection = {key: value for key, value in existing.items() if key != "enabled"}
-            new_connection = {key: value for key, value in normalized.items() if key != "enabled"}
-            if old_connection != new_connection:
+            if not _same_connection(existing, normalized):
                 raise ConflictError(f"{name}: project registration cannot replace the shared connection")
             _load_scope(office_home, ws, name)
             if explicit_enabled:
@@ -442,7 +406,7 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
     """Return rows and ``(id, "shared") -> (current, control)`` controls."""
     definitions = _load(office_home)
     ws = None if workspace is None else Path(workspace).resolve()
-    scoped = _load_scoped(office_home, ws) if ws is not None else {}
+    scoped = _load(office_home, ws) if ws is not None else {}
     # A workspace-local record identical to a global one is represented by the global row.
     scoped = {name: definition for name, definition in scoped.items()
               if name not in definitions or not _same_connection(definitions[name], definition)}
@@ -541,7 +505,7 @@ class _Control:
         self.warnings = {}
 
     def _local_definition(self):
-        definition = _load_scoped(self.office_home, self.workspace).get(self.name)
+        definition = _load(self.office_home, self.workspace).get(self.name)
         if definition is None:
             raise DefinitionError(f"MCP not registered on this computer: {self.name}")
         return definition
@@ -593,7 +557,7 @@ class _Control:
             raise ConflictError(f"{self.name}: cannot snapshot native configuration: {exc}") from exc
         with snapshot.writing(self.name, deadline=deadline):
             if self.scoped:
-                _save_scoped(self.office_home, self.workspace, {**definition, "enabled": enabled})
+                _save_definition(self.office_home, {**definition, "enabled": enabled}, self.workspace)
                 results = sync(self.office_home, workspace=self.workspace, names=[self.name], scoped=True)
             else:
                 if self.workspace is not None:
@@ -680,7 +644,7 @@ def _sync_host(host, definition, workspace, existing_only=False, global_enabled=
 def sync(office_home, *, workspace=None, names=None, existing_only=False, scoped=False):
     """Sync one scope; global controls call :func:`_sync_scopes` for all projects."""
     ws = None if workspace is None else Path(workspace).resolve()
-    definitions = _load_scoped(office_home, ws) if scoped else _load(office_home)
+    definitions = _load(office_home, ws if scoped else None)
     if not scoped:
         definitions = {name: definition for name, definition in definitions.items()
                        if not (definition.get("discovered") and _host_relative_launch(definition))}

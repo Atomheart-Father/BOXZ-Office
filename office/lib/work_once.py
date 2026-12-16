@@ -20,7 +20,8 @@ from delivery.process_observer import birth
 from lib import host_discovery, once_hosts
 import work_business
 from lib.work_usage import record_temporary_usage
-from lib import work_periodic
+from lib import watchdog, work_periodic
+import work_result
 from work_result import _sub_row
 import work_flow
 from work_result import WRITE, change_set_of
@@ -30,6 +31,7 @@ PROFILE = "work.once.profile"
 RUN_PREFIX = "work.once:"
 ACTION = "work.run_once"
 DELIVERY_PREFIX = "work-assist-delivery:"
+ASSIGNER = "assigner"
 REPORT_FILE = ".office-temporary-worker-report.md"
 
 
@@ -53,13 +55,13 @@ def parent_links(conn, child, *, waits):
         (waits, child, child))
 
 
-def receipt_readable(core, conn, unit, child, project, managers):
+def receipt_readable(core, conn, unit, child, managers):
     if not unit:
         return False
     def allowed(actor):
         return work_business.may_read_work(
-            conn, actor, child, project,
-            management=lambda _: bool(managers & (work_business._positions_held(conn, actor) | {actor})))
+            conn, actor, child,
+            management=lambda _: bool(managers & work_result.principals(conn, actor)))
     if core._is_position_address(conn, unit):
         holders = core._live_holders(conn, unit)
         # A vacant position keeps its mailbox and any access held by the position itself.
@@ -74,17 +76,17 @@ def dependency_waiters(core, conn, source, *, cancelled=False):
         return {}
     project = child["project_ref"]
     managers = set(core._project_managers(conn, project))
-    project_row = work_business._project_row(conn, project, or_none=True)
     temporary = not cancelled or bool(read(conn, RUN_PREFIX + source))
     result = {}
     for relation, parent, unit, parent_project, kind, assignment in parent_links(conn, source, waits=True):
         if kind == "belongs_to" and not temporary:
             continue
-        if receipt_readable(core, conn, unit, child, project_row, managers):
+        if receipt_readable(core, conn, unit, child, managers):
             result[relation] = (parent, unit, True, assignment, kind)
-        elif kind == "waits_for" and parent_project == project and managers:
-            manager = min(managers, key=lambda position: (not core._live_holders(conn, position), position))
-            result[relation] = (parent, manager, True, assignment, kind)
+        elif kind == "waits_for" and parent_project == project and (names := [
+                name for tier, name in core._chain_of_command(conn, project, first=(child["created_by"],))
+                if tier == core.MANAGER]):
+            result[relation] = (parent, core._next_in_command(conn, names), True, assignment, kind)
         elif kind == "waits_for":
             result[relation] = (parent, unit, False, assignment, kind)
     return result
@@ -101,7 +103,7 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
     run_id = run.get("run_id")
     if not cancelled and not run_id:
         return
-    own = core._principals(by, conn) if by else ()
+    own = work_result.principals(conn, by) if by else ()
     for relation, (parent, unit, visible, assignment, kind) in dependency_waiters(core, conn, ref, cancelled=cancelled).items():
         if cancelled and kind == "belongs_to" and unit in own:
             continue  # Whoever cancelled their own helper already knows.
@@ -137,32 +139,66 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
             subject=subject, need=need, body=body)
 
 
-def delivery_routes(core, conn, sub, now_ts=None):
+def _delivered_work(conn, sub):
+    """The Work this submission completed, or None once something newer replaced it."""
     submission = conn.execute("SELECT work_ref FROM subs WHERE sub_ref=?", (sub,)).fetchone()
-    if submission is None:
-        return {}
-    child = work_flow._work_row(conn, submission["work_ref"])
-    if child["state"] != work_business.WORK_DONE:
-        return {}
+    child = submission and work_flow._work_row(conn, submission["work_ref"])
+    if not child or child["state"] != work_business.WORK_DONE:
+        return None
     final = work_business.final_submission(conn, child)
-    if final is None or final["sub_ref"] != sub:
-        return {}
+    return child if final is not None and final["sub_ref"] == sub else None
 
-    project = child["project_ref"]
-    managers = set(core._project_managers(conn, project))
-    project_row = work_business._project_row(conn, project, or_none=True)
+
+def delivery_routes(core, conn, sub, now_ts=None):
+    child = _delivered_work(conn, sub)
+    if child is None:
+        return {}
+    managers = set(core._project_managers(conn, child["project_ref"]))
     routes = {}
     for edge, ref, unit, _, _, assignment in parent_links(conn, child["work_ref"], waits=False):
         if unit == child["assignee_ref"] and not read(conn, RUN_PREFIX + child["work_ref"]):
             continue
-        if receipt_readable(core, conn, unit, child, project_row, managers):
+        if receipt_readable(core, conn, unit, child, managers):
             routes[ref] = (unit, f"{DELIVERY_PREFIX}{ref}:{sub}:{edge}:{assignment}")
     return routes
 
 
+def _assigner_route(core, conn, sub):
+    """Whoever handed this Work over, when no other notice would tell them it is done.
+
+    Nobody for their own Work or one they just accepted, or when the next Work in line already belongs to
+    them or to the person delivering. The runs of a recurring Work report on their own schedule; only its
+    end comes here."""
+    child = _delivered_work(conn, sub)
+    if child is None:
+        return {}
+    ref, creator = child["work_ref"], child["created_by"]
+    managers = set(core._project_managers(conn, child["project_ref"]))
+    if creator != core._request_user() and not conn.execute(
+            "SELECT 1 FROM bindings WHERE actor=? AND state='active' AND revoked_at IS NULL", (creator,)).fetchone():
+        position = core._next_in_command(conn, [name for tier, name in core._chain_of_command(conn, child["project_ref"])
+                                                if tier == core.MANAGER])
+        creator = next(iter(core._live_holders(conn, position)), None)
+        if creator is None:
+            return {}
+    own = work_result.principals(conn, creator)
+    told = own | {child["assignee_ref"]}
+    if (creator == core._request_user() or own & {child["assignee_ref"], child["reviewer_ref"]}
+            or any(link["assignee_ref"] in told for link in parent_links(conn, ref, waits=True))):
+        return {}
+    unit = min(own & managers, default=creator)
+    if not receipt_readable(core, conn, unit, child, managers):
+        return {}
+    return {ref: (unit, f"{DELIVERY_PREFIX}{ref}:{sub}:{ASSIGNER}")}
+
+
 def _delivery_content(conn, parent, sub, submission, zh):
     child = submission["work_ref"]
-    header = f"{child} 已为 {parent} 交付 {sub}。" if zh else f"{child} delivered {sub} for {parent}."
+    if direct := parent == child:
+        objective = conn.execute("SELECT substr(objective,1,120) FROM work WHERE work_ref=?", (child,)).fetchone()[0]
+        header = f"{child} 已完成：{objective}" if zh else f"{child} is done: {objective}"
+    else:
+        header = f"{child} 已为 {parent} 交付 {sub}。" if zh else f"{child} delivered {sub} for {parent}."
     source = work_business.submission_source(conn, sub)
     handoff = work_business.submission_handoff((submission["note"] or "").strip(), source=source)
     note = handoff["note_preview"]
@@ -179,14 +215,13 @@ def _delivery_content(conn, parent, sub, submission, zh):
     if source and paths and paths[-1].endswith("/" + REPORT_FILE):
         paths.pop()
     if paths:
-        label = "按需查证，直接读取对应成果" if zh else "Read the relevant frozen evidence if needed"
-        calls = [json.dumps({"sub_ref": sub, "path": path}, ensure_ascii=False, separators=(",", ":"))
-                 for path in paths[:3]]
-        note += f"\n\n{label}\n" + "\n".join(f"office_work_read({args})" for args in calls)
-        if len(paths) > len(calls):
-            note += "\n" + work_periodic._evidence(sub, (), len(paths) - len(calls), zh)[0]
-    return {"subject": "协作已交付" if zh else "Helper delivered",
-            "body": f"{header}\n\n{note}" if note else header}
+        names = ", ".join(paths[:3])
+        if len(paths) > 3:
+            names += f" 等 {len(paths)} 个文件" if zh else f" and {len(paths) - 3} more"
+        note += (f"\n\n结论可以直接用。发现不对，再用 office_work_read 打开 {sub}：{names}" if zh else
+                 f"\n\nUse this result as it is. If something looks wrong, open {sub} with office_work_read: {names}")
+    subject = (("Work 已完成" if zh else "Work done") if direct else ("协作已交付" if zh else "Helper delivered"))
+    return {"subject": subject, "body": f"{header}\n\n{note}" if note else header}
 
 
 def prerequisite_result(core, conn, actor, box, meta, now_ts):
@@ -202,58 +237,9 @@ def prerequisite_result(core, conn, actor, box, meta, now_ts):
     return {"prerequisite_result": notice["body"]}
 
 
-def upgrade_delivery_receipts(conn, refs=None, *, accepted_unit=None):
-    """Restore old projected receipts as stored revisions without touching frozen rounds."""
-    if refs is not None and not refs:
-        return []
-    scope = "" if refs is None else " AND s.letter_id IN (SELECT value FROM json_each(?))"
-    args = (DELIVERY_PREFIX + "*", "\n\nSource: ", work_business.ASSIST_SOURCE_PREFIX)
-    if refs is not None:
-        args += (json.dumps(list(refs)),)
-    legacy = conn.execute(
-        "SELECT l.letter_id,s.box,s.state,json_extract(l.meta_json,'$.fact_key') AS fact,"
-        " COALESCE(CASE WHEN json_valid(s.content_override_json) THEN json_extract(s.content_override_json,'$.subject') END,"
-        " l.subject) AS view_subject,"
-        " COALESCE(CASE WHEN json_valid(s.content_override_json) THEN json_extract(s.content_override_json,'$.body') END,"
-        " l.body) AS view_body"
-        " FROM letters l JOIN letter_states s USING(letter_id)"
-        " WHERE l.from_actor='postoffice' AND json_valid(l.meta_json)"
-        " AND json_extract(l.meta_json,'$.system')='work.once'"
-        " AND json_extract(l.meta_json,'$.fact_key') GLOB ?"
-        " AND ((s.content_override_json IS NULL AND (l.subject GLOB 'Assist delivered: *' OR l.subject GLOB '助理已交付：*'))"
-        " OR (s.state IN ('delivered','archived') AND view_subject IN ('Assist delivered','助理已交付')"
-        " AND instr(view_body,?)>0 AND NOT EXISTS (SELECT 1 FROM meta WHERE k=?||json_extract(l.meta_json,'$.sub_ref'))))"
-        + scope +
-        " AND NOT EXISTS (SELECT 1 FROM round_ref rr JOIN round r USING(token)"
-        " WHERE rr.ref=s.letter_id AND rr.box=s.box AND rr.ref_state='active'"
-        " AND r.state IN ('begun','unknown'))", args).fetchall()
-    reopened = []
-    for row in legacy:
-        parts = row["fact"].split(":", 3)
-        if len(parts) < 3:
-            continue
-        parent, sub = parts[1:3]
-        submission = conn.execute("SELECT work_ref,note,change_set_json FROM subs WHERE sub_ref=?", (sub,)).fetchone()
-        if submission is None:
-            continue
-        content = _delivery_content(conn, parent, sub, submission, row["view_subject"].startswith("助理已交付"))
-        if content["body"] == row["view_body"] and content["subject"] == row["view_subject"]:
-            continue
-        reopen = row["box"] == accepted_unit and row["state"] == "delivered"
-        conn.execute(
-            "UPDATE letter_states SET content_override_json=?, content_version=content_version+1,"
-            " accepted_at=CASE WHEN ? THEN NULL ELSE accepted_at END,"
-            " accepted_channel=CASE WHEN ? THEN NULL ELSE accepted_channel END"
-            " WHERE letter_id=? AND box=?",
-            (json.dumps(content, ensure_ascii=False), reopen, reopen, row["letter_id"], row["box"]))
-        if reopen:
-            reopened.append(row["letter_id"])
-    return reopened
-
-
 def notify_delivery(core, conn, sub, now_ts, *, parent=None):
-    """Send the frozen result to each currently eligible parent assignee."""
-    routes = delivery_routes(core, conn, sub, now_ts)
+    """Send the frozen result to each eligible parent assignee, or else to whoever assigned the Work."""
+    routes = delivery_routes(core, conn, sub, now_ts) or (_assigner_route(core, conn, sub) if parent is None else {})
     if not routes:
         return
     submission = conn.execute("SELECT work_ref,note,change_set_json FROM subs WHERE sub_ref=?", (sub,)).fetchone()
@@ -264,7 +250,7 @@ def notify_delivery(core, conn, sub, now_ts, *, parent=None):
         sent = core.system_letter(
             letter_id="assist-" + hashlib.sha256(fact.encode()).hexdigest()[:24],
             boxes=[unit], kind="work.once", fact_key=fact, work_ref=ref, sub_ref=sub, conn=conn, now_ts=now_ts,
-            need="采用协作成果" if zh else "Use the collaboration result",
+            need="采用成果，继续后续安排" if zh else "Use the result and carry on",
             **_delivery_content(conn, ref, sub, submission, zh))
         if len(routes) == 1:
             return ref, sent
@@ -272,6 +258,8 @@ def notify_delivery(core, conn, sub, now_ts, *, parent=None):
 
 def delivery_notice_current(core, conn, fact, box, cache, now_ts):
     _, parent, sub, *occurrence = fact.split(":")
+    if occurrence == [ASSIGNER]:
+        return _delivered_work(conn, sub) is not None
     if sub not in cache:
         cache[sub] = delivery_routes(core, conn, sub, now_ts)
     route = cache[sub].get(parent)
@@ -303,8 +291,6 @@ def receipt_work_refs(conn, meta):
     if fact.startswith(DELIVERY_PREFIX) and len(parts) >= 3:
         parent, sub = parts[1:3]
         child = sub.rsplit("/", 1)[0]
-    elif parts[0] == "work-once-blocked" and len(parts) == 5:
-        child, _, parent, _ = parts[1:]
     elif parts[0] == "work-dependency" and len(parts) == 6 and parts[4] == "1":
         # The restricted variant names only the parent. Keep the source of a
         # visible receipt protected even after its relationship is detached.
@@ -317,14 +303,14 @@ def receipt_work_refs(conn, meta):
     return tuple(ref for ref in (parent, child) if isinstance(ref, str) and ref)
 
 
-def _current_failure(conn, child, occurrence, *, legacy=False):
+def _current_failure(conn, child, occurrence):
     if occurrence == "cancelled":
         return True
     run = read(conn, RUN_PREFIX + child) or {}
     run_id = run.get("run_id")
     if run.get("status") != "blocked" or not run_id:
         return False
-    return occurrence == (run_id if legacy else hashlib.sha256(run_id.encode()).hexdigest()[:24])
+    return occurrence == hashlib.sha256(run_id.encode()).hexdigest()[:24]
 
 
 def failure_notice_current(core, conn, fact, box, route_cache):
@@ -347,64 +333,11 @@ def failure_notice_current(core, conn, fact, box, route_cache):
     if key not in route_cache:
         route_cache[key] = dependency_waiters(core, conn, key[0], cancelled=key[1])
     route = route_cache[key].get(int(edge_id))
-    return bool(route and route[1:4] == (recipient, visibility == "1", int(stamp)))
-
-
-def upgrade_dependency_notices(core, conn):
-    """Attach surviving legacy notices to their current dependency without reissuing delivery."""
-    from delivery.selection import unresolved_refs
-
-    legacy = conn.execute(
-        "SELECT l.letter_id, l.created_at, json_extract(l.meta_json,'$.fact_key') AS fact,"
-        " s.box, s.state, s.accepted_at FROM letters l JOIN letter_states s USING(letter_id)"
-        " WHERE l.from_actor=? AND s.state_reason IS NOT 'obsolete' AND json_valid(l.meta_json)"
-        " AND json_extract(l.meta_json,'$.system')='work.once'"
-        " AND json_extract(l.meta_json,'$.fact_key') GLOB 'work-once-blocked:*'",
-        (core.SYSTEM_MAIL_SENDER,)).fetchall()
-
-    def retire(ref, box):
-        conn.execute("UPDATE letter_states SET state='archived',state_reason='obsolete'"
-                     " WHERE letter_id=? AND box=? AND state<>'archived'", (ref, box))
-
-    for old in legacy:
-        parts = old["fact"].split(":", 4)
-        ref, box = old["letter_id"], old["box"]
-        if len(parts) != 5:
-            retire(ref, box)
-            continue
-        _, child, occurrence, parent, recipient = parts
-        if (box != recipient or not _current_failure(conn, child, occurrence, legacy=True)
-                or not conn.execute("SELECT 1 FROM work WHERE work_ref=?", (child,)).fetchone()):
-            retire(ref, box)
-            continue
-        cancelled = occurrence == "cancelled"
-        routes = dependency_waiters(core, conn, child, cancelled=cancelled)
-        match = next(((relation, stamp) for relation, (down, unit, visible, stamp, kind) in routes.items()
-                      if (down, unit, visible, kind) == (parent, recipient, True, "waits_for")), None)
-        if match is None:
-            retire(ref, box)
-            continue
-        relation, stamp = match
-        since = conn.execute(
-            "SELECT max(r.acted_at,coalesce((SELECT acted_at FROM work_events WHERE seq=?), ''))"
-            " FROM work_relations r WHERE r.id=?", (stamp, relation)).fetchone()[0]
-        if old["created_at"] < since:
-            retire(ref, box)
-            continue
-
-        fact = _dependency_fact(relation, None if cancelled else occurrence, box, True, stamp)
-        if other := core._system_letter_with_fact(conn, fact, [box]):
-            state = conn.execute("SELECT state, accepted_at FROM letter_states WHERE letter_id=? AND box=?",
-                                 (other, box)).fetchone()
-            unresolved = unresolved_refs(conn, box, only=(ref, other))
-            if old["state"] != "archived" and (
-                    state["state"] == "archived" or state["accepted_at"]
-                    or (other in unresolved and ref not in unresolved and not old["accepted_at"])):
-                retire(ref, box)
-                continue
-            retire(other, box)
-        conn.execute("UPDATE letters SET meta_json=json_set(meta_json,'$.fact_key',?) WHERE letter_id=?",
-                     (fact, ref))
+    if not route or route[2:4] != (visibility == "1", int(stamp)):
+        return False
+    # A manager who was next in command when it happened keeps the notice.
+    parent, unit = route[:2]
+    return recipient == unit or unit in (managers := core._project_managers(conn, parent.partition("/")[0])) and recipient in managers
 
 
 def waiting_failures(conn, work_ref, *, include_waiters=False):
@@ -464,9 +397,12 @@ class Assistant:
             }[op]
             fields = fields | {"op", "act_key"}
             optional = {"acceptance", "scope", "review", "references"} if op == "work.create" else set()
-            if not fields <= req.keys() <= fields | optional or not isinstance(req["act_key"], str) or not req["act_key"]:
-                raise self.error("invalid_request", "请提供此操作所需的参数",
-                                 "Provide the parameters required by this action")
+            missing, extra = sorted(fields - req.keys()), sorted(req.keys() - fields - optional)
+            if missing or extra or not isinstance(req["act_key"], str) or not req["act_key"]:
+                raise self.error("invalid_request", "临时工这一步的参数不对。缺：%s。不能带：%s" % (
+                                     "、".join(missing) or "无", "、".join(extra) or "无"),
+                                 "Wrong parameters for a temporary worker. Missing: %s. Not accepted: %s" % (
+                                     ", ".join(missing) or "none", ", ".join(extra) or "none"))
             result = self.core._with_pending(ctx, lambda: action(req, ctx))
             return {"ok": True, "result": public_receipt(result)}
         except (self.core.CoreError, work_flow.ResultRefused) as exc:
@@ -502,6 +438,12 @@ class Assistant:
                              "Choose an installed host and model in App Settings")
         return profile, executable
 
+    def one_workspace(self, scopes):
+        if len(scopes) != 1:
+            raise self.error("invalid_request", "临时工只在一个工作区里做；用 scope 选一个，已有的 Work 用 assign 改：%s" % "、".join(scopes),
+                             "A temporary worker works in one workspace; choose it with scope, or with assign for an existing Work: %s" % ", ".join(scopes))
+        return scopes[0]
+
     def create(self, req, ctx):
         actor, key = ctx["actor"], req["act_key"]
         details = {k: v for k, v in req.items() if k not in ("op", "temporary", "act_key")}
@@ -514,8 +456,7 @@ class Assistant:
             if prior is None:
                 self.profile(conn)
                 project = work_business._project_row(conn, req["project_ref"])
-                if len(work_business._scope_list(conn, project, req.get("scope"))) != 1:
-                    raise self.error("invalid_request", "请选择一个工作区", "Choose one workspace")
+                self.one_workspace(work_business._scope_list(conn, project, req.get("scope")))
         created = self.core.handle(
             {"op": "work.create", **details, "assignee": actor, "planned": True, "act_key": key},
             ctx, temporary_work=True)
@@ -562,14 +503,15 @@ class Assistant:
                 work_periodic.failed(self.core, conn, ref, cycle, str(exc), time.time())
 
     def start(self, req, ctx, *, cycle=None):
-        ref, version, actor, key = req["work_ref"], req["expected_version"], ctx["actor"], req["act_key"]
-        if not isinstance(ref, str) or type(version) is not int or version < 1:
-            raise self.error("invalid_request", "需要 Work 编号和正整数版本",
-                             "A Work reference and positive version are required")
+        ref, version, actor, key = req["work_ref"], req.get("expected_version"), ctx["actor"], req["act_key"]
+        if not isinstance(ref, str) or version is not None and (type(version) is not int or version < 1):
+            raise self.error("invalid_request", "需要 Work 编号，版本要填就填正整数",
+                             "A Work reference is required, and the version, if given, must be a positive integer")
         with self.lock:
             if self.stopping:
                 raise self.error("busy", "邮局正在停止", "Office is stopping")
             work = self.core.work_get(actor, work_ref=ref, compact=False)
+            version = version or work["version"]
             params = {"work_ref": ref, "expected_version": version}
             if ((cycle is not None or "update:run_once" in work["available_actions"]) and work["version"] == version
                     and (work.get("one_shot") or {}).get("reason") == "host_cleanup_pending"
@@ -591,8 +533,8 @@ class Assistant:
                                final=cycle is None, once=True)
                 work_flow.require_version(work, version, ref)
                 profile, executable = self.profile(conn)
-                scopes = work_flow._scopes(row)
-                workspace = self.endpoint.work_directory(ref, scopes[0], conn=conn) if len(scopes) == 1 else None
+                scope = self.one_workspace(work_flow._scopes(row))
+                workspace = self.endpoint.work_directory(ref, scope, conn=conn)
                 if not workspace or not workspace.is_dir():
                     raise self.error("invalid_request", "临时工需要一个已登记的本地工作目录",
                                      "Temporary workers require one registered local workspace")
@@ -616,7 +558,7 @@ class Assistant:
                 save(conn, RUN_PREFIX + ref, {**run, "actor": actor, "act_key": key, "_workspace": str(output)})
                 self.core.storage.record_action(conn, actor, ACTION, key, digest, run, None)
             worker = threading.Thread(target=self.run, name=f"work-once-{ref}",
-                                      args=(run, work, scopes[0], workspace,
+                                      args=(run, work, scope, workspace,
                                             executable, ctx, key), daemon=True)
             self.running[ref] = (worker, None, version, ctx)
             worker.start()
@@ -846,7 +788,7 @@ class Assistant:
                             reason = "host_permission_denied"
                         elif any(sign in detail for sign in ("not logged in", "authenticat", "api key")):
                             reason = "host_authentication_required"
-                        elif re.search(r"quota|usage limit|insufficient[ _](\w+ )?(balance|credit|fund)", detail):
+                        elif "quota" in detail or watchdog.host_error(error=detail)[1]:
                             reason = "quota_exhausted"
             try:
                 if cleanup:
@@ -888,8 +830,7 @@ class Assistant:
                 " GROUP BY w.work_ref ORDER BY max(r.relation='waits_for') DESC, w.rowid DESC",
                 (work["work_ref"],))
             for target in targets:
-                project = work_business._project_row(conn, target["project_ref"], or_none=True)
-                if not work_business.may_read_work(conn, actor, target, project, management=manage):
+                if not work_business.may_read_work(conn, actor, target, management=manage):
                     raise RunError("upstream_unavailable")
                 if target["state"] == work_business.WORK_DONE:
                     final = work_business._sub_brief(conn, work_business.final_submission(conn, target))
@@ -1075,7 +1016,7 @@ def prompt_for(work, inputs, workspace, index, *, revision=None):
             "Follow source_workspace's AGENTS.md or CLAUDE.md if it has one. "
             + ("" if revision else "If the Work calls for changes there, edit its files directly and name them in your reply. ") +
             "Use the pinned upstream submissions for facts about earlier work. Open note_path for a truncated note's full text. " + lookup +
-            f"Reply with Done: or Blocked:, then the answer in at most {work_business.HANDOFF_NOTE_CHARS} characters, "
+            f"Reply with Done: or Blocked:, then the answer in the objective's language, at most {work_business.HANDOFF_NOTE_CHARS} characters, "
             "all the receipt shows: conclusion, important gaps, source. Do not put this message in a file. Write "
             "further detail or attachments privately and list their relative paths on a final line, for example "
             "Files: [\"report.md\"]. Never list files you edited in source_workspace there.\n\n" +

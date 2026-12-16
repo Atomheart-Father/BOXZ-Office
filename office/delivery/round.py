@@ -16,8 +16,8 @@ def batch_text(conn, unit: str, refs, *, locale="zh") -> str:
     if not refs:
         return copy["empty_batch"] % unit
     marks = ",".join("?" * len(refs))
-    from lib.mail import letter_fields
-    from delivery.selection import FORMAL_KINDS, _kind_of, _meta
+    from lib.mail import letter_fields, letter_intent, letter_wakes
+    from delivery.selection import letter_meta
 
     rows = {r["letter_id"]: r for r in conn.execute(
         "SELECT l.letter_id, l.from_actor, l.subject, l.need, l.meta_json, s.category,"
@@ -32,16 +32,18 @@ def batch_text(conn, unit: str, refs, *, locale="zh") -> str:
             lines.append(copy["unavailable_letter"] % ref)
             continue
         fields = letter_fields(row, row, ("subject", "need"))
-        meta = _meta(row["meta_json"])
-        if _kind_of(row, meta, fields["need"]) not in FORMAL_KINDS:
+        if not letter_wakes(row, row):
             fyi += 1
             continue
-        need = fields["need"].strip()
-        if meta.get("no_reply"):
-            need = copy["no_reply_join"].join(filter(None, (need, copy["no_reply_need"])))
-        elif not (meta.get("system") or meta.get("notice")):
-            owes_reply = True
-        lines.append(copy["letter"] % (ref, row["from_actor"], fields["subject"], need or copy["unspecified_need"]))
+        meta = letter_meta(row["meta_json"])
+        need = " ".join(fields["need"].split())
+        if not (meta.get("system") or meta.get("notice")):
+            if letter_intent(row, row) == "notify":
+                need = copy["no_reply_join"].join(filter(None, (need, copy["no_reply_need"])))
+            else:
+                owes_reply = True
+        # One line per letter: hosts match this text in their own history, and no subject may pass for another letter.
+        lines.append(copy["letter"] % (ref, row["from_actor"], " ".join(fields["subject"].split()), need or copy["unspecified_need"]))
     if fyi:
         lines.append(copy["fyi_summary"] % fyi)
     # The reply hint rides only with mail that expects an answer; on notices it invites a pointless reply.

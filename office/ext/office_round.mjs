@@ -19,9 +19,51 @@ export function readDescriptor(file) {
   return openControlledEndpoint({ descriptor: String(file || ""), envDescriptor: "" }).endpoint ?? null;
 }
 
-/** `round.begin` answers `created` as true/1 or false/0. Anything else is malformed, not "no mail". */
-export const isCreated = (value) => value === true || value === 1;
-export const hasCreatedFact = (value) => isCreated(value) || value === false || value === 0;
+/** No answer, or one that says nothing about the fact asked for. Ask again later. */
+export function isTransient(result) {
+  const code = result?.code ?? result?.error;
+  return Boolean(result?.unknown || result?.credential_changed || TRANSPORT_UNKNOWN.has(code)
+    || ["busy", "outcome_unknown", "internal"].includes(code));
+}
+
+/** The frame needs no further receipt: Office took it, has it no more, or this session no longer carries its address. */
+export const isWakeTaken = (ack) => ack?.taken === true || ack?.code === "not_found" || ack?.reason_code === "unit_not_carried";
+
+/** Office confirmed this session as the owner of the unit's channel. `seat` is the binding it must be. */
+export const isOwner = (owner, { actor, unit, seat }) => Boolean(owner && owner.ok !== false && !owner.revoked
+  && owner.actor === actor && owner.box === unit && owner.owner_token && owner.binding_id && owner.instance
+  && Number.isInteger(owner.binding_gen) && owner.binding_gen > 0
+  && (!seat || ["binding_id", "binding_gen", "instance"].every((key) => owner[key] === seat[key])));
+
+/** The first line of a message names its round, so a host's own history can be matched to it. */
+export const wakeText = (token, text) => `[Office wake ${token}]\n${text}`;
+export const wakeMarker = (text) => text?.split("\n", 1)[0];
+export const wakeTokens = (text) => [...String(text ?? "").matchAll(/\[Office wake ([a-f0-9]{32})\]/g)].map((match) => match[1]);
+
+/**
+ * Open a round for this frame and freeze the exact text in Core, before anything reaches the host.
+ * Every host goes through here. Without `ok` nothing was sent: `stale` means the mail changed and a
+ * new frame will come; a `token` names a round the caller may reject. A staged round has none: the host
+ * settles it when it resumes.
+ */
+export async function captureRound(client, {unit, channel, frame, owner, attemptKey, textFor, stage}) {
+  const round = await client.begin(unit, channel, frame, owner);
+  if (![true, 1, false, 0].includes(round?.created) || round.refused) return {reason: "begin", refusal: round};
+  if (!round.created) return {reason: "stale_frame", stale: true};
+  const {token, deliver, carry} = round;
+  if (typeof token !== "string" || !token) return {reason: "begin"};
+  const refs = Array.isArray(deliver) && deliver.length && Array.isArray(carry) ? [...deliver, ...carry] : [];
+  if (!refs.length || new Set(refs).size !== refs.length || refs.length !== frame.refs.length
+      || !refs.every((ref) => frame.refs.includes(ref) && /^[a-f0-9]{64}$/i.test(round.content_sha256?.[ref] || "")))
+    return {reason: "refs", token};
+  const text = textFor ? textFor(token, refs) : frame.text;
+  const captured = {token, owner, attempt: attemptKey(token), anchor: deliver[0], refs, text};
+  if (stage && !await stage(captured)) return {reason: "serial"};
+  const saved = await client.recordPayload(unit, token, captured.anchor, captured.attempt, text);
+  if (saved?.recorded !== true || saved.text_available !== true || saved.text_matches !== true || saved.conflict !== false)
+    return {reason: "payload", ...(stage ? {} : {token})};
+  return {ok: true, ...captured};
+}
 
 export function createRoundClient({ socketPath, tokenFile } = {}) {
   const sock = createOfficeSocket({ socketPath, tokenFile });
@@ -55,8 +97,7 @@ export function createRoundClient({ socketPath, tokenFile } = {}) {
       const out = await sock.serialRequest({ op: `host.serial.${op}`, ...(state ? { state } : {}) });
       if (out && out.ok !== false) return out;
       const error = Error("serial state unknown");
-      error.serialReadRetryable = op === "read" && (["socket_error", "socket_closed", "internal", "busy"].includes(out?.error)
-        || (out?.error === "unauthorized_attempt" && out.credential_changed));
+      error.serialReadRetryable = op === "read" && isTransient(out);
       error.serialWriteDisconnected = op === "write" && ["socket_error", "socket_closed"].includes(out?.error);
       throw error;
     },

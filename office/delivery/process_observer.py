@@ -33,15 +33,21 @@ def snapshot():
         return None
 
 
-def birth(pid):
-    if type(pid) is not int or pid <= 0:
-        return None
+def births(pids):
+    """{pid: birth} for those still running, or None if the system could not be asked."""
+    pids = {pid for pid in pids if type(pid) is int and pid > 0}
+    if not pids:
+        return {}
     try:
-        value = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'lstart='],
-                               capture_output=True, text=True, check=True, timeout=3).stdout.strip()
-        return ' '.join(value.split()) or None
-    except (OSError, subprocess.SubprocessError):
+        lines = subprocess.run(['/bin/ps', '-p', ','.join(map(str, pids)), '-o', 'pid=,lstart='],
+                               capture_output=True, text=True, timeout=3).stdout.splitlines()
+        return {int(line.split()[0]): ' '.join(line.split()[1:]) for line in lines if line.strip()}
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def birth(pid):
+    return (births([pid]) or {}).get(pid)
 
 
 def tree(table, root):

@@ -7,7 +7,7 @@ import time
 import uuid
 
 from delivery import due as due_mod
-from delivery.round import MESSAGES
+from delivery.selection import letter_meta
 from lib.work_runnable import WORK_DONE
 
 
@@ -40,20 +40,27 @@ def block_facts(conn, work_ref):
             "breakers": breakers}
 
 
-def supervision_route(core, conn, project_ref, *, operator=None):
-    managers = list(core._project_managers(conn, project_ref))
-    if managers:
-        return managers, False
-    operator = core._delivery_alert_operator(operator)
-    if operator:
-        return [operator], True
-    owner = conn.execute("SELECT owner_ref FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
-    return ([owner[0]] if owner else []), True
+def supervisors(core, conn, project_ref, *, first=(), about=(), operator=None):
+    """Who may settle a project's trouble, nearest first: {address: whether it is one of the project's managers}."""
+    route = {}
+    for tier, name in core._chain_of_command(conn, project_ref, first=first, about=about, operator=operator):
+        route.setdefault(name, tier == core.MANAGER)
+    if not route and (owner := conn.execute("SELECT owner_ref FROM projects WHERE project_ref=?", (project_ref,)).fetchone()):
+        route[owner[0]] = False
+    return route
 
 
-def is_unmanaged(need):
-    """Whether a `work.blocked` letter went out because nobody manages the project."""
-    return need in {text["work_blocked_unmanaged"]["need"] for text in MESSAGES.values()}
+STANDS_IN = ":unmanaged"
+
+
+def is_unmanaged(fact):
+    """Whether a `work.blocked` letter went to someone standing in for a manager."""
+    return isinstance(fact, str) and fact.endswith(STANDS_IN)
+
+
+def answers_for(route, box, fact):
+    """Whether a `work.blocked` letter is still this reader's: on the route, and in the part it was sent for."""
+    return box in route and is_unmanaged(fact) is not route[box]
 
 
 def wait_key(work_ref, version):
@@ -69,9 +76,9 @@ def wait_notices(core, conn, key):
     fact = "CASE WHEN json_valid(meta_json) THEN json_extract(meta_json,'$.fact_key') END"
     sender = core.SYSTEM_MAIL_SENDER
     return conn.execute(
-        "SELECT s.letter_id,s.box,l.need,json_extract(l.meta_json,'$.system') AS kind FROM ("
-        f" SELECT letter_id,need,meta_json FROM letters WHERE from_actor=? AND {fact}=?"
-        f" UNION ALL SELECT letter_id,need,meta_json FROM letters WHERE from_actor=? AND {fact}>=? AND {fact}<?"
+        "SELECT s.letter_id,s.box,json_extract(l.meta_json,'$.fact_key') AS fact,json_extract(l.meta_json,'$.system') AS kind FROM ("
+        f" SELECT letter_id,meta_json FROM letters WHERE from_actor=? AND {fact}=?"
+        f" UNION ALL SELECT letter_id,meta_json FROM letters WHERE from_actor=? AND {fact}>=? AND {fact}<?"
         " ) l JOIN letter_states s USING(letter_id) WHERE s.state_reason IS NOT 'obsolete'",
         (sender, key, sender, key + ":", key + ";")).fetchall()
 
@@ -95,13 +102,10 @@ def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
     stamped["key"] = fact
     conn.execute("UPDATE work SET waiting_json=? WHERE work_ref=?",
                  (json.dumps(stamped, ensure_ascii=False), work_ref))
-    boxes, fallback = supervision_route(core, conn, facts["project_ref"], operator=core._request_user())
-    if not boxes:
-        return {"sent": None, "reason": "no_manager"}
-    boxes = _other_supervisors(core, conn, facts["assignee"], block_owners(core, conn, facts, boxes))
-    if not boxes:
-        return {"sent": None, "reason": "declarer_is_manager"}
-    return {"sent": _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts), "fact_key": fact}
+    target, managed = responsible(core, conn, facts)
+    if target is None:
+        return {"sent": None, "reason": "declarer_is_manager" if managed else "no_manager"}
+    return {"sent": _send_blocked(core, conn, facts, fact, [target], not managed, now_ts), "fact_key": fact}
 
 
 def _held_by(core, conn, refs, boxes):
@@ -109,23 +113,25 @@ def _held_by(core, conn, refs, boxes):
     return [box for box in boxes if not people.isdisjoint({box, *core._live_holders(conn, box)})]
 
 
-def block_owners(core, conn, work, boxes):
-    """Managers who created or review the Work; every manager if none did."""
-    return _held_by(core, conn, (work["created_by"], work["reviewer_ref"]), boxes) or boxes
+def responsible(core, conn, work):
+    """(the one who settles a blocked Work, whether they manage its project), or (None, whether anybody manages it).
 
-
-def _other_supervisors(core, conn, assignee, boxes):
-    declarers = _held_by(core, conn, (assignee,), boxes)
-    return [box for box in boxes if box not in declarers]
+    Whoever assigned it comes first, then its reviewer, then the next in command. Nobody is told of a manager's own Work."""
+    route = supervisors(core, conn, work["project_ref"], first=(work["created_by"], work["reviewer_ref"]),
+                        about=(work["assignee"],), operator=core._request_user())
+    managers = [name for name, managed in supervisors(core, conn, work["project_ref"]).items() if managed]
+    owners = _held_by(core, conn, (work["created_by"], work["reviewer_ref"]), managers) or managers
+    if owners and not route.keys() & set(owners):
+        return None, True
+    name = core._next_in_command(conn, route)
+    return name, route.get(name, False)
 
 
 def current_blocked_notices(core, conn, work, key):
-    boxes, fallback = supervision_route(core, conn, work["project_ref"], operator=core._request_user())
-    recipients = set(_other_supervisors(core, conn, work["assignee_ref"], boxes))
+    route = supervisors(core, conn, work["project_ref"], about=(work["assignee_ref"],), operator=core._request_user())
     by_letter = {}
     for notice in wait_notices(core, conn, key):
-        if (notice["kind"] == "work.blocked" and notice["box"] in recipients
-                and is_unmanaged(notice["need"]) == fallback):
+        if notice["kind"] == "work.blocked" and answers_for(route, notice["box"], notice["fact"]):
             by_letter.setdefault(notice["letter_id"], []).append(notice["box"])
     return [{"letter_id": letter_id, "recipients": sorted(boxes), "kind": "work.blocked"}
             for letter_id, boxes in sorted(by_letter.items())]
@@ -135,41 +141,44 @@ def _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts):
     work_ref = facts["work_ref"]
     waiting = facts["waiting"]
     on = waiting.get("on")
-    on = on.strip() if isinstance(on, str) else ""
-    breakers = ", ".join("%s (%s, %s)" % (b["assignee"] or "-", b["work_ref"], b["state"]) for b in facts["breakers"])
+    on = core._shown_as(conn, on.strip()) if isinstance(on, str) else ""
+    breakers = ", ".join("%s (%s, %s)" % (core._shown_as(conn, b["assignee"]) or "-", b["work_ref"], b["state"]) for b in facts["breakers"])
     return core.notice_letter(
         "work_blocked_unmanaged" if fallback else "work_blocked", boxes,
         {"work_ref": work_ref, "project_ref": facts["project_ref"], "assignee": facts["assignee"],
          "objective": facts["objective"] or "-", "reason": (waiting.get("reason") or "").strip() or "-",
          "on": on or "-", "who": breakers or on or "-"},
         letter_id="wait-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16],
-        kind="work.blocked", fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now_ts)
+        kind="work.blocked", fact_key=fact + STANDS_IN * fallback, work_ref=work_ref, conn=conn, now_ts=now_ts)
 
 
 def reroute_blocked(core, conn, project_ref, now_ts):
     from lib.work_periodic import retarget_pending
     retarget_pending(core, conn, time.time() if now_ts is None else now_ts, project=project_ref)
-    boxes, fallback = supervision_route(core, conn, project_ref, operator=core._request_user())
     for row in conn.execute(
-            "SELECT work_ref, assignee_ref, created_by, reviewer_ref, json_extract(waiting_json,'$.key') AS wait_key FROM work"
+            "SELECT work_ref, project_ref, assignee_ref AS assignee, created_by, reviewer_ref,"
+            " json_extract(waiting_json,'$.key') AS wait_key FROM work"
             " WHERE project_ref=? AND state='Active' AND json_valid(waiting_json)"
             " AND json_type(waiting_json,'$.key')='text'", (project_ref,)).fetchall():
         key = row["wait_key"]
-        desired = set(_other_supervisors(core, conn, row["assignee_ref"], block_owners(core, conn, row, boxes)))
+        route = supervisors(core, conn, project_ref, about=(row["assignee"],), operator=core._request_user())
+        target, managed = responsible(core, conn, row)
         notices = wait_notices(core, conn, key)
         covered = set()
         delegated = any(n["kind"] == "work.delegated" for n in notices)
         for n in notices:
             if n["kind"] != "work.blocked":
                 continue
-            if not delegated and n["box"] in desired and is_unmanaged(n["need"]) == fallback:
+            # A manager keeps the notice. Whoever stands in for one gives it up once a manager can take it.
+            if (not delegated and target and answers_for(route, n["box"], n["fact"])
+                    and (route[n["box"]] or not managed)):
                 covered.add(n["box"])
             else:
                 conn.execute("UPDATE letter_states SET state='archived',state_reason='obsolete'"
                              " WHERE letter_id=? AND box=?", (n["letter_id"], n["box"]))
-        if not delegated and (missing := sorted(desired - covered)):
+        if not delegated and not covered and target:
             facts = block_facts(conn, row["work_ref"])
-            _send_blocked(core, conn, facts, f"{key}:route:{uuid.uuid4().hex}", missing, fallback, now_ts)
+            _send_blocked(core, conn, facts, f"{key}:route:{uuid.uuid4().hex}", [target], not managed, now_ts)
 
 
 def notify_delegated(core, conn, actor, facts, *, now_ts=None, handover=None):
@@ -192,7 +201,7 @@ def notify_delegated(core, conn, actor, facts, *, now_ts=None, handover=None):
     return core.notice_letter(
         "work_delegated" if handover is None else "work_delegated_handover", [who],
         {"actor": actor, "work_ref": work_ref, "reason": (waiting.get("reason") or "-").strip(),
-         "on": (waiting.get("on") or "-").strip()},
+         "on": core._shown_as(conn, (waiting.get("on") or "-").strip())},
         letter_id="deleg-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16], kind="work.delegated",
         fact_key=fact, work_ref=work_ref, conn=conn, now_ts=now_ts)
 
@@ -224,11 +233,8 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
     row = conn.execute("SELECT meta_json FROM letters WHERE letter_id=?", (letter_id,)).fetchone()
     if row is None:
         return {"refused": "no_letter"}
-    try:
-        meta = json.loads(row["meta_json"] or "{}")
-    except ValueError:
-        meta = {}
-    fact = meta.get("fact_key") if isinstance(meta, dict) else None
+    meta = letter_meta(row["meta_json"])
+    fact = meta.get("fact_key")
     if not isinstance(fact, str) or meta.get("system") != "work.blocked":
         return {"refused": "not_a_blocking_letter"}
     fact = block_key(fact)

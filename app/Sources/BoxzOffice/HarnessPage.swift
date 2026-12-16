@@ -111,6 +111,9 @@ private struct BindingCard: View {
                 } else if binding.quotaBlocked {
                     Text(tr("额度用完", "Quota exhausted")).font(Theme.Font.small).foregroundStyle(Theme.bad)
                 }
+                if binding.outdated {
+                    Text(outdatedText).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                }
                 if case .done? = desk.actions[pauseKey]?.phase {} else { ActionBox(desk: desk, key: pauseKey) }
             }
             Spacer(minLength: 0)
@@ -129,6 +132,15 @@ private struct BindingCard: View {
 
     private var pauseKey: String { "pause:" + thread.primary.bindingID }
 
+    private var outdatedText: String {
+        switch thread.harness {
+        case "pi": tr("旧版邮局，输入 /\u{2060}reload 更新", "Old Office version, run /\u{2060}reload to update")   // keep the command on one line
+        case "opencode": tr("旧版邮局，重启 OpenCode 后台服务后更新", "Old Office version, restart the OpenCode service to update")
+        case "dsh": tr("旧版邮局，退出应用重开后更新", "Old Office version, quit and reopen the app to update")
+        default: tr("旧版邮局，重开窗口后更新", "Old Office version, reopen the window to update")
+        }
+    }
+
     private func actions(roles: [String], personal: [String]) -> [MenuRow] {
         var rows = roles.isEmpty ? [] : personal.map { address in
             MenuRow(title: personal.count == 1 ? tr("个人信箱", "Personal inbox") : address) { desk.openSeat(address) }
@@ -140,10 +152,7 @@ private struct BindingCard: View {
             })
         }
         let pause = Intent.pauseMail(bindingID: thread.primary.bindingID, paused: !thread.primary.paused)
-        rows.append(MenuRow(title: pause.title) {
-            desk.beginAction(pauseKey, pause)
-            desk.confirmAction(pauseKey)
-        })
+        rows.append(MenuRow(title: pause.title) { desk.submit(pauseKey, pause) })
         rows.append(MenuRow(title: tr("下线", "Take offline"), danger: true) {
             desk.askOffline(title: tr("下线 · ", "Take offline · ") + thread.title, bindings: thread.bindings)
         })

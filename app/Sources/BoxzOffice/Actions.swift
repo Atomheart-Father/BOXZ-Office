@@ -32,8 +32,10 @@ extension DeskModel {
         if let held = book.held[key] { beginAction(key, held.intent) }
     }
 
-    func submitPeriodic(_ key: String, _ operation: PeriodicMutation) {
-        let intent = Intent.periodic(operation)
+    func submitPeriodic(_ key: String, _ operation: PeriodicMutation) { submit(key, .periodic(operation)) }
+
+    /// 点一下就发、没有表单的操作。同一入口还有结果未知的旧操作时只显示它，不发新的。
+    func submit(_ key: String, _ intent: Intent) {
         beginAction(key, intent)
         guard let action = actions[key], action.phase == .editing, action.intent == intent else { return }
         confirmAction(key)
@@ -98,10 +100,10 @@ extension DeskModel {
                                                         expected: expected, actKey: snapshot.actKey)
                     case .reply(let to, let replyTo):
                         return writes.letter(to: to, subject: snapshot.subject, body: snapshot.text, replyTo: replyTo,
-                                             actKey: snapshot.actKey, need: snapshot.outgoingNeed)
+                                             actKey: snapshot.actKey, need: snapshot.need, kind: snapshot.kind)
                     case .compose(let to):
                         return writes.letter(to: to, subject: snapshot.subject, body: snapshot.text,
-                                             actKey: snapshot.actKey, need: snapshot.need)
+                                             actKey: snapshot.actKey, need: snapshot.kind == .request ? snapshot.need : nil, kind: snapshot.kind)
                     case .startWork(let work, let version):
                         return writes.startWork(work, expectedVersion: version, actKey: snapshot.actKey)
                     case .periodic(let operation):

@@ -4,9 +4,9 @@ import json
 
 from work_history import attribute_usage
 from work_result import (ResultRefused, _work_row, record_result, now_text,
-                         require_actor, require_version, _positions_held, current_submission,
-                         require_registered_scopes, scope_covers)
-from work_runnable import (_holders, _open_dependencies, assignee_ready, can_review_submission,
+                         require_actor, require_version, is_position, principals, current_submission,
+                         require_registered_scopes, _scopes, _outside_scope)
+from work_runnable import (_open_dependencies, assignee_ready, can_review_submission,
                            is_draft_submission, same_submitter, WORK_PLANNED, WORK_OPEN)
 
 WORK_ACTIVE, WORK_SUBMITTED, WORK_DONE, WORK_CANCELLED = (*WORK_OPEN, "Done", "Cancelled")
@@ -18,27 +18,7 @@ DECISIONS = ("accept", "return")
 
 def _is_holder(conn, actor, row):
     """承办人是不是这个会话 —— 与可续判据同一个集合（本人 + 本人现任的岗位）。"""
-    return row["assignee_ref"] in _holders(conn, actor)
-
-
-def _scopes(row):
-    """这件 Work 的交付范围：多范围列有值就用它，否则退回单个 `scope_ref`。
-
-    NULL 表示"当时只有一个范围"，与"范围为空"不是同一件事，所以绝不返回空列表。
-    """
-    return json.loads(row["resource_scope_json"] or "null") or [row["scope_ref"]]
-
-
-def _outside_scope(scope, change_set):
-    # Old Work scopes may carry surrounding slashes. Artifact refs are relative.
-    scopes = {s.strip("/") for s in scope if s and s.strip("/")}
-    outside = []
-    for item in change_set:
-        if isinstance(item, dict):
-            ref = item.get("ref") or ""
-            if not scope_covers(scopes, ref.lstrip("/")):
-                outside.append(ref)
-    return outside
+    return row["assignee_ref"] in principals(conn, actor)
 
 
 def _review_ref(work_ref, n):
@@ -242,9 +222,9 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
 # --------------------------------------------------------------------------- review
 
 def knowledge_position(conn, recipient):
-    if conn.execute("SELECT 1 FROM position_holders WHERE position=?", (recipient,)).fetchone():
+    if is_position(conn, recipient):
         return recipient
-    positions = _positions_held(conn, recipient)
+    positions = principals(conn, recipient) - {recipient}
     return positions.pop() if len(positions) == 1 else None
 
 
@@ -282,7 +262,7 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
         raise ResultRefused("unauthorized_attempt", "不能审核自己提交的内容",
                             en="You cannot review your own submission",
                             sub_ref=sub_ref, reason_code="self_review", needs="reviewer")
-    if row["reviewer_ref"] not in _holders(conn, actor):
+    if row["reviewer_ref"] not in principals(conn, actor):
         raise ResultRefused("unauthorized_attempt",
                             "只有当前审核人（%s）可以判定 %s" % (row["reviewer_ref"], work_ref),
                             en="Only the current reviewer (%s) can judge %s"

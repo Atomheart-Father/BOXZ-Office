@@ -287,7 +287,7 @@ class Endpoints:
                 raise self.mod.CoreError(
                     "capability_missing",
                     "映射到的工作目录不在本机：%s" % root,
-                    en="the mapped working directory is not on this machine: %s",
+                    en="the mapped working directory is not on this machine: %s" % root,
                     reason_code="workspace_missing", scope=root_key, root=root)
             if suffix:
                 listing = [{**item, "path": suffix + "/" + item["path"]} if isinstance(item, dict)
@@ -296,16 +296,17 @@ class Endpoints:
         return groups
 
     def _require_work_version(self, req):
-        """The public Work write contract: an effective, explicit CAS baseline.
+        """Replacing what a Work says, ending it or delivering it states the version it was decided on.
 
-        This is the Endpoints boundary shared by App, CLI, MCP and native hosts.
-        `work.update`/`work.publish` must never fall through to Core with an
-        omitted or null version; publication also has to fail before files are
-        read or staged.
+        This is the Endpoints boundary shared by App, CLI, MCP and native hosts. Publication also has to
+        fail before files are read or staged. Other changes add to the Work or repeat harmlessly, so they
+        may leave the version out; one that is given is always checked.
         """
         op = req.get("op")
         version = req.get("expected_version")
         if type(version) is int and version > 0:
+            return
+        if version is None and op == "work.update" and req.get("action") not in ("edit", "schedule", "cancel"):
             return
         raise self.mod.CoreError(
             "work_version_required",

@@ -72,8 +72,7 @@ class RoundOperations:
                 if owner_token is not None or (expected_refs is not None and ctx.get('surface') in ('pi', 'opencode', 'dsh', 'agy')):
                     unit_id, binding_id, generation, instance = self._round_unit_identity(conn, actor, unit)
                     self._round_owner_verify_conn(conn, unit_id, owner_token, binding_id, generation, instance)
-                is_position = conn.execute(
-                    "SELECT 1 FROM position_holders WHERE position=?", (target_box,)).fetchone() is not None
+                is_position = self._is_position_address(conn, target_box)
                 if unit is not None and target_box != actor:
                     if not is_position or not self._may_accept_for(conn, target_box, actor):
                         raise self._refuse_unit_not_carried(target_box)
@@ -101,8 +100,6 @@ class RoundOperations:
                             answer[extra] = list(plan[extra])
                     return answer
 
-                from lib.work_once import upgrade_delivery_receipts
-                upgrade_delivery_receipts(conn, deliver + carry)
                 now = time.time()
                 ctx = self._pending_ctx_ctx() or {}
                 if proto is None and isinstance(ctx.get("instance"), str) and ctx["instance"]:
@@ -324,9 +321,6 @@ class RoundOperations:
             args += (json.dumps(only),)
         released = [r["ref"] for r in conn.execute("SELECT ref FROM round_ref" + where, args)]
         conn.execute("UPDATE round_ref SET ref_state='released'" + where, args)
-        if released:
-            from lib.work_periodic import restore_pending_digests
-            restore_pending_digests(self, conn, time.time(), released)
         return released
 
     def _round_not_in_unit(self, token):
@@ -684,16 +678,10 @@ class RoundOperations:
         if harness_ref is not None:
             conn.execute("UPDATE round_ref SET harness_ref=COALESCE(harness_ref,?) WHERE token=?",
                          (_round_harness_ref_value(harness_ref), token))
-        if status != "unknown":
-            from lib.work_once import upgrade_delivery_receipts
-            reopened.extend(upgrade_delivery_receipts(conn, refs, accepted_unit=unit if status == "accepted" else None))
-            if status == "accepted" and refs:
-                from lib.work_periodic import restore_pending_digests
-                restore_pending_digests(self, conn, now, refs)
-            if reopened:
-                from delivery.due import arm_batch
-                self._release_round_refs(conn, token, only=reopened)
-                arm_batch(conn, unit, now, now_ts=now)
+        if status != "unknown" and reopened:
+            from delivery.due import arm_batch
+            self._release_round_refs(conn, token, only=reopened)
+            arm_batch(conn, unit, now, now_ts=now)
         return {"token": token, "state": status, "result_src": src,
                 "counted": counted, "late": late, "created": 1}
 

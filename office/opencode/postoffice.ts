@@ -1,17 +1,15 @@
-import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
-import { openControlledEndpoint, createOfficeSocket, isReconnectRefusal, nativeDescriptor, officeHome, requestJoin, resolveLocale } from '../ext/office_socket.mjs';
+import { openControlledEndpoint, createOfficeSocket, endpointHint, isReconnectRefusal, nativeDescriptor, officeHome, requestJoin, resolveLocale, sameEndpoint } from '../ext/office_socket.mjs';
 import { createOfficeTools, validateArgs } from '../ext/office_tools.mjs';
 import { toolSpecs } from '../ext/office_tool_spec.mjs';
 import { renderToolResult } from '../ext/office_result.mjs';
 import { createRoundClient, releaseVersion } from '../ext/office_round.mjs';
 import { createWakeLoop, hostMonitorStore } from '../ext/office_wake_loop.mjs';
+import { hostError, httpStatus, managerGuide, receiptRef, usageEntry } from '../ext/office_host.mjs';
 import TOOL_TEXT from '../ext/office_tool_text.json' with { type: 'json' };
 
-const hintPath = (home: string, name: any) => typeof name === 'string' && /^(?:[A-Za-z0-9_.-]+|~[a-f0-9]{64})\.endpoint\.json$/.test(name)
-  ? join(home, 'sock', name) : '';
 export async function receiptPages(storage: any, prefix: string) {
   const entries: any[] = []; let after: string | undefined;
   do { const page = await storage.scan({prefix, ...(after ? {after} : {})}); entries.push(...page.entries); after = page.next; } while (after);
@@ -25,12 +23,12 @@ async function joinedSessions(home: string) {
   });
   return names.flatMap(name => {
     if (!name.startsWith('opencode-') && !name.startsWith('~')) return [];
-    const file = hintPath(home, name);
+    const file = endpointHint(home, name);
     const id = file && openControlledEndpoint({descriptor: file, envDescriptor: ''}).endpoint?.hostSessionRef;
     return id && nativeDescriptor(home, 'opencode', id) === file ? [id] : [];
   });
 }
-async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: AbortSignal) {
+async function bind(ctx: any, home: string, endpoint: any, expectedSession?: string, signal?: AbortSignal) {
     if (!endpoint.ok || !endpoint.endpoint.hostSessionRef) return;
     const sessionID = endpoint.endpoint.hostSessionRef;
     if (expectedSession && sessionID !== expectedSession) return;
@@ -97,15 +95,14 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
       }
     });
     if (signal?.aborted) { await hook.dispose(); await socket.close(); await client.close(); return; }
-    const responseHook = await ctx.session.hook('http.response', async (event: any) => {
-      if (event.sessionID !== sessionID || event.response?.status !== 402 || !await ownsSession()) return;
-      try {
-        await loop.reportMonitor(['quota', Date.now() / 1000, {
-          act_key: `oc2:quota:http:${randomUUID()}`, status: 402,
-        }]);
-      } catch (error) { console.error('OpenCode quota:', error); }
+    const guide = managerGuide(() => resolveLocale(home));
+    void guide.ask(socket);
+    const guideHook = await ctx.session.hook('context', async (event: any) => {
+      if (event.sessionID !== sessionID || closed) return;
+      const text = guide.text();
+      if (text) event.system.push({type: 'text', text});
     });
-    if (signal?.aborted) { await hook.dispose(); await responseHook.dispose(); await socket.close(); await client.close(); return; }
+    if (signal?.aborted) { await hook.dispose(); await guideHook.dispose(); await socket.close(); await client.close(); return; }
     const terminal = (event: any) => ['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(event.type);
     async function recoverClaim(claim: NonNullable<ReturnType<typeof lateClaims.get>>) {
       claim.retry = false;
@@ -139,24 +136,12 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
         : event.data?.reason === 'user' ? 'cancelled' : 'interrupted';
       const reason = outcome === 'failed' ? error?.type
         : outcome === 'interrupted' && event.data?.reason === 'superseded' ? 'superseded' : undefined;
-      const at = event.created / 1000;
-      const events = [];
-      if (event.type === 'session.execution.failed' && typeof event.id === 'string' && event.id && Number.isFinite(at)
-          && ((error?.type === 'provider.quota' && error.status === 402)
-            || (error?.type === 'provider.go-limit' && error.status === 429))
-          && await ownsSession().catch(() => false)) {
-        events.push(['quota', at, {
-          act_key:`oc2:quota:${event.id}`, status:error.status,
-          ...(error.type === 'provider.go-limit' ? {reason:'quota_exhausted'} : {}),
-        }]);
-      }
-      events.push(['turn_end', at, {
+      await loop.reportMonitor(['turn_end', event.created / 1000, {
         act_key: `oc2:turn_end:${event.id}`, ...(closed?.attempt_id ? {attempt_id: closed.attempt_id} : {}),
         ...(endedTurn ? {turn_id:endedTurn} : {}), ...(outcome ? {outcome} : {}),
-        ...(typeof reason === 'string' ? {reason} : {}),
-        ...(Number.isInteger(error?.status) && error.status >= 100 && error.status <= 599 ? {status:error.status} : {}),
+        ...(typeof reason === 'string' ? {reason} : {}), ...httpStatus(error?.status),
+        ...(outcome === 'failed' ? hostError(error?.type, error?.message) : {}),
       }]);
-      await loop.reportMonitor(...events);
       if (nativeTurn === endedTurn) nativeTurn = '';
       const session = await ctx.session.get({sessionID});
       const idle = session?.time?.idle, busy = session?.time?.busy;
@@ -213,15 +198,11 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
       }
       if (kind === 'tool_end') {
         toolsInFlight.delete(key);
-        if (event.type === 'session.tool.success' && ['office_work_publish', 'office_work_review'].includes(state.name || '')) {
-          try {
-            const output = JSON.parse(data.content?.find((part: any) => part.type === 'text')?.text);
-            const ref = state.name === 'office_work_publish' ? output.sub_ref : output.review_ref;
-            if (typeof ref === 'string' && ref.trim()) {
-              const usage = stepUsage.get(data.assistantMessageID) || {refs: new Set<string>()};
-              usage.refs.add(ref); stepUsage.set(data.assistantMessageID, usage);
-            }
-          } catch { /* No exact committed reference: leave usage unassigned. */ }
+        const ref = event.type === 'session.tool.success'
+          && receiptRef(state.name, data.content?.find((part: any) => part.type === 'text')?.text);
+        if (ref) {
+          const usage = stepUsage.get(data.assistantMessageID) || {refs: new Set<string>()};
+          usage.refs.add(ref); stepUsage.set(data.assistantMessageID, usage);
         }
       }
     }
@@ -235,15 +216,10 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
       if (event.type !== 'session.step.ended'
           || !event.id || !Number.isFinite(event.created) || !await ownsSession()) return;
       const usage = stepUsage.get(id); stepUsage.delete(id);
-      const count = (n: any) => Number.isInteger(n) && n >= 0 ? n : undefined;
-      const usageTokens = data.tokens, input = count(usageTokens?.input), output = count(usageTokens?.output);
-      const tokens = {in: input === undefined ? undefined : input + (count(usageTokens?.cache?.write) ?? 0),
-        out: output === undefined ? undefined : output + (count(usageTokens?.reasoning) ?? 0),
-        cache: count(usageTokens?.cache?.read)};
-      if (!Object.values(tokens).some(Boolean)) return;
-      const entry = {entry_id: id, at: event.created / 1000, tokens,
-        ...(usage?.model ? {model: usage.model} : {}),
-        ...(usage?.refs.size === 1 ? {ref: [...usage.refs][0]} : {})};
+      const {input, output, reasoning, cache} = data.tokens || {};
+      const entry = usageEntry({id, at:event.created / 1000, model:usage?.model, refs:usage?.refs,
+        input, cacheWrite:cache?.write, output, reasoning, cache:cache?.read});
+      if (!entry) return;
       const result = await client.usageRecord([entry], `oc2:usage:${event.id}`);
       if (result?.ok === false) throw new Error(`OpenCode usage: ${result.code || 'unknown'}`);
     }
@@ -331,8 +307,8 @@ async function bind(ctx: any, endpoint: any, expectedSession?: string, signal?: 
     loop.start({});
     const version = releaseVersion(import.meta.url)?.version ?? null;
     void client.hostEvent('loaded', Math.floor(Date.now() / 1000), {version});
-    return {office, endpoint: endpoint.endpoint, canRetire: () => !pending && loop.canRetire(),
-      close: async () => { closed = true; controller.abort(); loop.stop(); await hook.dispose(); await responseHook.dispose(); socket.close({final:true}); }};
+    return {office, endpoint: endpoint.endpoint, learn: () => guide.ask(socket), canRetire: () => !pending && loop.canRetire(),
+      close: async () => { closed = true; controller.abort(); loop.stop(); await hook.dispose(); await guideHook.dispose(); socket.close({final:true}); }};
 }
 export function createOfficePlugin(configuredHome?: string) { return {
   id: 'postoffice-delivery',
@@ -354,9 +330,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
         if (!current) return;
         const observed = openControlledEndpoint({descriptor: nativeDescriptor(home, 'opencode', id)});
         const next = observed.ok && observed.endpoint;
-        const old = current.endpoint;
-        if (!next || next.hostSessionRef !== id || next.actor !== old.actor || next.bindingId !== old.bindingId
-            || !Number.isInteger(next.generation) || next.generation <= old.generation || !current.canRetire()) return current;
+        if (!next || next.hostSessionRef !== id || sameEndpoint(current.endpoint, next) || !current.canRetire()) return current;
         sessions.delete(id);
         await current.close();
       }
@@ -368,7 +342,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
             if (!file) continue;
             const observed = openControlledEndpoint({descriptor: file});
             try {
-              const session = await bind(ctx, observed, id, recovery.signal);
+              const session = await bind(ctx, home, observed, id, recovery.signal);
               if (session) { if (recovery.signal.aborted) { await session.close(); return; } return session; }
               if (observed.ok && observed.endpoint.hostSessionRef === id || file === native && observed.error === 'endpoint_untrusted') refused = true;
             } catch { pending = true; }
@@ -385,7 +359,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
       execute: async ({sessionID, prompt}: any) => {
         const file = String(prompt?.text || '').trim();
         const name = file.split('/').pop();
-        const selected = file && hintPath(home, name) === file && openControlledEndpoint({descriptor: file});
+        const selected = file && endpointHint(home, name) === file && openControlledEndpoint({descriptor: file});
         if (!selected || !selected.ok || selected.endpoint.hostSessionRef !== sessionID
             || !await owns(sessionID) || !await attached(sessionID, file).catch(() => undefined))
           throw new Error(TOOL_TEXT._opencode_connect.wrong_session);
@@ -394,7 +368,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
       },
     }));
     const prompt = await ctx.session.hook('prompt', async ({sessionID}: any) => {
-      if (await owns(sessionID)) await attached(sessionID).catch(() => undefined);
+      if (await owns(sessionID)) await (await attached(sessionID).catch(() => undefined))?.learn();
     });
     const locale = () => resolveLocale(home);
     const registration = await ctx.tool.transform((tools: any) => {
@@ -439,7 +413,7 @@ export function createOfficePlugin(configuredHome?: string) { return {
       for (const id of ids || []) void owns(id).catch(() => false).then(own => own && retry(() => attached(id)));
     });
     void (async () => {
-      remembered = hintPath(home, await retry(() => ctx.storage.get('office.endpoint')));
+      remembered = endpointHint(home, await retry(() => ctx.storage.get('office.endpoint')));
       if (recovery.signal.aborted) return;
       const initial = openControlledEndpoint({descriptor: configured || remembered});
       if (initial.ok && initial.endpoint.hostSessionRef) void retry(() => attached(initial.endpoint.hostSessionRef));

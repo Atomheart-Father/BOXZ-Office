@@ -14,12 +14,12 @@ from work_history import (history as _history, material_changes as _material_cha
                           usage_many as _usage_many)
 from work_result import (ResultRefused, WRITE, change_set_of, may_read_work,
                          now_text, final_submission, require_actor, require_text,
-                         require_version, require_registered_scopes, _work_row, _chunks,
+                         require_version, _project_row, _scope_list, _scopes, _work_row, _chunks,
                          current_submission, current_submissions, responsible_people)
 from work_flow import (WORK_ACTIVE, WORK_SUBMITTED, WORK_DONE, WORK_CANCELLED,
                        _require_current_sub,
-                       _require_open, _bump, _is_holder, _scopes)
-from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_dependencies, _positions_held,
+                       _require_open, _bump, _is_holder)
+from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_dependencies, principals,
                            assignee_ready, can_replace_submission, can_review_submission,
                            runnable_work, same_submitter, same_submitter_many)
 
@@ -36,23 +36,14 @@ HANDOFF_PREVIEW_LIMIT = 5
 
 # --------------------------------------------------------------------------- 共用取行
 
-def _project_row(conn, project_ref, *, or_none=False):
-    """项目行。`or_none=True` 给"读不到就当没有"的调用方（关系校验自己给同一句拒绝）。"""
-    prow = conn.execute("SELECT * FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
-    if prow is None and not or_none:
-        raise ResultRefused("not_found", "项目 %r 不存在" % project_ref,
-                            en="project %r does not exist" % project_ref, project_ref=project_ref)
-    return prow
-
-
 def _roles_of(conn, actor, row, *, can_manage, holders=None):
     """我在这件 Work 上是什么角色：`assignee` / `reviewer` / `manager` 的子集。"""
     roles = set()
     if holders is None:
-        holders = _positions_held(conn, actor)
-    if row["assignee_ref"] == actor or row["assignee_ref"] in holders:
+        holders = principals(conn, actor)
+    if row["assignee_ref"] in holders:
         roles.add("assignee")
-    if row["reviewer_ref"] == actor or row["reviewer_ref"] in holders:
+    if row["reviewer_ref"] in holders:
         roles.add("reviewer")
     if can_manage(row["project_ref"]):
         roles.add("manager")
@@ -92,31 +83,6 @@ def _require_independent_review(conn, assignee, reviewer, pending=None):
         raise ResultRefused("conflict", "请指定独立的审核人，承办人和提交人不能自审",
                             en="Choose an independent reviewer. The assignee or submitter cannot review their own work.",
                             reason_code="self_review")
-
-
-def _scope_list(conn, prow, scope):
-    """交付范围：没给就用这个项目**已登记的工作区**（`project_refs` 里 kind=workspace）。
-
-    不在这一层编一个目录名：范围是"能交付到哪"的判据，猜错会让正常交付被拒
-    （`repo/app/r.md` 不在 `['prj-1']` 之下）。一个都没登记时退回项目引用本身。
-    """
-    if scope is None:
-        rows = conn.execute("SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'"
-                            " ORDER BY ref", (prow["project_ref"],)).fetchall()
-        scope = [r["ref"] for r in rows] or [prow["project_ref"]]
-    if isinstance(scope, str):
-        scope = [scope]
-    if not isinstance(scope, (list, tuple)) or not scope:
-        raise ResultRefused("invalid_request", "scope 必须是非空列表或字符串",
-                            en="scope must be a non-empty list or a string", field="scope")
-    out = []
-    for s in scope:
-        if not isinstance(s, str) or not s.strip():
-            raise ResultRefused("invalid_request", "scope 每项必须是非空字符串",
-                                en="each scope item must be a non-empty string", field="scope")
-        out.append(s.strip())
-    require_registered_scopes(conn, prow["project_ref"], out)
-    return out
 
 
 # --------------------------------------------------------------------------- create
@@ -316,8 +282,7 @@ def _check_relation(conn, item, actor, project_ref, may_read):
         raise ResultRefused("invalid_request", "relations.work 必须是 Work 引用",
                             en="relations.work must be a Work reference", field="relations")
     other = conn.execute("SELECT * FROM work WHERE work_ref=?", (target,)).fetchone()
-    prow = _project_row(conn, other["project_ref"], or_none=True) if other is not None else None
-    if other is None or not may_read_work(conn, actor, other, prow, management=may_read):
+    if not may_read_work(conn, actor, other, management=may_read):
         raise ResultRefused("not_found", "关联的 Work %r 不存在或你无权读取" % target,
                             en="the related Work %r does not exist or is not readable" % target,
                             field="relations")
@@ -621,16 +586,8 @@ def _references(conn, work_ref):
 
 
 def _may_read(conn, actor, work_ref, may_read):
-    """"这一件 Work（按 `work_ref`）我读不读得到" —— 关系两个方向、对端、`get` 都问这一句。
-
-    判据只有 `work_result.may_read_work` 一份；`may_read` 是调用方给的**读权判据**（按项目回答，
-    即有没有本项目的 `project.manage`）。这里只替它把行取出来 —— 关系行只带 `work_ref`，不带项目。
-    """
-    row = _work_row(conn, work_ref, or_none=True)
-    if row is None:
-        return False
-    return may_read_work(conn, actor, row, _project_row(conn, row["project_ref"], or_none=True),
-                         management=may_read, holders=_positions_held(conn, actor))
+    """`may_read_work` 按编号问：关系行只带 `work_ref`。`may_read` 回答有没有某项目的 `project.manage`。"""
+    return may_read_work(conn, actor, _work_row(conn, work_ref, or_none=True), management=may_read)
 
 
 def _other_readable(conn, actor, may_read):
@@ -798,7 +755,7 @@ def _available_actions(conn, row, roles, current, person):
         if open_:
             if current is not None and submitter is True:
                 acts.append("withdraw")
-            if current is None or can_replace_submission(row["state"], current["final"], submitter):
+            if can_replace_submission(row["state"], current, submitter):
                 if row["state"] != WORK_SUBMITTED:
                     acts.append("save")
                 if not planned and not _open_dependencies(conn, [row["work_ref"]]):
@@ -886,15 +843,13 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
     if action not in UPDATE_ACTIONS:
         raise ResultRefused("invalid_request", "action 只能是 %s" % sorted(UPDATE_ACTIONS),
                             en="action must be one of %s" % sorted(UPDATE_ACTIONS), field="action")
-    given = {k: v for k, v in dict(assignee=assignee, scope=scope, review=review,
+    offered = {k: v for k, v in dict(assignee=assignee, scope=scope, review=review,
                                    objective=objective, acceptance=acceptance, add=add,
                                    remove=remove, reason=reason, on=on, note=note, recurrence=recurrence).items()
-             if v is not None}
-    extra = set(given) - set(UPDATE_ACTIONS[action])
-    if extra:
-        raise ResultRefused("invalid_request", "action=%s 不接受字段 %s" % (action, sorted(extra)),
-                            en="action=%s does not accept fields %s" % (action, sorted(extra)),
-                            field=sorted(extra)[0])
+               if v is not None}
+    given = {k: v for k, v in offered.items() if k in UPDATE_ACTIONS[action]}
+    # A field this action has no use for changes nothing, and the result says which ones those were.
+    ignored = {"ignored": sorted(offered.keys() - given.keys())} if len(given) < len(offered) else {}
     params = {"work_ref": work_ref, "action": action, "expected_version": expected_version,
               "fields": given}
     replay, digest = storage.action_replay(conn, actor, "work.update", act_key, params)
@@ -1125,7 +1080,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
     if changed is False:
         result = {"ok": True, "work_ref": work_ref, "action": action, "version": row["version"],
                   "state": row["state"], "assignee": row["assignee_ref"],
-                  "reviewer": row["reviewer_ref"], "waiting": _waiting(row)}
+                  "reviewer": row["reviewer_ref"], "waiting": _waiting(row), **ignored}
         if action == "wait":
             result["was_waiting"] = bool(row["waiting_json"])
         storage.record_action(conn, actor, "work.update", act_key, digest, result, now_ts)
@@ -1136,7 +1091,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
     after = _work_row(conn, work_ref)
     result = {"ok": True, "work_ref": work_ref, "action": action, "version": version,
               "state": after["state"], "assignee": after["assignee_ref"],
-              "reviewer": after["reviewer_ref"], "waiting": _waiting(after)}
+              "reviewer": after["reviewer_ref"], "waiting": _waiting(after), **ignored}
     if action == "references":
         result["added"] = payload["added"]
         result["removed"] = payload["removed"]
@@ -1221,7 +1176,7 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
                                 field="state")
     manage = cache(_given(can_manage, project_ref))
     project = cache(lambda ref: _project_row(conn, ref, or_none=True))
-    holders = _positions_held(conn, actor)
+    holders = principals(conn, actor)
     where, args = [], []
     if project_ref is not None:
         _project_row(conn, project_ref)
@@ -1250,11 +1205,10 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         where.append("state=?")
         args.append(WORK_SUBMITTED)
     if reviewable or role in ("assigned", "review"):
-        people = sorted(holders | {actor})
-        marks = ",".join("?" for _ in people)
+        marks = ",".join("?" for _ in holders)
         column = "reviewer_ref" if reviewable or role == "review" else "assignee_ref"
         where.append(f"{column} IN ({marks})")
-        args.extend(people)
+        args.extend(sorted(holders))
     sql = ("SELECT work_ref, project_ref, assignee_ref, reviewer_ref, state, created_at, version,"
            " COALESCE(waiting_json <> '', 0) AS waiting_json FROM work")
     if where:

@@ -2,12 +2,12 @@ import {createHash, randomUUID} from 'node:crypto';
 import {lstatSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {createRoundClient, readDescriptor, isCreated} from './office_round.mjs';
+import {captureRound, createRoundClient, isOwner, isTransient, isWakeTaken, readDescriptor, wakeMarker, wakeText} from './office_round.mjs';
+import {hostError} from './office_host.mjs';
+import {sameEndpoint} from './office_socket.mjs';
 
 export const good = x => x && typeof x === 'object' && x.ok !== false && !x.refused;
 export const nonempty = x => typeof x === 'string' && x.length > 0;
-const retryableHookFailure = x => x?.unknown === true || ['internal', 'busy'].includes(x?.code) ||
-  (x?.code === 'unauthorized_attempt' && x.credential_changed === true);
 
 async function observeHostEvent(client, event, hostPid) {
   const {hook_event_name: hook, tool_use_id: toolId} = event;
@@ -25,13 +25,7 @@ async function observeHostEvent(client, event, hostPid) {
     return ended;
   }
   if (hook === 'StopFailure') {
-    const reason = event.error;
-    const errorText = event.last_assistant_message ?? '';
-    const explicitExhaustion =
-      (reason === 'billing_error' && /credit balance is too low/i.test(errorText)) ||
-      (reason === 'rate_limit' && /\b(?:hit|reached|exceeded) (?:your |the )?(?:(?:weekly|monthly|5-hour) (?:usage )?|usage )limit\b/i.test(errorText));
-    if (explicitExhaustion) await report('quota', {reason:'quota_exhausted', status:reason === 'billing_error' ? 402 : 429});
-    return report('turn_end', {outcome:'failed', reason});
+    return report('turn_end', {outcome:'failed', reason:event.error, ...hostError(event.error, event.last_assistant_message)});
   }
   if (event.tool_name !== 'Bash' || !nonempty(toolId) || event.tool_input?.run_in_background) return;
   if (hook === 'PreToolUse') return report('tool_start', {native_id:toolId, process_pid:hostPid, tool_name:event.tool_name});
@@ -50,8 +44,7 @@ export async function reconnect(windowOpen, call, disconnected) {
 async function locked(client, fn, windowOpen, retryAuth = () => false) {
   for (let delay = 250; ; delay = Math.min(delay * 2, 5000)) {
     const acquired = await reconnect(windowOpen, () => client.acquireSerial(), result =>
-      ['busy', 'internal', 'socket_error', 'socket_closed'].includes(result?.error) ||
-      (result?.error === 'unauthorized_attempt' && (result.credential_changed || retryAuth())));
+      isTransient(result) || result?.error === 'unauthorized_attempt' && retryAuth());
     if (windowOpen && acquired?.error) throw Error('serial acquire: ' + acquired.error);
     if (acquired !== true) return null;
     try { return await fn(); }
@@ -109,39 +102,29 @@ export async function authorizeBatch(client, state, sendId, previousSendId) {
 
 export async function captureBatch(client, descriptor, frame, channel, textFor, stage) {
   const owner = await client.ownerRegister(frame.unit);
-  if (!good(owner) || owner.revoked || !nonempty(owner.owner_token) || owner.binding_id !== descriptor.bindingId
-      || owner.binding_gen !== descriptor.generation || owner.instance !== descriptor.instance)
+  const seat = {binding_id:descriptor.bindingId, binding_gen:descriptor.generation, instance:descriptor.instance};
+  if (!isOwner(owner, {actor:descriptor.actor, unit:frame.unit, seat}))
     return {status: 'unknown', reason: 'owner'};
-  const batch = await client.begin(frame.unit, channel, frame, owner.owner_token);
-  if (batch?.reason === 'stale_frame') return {status: 'stale_frame'};
-  if (!good(batch) || !isCreated(batch.created) || !nonempty(batch.token)
-      || !Array.isArray(batch.deliver) || !batch.deliver.length || !Array.isArray(batch.carry))
-    return {status: 'unknown', reason: 'begin'};
-  const refs = [...batch.deliver, ...batch.carry];
-  if (new Set(refs).size !== refs.length || refs.length !== frame.refs.length
-      || !refs.every(ref => frame.refs.includes(ref) && /^[a-f0-9]{64}$/i.test(batch.content_sha256?.[ref] || '')))
-    return {status: 'unknown', reason: 'refs'};
-  const attempt = `${descriptor.bindingId}|${descriptor.generation}|${descriptor.instance}|claude-${batch.token}`;
-  const text = textFor ? textFor(batch.token, refs) : frame.text;
-  if (stage && !(await stage({token:batch.token, owner:owner.owner_token, attempt, anchor:batch.deliver[0]})))
-    return {status:'unknown', reason:'serial'};
-  const captured = await client.recordPayload(frame.unit, batch.token, batch.deliver[0], attempt, text);
-  if (!good(captured) || captured.recorded !== true || captured.text_available !== true
-      || captured.text_matches !== true || captured.conflict !== false)
-    return {status: 'unknown', reason: 'payload'};
-  return {token: batch.token, owner: owner.owner_token, attempt, text};
+  const round = await captureRound(client, {unit:frame.unit, channel, frame, owner:owner.owner_token, textFor, stage,
+    attemptKey:token => `${descriptor.bindingId}|${descriptor.generation}|${descriptor.instance}|claude-${token}`});
+  if (round.stale) return {status: 'stale_frame'};
+  if (!round.ok) {
+    if (round.token) await client.settle(frame.unit, round.token, 'rejected');
+    return {status: 'unknown', reason: round.reason};
+  }
+  return {token:round.token, owner:round.owner, attempt:round.attempt, text:round.text};
 }
 
 function codexPayloads(state) {
   const payloads = [state.text];
-  for (const part of state.appends || []) payloads.push(payloads.at(-1) + '\n\n' + (part.text ?? `[Office wake ${part.token}]\n${part.frame.text}`));
+  for (const part of state.appends || []) payloads.push(payloads.at(-1) + '\n\n' + (part.text ?? wakeText(part.token, part.frame.text)));
   return payloads;
 }
 
 async function appendCodexBatch(client, descriptor, state, item, queue) {
   const parts = [state, ...(state.appends || [])];
   const text = codexPayloads(state).at(-1);
-  const matches = entry => entry?.id && entry.clientUserMessageId === state.text.split('\n', 1)[0]
+  const matches = entry => entry?.id && entry.clientUserMessageId === wakeMarker(state.text)
     && entry.input?.length === 1 && entry.input[0]?.type === 'text' && entry.input[0].text === text;
   if (!matches(item)) return;
 
@@ -159,7 +142,7 @@ async function appendCodexBatch(client, descriptor, state, item, queue) {
     await client.settle(frame.unit, batch.token, 'rejected');
     return;
   }
-  const part = {...batch, unit:frame.unit, frame, text:`[Office wake ${batch.token}]\n${batch.text}`};
+  const part = {...batch, unit:frame.unit, frame, text:wakeText(batch.token, batch.text)};
   state.appends = [...(state.appends || []), part];
   if (!(await client.serialState('write', state))?.written) return;
 
@@ -197,7 +180,7 @@ async function receiveCodexBatch(client, state, event) {
   }
   for (const part of received) {
     const ack = await client.wakeAck(part.unit, part.frame.due_key, part.frame.due_version);
-    if (!good(ack) && ack?.code !== 'not_found' && ack?.reason_code !== 'unit_not_carried') pending = true;
+    if (!isWakeTaken(ack)) pending = true;
   }
   if (Number.isFinite(event.terminal_ts)) {
     if (!good(await client.endNative(event.prompt_id))) return {status:'unknown', reason:'native_end'};
@@ -236,12 +219,10 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
   const client = clientFactory({socketPath: d.socketPath, tokenFile: d.tokenFile}).setConnBox(d.actor);
   const retryAuth = () => {
     if (!claude || codexNative || !d.tokenFile || !windowOpen()) return false;
-    const current = readDescriptor(descriptorPath);
-    return current && ['authorityRef', 'actor', 'bindingId', 'generation', 'instance', 'hostSessionRef', 'socketPath', 'tokenFile']
-      .every(key => d[key] === current[key]);
+    return sameEndpoint(d, readDescriptor(descriptorPath));
   };
   const unknownEnd = ended => ({status: 'unknown', reason: 'turn_end', retryStop: !codexNative &&
-    (retryableHookFailure(ended) || ended?.code === 'unauthorized_attempt' && retryAuth())});
+    (isTransient(ended) || ended?.code === 'unauthorized_attempt' && retryAuth())});
   let observedStop;
   try {
     if (mode === 'monitor') {
@@ -280,7 +261,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
     if (collectUsage && (event.hook_event_name === 'SessionStart' || event.hook_event_name === 'UserPromptSubmit' && mode !== 'wait')) await claude?.reportUsage(client, event);
     if (codexNative && mode === 'seen') return await locked(client, async () => {
       const s = (await client.serialState('read')).state;
-      if (s?.session !== session || !s.offer || s.offer !== expectedOffer || s.text?.split('\n', 1)[0] !== event.client_id) return;
+      if (s?.session !== session || !s.offer || s.offer !== expectedOffer || wakeMarker(s.text) !== event.client_id) return;
       try { unlinkSync(codexUnsentPath(descriptorPath, d, s)); }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
     });
@@ -321,7 +302,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
           return true;
         }
         if (good(got) && lastWaitError) { reportWaitError('await_resumed'); lastWaitError = undefined; }
-        return retryableHookFailure(got);
+        return isTransient(got);
       });
       while (true) {
         if (!windowOpen()) return {status: 'window_closed'};
@@ -362,7 +343,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
               return writeCodexHandoff(client, {...s, previousSendId:`staged:${s.token}`});
             }
             if (codexNative && s.phase === 'handed' && s.offer && nonempty(absentMarker)
-                && s.text?.split('\n', 1)[0] === absentMarker) {
+                && wakeMarker(s.text) === absentMarker) {
               let proof;
               try { proof = codexUnsentPath(descriptorPath, d, s); if (!lstatSync(proof).isFile()) proof = null; }
               catch (error) { if (error.code !== 'ENOENT') throw error; proof = null; }
@@ -375,7 +356,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
                 return next;
               }
             }
-            if (s.frame.kind === 'batch_round' && s.text?.split('\n', 1)[0] === absentMarker) {
+            if (s.frame.kind === 'batch_round' && wakeMarker(s.text) === absentMarker) {
               // The queue snapshot must be taken after the recorded enqueue attempt.
               if (observedAttempted === false && s.queueAttempted) return s;
               const parts = [s, ...(s.appends || [])];
@@ -462,10 +443,10 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
         if (!nonempty(frame.due_key) || !nonempty(frame.text) || (frame.kind === 'batch_round' && (!Array.isArray(frame.refs) || !frame.refs.length)))
           return {status: 'unknown', reason: 'frame'};
         const batch = await captureBatch(client, d, frame, codexNative ? 'codex' : 'batch_round', undefined,
-          codexNative ? async staged => (await client.serialState('write', {session, unit:frame.unit, frame, ...staged,
-            text:`[Office wake ${staged.token}]\n${frame.text}`, phase:'staged'}))?.written === true : undefined);
+          codexNative ? async ({token, owner, attempt, anchor}) => (await client.serialState('write', {session, unit:frame.unit, frame,
+            token, owner, attempt, anchor, text:wakeText(token, frame.text), phase:'staged'}))?.written === true : undefined);
         if (!batch.token) return batch;
-        const text = `[Office wake ${batch.token}]\n${frame.text}`;
+        const text = wakeText(batch.token, frame.text);
         const handed = {session, unit: frame.unit, frame, ...batch, text, phase: 'handed'};
         if (codexNative) return writeCodexHandoff(client, handed);
         if (!(await client.serialState('write', handed))?.written) return {status:'unknown', reason:'serial'};
@@ -520,7 +501,7 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
         if (!good(started)) return {status: 'unknown', reason: 'started'};
         s.phase = 'running'; s.ackUnknown = true; await client.serialState('write', s);
         const ack = await client.wakeAck(s.unit, s.frame.due_key, s.frame.due_version);
-        s.ackUnknown = !(ack?.code === 'not_found' || (good(ack) && ack.taken)); await client.serialState('write', s);
+        s.ackUnknown = !isWakeTaken(ack); await client.serialState('write', s);
         if (event.hook_event_name !== 'Stop') {
           if (!s.ackUnknown) await client.serialState('clear');
           return {status: 'running', ack: s.ackUnknown ? 'unknown' : 'taken'};

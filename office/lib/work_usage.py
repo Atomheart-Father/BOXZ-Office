@@ -6,15 +6,25 @@ from functools import cache
 from itertools import chain, islice
 from pathlib import Path
 
+from delivery.process_observer import births
 from delivery.selection import delivery_projection
 from delivery.worker import quota_state
 from work_history import USAGE_KEYS, UsageSum, attribute_usage, combine_usage
 from work_release import not_releaser, release_projects
-from work_result import _positions_held, may_read_work, now_text
+from work_result import may_read_work, now_text, principals
 
 TEXT = json.loads(Path(__file__).with_name("work_usage_text.json").read_text(encoding="utf-8"))
 ACTION = "usage.record"
 ISSUED_AT = "SELECT MIN(acted_at_ms)/1000.0 FROM binding_events WHERE binding_id={} AND op='registered'"
+
+
+@cache
+def running_version():
+    """The release this daemon runs, or None for a source checkout."""
+    try:
+        return json.loads((Path(__file__).resolve().parents[2] / "DEPLOY_SOURCE.json").read_text(encoding="utf-8")).get("commit")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def record_temporary_usage(conn, run, manager, usage):
@@ -132,7 +142,7 @@ class UsageOperations:
                 where += "attribution <> 'temporary' AND "
             if project_ref is not None:
                 project = conn.execute("SELECT * FROM projects WHERE project_ref=?", (project_ref,)).fetchone()
-                holders = _positions_held(conn, actor) if project and project["visibility"] == "private" else None
+                holders = principals(conn, actor) if project and project["visibility"] == "private" else None
                 manage = cache(lambda pr: self._can_manage_project(conn, actor, pr))
                 refs = [w["work_ref"] for w in conn.execute("SELECT * FROM work WHERE project_ref=?", (project_ref,))
                         if may_read_work(conn, actor, w, project, management=manage, holders=holders)]
@@ -238,14 +248,15 @@ class UsageOperations:
 
     def _release_windows(self, conn, latest=None, members=None, *, operator=False):
         members = json.dumps(members) if members is not None else None
-        windows, quota_by_session = [], {}
+        windows, quota_by_session, processes = [], {}, {}
         for row in conn.execute(
                 "SELECT b.binding_id, b.actor, b.generation, b.host_session_ref, bs.value_json"
                 " FROM bindings b LEFT JOIN binding_state bs ON bs.binding_id=b.binding_id"
                 " AND bs.generation=b.generation AND bs.key=? WHERE b.state='active' AND b.revoked_at IS NULL"
                 " AND (? IS NULL OR b.actor IN (SELECT value FROM json_each(?))) ORDER BY b.binding_id",
                 (self.LOADED_KEY, members, members)):
-            version = json.loads(row["value_json"] or "{}").get("version")
+            state = json.loads(row["value_json"] or "{}")
+            version = state.get("version")
             window = {k: row[k] for k in ("binding_id", "actor", "generation")}
             window.update(version=version, known=version is not None,
                           is_latest=None if version is None or latest is None else version == latest)
@@ -262,5 +273,15 @@ class UsageOperations:
                 window.update(host_session_ref=ref or None, harness=harness, position=position,
                               delivery_pending=delivery.get("pending"), delivery_automatic=delivery.get("automatic"),
                               delivery_in_flight=delivery.get("in_flight"), delivery_unresolved=delivery.get("unresolved"), quota=quota_by_session.get(ref))
+            if state.get("process_birth"):
+                processes[len(windows)] = (state["process_pid"], state["process_birth"]), state["at"]
             windows.append(window)
+        # 报版本的是宿主自己的长驻进程，它不在了就不算。一个进程可以先后或同时带几个会话，以它最后一次上报为准。
+        alive, current = births(pid for (pid, _), _ in processes.values()), running_version()
+        loaded = {process: windows[index]["version"] for index, (process, _) in sorted(processes.items(), key=lambda item: item[1][1])}
+        for index, ((pid, born), _) in processes.items() if alive is not None else ():
+            running = alive.get(pid) == born
+            windows[index]["running"] = running
+            if current:
+                windows[index]["outdated"] = running and loaded[pid, born] not in (None, current)
         return windows

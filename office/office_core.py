@@ -87,8 +87,6 @@ _CONTROL_KEYS = ("now_ts",)
 
 PROJECT_MANAGE = "project.manage"
 
-#: 通知类信件的发信人（业务事实，不是身份）。
-NOTICE_SENDER = "office"
 from lib.mail import SYSTEM_MAIL_SENDER, letter_read_accepts
 
 WORK_ACTIVE = "Active"
@@ -186,7 +184,7 @@ def check_ref(ref, what):
 
 def check_box_name(name, field="mailbox"):
     if (not isinstance(name, str) or not name or len(name) > 200 or name in (".", "..")
-            or any(c in name for c in ("/", "\\", "\x00"))):
+            or any(c in name for c in "/\\\x00\r\n")):
         raise CoreError("invalid_request", "信箱地址须为单个名称",
                         en="A mailbox address must be a single name", field=field)
     return name
@@ -347,14 +345,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             return False
         return actor in self._governance_actors(conn)
 
-    @staticmethod
-    def _is_position_address(conn, name):
-        """A registered position may be vacant."""
-        return isinstance(name, str) and bool(name.strip()) and conn.execute(
-            "SELECT 1 FROM position_holders WHERE position=?", (name,)).fetchone() is not None
-
-    def _principals(self, actor, conn):
-        return {actor} | work_result._positions_held(conn, actor)
+    _is_position_address = staticmethod(work_result.is_position)
 
     def _runs_office(self, conn, actor):
         """老板或在任管理员。"""
@@ -513,7 +504,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         if not actor:
             return set()
         managers = self._project_managers(conn, project_ref)
-        return {managers[position] for position in managers.keys() & self._principals(actor, conn)}
+        return {managers[position] for position in managers.keys() & work_result.principals(conn, actor)}
 
     @classmethod
     def _project_managers(cls, conn, project_ref=None):
@@ -579,6 +570,16 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             if not isinstance(spec, dict) or (project is not None and not isinstance(project, dict)):
                 raise CoreError("invalid_request", "create.position 和 create.project 须为对象",
                                 en="create.position and create.project must be objects", field="create")
+            for name, got, known in (("create", create, ("position", "project")),
+                                     ("create.position", spec, ("project_ref", "manager", "duties", "reports_to")),
+                                     ("create.project", project or {}, ("name", "owner_ref", "workspace_refs", "description", "visibility"))):
+                unknown = sorted(got.keys() - set(known))
+                if unknown:
+                    hint = ('经理岗写成 {position:{project_ref:"prj-2", manager:true}}。', 'For a manager position: {position:{project_ref:"prj-2", manager:true}}.')
+                    hint = hint if "manager" in unknown else ("", "")
+                    raise CoreError("invalid_request", "%s 里没有这些字段：%s。可填：%s。%s" % (name, "、".join(unknown), "、".join(known), hint[0]),
+                                    en=("%s has no field %s. It takes %s. %s" % (name, ", ".join(unknown), ", ".join(known), hint[1])).strip(),
+                                    field=name, unknown=unknown)
             project_ref = spec.get("project_ref")
             if (not project and "project_ref" not in spec) or (
                     project_ref is not None and (not isinstance(project_ref, str) or not project_ref.strip())):
@@ -591,7 +592,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             if "owner_ref" in rparams or "now_ts" in rparams:
                 raise CoreError("invalid_request", "负责人由 target 指定", en="Specify the owner as target")
         else:
-            fields = {"manager": {"manager"}, "holder": {"target_session_ref"}, "unbind": {"target_generation"}, "join": {"session_ref"}, "retire": {"cancel_work"}, "broadcast": {"body"}, "read_mail": {"letter_ids"}, "workspace": {"path", "project_ref", "expected_path"},
+            fields = {"manager": {"manager"}, "holder": {"target_session_ref"}, "unbind": {"target_generation"}, "join": {"session_ref"}, "retire": {"cancel_work"}, "broadcast": {"body"}, "read_mail": {"letter_ids"}, "workspace": {"path", "project_ref", "expected_path", "remove"},
                       "project_archive": {"archived"}}
             unknown = sorted(rparams.keys() - fields.get(kind, set()))
             if unknown:
@@ -639,7 +640,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                     self._check_manager_change(conn, target, rparams.get("manager", True))
                 if kind == "holder":
                     if create:
-                        self._position_create_fields(conn, spec)
+                        self._position_create_fields(conn, pos, spec)
                         if spec.get("manager") and (pos in self._governance_positions() or not (project or project_ref)):
                             self._refuse_manager()
                     tgt = self._holder_bind_target(conn, target, rparams, now_ts=now_ts)
@@ -758,7 +759,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                                     en=f"{actor!r} cannot decide {request_ref}: an organization-level matter (tier 3), ask the admin, who may escalate it",
                                     reason_code="not_approver", tier=3, ask="管理员 / 用户", request_ref=request_ref)
                 tier, names = self._request_route(conn, row, authority)
-                routed = not self._principals(actor, conn).isdisjoint(names)
+                routed = not work_result.principals(conn, actor).isdisjoint(names)
                 if not routed and self._REQUEST_TIERS[power] < result.get("tier", 0):
                     raise CoreError("conflict", "这条申请已经交给上一级",
                                     en="This request has been escalated to a higher approver",
@@ -777,26 +778,31 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                                         request_ref=request_ref)
                     conn.execute("UPDATE handover_requests SET result_json=? WHERE request_ref=?",
                                  (self.canonical_json({**result, "tier": tier + 1}), request_ref))
-                    self._reroute_pending_approvals(conn, [(row, names)], now_ts, f"\n@{actor}: {reason}" if reason else "")
+                    self._reroute_pending_approvals(conn, [(row, names)], now_ts, f"\n{self._shown_as(conn, actor)}: {reason}" if reason else "")
                     out = {"ok": True, "request_ref": request_ref, "state": "pending", "version": version,
                            "escalated_to": higher}
                     self.storage.record_action(conn, actor, "request.decide", act_key, digest, out, now_ts)
                     return out
                 result.update(decision=decision, reason=reason or "", by_user=actor == authority[0])
-                state = "refused"
-                if decision == "approve":
-                    state = "done"
-                    execution = self._request_execute(conn, actor, row["kind"], row["position"], row["to_ref"], rparams,
-                                                      now, now_ts, "request-decide:%s" % request_ref)
-                    result["execution"] = execution
+                state = "done" if decision == "approve" else "refused"
+                # Decided first, carried out second: an appointment re-reads who decides what is still
+                # pending, and this request must no longer be among it.
                 cur = conn.execute(
                     "UPDATE handover_requests SET state=?, decided_by=?, decided_at=?,"
-                    " updated_at=?, result_json=?, version=? WHERE request_ref=? AND state='pending'",
-                    (state, actor, now, now, self.canonical_json(result), version, request_ref))
+                    " updated_at=?, version=? WHERE request_ref=? AND state='pending'",
+                    (state, actor, now, now, version, request_ref))
                 if cur.rowcount != 1:
                     raise CoreError("conflict", f"申请 {request_ref} 刚被别人处理",
                                     en="decided concurrently")
-                self._request_letter(conn, row["applicant"], request_ref, "done" if state == "done" else "refused",
+                if state == "done":
+                    execution = self._request_execute(conn, actor, row["kind"], row["position"], row["to_ref"], rparams,
+                                                      now, now_ts, "request-decide:%s" % request_ref)
+                    result["execution"] = execution
+                conn.execute("UPDATE handover_requests SET result_json=? WHERE request_ref=?",
+                             (self.canonical_json(result), request_ref))
+                # A session coming back has its old mailbox again the moment it is approved.
+                applicant = state == "done" and rparams.get("rejoin_actor") or row["applicant"]
+                self._request_letter(conn, applicant, request_ref, "done" if state == "done" else "refused",
                                      now_ts, by=actor, reason=reason or "-")
                 out = {"ok": True, "request_ref": request_ref, "state": state, "version": version}
                 if state == "done":
@@ -831,16 +837,17 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         if not isinstance(name, str) or not name.strip() or len(name) > 200:
             raise CoreError("invalid_request", "name 必须是非空字符串（≤200）",
                             en="name must be a non-empty string (≤200 chars)", field="name")
-        if not isinstance(workspace_refs, (list, tuple)) or not workspace_refs:
-            raise CoreError("invalid_request", "workspace_refs 至少一个真实工作空间引用",
-                            en="workspace_refs needs at least one real workspace reference",
-                            field="workspace_refs")
         mapped = storage.read_workspace_map(self.home)
-        for ref in workspace_refs:
+        refs = workspace_refs if isinstance(workspace_refs, (list, tuple)) and workspace_refs else [None]
+        for ref in refs:
             if not isinstance(ref, str) or ref not in mapped:
-                raise CoreError("invalid_request", "工作区 %r 未登记。请先登记目录，再填登记的名称。" % (ref,),
-                                en="Workspace %r is not registered. Register the directory and use its registered name." % (ref,),
-                                kind="workspace", ref=ref, reason_code="unverifiable_ref")
+                name = "" if ref is None else repr(ref)
+                raise CoreError("invalid_request", f"工作区{name}未登记。项目至少要有一个登记过的工作区，workspace_refs 填它的名字。"
+                                "还没登记就先申请：kind=workspace，target 填名字，params 填 {path}。",
+                                en=f"Workspace {name or 'missing'}: a project needs at least one registered workspace, by name, in "
+                                   "workspace_refs. To register a folder first, request kind=workspace with target as its name "
+                                   "and params {path}.",
+                                kind="workspace", ref=ref, field="workspace_refs", reason_code="unverifiable_ref")
         return visibility, list(dict.fromkeys(workspace_refs))
 
     def _project_insert(self, conn, actor, *, name, owner_ref, workspace_refs, description="",
@@ -866,7 +873,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
 
     def _work_seat(self, conn, actor, project_ref):
         """建 Work 时没写的项目和承办：本人唯一在管的项目，和管它的岗位。"""
-        principals = self._principals(actor, conn)
+        principals = work_result.principals(conn, actor)
         seats = {p: ref for p, ref in self._project_managers(conn, project_ref).items() if p in principals}
         if project_ref is None:
             projects = {ref for ref in seats.values() if not conn.execute(
@@ -882,7 +889,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         """经理记一件新 Work 时，回执带上手上别的：这就是看一眼待办清单的时候。"""
         if not self._can_manage_project(conn, actor, result["project_ref"]):
             return result
-        mine = sorted(self._principals(actor, conn))
+        mine = sorted(work_result.principals(conn, actor))
         rows = conn.execute(
             "SELECT work_ref, state, substr(objective, 1, 80) AS objective FROM work"
             f" WHERE state IN ('Planned','Active') AND work_ref<>? AND assignee_ref IN ({','.join('?' * len(mine))})"
@@ -917,7 +924,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 if created:
                     work_periodic.configure(self, conn, actor, work_flow._work_row(conn, result["work_ref"]),
                                             recurrence, time.time() if now_ts is None else now_ts)
-                return result
+                return {**result, "recurrence": recurrence}      # It says who runs it, which the assignee does not.
             if created:
                 sent = self._notify_initial_assignment(conn, result, objective, now_ts)
                 if result["state"] == work_flow.WORK_ACTIVE:
@@ -947,7 +954,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             manage = partial(work_periodic.manage, self, conn, actor)
             if isinstance(fields.get("recurrence"), dict) and fields["recurrence"].get("temporary") is True:
                 fields["assignee"] = actor
-        if retiring_position:  # The retirement entry point already authorized this cancellation.
+        # The retirement entry point already authorized its cancellation; the user may start any planned Work.
+        if retiring_position or action == "start" and actor == self._request_user():
             manage = lambda _project: True
         result, before = work_business.update(self.storage, conn, actor, work_ref=work_ref, action=action,
                                     reason=reason, now_ts=now_ts, can_manage=manage,
@@ -1240,7 +1248,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 item["temporary_worker"] = True
 
     def _work_planning_knowledge(self, conn, actor, project_ref):
-        principals = self._principals(actor, conn)
+        principals = work_result.principals(conn, actor)
         managers = self._project_managers(conn, project_ref).keys() & principals
         if len(managers) == 1:
             return position_knowledge.context(conn, next(iter(managers)), "plan", project_ref)
@@ -1262,6 +1270,9 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                            material=material, source=source, cursor=cursor)
             if material is not None or source is not None or cursor is not None:
                 return result
+            if (result["state"] == "Planned" and actor == self._request_user()
+                    and "update:start" not in result["available_actions"]):
+                result["available_actions"].append("update:start")
             if periodic:
                 result["recurrence"] = work_periodic.view(conn, work_ref, periodic)
                 if result["state"] == "Active" and work_periodic.manage(self, conn, actor, result["project_ref"]):
@@ -1377,6 +1388,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         # Keep the receipt with the operation so a lost reply can be fetched without sending again.
         if sent:
             result["notification"] = {"letter_id": sent["letter_id"], "recipients": sent["boxes"], "kind": kind}
+            result["notification"].update(self._held_units(conn, sent["boxes"]))
             conn.execute("UPDATE actions SET result_json=? WHERE actor=? AND op=? AND act_key=?",
                          (self.canonical_json(result), actor, op, act_key))
 
@@ -1689,8 +1701,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                     from lib.host_discovery import installed
                     ctx["assistant_hosts"] = [host for host, binary in installed().items() if binary]
                 return ctx
-            positions = self.position_summaries(conn, self._positions_of(conn, actor))
-            managers = self._managers_of(conn, actor, positions)
+            positions = self.position_summaries(conn, actor)
+            managers = [{"role": up} for up in dict.fromkeys(self._command_scope(conn, actor)[1])]
             locale = self._locale_of(cfg, actor)
             company = self._company_name(cfg)
             caps = self.capabilities(actor, conn=conn)
@@ -1751,60 +1763,88 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             return panel["locale"].strip()
         return "en"
 
-    def _managers_of(self, conn, actor, positions):
-        """直属上级：岗位登记里的 `reports_to`。"""
-        out = []
-        for p in positions:
-            up = self._position_spec(conn, p["role"]).get("reports_to")
-            if isinstance(up, str) and up.strip():
-                up = up.strip()
-                if up not in [x["role"] for x in out]:
-                    out.append({"role": up})
-        return out
+    MANAGER, ADMIN, USER = range(3)
 
-    def _incident_supervisors(self, conn, actor, managers):
-        """Send an incident to the first tier that can take over."""
-        interrupted = self._request_person(conn, actor) or actor
-        admins = (name for name in self._governance_positions() if self._is_position_address(conn, name))
-        for tier in (managers, admins):
-            holders = {interrupted}
-            recipients = []
-            for name in sorted(tier):
-                holder = self._request_person(conn, name)
-                if holder and holder not in holders and self._responder_available(conn, name):
-                    recipients.append(name)
-                    holders.add(holder)
-            if recipients:
-                return recipients
-        operator = self._request_user()
-        return [operator] if operator else []
+    @classmethod
+    def _chain_of_command(cls, conn, project_ref=None, *, first=(), about=(), operator=None):
+        """Who may step in, nearest first, as (tier, address): the project's managers, the admins, the user.
 
-    def _monitor_work_managers(self, conn, items, *, interrupted_actor=None):
+        The only place that orders them. Alerts, overdue mail, blocked and recurring Work and requests all follow it.
+        `first` names the managers who come before the others: who assigned the Work, whom a position reports to.
+        Without a project they are the only managers. Whoever it is `about` is left out. Vacant positions stay in,
+        because their mail waits for the next holder; `_next_in_command` passes them over."""
+        def people(ref):
+            return {ref, *cls._live_holders(conn, ref)}
+
+        active, operator = cls._active_txn_core(), cls._delivery_alert_operator(operator)
+        first = [ref for ref in dict.fromkeys(first) if ref]
+        ranks = [(ref, people(ref)) for ref in first]
+
+        def rank(name):
+            return next(((at, name != ref) for at, (ref, known) in enumerate(ranks) if known & people(name)),
+                        (len(ranks), False))
+
+        managers = cls._project_managers(conn, project_ref) if project_ref else first
+        admins = active._governance_positions() if active is not None else ()
+        chain = [*((cls.MANAGER, name) for name in sorted(managers, key=rank)),
+                 *((cls.ADMIN, name) for name in sorted(admins) if cls._is_position_address(conn, name)),
+                 *([(cls.USER, operator)] if operator else ())]
+        out = {person for ref in about for person in people(ref)}
+        out.update(cls._archived_recipients(conn, [name for _, name in chain]))
+        return [(tier, name) for tier, name in chain if not out & people(name)]
+
+    @classmethod
+    def _next_in_command(cls, conn, names, *, skip=None, operator=None):
+        """The first of `names` who can be woken now. Someone passed over is not asked again at another position.
+
+        If nobody can, the first one's mailbox keeps the letter."""
+        names = list(names)
+        operator, passed = cls._delivery_alert_operator(operator), set()
+        for name in names:
+            people = set(cls._live_holders(conn, name)) or {name}
+            if name == operator or not people & passed and cls._responder_available(conn, name) and not (skip and skip(name)):
+                return name
+            passed |= people
+        return next(iter(names), None)
+
+    @staticmethod
+    def _command_scope(conn, unit):
+        """Where a position, or the positions a person holds, sit: (their project if it is one, whom they report to)."""
+        rows = conn.execute("SELECT project_ref, reports_to FROM position_holders WHERE position=? OR holder=?"
+                            " ORDER BY position", (unit, unit)).fetchall()
+        projects = {row["project_ref"] for row in rows if row["project_ref"]}
+        return (projects.pop() if len(projects) == 1 else None), [up.strip() for row in rows if (up := row["reports_to"])]
+
+    def _monitor_work_managers(self, conn, items, actor, *, escalate=True):
+        """One person per project hears of it: the manager who assigned the Work, or the next in command."""
+        creators = {}
+        for project, creator in conn.execute(
+                "SELECT DISTINCT project_ref, created_by FROM work WHERE work_ref IN (SELECT value FROM json_each(?))"
+                " ORDER BY project_ref, created_by", (json.dumps([item['work_ref'] for item in items]),)):
+            creators.setdefault(project, []).append(creator)
         managers = {}
-        for project in sorted({item['project_ref'] for item in items}):
-            recipients = list(self._project_managers(conn, project))
-            if interrupted_actor is not None:
-                recipients = self._incident_supervisors(conn, interrupted_actor, recipients)
-            for recipient in recipients:
-                managers.setdefault(recipient, []).append(project)
+        for project, assigned_by in creators.items():
+            chain = self._chain_of_command(conn, project, first=assigned_by, about=(actor,))
+            name = self._next_in_command(conn, [name for tier, name in chain if escalate or tier == self.MANAGER])
+            if name:
+                managers.setdefault(name, []).append(project)
         return managers
 
     def _monitor_recipients(self, conn, actor, now_ts=None):
-        """Work incidents use the same chain, with the reporting line for non-Work activity."""
+        """Who hears that a session is in trouble, with the Work that made it theirs if there is any."""
         items = work_runnable.runnable_work(conn, actor, person=self._request_person(conn, actor))['items']
-        if not items:
-            return [p['role'] for p in self._managers_of(conn, actor, self._positions_of(conn, actor))], None
-        affected = sorted({item['project_ref'] for item in items})
-        if len(affected) > 1:
-            # A session-level fault does not identify which Work triggered it.
-            projects = dict.fromkeys(self._incident_supervisors(conn, actor, ())[:1], affected)
-        else:
-            projects = self._monitor_work_managers(conn, items, interrupted_actor=actor)
-        return list(projects), {'actor': actor, 'projects': projects} if projects else None
+        if items:
+            projects = self._monitor_work_managers(conn, items, actor)
+            return list(projects), {'actor': actor, 'projects': projects} if projects else None
+        project, superiors = self._command_scope(conn, actor)
+        if not project and not superiors:
+            return [], None
+        chain = self._chain_of_command(conn, project, first=superiors, about=(actor,))
+        name = self._next_in_command(conn, [name for _, name in chain])
+        return [name] if name else [], None
 
     # ---------------------------------------------------------------- 信件与 due
     # `lib/*.py` 混入本类后经 `self.X` / `cls.X` 读这些常量。
-    NOTICE_SENDER = NOTICE_SENDER
     SYSTEM_MAIL_SENDER = SYSTEM_MAIL_SENDER
     WORK_ACTIVE = WORK_ACTIVE
     WORK_DONE = WORK_DONE
@@ -1817,7 +1857,10 @@ class Core(BindingOperations, PositionOperations, MailOperations,
 
         The endpoint has already turned `to` + `cc` into `recipients` and derived `letter_id` from `act_key`.
         """
-        need, no_reply = self._letter_send_need(intent, need, replying=bool(reply_to))
+        if intent == "reply" and isinstance(reply_to, str) and isinstance(need or "", str):
+            with self._txn(read_only=True) as conn:
+                intent = self._reply_intent(conn, need, recipients, reply_to, keep_open)
+        need, intent = self._letter_send_need(intent, need, replying=bool(reply_to))
         boxes = self._check_letter(actor, letter_id, subject, body, recipients, need)
         digest_of_body = hashlib.sha256(body.encode("utf-8")).hexdigest()
         with self._txn() as conn:
@@ -1826,7 +1869,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 "letter_id": letter_id, "subject": subject, "need": need or "", "body_sha256": digest_of_body,
                 "recipients": sorted([r["box"], r.get("logical_address") or "", r.get("category") or "to"]
                                      for r in recipients),
-                "reply_to": reply_to, "keep_open": bool(keep_open), **({"no_reply": True} if no_reply else {})})
+                "reply_to": reply_to, "keep_open": bool(keep_open), "intent": intent})
             if replay is not None:
                 return replay
             self._check_deliverable(conn, recipients)
@@ -1838,7 +1881,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 "INSERT INTO letters(letter_id, from_actor, created_at, subject, body,"
                 " body_sha256, need, meta_json) VALUES(?,?,?,?,?,?,?,?)",
                 (letter_id, actor, now, subject, body, digest_of_body, need or "",
-                 '{"no_reply": true}' if no_reply else None))
+                 self.canonical_json({"intent": intent})))
             conn.executemany(
                 "INSERT INTO letter_states(letter_id, box, state, logical_address,"
                 " updated_at, category) VALUES(?,?,'delivered',?,?,?)",
@@ -1848,7 +1891,10 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             if reply_to:
                 result.update(self._record_letter_reply(conn, actor, letter_id, reply_to,
                                                         recipients, keep_open, now))
-            result["due"] = self._arm_batch_due(conn, recipients, touched=boxes, now_ts=at, need=need)
+            woken = self._arm_batch_due(conn, recipients, touched=boxes, now_ts=at) if intent != "fyi" else []
+            woken = [key.removeprefix("batch:") for key in woken]
+            held = self._held_units(conn, woken)
+            result.update(held, wakes=[unit for unit in woken if unit not in sum(held.values(), [])] or "nobody")
             self.storage.record_action(conn, actor, "letter.send", act_key, digest, result, now_ts)
             return result
 
@@ -1938,8 +1984,10 @@ class Core(BindingOperations, PositionOperations, MailOperations,
 
     def host_event(self, actor, *, kind, ts, act_key, native_id=None, turn_id=None, outcome=None,
                    reason=None, attempt_id=None, status=None, limit_window=None,
-                   version=None, resource_ref=None, loaded=None, usable=None, process_pid=None, tool_name=None, monitor_binding=None, now_ts=None):
-        """适配层上报的一条原生观测。**只有受信适配器**能到这里：身份仍只来自 trusted_ctx。"""
+                   version=None, resource_ref=None, loaded=None, usable=None, process_pid=None, tool_name=None, monitor_binding=None, error=None, now_ts=None):
+        """适配层上报的一条原生观测。**只有受信适配器**能到这里：身份仍只来自 trusted_ctx。
+
+        一轮失败时，适配层只照抄宿主的错误码和原话（error），算不算额度用完由 `watchdog.host_error` 一处判断。"""
         if not isinstance(kind, str) or not kind:
             raise CoreError("invalid_request", "host.event 需要 kind",
                             en="host.event needs kind", field="kind")
@@ -1979,6 +2027,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 params['process_pid'] = process_pid
             if tool_name is not None:
                 params['tool_name'] = tool_name
+            if error is not None:
+                params['error'] = error
             replay, digest = self.storage.action_replay(conn, actor, "host.event", act_key, params)
             result = {"ok": True, "kind": kind, "binding_id": binding[0], "generation": binding[1]}
             if ts is not None and self.storage.host_event_is_expired(conn, ts):
@@ -2002,13 +2052,15 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                                     en="loaded version must be a nonempty string or null", field="version")
                 # W3：这不是"回显"——它就是该绑定**当前代次**的加载事实（`bindings.loaded_version`
                 # 的落点）。键含代次，代次由上面已核的可信 ctx 给，所以旧代次写不进当前。
-                result.update(self._loaded_in_txn(conn, binding, version=version, now_ts=now_ts))
+                result.update(self._loaded_in_txn(conn, binding, version=version, process_pid=process_pid, now_ts=now_ts))
             elif kind == "tool_start":
                 call = self._tool_call(binding, turn_id=turn_id, native_id=native_id)
                 if self._monitor_turn_closed(conn, binding, turn_id):
                     result.update({'stale': True, 'reason': 'turn_closed'})
                 else:
-                    self._monitor_progress(conn, binding, ts, turn_id, only_if_inactive=True)
+                    # The model asked for this call, so it is answering again.
+                    started = self._monitor_progress(conn, binding, ts, turn_id, only_if_inactive=True)
+                    self._model_answered(conn, binding, turn_id, ts=ts, started_ts=started)
                     result.update(self._tool_arm(conn, call, ts=ts, version=version, now_ts=now_ts,
                                                  process_pid=process_pid, tool_name=tool_name))
             elif kind == "tool_progress":
@@ -2026,7 +2078,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                     self._monitor_progress(conn, binding, ts, turn_id, only_if_inactive=True)
             elif native_progress:
                 started = self._monitor_progress(conn, binding, ts, turn_id)
-                result["quota_recovered"] = bool(started is not None and self._quota_activity(conn, binding, ts=ts, started_ts=started))
+                result["quota_recovered"] = self._model_answered(conn, binding, turn_id, ts=ts, started_ts=started)
             elif kind == "model_progress":
                 entry = self._attempt_entry(conn, binding, attempt_id)
                 if not entry or entry.get("kind") != "round.started":
@@ -2040,7 +2092,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                     result.update({"attempt_known": True, "stale": True, "reason": "before_last_activity"})
                 else:
                     self._monitor_progress(conn, binding, ts, entry.get('turn_id'))
-                    result["quota_recovered"] = self._quota_activity(conn, binding, ts=ts, started_ts=entry.get("ts"))
+                    result["quota_recovered"] = self._model_answered(conn, binding, entry.get('turn_id'), ts=ts,
+                                                                     started_ts=entry.get("ts"))
                     self._attempt_patch(conn, binding, attempt_id, last_activity_ts=float(ts))
                     result.update({"attempt_known": True, "last_activity_ts": float(ts)})
             elif kind == "session_idle":
@@ -2052,9 +2105,18 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             elif kind == "turn_start":
                 result.update(self._monitor_turn(conn, actor, binding, kind, ts, turn_id or attempt_id, outcome, reason, now_ts, process_pid))
             elif kind == "turn_end":
+                # A host may call the turn completed and still say, in `error`, why the model never answered.
+                if outcome == "failed" or (outcome == "completed" and error):
+                    status, spent, window = watchdog.host_error(status, error)
+                    if spent:
+                        outcome = "failed"
+                        result["quota"] = self._quota_in_txn(
+                            conn, actor, binding, status=status, limit_window=window, reason="quota_exhausted",
+                            ts=ts, now_ts=now_ts)
                 result["outcome"] = outcome or "unknown"
                 if outcome in ("completed", "failed", "cancelled", "interrupted"):
-                    result.update(self._monitor_turn(conn, actor, binding, kind, ts, turn_id or attempt_id, outcome, reason, now_ts, status=status))
+                    result.update(self._monitor_turn(conn, actor, binding, kind, ts, turn_id or attempt_id, outcome, reason, now_ts, status=status,
+                                                     answered=not error))
                     if isinstance(turn_id, str) and turn_id and type(ts) in (int, float) and math.isfinite(ts):
                         result['tools_retired'] = delivery_due.retire_tools(conn, binding, float(ts), turn=turn_id)
                 if result.get('monitor_recorded') is not False:
@@ -2194,7 +2256,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                      previous_turns=previous, active_pid=None, active_birth=None)
         self._save_monitor(conn, binding, state, float(ts))
 
-    def _monitor_turn(self, conn, actor, binding, kind, ts, turn, outcome, reason, now_ts, process_pid=None, *, status=None):
+    def _monitor_turn(self, conn, actor, binding, kind, ts, turn, outcome, reason, now_ts, process_pid=None, *, status=None, answered=True):
         if not isinstance(turn, str) or not turn or type(ts) not in (int, float) or not math.isfinite(ts):
             return {"monitor_recorded": False}
         state = self._monitor_state(conn, binding)
@@ -2271,7 +2333,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 state.update(at=max(at, previous), active=False, outcome=outcome)
             closed = state.get('closed_turns') if isinstance(state.get('closed_turns'), list) else []
             state['closed_turns'] = (list(dict.fromkeys([*closed, turn])))[-16:]
-            if outcome == 'completed':
+            if outcome == 'completed' and answered:
                 state['failure_fact'] = None
                 state['interruption_visible'] = False
                 state['interruption_facts'] = {}
@@ -2287,7 +2349,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                         requeue = self._record_interruption(conn, actor, binding, state, turn, at, runnable['items'], now_ts)
                     else:
                         state['interruption_visible'] = False
-                elif actionable and not state.get('failure_fact'):
+                elif actionable:
                     self._notify_turn_failure(conn, actor, binding, state, reason, status, now_ts)
         self._save_monitor(conn, binding, state, updated_at)
         if requeue:
@@ -2295,11 +2357,11 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             boxes = [box for fact, box in requeue if candidates(conn, box, only={fact})]
             if boxes:
                 self._arm_batch_due(conn, [{'box': box} for box in boxes], touched=boxes,
-                                    need='coordinate', now_ts=time.time() if now_ts is None else now_ts)
+                                    now_ts=time.time() if now_ts is None else now_ts)
         return {"monitor_recorded": True, "quota_recovered": recovered}
 
     def _record_interruption(self, conn, actor, binding, state, turn, at, items, now_ts):
-        managers = self._monitor_work_managers(conn, items, interrupted_actor=actor)
+        managers = self._monitor_work_managers(conn, items, actor)
         responsibilities = {manager: {item['work_ref']: self._idle_fingerprint(item) for item in items
                                       if item['project_ref'] in projects}
                             for manager, projects in managers.items()}
@@ -2337,6 +2399,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         boxes, route = self._monitor_recipients(conn, actor, now_ts)
         if not boxes:
             return
+        if state.get('failure_fact') and set(boxes) <= set(self._letter_boxes(conn, state['failure_fact'])):
+            return                              # whoever is responsible now has already been told
         if route is None:
             units = dict.fromkeys([actor, *self._carried_position_units(conn, binding[0])])
             if not any(letter for unit in units for letter in self._pending_reply_letters(
@@ -2393,20 +2457,25 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         if quota_blocked(conn, *binding):
             due.fire(conn, 'idle_work', row['subject_ref'], expected_version=row['version'], now_ts=at)
             return {'decision': 'quota_blocked'}
+        from delivery import selection
+        if any(selection.pending_delivery_count(conn, unit) for unit in work_result.principals(conn, actor)):
+            # A letter is about to wake it, for instance with Work it was just given. Undelivered mail has its own alert.
+            due.fire(conn, 'idle_work', row['subject_ref'], expected_version=row['version'], now_ts=at)
+            return {'decision': 'mail_waiting'}
         runnable = work_runnable.runnable_work(
             conn, actor, person=self._request_person(conn, actor), now_ts=at)
-        # Nobody is asked to chase themselves.
-        own = {position['role'] for position in self._positions_of(conn, actor)}
-        managers = {manager: projects for manager, projects
-                    in self._monitor_work_managers(conn, runnable['items']).items() if manager not in own}
+        managers = self._monitor_work_managers(conn, runnable['items'], actor, escalate=False)
         due.fire(conn, 'idle_work', row['subject_ref'], expected_version=row['version'], now_ts=at)
+        # Everything since the last long stop is one stretch of work; a report in it already told the manager.
+        since = row['last_fired_at'] or state.get('started_ts')
         if runnable['count'] and managers:
             state['idle_facts'] = {}
             old = state.get('idle_reported') if isinstance(state.get('idle_reported'), dict) else {}
             reported, reactivated, sent = {}, {}, False
             turn = state['idle_turn']
-            from delivery import selection
             for manager, owned_projects in managers.items():
+                if self._reported_since(conn, actor, manager, owned_projects, since):
+                    continue
                 prior = old.get(manager) if isinstance(old.get(manager), dict) else {}
                 previous = {entry['fact'] for entry in prior.values()
                             if isinstance(entry, dict) and entry.get('fact')}
@@ -2416,8 +2485,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                         "SELECT s.letter_id"
                         " FROM letter_states s JOIN letters l USING (letter_id)"
                         " WHERE s.box=? AND s.letter_id IN (SELECT value FROM json_each(?))"
-                        " AND s.state<>'archived'"
-                        " ORDER BY s.accepted_at IS NOT NULL, l.created_at, s.letter_id",
+                        " AND s.state<>'archived' AND s.accepted_at IS NULL"
+                        " ORDER BY l.created_at, s.letter_id",
                         (manager, json.dumps(sorted(previous))))
                     reusable = [letter['letter_id'] for letter in rows]
                     if len(reusable) > 1:
@@ -2444,9 +2513,27 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             self._save_monitor(conn, binding, state, at)
             for manager, ref in reactivated.items():
                 if selection.candidates(conn, manager, only={ref}):
-                    self._arm_batch_due(conn, [{'box': manager}], touched=[manager], now_ts=at, need='coordinate')
+                    self._arm_batch_due(conn, [{'box': manager}], touched=[manager], now_ts=at)
             return {'decision': 'notify' if sent else 'unchanged'}
         return {'decision': 'no_work'}
+
+    def _reported_since(self, conn, actor, manager, projects, since):
+        """Whether this session wrote to the manager, or delivered Work in their projects, since then."""
+        if type(since) not in (int, float):
+            return False
+        since = self._now(since)
+        holder = conn.execute("SELECT holder FROM position_holders WHERE position=?", (manager,)).fetchone()
+        person = holder[0] if holder and holder[0] else manager
+        boxes, units = {manager} | work_result.principals(conn, person), work_result.principals(conn, actor)
+        return conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM letters l JOIN letter_states s USING (letter_id)"
+            "  WHERE l.from_actor IN (SELECT value FROM json_each(?1)) AND l.created_at>=?2"
+            "  AND s.box IN (SELECT value FROM json_each(?3))"
+            "  AND COALESCE(s.category,'to')='to' AND COALESCE(l.need,'')<>'FYI')"
+            " OR EXISTS(SELECT 1 FROM subs b JOIN work w USING (work_ref)"
+            "  WHERE b.submitted_by IN (SELECT value FROM json_each(?1)) AND b.created_at>=?2 AND b.final=1"
+            "  AND w.project_ref IN (SELECT value FROM json_each(?4)))",
+            (json.dumps(sorted(units)), since, json.dumps(sorted(boxes)), json.dumps(sorted(projects)))).fetchone()[0] == 1
 
     @staticmethod
     def _idle_fingerprint(item):
@@ -2522,7 +2609,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
     #: 该绑定当前加载版本的持久键（与 `quota` / `native_attempts` 同一个 `binding_state`）。
     LOADED_KEY = "loaded"
 
-    def _loaded_in_txn(self, conn, binding, *, version, now_ts=None):
+    def _loaded_in_txn(self, conn, binding, *, version, process_pid=None, now_ts=None):
         """记下本绑定**本代次**此刻加载的版本（`host.event(kind="loaded")` 的落点）。
 
         为什么写 `binding_state` 而不是 `due` 或 `bindings` 的新列：前者会被消费掉（一消费事实
@@ -2532,7 +2619,9 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         """
         at = time.time() if now_ts is None else float(now_ts)
         prev = self.loaded_version(conn, binding[0])
-        self._save_binding_state(conn, binding, self.LOADED_KEY, {"version": version, "at": at}, at)
+        self._save_binding_state(conn, binding, self.LOADED_KEY, {
+            "version": version, "at": at, "process_pid": process_pid,
+            "process_birth": (self._pending_ctx_ctx() or {}).get("observed_process_birth")}, at)
         return {"version": version, "previous": prev["version"],
                 "changed": prev["version"] != version}
 
@@ -2617,6 +2706,17 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         self._save_binding_state(conn, binding, "quota", state, at)
         self._reroute_pending_approvals(conn, before, now_ts)
         return out
+
+    def _model_answered(self, conn, binding, turn, *, ts, started_ts):
+        """The one place that decides a stopped session works again: its model answered in a newer turn.
+
+        That ends the reported failure, so its unread notice is withdrawn and the next failure is news.
+        It also ends a quota block. Returns whether a quota block ended."""
+        state = self._monitor_state(conn, binding)
+        if state.get('failure_fact') and state.get('active') and turn in (None, state.get('turn')):
+            state['failure_fact'] = None
+            self._save_monitor(conn, binding, state, float(ts))
+        return started_ts is not None and self._quota_activity(conn, binding, ts=ts, started_ts=started_ts)
 
     def _quota_activity(self, conn, binding, *, ts, started_ts=None, closed=False):
         from delivery.worker import quota_bindings

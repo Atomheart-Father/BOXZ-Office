@@ -59,10 +59,17 @@ public struct MCPScanItem: Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
+/// 扫描没有登记的一条，以及后端给的原因代码。
+public struct MCPSkippedItem: Sendable, Equatable, Hashable {
+    public let name: String
+    public let reason: String
+}
+
 /// 扫描结果里 App 只消费的字段：四个计数和 UI 实际展示的冲突来源。
 public struct MCPScanReport: Sendable, Equatable {
     public let summary: MCPScanSummary
     public let conflicts: [MCPScanItem]
+    public let skipped: [MCPSkippedItem]
 
     public init?(result: [String: Any]) {
         guard let registered = result["registered"] as? Int, registered >= 0,
@@ -72,6 +79,10 @@ public struct MCPScanReport: Sendable, Equatable {
         summary = MCPScanSummary(registered: registered, matched: matched,
                                  conflicts: conflictCount, skipped: skippedCount)
         self.conflicts = Self.conflictItems(result["conflict_items"])
+        skipped = (result["skipped_items"] as? [[String: Any]] ?? []).compactMap { row in
+            guard let name = row["name"] as? String, !name.isEmpty, let reason = row["reason"] as? String else { return nil }
+            return MCPSkippedItem(name: name, reason: reason)
+        }
     }
 
     /// W18 的冲突明细是 `sources: [{host, source}]`；旧夹具给顶层 host/source 时也认。
@@ -166,12 +177,13 @@ public struct OfficeWrites: Sendable {
 
     /// 映射一个逻辑工作区到本机目录；nil 的字段不发，避免把“未给”写成空值。
     public func setWorkspace(ref: String, path: String?, projectRef: String?, reason: String,
-                             expectedPath: String? = nil, actKey: String) -> WriteOutcome {
+                             expectedPath: String? = nil, remove: Bool = false, actKey: String) -> WriteOutcome {
         var p: [String: Any] = ["kind": "workspace", "target": ref, "reason": reason, "act_key": actKey]
         var fields: [String: Any] = [:]
         if let path, !path.isEmpty { fields["path"] = path }
         if let projectRef, !projectRef.isEmpty { fields["project_ref"] = projectRef }
         if let expectedPath, !expectedPath.isEmpty { fields["expected_path"] = expectedPath }
+        if remove { fields["remove"] = true }
         if !fields.isEmpty { p["params"] = fields }
         return send("request.create", p)
     }
@@ -205,8 +217,8 @@ public struct OfficeWrites: Sendable {
     /// 写信（letter.send）。`replyTo` 给了就是回信，指向被回的那封。
     /// `need` 是单行字符串（后端校验）：换行压成空格，空的不带。
     public func letter(to: String, subject: String, body: String, replyTo: String? = nil, actKey: String,
-                       need: String? = nil) -> WriteOutcome {
-        var p: [String: Any] = ["to": to, "subject": subject, "body": body, "act_key": actKey]
+                       need: String? = nil, kind: LetterKind = .request) -> WriteOutcome {
+        var p: [String: Any] = ["to": to, "subject": subject, "body": body, "intent": kind.rawValue, "act_key": actKey]
         if let replyTo { p["reply_to"] = replyTo }
         let n = (need ?? "").components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespaces)
         if !n.isEmpty { p["need"] = n }
@@ -254,6 +266,16 @@ public struct OfficeWrites: Sendable {
 
     public func setAssistant(host: String, model: String, actKey: String) -> WriteOutcome {
         send("office.assistant.set", ["host": host, "model": model, "act_key": actKey])
+    }
+
+    /// 连上一个 Telegram 机器人；空密钥 = 断开。密钥不进操作记录，所以不走 ActionBook。
+    public func setTelegram(token: String) -> WriteOutcome {
+        send("telegram.set", ["token": token])
+    }
+
+    /// 先不收也不发，连接留着；false = 接着收发。
+    public func pauseTelegram(_ paused: Bool) -> WriteOutcome {
+        send("telegram.pause", ["paused": paused])
     }
 
     /// 审核一份提交：accept 通过，return 退回（退回必须写理由）。

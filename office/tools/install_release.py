@@ -10,6 +10,7 @@ import plistlib
 import re
 import signal
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -162,7 +163,6 @@ def install_codex(codex, node, runtime, home, env=None):
                 _terminate_process(process, kill_group=True, timed_out=timed_out)
 
 
-MANAGED_HOSTS = ("codex", "claude", "pi", "opencode", "agy", "dsh")
 DSH_PLUGIN_MARKER = "# office:managed-plugin"
 
 
@@ -209,50 +209,20 @@ def _dsh_managed_plugin(text, runtime, home):
     return updated
 
 
-def install_agy(agy, node, runtime, home, agy_mcp, env=None):
-    args = [str(runtime / "ext/office-mcp-server.mjs"), "--agy-native", "--home", str(home)]
-    prior = None
-    preserved = {}
-    if agy_mcp.exists():
-        raw = agy_mcp.read_text(encoding="utf-8")
-        if raw.strip():
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise RuntimeError(f"Antigravity MCP config must be a JSON object: {agy_mcp}")
-            servers = data.get("mcpServers")
-            if servers is not None and not isinstance(servers, dict):
-                raise RuntimeError(f"Antigravity mcpServers must be a JSON object: {agy_mcp}")
-            prior = data
-            current = (servers or {}).get("office")
-            if isinstance(current, dict):
-                if (current.get("command") == node and current.get("args") == args
-                        and not any(key in current for key in ("url", "serverUrl"))):
-                    return
-                preserved = {k: v for k, v in current.items() if k not in ("command", "args", "url", "serverUrl")}
-        else:
-            agy_mcp.write_text("{}\n", encoding="utf-8")
-    run(agy, "mcp", "add", "office", "--", node, *args, env=env)
-    if prior is not None:
-        updated = json.loads(agy_mcp.read_text(encoding="utf-8"))
-        entry = updated.get("mcpServers", {}).get("office")
-        if isinstance(entry, dict):
-            merged = {
-                **updated,
-                **prior,
-                "mcpServers": {
-                    **(updated.get("mcpServers") or {}),
-                    **(prior.get("mcpServers") or {}),
-                    "office": {**entry, **preserved},
-                },
-            }
-            if merged != updated:
-                tmp = agy_mcp.with_name(agy_mcp.name + ".tmp")
-                with tmp.open("w", encoding="utf-8") as f:
-                    json.dump(merged, f, indent=2)
-                    f.write("\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp, agy_mcp)
+def install_agy(node, runtime, home, agy_mcp):
+    """Point the Office entry at this release and keep everything else in the file."""
+    raw = agy_mcp.read_text(encoding="utf-8") if agy_mcp.exists() else ""
+    data = json.loads(raw) if raw.strip() else {}
+    servers = data.setdefault("mcpServers", {}) if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        raise RuntimeError(f"Antigravity MCP config must hold an mcpServers object: {agy_mcp}")
+    current = servers.get("office")
+    kept = {k: v for k, v in current.items() if k not in ("url", "serverUrl")} if isinstance(current, dict) else {}
+    servers["office"] = {**kept, "command": node, "args": [
+        str(runtime / "ext/office-mcp-server.mjs"), "--agy-native", "--home", str(home)]}
+    if servers["office"] != current:
+        agy_mcp.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_config_write(agy_mcp, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
 
 
 def copy(src, dst):
@@ -394,31 +364,6 @@ def _write_journal(journal, state):
     finally: os.close(fd)
 
 
-def _jsonc_set(raw, keys, value):
-    """Edit a field without rewriting comments or unrelated settings."""
-    masked = mcp_native._jsonc_mask(raw)
-    decoder = json.JSONDecoder()
-    field = re.compile(r'\s*("(?:\\.|[^"\\])*")\s*:\s*')
-    start = len(masked) - len(masked.lstrip())
-    obj = json.loads(masked)
-    for index, key in enumerate(keys):
-        if not isinstance(obj, dict):
-            raise ValueError("expected a configuration object")
-        if key not in obj:
-            for parent in reversed(keys[index:]):
-                value = {parent: value}
-            fields = json.dumps(value, indent=2)[1:-1].rstrip()
-            return raw[:start + 1] + fields + ("," if obj else "") + "\n" + raw[start + 1:]
-        field_start = start + 1
-        while match := field.match(masked, field_start):
-            _, end = decoder.raw_decode(masked, match.end())
-            if json.loads(match[1]) == key:
-                start, value_end = match.end(), end
-            field_start = re.match(r"\s*,?", masked[end:]).end() + end
-        obj = obj[key]
-    return raw if obj is value else raw[:start] + json.dumps(value) + raw[value_end:]
-
-
 def _opencode_config(workspace):
     nested = mcp_native.native_resources._oc_config(workspace / ".opencode")
     direct = mcp_native.native_resources._oc_config(workspace)
@@ -433,7 +378,7 @@ def _opencode_config(workspace):
 def _opencode_keep_awake(target, source):
     raw = source.read_text(encoding="utf-8") if source.exists() else ""
     try:
-        updated = _jsonc_set(raw or "{}\n", ("experimental", "location_idle_timeout"), False)
+        updated = mcp_native._jsonc_set(raw or "{}\n", ("experimental", "location_idle_timeout"), False)
     except ValueError as exc:
         raise RuntimeError(f"Invalid OpenCode project configuration: {target}") from exc
     if updated != raw:
@@ -459,13 +404,13 @@ def _install(package, home, journal, opencode_workspace=None):
         raise RuntimeError("Node is required")
     hosts = {}
     host_env = {}
-    for host in MANAGED_HOSTS:
+    for host in mcp_native.HOSTS:
         override = os.environ.get(f"OFFICE_{host.upper()}_BIN") or previous_env.get(f"OFFICE_{host.upper()}_BIN")
         binary = mcp_native._binary(host, optional=True, override=override)
         hosts[host] = binary
         if override:
             host_env[f"OFFICE_{host.upper()}_BIN"] = str(Path(binary).absolute())
-    codex, claude, pi, opencode, agy, dsh = (hosts[h] for h in MANAGED_HOSTS)
+    codex, claude, pi, opencode, agy, dsh = map(hosts.get, ("codex", "claude", "pi", "opencode", "agy", "dsh"))
     workspace = opencode_workspace or previous_env.get("OFFICE_OPENCODE_WORKSPACE")
     opencode_config = None
     if workspace:
@@ -488,12 +433,8 @@ def _install(package, home, journal, opencode_workspace=None):
             host_env[key] = str(Path(value).expanduser().resolve()) if key == "DSH_HOME" else value
     dsh_patch = None
     if dsh:
-        dsh_patch = mcp_native.path("dsh")
-        dsh_home = host_env.get("DSH_HOME")
-        dsh_profile = host_env.get("DSH_PROFILE")
-        if dsh_home or dsh_profile:
-            root = Path(dsh_home) if dsh_home else mcp_native.native_resources.dsh_home()
-            dsh_patch = root / "profiles" / (dsh_profile or "desktop") / "cordis.patch.yml"
+        root = Path(host_env.get("DSH_HOME") or mcp_native.native_resources.dsh_home())
+        dsh_patch = root / "profiles" / (host_env.get("DSH_PROFILE") or "desktop") / "cordis.patch.yml"
     install_env = {**os.environ, **host_env}
     codex_dir = Path(host_env.get("CODEX_HOME") or user / ".codex")
     claude_dir = Path(host_env.get("CLAUDE_CONFIG_DIR") or user / ".claude")
@@ -609,9 +550,7 @@ def _install(package, home, journal, opencode_workspace=None):
             agy_cli.parent.mkdir(parents=True, exist_ok=True)
             agy_cli.unlink(missing_ok=True)
             agy_cli.symlink_to(runtime / "bin/office-agy")
-            agy_home = staged(agy_mcp.parents[2])
-            agy_home.mkdir(parents=True, exist_ok=True)
-            install_agy(agy, node, runtime, home, staged(agy_mcp), env=dict(stage_env, HOME=str(agy_home)))
+            install_agy(node, runtime, home, staged(agy_mcp))
         for i, path in enumerate(items):
             if str(path) in shared:
                 _publish_config(path, staged(path), backup / str(i), shared[str(path)], save)
@@ -654,7 +593,7 @@ def _install(package, home, journal, opencode_workspace=None):
 
 def install(package, home, opencode_workspace=None):
     global _INSTALL_LOCK_FD
-    home = Path(home)
+    home, package = Path(home), Path(package).resolve()
     # A test install must not create the lock directory or recover an old journal from
     # the real user's HOME. Do this before the first mkdir/open/recovery side effect.
     user_home = Path.home()
@@ -670,6 +609,8 @@ def install(package, home, opencode_workspace=None):
         ):
             if not target.resolve().is_relative_to(guard):
                 raise RuntimeError(f"Refusing {label} outside OFFICE_TEST_ROOT: {target}")
+    elif any(package.is_relative_to(Path(temp).resolve()) for temp in ("/tmp", "/var/tmp", tempfile.gettempdir())):
+        raise RuntimeError(f"Office runs from the package itself, and macOS empties {package.parent}. Move the package somewhere permanent and install again.")
     # One user has one set of host configuration and launchd entries, even with multiple Office homes.
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(lock_dir / "install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -686,10 +627,20 @@ def install(package, home, opencode_workspace=None):
         os.close(fd)
 
 
+def next_steps():
+    """What the user still has to reopen: open windows keep the version they loaded."""
+    text = "Reopen the windows that were open during the install. Until then they keep the old version."
+    if opencode := mcp_native._binary("opencode", optional=True):
+        text += "\nOpenCode keeps a background service after its app quits. Restart it too:\n  " + shlex.join([str(opencode), "service", "restart"])
+    return text
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, default=Path(os.environ.get("POSTOFFICE_HOME") or Path.home() / "office11"))
     parser.add_argument("--opencode-workspace", type=Path, help="OpenCode workspace used by Office; retained on upgrades")
     args = parser.parse_args()
-    print("Installed BOXZ OFFICE. Backup:",
-          install(Path(__file__).resolve().parents[2], args.home.resolve(), args.opencode_workspace))
+    home = args.home.resolve()
+    backup = install(Path(__file__).resolve().parents[2], home, args.opencode_workspace)
+    print(f"Installed. Open {home / 'BOXZ OFFICE.app'}\nBackup: {backup}")
+    print(next_steps())

@@ -18,7 +18,7 @@ struct RecurringWorkSection: View {
             DisclosureGroup(tr("已暂停和已结束", "Paused and ended"), isExpanded: $historyOpen) {
                 if historyOpen {
                     RecurringWorkList(desk: desk, project: project, showingHistory: true)
-                        .padding(.top, 8)
+                        .padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }.font(Theme.Font.small)
         }
@@ -55,22 +55,16 @@ private struct RecurringWorkList: View {
                          : tr("没有运行中的定时任务", "No active scheduled Work"))
                         .font(Theme.Font.small).foregroundStyle(Theme.ink3)
                 } else {
-                    FlowLayout(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 0) {
                         ForEach(result.items) { row in
-                            let tooltip = row.recurrence.map { recurrence in
-                                row.objective + "\n" + periodicStatus(row, recurrence)
-                            } ?? row.objective
-                            WorkRefButton(ref: row.ref, project: project) { desk.openWork(row.ref) }
-                                .help(tooltip)
+                            WorkLine(row: row, trailing: row.recurrence.map { periodicStatus(row, $0) } ?? row.state.displayName) {
+                                desk.openWork(row.ref)
+                            }
                         }
                     }
+                    .frame(maxWidth: 640, alignment: .leading)
                 }
-                if cursor != nil || result.nextCursor != nil {
-                    HStack {
-                        if cursor != nil { BoxButton(title: tr("回到首页", "First page")) { cursor = nil } }
-                        if let next = result.nextCursor { BoxButton(title: tr("下一页", "Next page")) { cursor = next } }
-                    }
-                }
+                PageButtons(cursor: cursor, next: result.nextCursor) { cursor = $0 }
             }
         }
         .task(id: "\(cursor ?? "")/\(desk.periodicRevision)") {
@@ -94,7 +88,8 @@ private func periodicStatus(_ row: WorkRow, _ recurrence: WorkRecurrence) -> Str
     formatter.timeZone = TimeZone(identifier: recurrence.settings.timezone)
     formatter.dateStyle = .short
     formatter.timeStyle = .short
-    return formatter.string(from: next) + " · " + recurrence.settings.timezone
+    let time = formatter.string(from: next) + " · " + recurrence.settings.timezone
+    return tr("下次 \(time)", "Next: \(time)")
 }
 
 private struct PeriodicAttempt: View {
@@ -125,7 +120,7 @@ struct RecurringWorkDetails: View {
         let row = detail.row
         Sec(title: tr("周期 Work", "Recurring Work"))
         Text(periodicStatus(row, recurrence)).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-        if let issue = recurrence.lastIssue { ExpandableText(text: issue) }
+        if let issue = recurrence.lastIssue { ExpandableText(text: assistantTrouble(issue) ?? issue) }
         if let evidence = recurrence.issueSubmission {
             Text(tr("当前异常证据 \(evidence)", "Current issue evidence \(evidence)"))
                 .font(Theme.Font.small).textSelection(.enabled)
@@ -140,7 +135,7 @@ struct RecurringWorkDetails: View {
                         desk.submitPeriodic(pauseKey, .pause(work: row.ref, version: row.version, paused: !recurrence.paused))
                     }
                 }
-            }
+            }.padding(.top, 6)
             if recurrence.overdue, let cycle = recurrence.active, !desk.periodicActionBlocks(closeKey, workVersion: row.version) {
                 BoxButton(title: tr("助理已停止，结束第 \(cycle) 轮", "Assistant stopped, close run \(cycle)")) {
                     desk.submitPeriodic(closeKey, .closeRun(work: row.ref, version: row.version, cycle: cycle))
@@ -336,4 +331,21 @@ private struct RecurringWorkEditor: View {
         guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return false }
         return (0..<24).contains(hour) && (0..<60).contains(minute)
     }
+}
+
+/// Why a temporary worker stopped, for the reasons Office names. Anything else is already in words.
+func assistantTrouble(_ reason: String?) -> String? {
+    if reason == "host_unresponsive" { return tr("宿主超时无响应", "Host stopped responding") }
+    if reason == "upstream_unavailable" || reason == "upstream_changed" {
+        return tr("上游固定成果无法读取", "Pinned upstream result unavailable")
+    }
+    if reason == "model_failed" { return tr("模型报错", "The model returned an error") }
+    if reason == "quota_exhausted" { return tr("模型额度用尽", "Model quota exhausted") }
+    if reason == "model_unavailable" { return tr("所选模型不可用", "Selected model unavailable") }
+    if reason == "host_cleanup_pending" { return tr("等待清理会话", "Session cleanup pending") }
+    if reason == "host_authentication_required" { return tr("宿主需要登录", "Sign in to the host") }
+    if reason == "host_permission_denied" { return tr("宿主操作被权限拒绝", "Host action was denied") }
+    if reason == "host_io_failed" { return tr("宿主本地读写失败", "Host could not read or write locally") }
+    if reason == "missing_output" { return tr("交付清单有缺失文件", "A declared deliverable is missing") }
+    return nil
 }

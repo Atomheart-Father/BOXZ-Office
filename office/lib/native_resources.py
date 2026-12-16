@@ -160,6 +160,31 @@ def _jsonc_mask(raw):
     return re.sub(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])', trailing, masked)
 
 
+def _jsonc_set(raw, keys, value):
+    """Edit a field without rewriting comments or unrelated settings."""
+    masked = _jsonc_mask(raw)
+    decoder = json.JSONDecoder()
+    field = re.compile(r'\s*("(?:\\.|[^"\\])*")\s*:\s*')
+    start = len(masked) - len(masked.lstrip())
+    obj = json.loads(masked)
+    for index, key in enumerate(keys):
+        if not isinstance(obj, dict):
+            raise ValueError("expected a configuration object")
+        if key not in obj:
+            for parent in reversed(keys[index:]):
+                value = {parent: value}
+            fields = json.dumps(value, indent=2)[1:-1].rstrip()
+            return raw[:start + 1] + fields + ("," if obj else "") + "\n" + raw[start + 1:]
+        field_start = start + 1
+        while match := field.match(masked, field_start):
+            _, end = decoder.raw_decode(masked, match.end())
+            if json.loads(match[1]) == key:
+                start, value_end = match.end(), end
+            field_start = re.match(r"\s*,?", masked[end:]).end() + end
+        obj = obj[key]
+    return raw if obj is value else raw[:start] + json.dumps(value, ensure_ascii=False, indent=2) + raw[value_end:]
+
+
 def read_document(path):
     """Return raw text for safe rewriting and parsed data, or None data if unreadable."""
     try:
@@ -249,8 +274,7 @@ class Control:
                 overrides[self.name] = "off"
         elif self.family in ("oc-skill", "oc-mcp"):
             rules = data.setdefault("policies", [])
-            entry = {"action": ("skill.use" if self.family == "oc-skill" else "mcp.use"),
-                     "resource": self.name, "effect": "deny"}
+            entry = _oc_deny("skill.use" if self.family == "oc-skill" else "mcp.use", self.name)
             if enabled:
                 data["policies"] = [rule for rule in rules if rule != entry]
             else:
@@ -459,16 +483,21 @@ def _configured_paths(data, root, *, strict=False):
             yield path if path.is_absolute() else root / path
 
 
-def _listed_skill(path):
+def skill_header(path):
+    """The name and description a SKILL.md states, each None when missing."""
     try:
         with path.open(encoding="utf-8") as stream:
             header = stream.read(8192)
-        if not header.startswith("---\n"):
-            return False
-        front = header.split("\n---", 1)[0]
-        return bool(re.search(r"(?m)^description\s*:\s*\S", front))
     except (OSError, UnicodeError):
-        return False
+        header = ""
+    front = header.split("\n---", 1)[0] if header.startswith("---\n") else ""
+    found = [re.search(rf"(?m)^{key}\s*:\s*(\S.*)$", front) for key in ("name", "description")]
+    return tuple(match and match[1].strip() for match in found)
+
+
+def _oc_deny(action, name):
+    """The one OpenCode rule Office adds to turn a Skill or MCP off, and removes to turn it on."""
+    return {"action": action, "resource": name, "effect": "deny"}
 
 
 def _oc_policy(data, action, name):
@@ -483,7 +512,7 @@ def _oc_skill_control(global_data, local_data, workspace, config, root, name, de
     own = _oc_policy(local_data if workspace else global_data, action, name)
     policy = upper or own
     enabled = default and (policy is None or policy.get("effect") != "deny")
-    exact_deny = {"action": action, "resource": name, "effect": "deny"}
+    exact_deny = _oc_deny(action, name)
     controller = None
     reversible = enabled
     if own == exact_deny:
@@ -508,7 +537,7 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
     read = read or cache(_read)
     resolve = cache(Path.resolve)
     paths = paths or cache(_paths)
-    listed_skill = cache(_listed_skill)
+    listed_skill = cache(lambda path: skill_header(path)[1])
     installed = host_discovery.installed() if installed is None else installed
     global_configs = home_configs()
     if installed.get("dsh"):

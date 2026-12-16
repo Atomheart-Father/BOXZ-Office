@@ -1,9 +1,9 @@
 #!/bin/zsh
-# swift build → 手装 .app → ad-hoc 签名。产物放在不被 Spotlight 索引的 build.noindex。
+# swift build → 手装 .app → ad-hoc 签名。产物放在不被 Spotlight 索引的 build.noindex。参数原样交给 swift build，如 --arch arm64 --arch x86_64。
 set -euo pipefail
 cd "${0:A:h}/.."
-swift build -c release
-BIN="$(swift build -c release --show-bin-path)/BoxzOffice"
+swift build -c release "$@"
+BIN="$(swift build -c release "$@" --show-bin-path)/BoxzOffice"
 APP="build.noindex/BOXZ OFFICE.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

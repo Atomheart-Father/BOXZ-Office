@@ -4,6 +4,8 @@ import {createInterface} from 'node:readline';
 import {handleSerialDelivery, recordCodexUnsent} from './office_serial_delivery.mjs';
 import {nativeDescriptor, openSession} from './office_socket.mjs';
 import {reportCodexUsage} from './office_codex_usage.mjs';
+import {hostError} from './office_host.mjs';
+import {wakeMarker, wakeTokens} from './office_round.mjs';
 
 async function reportTurn(core, turn) {
   const report = (kind, ts, fields = {}) => core.handle({op:'host.event', kind, ts, turn_id:turn.id,
@@ -13,12 +15,8 @@ async function reportTurn(core, turn) {
   const failure = turn.error?.codexErrorInfo;
   const category = typeof failure === 'string' ? failure : Object.keys(failure || {})[0];
   const status = failure?.[category]?.httpStatusCode;
-  if (outcome === 'failed' && (failure === 'usageLimitExceeded' || status === 402)) {
-    const quota = await report('quota', turn.completedAt, {reason:'quota_exhausted', status:status ?? 429});
-    if (quota?.ok !== true) return false;
-  }
   const ended = await report('turn_end', turn.completedAt, {outcome,
-    ...(outcome === 'failed' && category ? {reason:category} : {}),
+    ...(outcome === 'failed' ? {...(category ? {reason:category} : {}), ...hostError(category, turn.error?.message)} : {}),
     ...(Number.isInteger(status) ? {status} : {})});
   return ended?.ok === true;
 }
@@ -71,7 +69,7 @@ try {
       await handleSerialDelivery({...options, mode:'attempted', expectedOffer:result.state.offer});
     }
     let markerFound = false, firstPage = true, currentTurn;
-    let marker = result.text?.split('\n', 1)[0];
+    let marker = wakeMarker(result.text);
     call(1, 'initialize', {clientInfo: {name: 'office', version: '1'}, capabilities: {experimentalApi: true}});
     const stream = rl[Symbol.asyncIterator]();
     async function exchange(id, method, params) {
@@ -167,7 +165,7 @@ try {
         for (const turn of turns) for (const item of turn.items || []) {
           if (item.type !== 'userMessage' || item.clientId === marker || item.content?.length !== 1
               || typeof item.content[0]?.text !== 'string' || !item.clientId?.startsWith('[Office wake ')
-              || ![...item.content[0].text.matchAll(/\[Office wake ([a-f0-9]{32})\]/g)].some(match => wanted.has(match[1]))) continue;
+              || !wakeTokens(item.content[0].text).some(token => wanted.has(token))) continue;
           const seen = await handleSerialDelivery({...options, mode:'history', event:{...options.event, prompt_id:turn.id,
             client_id:item.clientId, prompt:item.content[0].text,
             terminal_ts:terminal(turn) && Number.isFinite(turn.completedAt) ? turn.completedAt : undefined}});
@@ -211,7 +209,7 @@ try {
           if (result?.status === 'handoff') {
             unsent = result.state;
             nativeWrite = false;
-            marker = result.text.split('\n', 1)[0];
+            marker = wakeMarker(result.text);
             await enqueue();
             if (finished) break;
             continue;
