@@ -55,7 +55,7 @@ npx boxz-office
 | **Claude Code** | 空闲时自动唤醒。忙时在当前工具调用结束后送达。 |
 | **Pi** | 空闲时自动唤醒。忙时在工具调用之间送达。 |
 | **OpenCode** | 空闲时自动唤醒。忙时在工具调用之间提醒当前回合。 |
-| **DeepSeek Harness（实验性）** | 空闲时自动唤醒。忙时直接提醒当前回合。 |
+| **DeepSeek Harness** | 空闲时自动唤醒。忙时直接提醒当前回合。 |
 | **Antigravity (AGY)** | 用 `office-agy` 启动时支持空闲唤醒和忙时排队；普通 `agy` 终端需手动收信。 |
 
 各宿主的 Skill 与 MCP 差异、升级后重载步骤与授权方式见[宿主接入与行为差异](office/tools/HOSTS.md)。
