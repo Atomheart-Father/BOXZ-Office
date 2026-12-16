@@ -55,7 +55,7 @@ Each host keeps its own model settings, interface, and native permission prompts
 | **Claude Code** | Wakes when idle. If busy, mail arrives after the current tool calls. |
 | **Pi** | Wakes when idle. If busy, mail arrives between tool calls. |
 | **OpenCode** | Wakes when idle. If busy, nudges the active turn between tool calls. |
-| **DeepSeek Harness (experimental)** | Wakes when idle. If busy, nudges the active turn. |
+| **DeepSeek Harness** | Wakes when idle. If busy, nudges the active turn. |
 | **Antigravity (AGY)** | Wakes when idle and queues while busy via `office-agy`. Plain `agy` terminals check mail manually. |
 
 See [Host Integration & Behavior](office/tools/HOSTS.en.md) for Skills and MCP support, reload steps after upgrades, and authorization details.

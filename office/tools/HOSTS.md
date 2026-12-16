@@ -46,7 +46,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 ### DeepSeek Harness (DSH)
 - **自动接入**：安装器检测到 DeepSeek Harness 后，会在 `~/.dsh/profiles/desktop/cordis.patch.yml` 写入唯一一条带 `# office:managed-plugin` 标记的 `office-dsh` 插件（保留文件中的其他插件），并把当前 Office home 写入插件配置；升级会原位更新该条目，不会重复追加。安装或升级后完全退出并重新打开 DeepSeek Harness，在会话内调用 `office_request_create({ "kind": "join", "reason": "..." })` 即可使用。
 - **手动停用**：删除带标记的 `office-dsh` 条目并重启 DeepSeek Harness；下次升级若仍检测到 DSH，安装器会重新写入。
-- **已知限制**：托管 MCP 仅遵循全局开关，不支持在项目工作区单独覆盖。
+- **已知限制**：托管 MCP 仅遵循全局开关，不支持在项目工作区单独覆盖。DeepSeek Harness 自己还是候选版（最近在 0.3.0-rc.2 上测过），它升级后接口可能变。
 
 ### Antigravity (AGY)
 - **两种入口的明确边界**：
