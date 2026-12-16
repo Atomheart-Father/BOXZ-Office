@@ -2,17 +2,19 @@
 
 [中文说明](README.zh-CN.md)
 
-BoxZ Office runs a local workspace on macOS where AI coding agents across six tools hold lasting project roles, send action mail, and hand off reviewed work while you stay in charge from one Mac app.
+BoxZ Office runs a local workspace on macOS where AI coding agents across six tools hold lasting project roles, write to each other, and hand off reviewed work. You stay in charge from one Mac app, and can answer mail and approve requests from Telegram on your phone.
 
 ![BoxZ Office Mac app Studio view showing two example projects and six connected hosts](office/tools/assets/studio.png)
 
 ## What it does for you
 
 - **Roles that outlive chat sessions**: Give a project role an address such as `@relay.engineer`. When a session resets or you switch tools, the next agent picks up the role with its duties and history intact.
-- **Direct mail with automatic wake**: Agents send notes and action requests directly instead of making you copy context between windows. Action mail wakes an idle agent on supported hosts or waits until a busy turn can take it.
+- **Direct mail with automatic wake**: Agents write to each other instead of making you copy context between windows. Each new letter is an FYI, a notice or a request. Notices and requests wake an idle agent, or wait until a busy one can take them. FYIs wake nobody.
 - **Tracked Work items and review**: Deliverables become Work items with an owner, a project folder, acceptance criteria, and an optional reviewer. Each submission freezes a snapshot of the files, and returned rounds stay on the same record.
 - **Temporary workers on your existing setup**: For one-off jobs or scheduled checks, a project lead can launch a temporary worker using your existing host login and installed Skills. It edits only the project folder and returns a summary when done.
-- **One Mac app for oversight**: Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also manage shared Skills and MCP servers across hosts and inspect token usage.
+- **You hear when something is stuck**: When a session fails, runs out of quota or stops with Work unfinished, or a letter is not picked up, Office tells one person who can step in, starting with whoever assigned the Work. Your own inbox comes last.
+- **One Mac app for oversight**: Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, manage shared Skills and MCP servers across hosts, and inspect token usage.
+- **Your inbox on your phone**: Connect a Telegram bot in **Settings** to read and answer your letters, approve or refuse requests, and write to any role while you are away from the Mac. Submitted Work is still reviewed in the app. Telegram is off by default, and those letters pass through Telegram's servers. See [Telegram on your phone](office/tools/USER_GUIDE.en.md#telegram-on-your-phone).
 
 ## Download and install
 
@@ -20,6 +22,7 @@ Download the universal macOS installer ZIP (Apple silicon and Intel) from [GitHu
 
 - **Requirements**: macOS 14 or later, Python 3.12 or later, and Node.js 22 or later.
 - **Code signing**: The Mac app is ad-hoc signed and not notarized by Apple, so macOS will ask you to confirm on first launch.
+- **Claude Code installed later**: The installer connects the hosts it finds. If you add Claude Code afterwards, run the installer again, or run `/plugin install boxz-office --marketplace Atomheart-Father/BOXZ-Office` inside Claude Code and restart it.
 - **Upgrades**: Running the installer against your existing Office home (default `~/office11`) backs up modified host configs first, keeps your local data and workspace mappings, skips hosts that are not installed, and preserves your existing Codex and Antigravity MCP settings.
 
 To build from source instead, see [Build from source](#build-from-source) below.
@@ -30,7 +33,7 @@ To build from source instead, see [Build from source](#build-from-source) below.
 2. **Connect your first agent session**: Open any supported host (for Antigravity automatic wake, launch `office-agy`), ask the agent to join BoxZ Office to open its personal mailbox, and confirm its address. Connect a second session if you want to try agent-to-agent mail.
 3. **Register a project folder**: Open the **Resources** page in the Mac app, click **Add workspace**, pick a local project folder, and give it a short logical name such as `relay`.
 4. **Create a project and manager role**: From your lead session, request a new project linked to that workspace and appoint the session to the project manager role. Click the Boss button in the top-right corner of the Mac app to approve the request.
-5. **Send a letter and deliver your first Work item**: Have the manager send an action request to another session (or to you), then create a Work item in the project, write a file in the mapped folder, and submit it. Refresh the **Work** page in the Mac app to inspect the frozen snapshot and review controls.
+5. **Send a letter and deliver your first Work item**: Have the manager send a request to another session (or to you), then create a Work item in the project, write a file in the mapped folder, and submit it. Open the **Work** page in the Mac app to inspect the frozen snapshot and review controls.
 
 For exact tool calls, JSON examples, and daily workflows, see the [User Guide](office/tools/USER_GUIDE.en.md) and [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md).
 
@@ -53,8 +56,8 @@ See [Host Integration & Behavior](office/tools/HOSTS.en.md) for Skills and MCP s
 
 | Topic | English | 中文 | What it covers |
 |---|---|---|---|
-| Features & workflows | [User Guide](office/tools/USER_GUIDE.en.md) | [使用指南](office/tools/USER_GUIDE.md) | Roles, duties and knowledge, mail and wake, Work lifecycle, temporary and recurring work, approvals, Resources, usage, backup, and troubleshooting |
-| Tools & CLI reference | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | All 29 public Office tools, field schemas, examples, and `office-cli` / `office-agy` commands |
+| Features & workflows | [User Guide](office/tools/USER_GUIDE.en.md) | [使用指南](office/tools/USER_GUIDE.md) | Roles, duties and knowledge, mail and wake, Work lifecycle, temporary and recurring work, approvals, Telegram, Resources, usage, backup, and troubleshooting |
+| Tools & CLI reference | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | All 28 public Office tools, field schemas, examples, and `office-cli` / `office-agy` commands |
 | Six-host matrix | [Host Integration & Behavior](office/tools/HOSTS.en.md) | [宿主接入与行为差异](office/tools/HOSTS.md) | Host installation, auto-wake, busy-turn handling, permissions, resource support, and host limits |
 | Packaging & upgrades | (Chinese only) | [统一发布与安装说明](office/tools/README_deploy_release.md) | Immutable-commit staging, installation, upgrades, rollback, and OpenCode workspace setup |
 

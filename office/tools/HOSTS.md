@@ -10,9 +10,9 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 
 ## 总览对比
 
-| 宿主 | 安装与接入方式 | 空闲自动唤醒 | 忙时收到行动信 | 授权与信任模型 | 工具暴露与本地资源（Skills / MCP） |
+| 宿主 | 安装与接入方式 | 空闲自动唤醒 | 忙时收到来信 | 授权与信任模型 | 工具暴露与本地资源（Skills / MCP） |
 |---|---|---|---|---|---|
-| **Codex Desktop** | 安装器自动通过 `codex mcp add` 登记 `office` MCP（`--codex-native`），并在 `~/.codex/hooks.json` 安装只上报原生运行状态与用量的观测钩子（替换旧 Office 钩子、保留用户钩子） | 支持（原生队列 `thread/queue/add`） | `thread/queue/add` 入队，后续行动信经 `thread/queue/update` 追加到同一待处理项 | 保留 Codex 原生授权与工作区信任；项目 MCP 依赖工作区信任 | MCP 暴露工具；Skills 共享链接投影：`.agents/skills`（同名同内容优先直链 `${CODEX_HOME:-~/.codex}/skills` 副本，避免重复列出），原生同时扫描 `${CODEX_HOME:-~/.codex}/skills`（用户级）；托管 MCP：全局 + 项目 |
+| **Codex Desktop** | 安装器自动通过 `codex mcp add` 登记 `office` MCP（`--codex-native`），并在 `~/.codex/hooks.json` 安装只上报原生运行状态与用量的观测钩子（替换旧 Office 钩子、保留用户钩子） | 支持（原生队列 `thread/queue/add`） | `thread/queue/add` 入队，后续来信经 `thread/queue/update` 追加到同一待处理项 | 保留 Codex 原生授权与工作区信任；项目 MCP 依赖工作区信任 | MCP 暴露工具；Skills 共享链接投影：`.agents/skills`（同名同内容优先直链 `${CODEX_HOME:-~/.codex}/skills` 副本，避免重复列出），原生同时扫描 `${CODEX_HOME:-~/.codex}/skills`（用户级）；托管 MCP：全局 + 项目 |
 | **Claude Code** | 安装器自动写入 `office-plugin`（MCP `--claude-native`）与原生 hooks（`settings.json`） | 支持 | `PostToolBatch` 钩子在当前工具批次返回后并入执行 | 保留 Claude Code 原生权限与信任流程 | 插件 MCP 暴露工具；Skills 共享链接投影与扫描：`${CLAUDE_CONFIG_DIR:-~/.claude}/skills` 与 `<ws>/.claude/skills`；托管 MCP：全局 + 项目 |
 | **Pi** | 安装器自动安装原生扩展 `extensions/office-tools.ts` 并更新 `settings.json` | 支持 | 扩展在工具返回后的下一个安全边界并入当前执行 | 保留 Pi 原生信任；项目 MCP 依赖工作区信任 | 扩展原生暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills`、`<ws>/.pi/skills` 及配置路径；托管 MCP：全局 + 项目 |
 | **OpenCode** | 安装器自动写入全局插件 `plugins/office-postoffice/index.ts`；首次可配 `--opencode-workspace` 关闭该工作区空闲回收 | 支持 | 插件在工具边界通过原生 `steer` 并入当前执行 | 保留 OpenCode 原生权限 | 插件原生暴露工具；Skills 共享链接投影：`.agents/skills` 与 `.claude/skills`，原生同时扫描 `${XDG_CONFIG_HOME:-~/.config}/opencode/skills`、`<ws>/.opencode/skills` 及配置路径；托管 MCP：全局 + 项目 |
@@ -24,6 +24,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 ## 各宿主实操与已知限制
 
 ### Codex Desktop
+- **要开着 Codex**：桌面版或命令行窗口都行，关着时信会等它打开。
 - **配置与升级**：安装器检测 `codex` 可执行文件后自动更新 MCP `office` 命令与参数，保留用户已有配置和工具开关，并在 `~/.codex/hooks.json` 安装只上报原生运行状态与用量的 Office 观测钩子（替换旧 Office 钩子、保留用户其他钩子；任意回合在 `Stop` 或 `Interrupt` 结束时都会上报用量）。升级后重连或开启新会话，用 `office_whoami` 核对 `loaded.version`。
 - **已知限制**：
   - 用户按 Esc 打断 Codex 后，Codex 会暂停自己的队列。这之后的来信要等用户再发一句话才送到。
@@ -52,7 +53,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
   - **推荐交互入口（`office-agy`，支持自动唤醒）**：安装器在 `~/.local/bin/office-agy` 生成短命令，在项目目录中直接执行 `office-agy`（默认沿用当前目录与已安装 Office home；支持 `--resume <session_id>` 恢复原会话、`--model <id>` 启动时切换模型、`/model` 实时列出或切换模型（如 Gemini / Claude）、`/cancel` 中断当前轮、`/exit` 退出）。该入口基于官方 `agy acp`，支持空闲立即唤醒与忙时自动排队、回合结束后自动续办。也可在支持 ACP 的客户端中配置 `node <Office home>/runtime/office/ext/office_agy.mjs --home <Office home>`。
   - **普通 `agy` 终端（仅按需工具，不支持自动唤醒）**：`agy` 1.5.19 普通终端没有受支持的本地入站推送通道。安装器仅通过官方 `agy mcp add` 在 `~/.gemini/config/mcp_config.json` 登记 `office` MCP（保留用户其他配置），供用户手动对话时调用工具，**不会**自动唤醒或自动收信。
 - **只暴露一份 Office MCP**：正常安装会把 `office` 登记到全局 `~/.gemini/config/mcp_config.json`，供普通 `agy` 手动调用。`office-agy` 启动时会为本次 `agy acp` 建立临时 Gemini 配置覆盖层，只移除其中由安装器写入的托管 `office` 条目，再在副本内登记会话唯一的 Office MCP。常用收发信和 Work 工具直接加载，`office_work_update` 等较大的工具由 AGY 原生机制按需加载。其他全局 MCP 与普通 `agy` 的全局 Office 均保留。覆盖层只把 `mcp_config.json` 作为受控副本，其余路径（含首次运行时创建的 `antigravity-cli` 会话、登录与设置目录）直接链接到真实 Gemini 根，不复制用户原生状态。`office-agy` 启动时快照 `mcp_config.json`；修改全局 MCP 配置后需重启 `office-agy` 才生效。AGY 的项目配置（`.agents/mcp_config.json`）无法禁用继承自全局的 MCP。
-- **Office MCP 授权**。在 `office-agy` 第一次请求 Office 工具权限时选 **Allow**，再输入 `y` 记住该 Office home 的授权。第二问直接回车只允许这一次，第一问直接回车不会批准；在第二问输入 `c`、`/cancel` 或按 Ctrl+C 会取消本次授权，不写入授权也不执行该工具，下一条输入正常进入新回合。重开会话后，当行动信触发读信、查 Work 或交付时，`office-agy` 会沿用已记住的授权。其他 MCP、文件和命令继续遵守 AGY 原有的审批规则。
+- **Office MCP 授权**。在 `office-agy` 第一次请求 Office 工具权限时选 **Allow**，再输入 `y` 记住该 Office home 的授权。第二问直接回车只允许这一次，第一问直接回车不会批准；在第二问输入 `c`、`/cancel` 或按 Ctrl+C 会取消本次授权，不写入授权也不执行该工具，下一条输入正常进入新回合。重开会话后，当来信触发读信、查 Work 或交付时，`office-agy` 会沿用已记住的授权。其他 MCP、文件和命令继续遵守 AGY 原有的审批规则。
 - **撤销已记住的授权**。在终端运行 `office-agy --revoke-office-permissions`。若使用了自定义目录，加上启动时的 `--home DIR`。下次调用 Office 工具会重新询问。
 - **已知限制**：
   - 持久授权适用于 `office-agy` 为会话配置的 Office MCP。通过普通 `agy` 或外部 ACP 客户端调用时，沿用该客户端的授权流程。同名的其他 MCP 服务不会继承授权。

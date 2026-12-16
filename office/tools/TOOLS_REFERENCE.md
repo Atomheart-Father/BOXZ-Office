@@ -2,13 +2,14 @@
 
 [English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [宿主接入与行为差异](HOSTS.md)
 
-六个宿主使用同一套 29 个公开工具，定义在 [office_tool_spec.mjs](../ext/office_tool_spec.mjs)。下表的 `*` 表示必填，每个字段的说明随工具一起给到模型。
+六个宿主使用同一套 28 个公开工具，定义在 [office_tool_spec.mjs](../ext/office_tool_spec.mjs)。下表的 `*` 表示必填，每个字段的说明随工具一起给到模型。
 
 ## 通用规则
 
 - **身份**由宿主的受控连接给出，参数里不能指定。
 - **被拒绝**时返回 `reason_code` 和一句原因，没有改动任何东西。
 - **版本**：改 Work 或交付前先用 `office_work_get` 读一次，之后会自动带上读到的版本。版本已变会以 `stale` 拒绝，重读即可。
+- **写信的 `intent`**：新信三选一。`fyi` 不叫醒；`notify` 叫醒对方来看，不用回；`request` 叫醒，对方要办事或答复。只是答复的回信不用填，对方在等这个答复就会叫醒他。
 - **结果未知（`outcome_unknown`）**：请求可能已经生效，先读回现状。新建 Work、发信和提申请可以带一个自选的 `operation_ref`，用同一编号重试不会办两次。
 - **升级后**，已打开的会话重连或重载才会看到新的工具说明。
 
@@ -27,9 +28,9 @@
 |---|---|---|
 | `office_letter_list` | 列收件箱，新的在前，默认个人箱。delivery_unresolved 的信不要自己重发。 | `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_read` | 读一封信。读过不等于办完。 | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
-| `office_letter_send` | 写信，写新信必填 intent，三选一：fyi 不叫醒；notify 叫醒对方来看、不用回；request 叫醒且要对方办事或答复。回信不用填：对方要过答复就会叫醒他，否则不叫醒。只是说“收到”的信不用发。下一步是你自己的就接着做。Work 回执已经通知过的人不用再写，证据补到 Work 上。 | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
+| `office_letter_send` | 写信。只是说“收到”的信不用发。下一步是你自己的就接着做。Work 做完了不用写信汇报，交付时邮局会通知派活的人，证据补到 Work 上。回执里的 wakes 是这封信叫醒了谁。 | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | 投递开始前，改或撤回自己发的信。 | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
-| `office_letter_archive` | 归档来信，只是整理，不算办完，也不通知谁。办结的信会自动归档。 | `letter_id*`, `unit` |
+| `office_letter_archive` | 归档来信，只是整理，不算办完，也不通知谁。回过的信会自动归档，通知看过就算结清，都不用再归档。 | `letter_id*`, `unit` |
 
 ### Work
 
@@ -39,7 +40,7 @@
 | `office_work_get` | 打开一件 Work，看目标、材料和可用动作。助手的回执已经答了问题就直接用。临时工的交付被退回后由经理接手。复审时把 review_compare_to 交给 office_work_read 看改动。 | `work_ref*`, `history`, `material`, `source`, `cursor` |
 | `office_work_create` | 在和用户共用的待办清单里记一件。用户的一个需求就是一件 Work，现在做不了的用 planned=true。填 parent_work_ref 和 temporary=true，便宜的临时工就在后台做其中一块，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。 | `project_ref`, `parent_work_ref`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
 | `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能用 references，要续做就另建一件并关联。待审的先退回或撤回再改。 | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
-| `office_work_publish` | 存稿或交付成果。达到要求才用 final=true 正式交付，有审核人时邮局会送审。退回后在原 Work 改好再交。回执 notification 里的人邮局已经通知，不用再写信。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
+| `office_work_publish` | 存稿或交付成果。达到要求才用 final=true 正式交付，邮局会把交付说明送给审核人或派活的人，不用另写信汇报。退回后在原 Work 改好再交。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_withdraw` | 撤回自己还没审的提交。 | `work_ref*`, `sub_ref*` |
 | `office_work_read` | 读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。 | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | 按 Work 的要求判断这份提交。已有的证据直接用，重点查实质风险。复审先看上次的问题和这次的改动。只为影响交付的问题退回，并写清怎么复查。 | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |

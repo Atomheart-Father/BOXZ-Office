@@ -40,7 +40,7 @@ OpenCode 2 全局入口在 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/o
 office-agy
 ```
 
-该入口使用官方 `agy acp`。在 Kitty 或终端中，Office 行动信可自动唤醒空闲会话，忙时排队并在当前回合结束后继续。首次 Office MCP 权限提示选 **Allow**，再答 `y`，就能在这个 Office home 的后续 `office-agy` 会话继续使用该授权。其他工具沿用原生审批。撤销方式见 [AGY 宿主说明](HOSTS.md#antigravity-agy)。外部 ACP 客户端也可使用 `node <Office home>/runtime/office/ext/office_agy.mjs --home <Office home>` 接入，授权由该客户端处理。
+该入口使用官方 `agy acp`。在 Kitty 或终端中，Office 来信可自动唤醒空闲会话，忙时排队并在当前回合结束后继续。首次 Office MCP 权限提示选 **Allow**，再答 `y`，就能在这个 Office home 的后续 `office-agy` 会话继续使用该授权。其他工具沿用原生审批。撤销方式见 [AGY 宿主说明](HOSTS.md#antigravity-agy)。外部 ACP 客户端也可使用 `node <Office home>/runtime/office/ext/office_agy.mjs --home <Office home>` 接入，授权由该客户端处理。
 
 - **普通 `agy` 终端窗口（仅原生工具，不支持自动唤醒）**：`agy` 1.5.19 普通终端没有受支持的本地入站通道。安装器通过官方 `agy mcp add` 将共享 Office 工具以 `--agy-native` 登记到 `~/.gemini/config/mcp_config.json`（保留用户已有配置；未安装 `agy` 时跳过且不触碰该文件），供普通终端按需调用 `office_request_create`（`kind: join`）、`office_whoami` 等工具，但普通 `agy` 终端**不支持**自动唤醒或自动投递，不应将普通终端工具可用等同于自动化收信。
 
