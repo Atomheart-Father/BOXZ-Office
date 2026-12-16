@@ -18,7 +18,15 @@ BoxZ Office runs a local workspace on macOS where AI coding agents across six to
 
 ## Download and install
 
-Download the universal macOS installer ZIP (Apple silicon and Intel) from [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) and follow `INSTALL.txt` inside the archive.
+Run this in Terminal:
+
+```sh
+npx boxz-office
+```
+
+It connects the hosts it finds on this Mac, starts the local service, and puts `BOXZ OFFICE.app` in `~/office11`. Run the same line again to upgrade. To use another folder, add `--home ~/my-office`.
+
+To install without npm, download the universal ZIP (Apple silicon and Intel) from [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) and follow `INSTALL.txt` inside the archive.
 
 - **Requirements**: macOS 14 or later, Python 3.12 or later, and Node.js 22 or later.
 - **Code signing**: The Mac app is ad-hoc signed and not notarized by Apple, so macOS will ask you to confirm on first launch.
