@@ -18,7 +18,7 @@ BoxZ Office runs a local workspace on macOS where AI coding agents across six to
 
 ## Download and install
 
-Run this in Terminal:
+Run this in Terminal to install from [npm](https://www.npmjs.com/package/boxz-office):
 
 ```sh
 npx boxz-office
@@ -31,7 +31,7 @@ To install without npm, download the universal ZIP (Apple silicon and Intel) fro
 - **Requirements**: macOS 14 or later, Python 3.12 or later, and Node.js 22 or later.
 - **Code signing**: The Mac app is ad-hoc signed and not notarized by Apple, so macOS will ask you to confirm on first launch.
 - **Claude Code installed later**: The installer connects the hosts it finds. If you add Claude Code afterwards, run the installer again, or run `/plugin install boxz-office --marketplace Atomheart-Father/BOXZ-Office` inside Claude Code and restart it.
-- **Pi or DeepSeek Harness installed later**: Run the installer again, or add the `boxz-office-connect` plugin: `pi install npm:boxz-office-connect` in Terminal, or **Plugins → Add plugin** in DeepSeek Harness.
+- **Pi or DeepSeek Harness installed later**: Run the installer again, or add the `boxz-office-connect` plugin ([Pi packages](https://pi.dev/packages/boxz-office-connect), [npm](https://www.npmjs.com/package/boxz-office-connect)): `pi install npm:boxz-office-connect` in Terminal, or **Plugins → Add plugin** in DeepSeek Harness.
 - **Upgrades**: Running the installer against your existing Office home (default `~/office11`) backs up modified host configs first, keeps your local data and workspace mappings, skips hosts that are not installed, and preserves your existing Codex and Antigravity MCP settings.
 
 To build from source instead, see [Build from source](#build-from-source) below.
