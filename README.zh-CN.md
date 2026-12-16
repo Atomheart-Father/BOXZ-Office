@@ -24,7 +24,9 @@ BoxZ Office 在你的 Mac 上提供一套本地协作空间，让六款 AI 编�
 npx boxz-office
 ```
 
-它会接好这台 Mac 上已有的宿主，启动本机服务，并把 `BOXZ OFFICE.app` 放进 `~/office11`。以后再运行同一行就是升级。想换目录，加上 `--home ~/my-office`。
+它会接好这台 Mac 上已有的宿主，启动本机服务，并把 `BOXZ OFFICE.app` 放进 `~/office11`。想换目录，加上 `--home ~/my-office`。
+
+更新：在 App 的**设置**里点**更新**，或再运行一次同一行。卸载：在同一处点**卸载邮局**，或运行 `npx boxz-office --uninstall`。各个工具恢复成自己原来的配置，信件、Work 和文件都留在邮局目录里。
 
 不想用 npm，可以从 [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) 下载通用安装包（同时支持 Apple Silicon 与 Intel Mac），按包内 `INSTALL.txt` 安装。
 

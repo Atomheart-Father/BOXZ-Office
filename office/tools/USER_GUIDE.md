@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5.1 使用指南
+# BOXZ OFFICE 1.1 Preview 5.2 使用指南
 
 [English](USER_GUIDE.en.md) · [返回 README](../../README.zh-CN.md) · [MCP 工具与 CLI 参考](TOOLS_REFERENCE.md) · [六宿主行为差异](HOSTS.md)
 
@@ -201,4 +201,8 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
   ```
   `--routine-backup` 在 `backups/routine` 保留最近 3 份。业务快照包含数据库、成果库和工作区映射。要恢复原 Agent 会话，先停止原服务并保存同一时点的 `config.json`、`bindings.json` 和本机业务目录，再按 [运行环境恢复流程](README_deploy_release.md) 还原。
 - **暂停服务**：退出 App 后运行 `launchctl bootout "gui/$(id -u)/com.agent-postoffice.officed"`（不删除业务数据）；若需禁止下次登录自启，另行移除 `~/Library/LaunchAgents/com.agent-postoffice.officed.plist`。
-- **移除宿主接入**：对照 `backups/install-*/paths.json` 只移除 Office 自身条目，保留用户其他插件与配置，切勿直接整文件覆盖旧备份；停止服务或移除接入不会删除 Office home 内的业务数据或项目工作区文件。
+- **更新**：App「设置 → 安装」显示当前版本和 npm 上的最新版。打开设置页时会向 npm 查一次版本号，不发送任何本机信息。点「更新」就替你运行 `npx boxz-office`，完成后 App 自己重开。之后请重开正开着的 AI 窗口。
+- **卸载**：在同一处点「卸载邮局」，或运行 `npx boxz-office --uninstall`（装在别的目录就加 `--home <目录>`）。它会停掉后台，从各个工具里拿走邮局自己的条目，删掉 App 和 `office-cli`、`office-agy` 两个命令。你自己的配置不动，改之前的配置文件先存进 `backups/uninstall-*`。
+  - 信件、Work 和文件留在邮局目录，重新安装后接着用。想删掉，就把这个文件夹移到废纸篓。
+  - 已经打开的 Skill 和 MCP 照样能用。换下来的其他版本 Skill 在 `shared-resources/skill-versions`。
+  - 有两样要自己处理：你在某个工具里自己装的 `boxz-office` 或 `boxz-office-connect` 插件；给邮局用的 OpenCode 工作区里的 `experimental.location_idle_timeout`。

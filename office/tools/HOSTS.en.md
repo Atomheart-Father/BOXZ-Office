@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5.1 Six-Host Integration & Behavior
+# BOXZ OFFICE 1.1 Preview 5.2 Six-Host Integration & Behavior
 
 [中文](HOSTS.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md)
 

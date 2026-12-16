@@ -89,6 +89,9 @@ struct SettingsPage: View {
                     }
                 }
                 .onChange(of: appearance) { _ in Prefs.applyAppearance() }
+                if let office = InstalledOffice(home: desk.socket.home) {
+                    section(tr("安装", "Installation")) { InstallSetting(office: office) }
+                }
         }
     }
 

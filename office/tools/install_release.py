@@ -16,11 +16,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from storage import _atomic_config_write, prune_backups
 from lib import mcp_native
+from tools import uninstall_release
 
 
 _INSTALL_LOCK_FD = None
@@ -166,15 +168,17 @@ def install_codex(codex, node, runtime, home, env=None):
 DSH_PLUGIN_MARKER = "# office:managed-plugin"
 
 
-def _dsh_managed_plugin(text, runtime, home):
-    """Insert or update exactly one marked `office-dsh` entry; keep every other plugin."""
+DSH_ENTRY = re.compile(r'^(\s*)-\s*id:\s*["\']?office-dsh["\']?\s*(?:#.*)?$')
+
+
+def _dsh_take_out(text):
+    """Every line but Office's own, and where (line, indent) its first entry stood."""
     lines = [line for line in text.splitlines() if line.strip() != DSH_PLUGIN_MARKER]
     if [line for line in lines if line.strip() and not line.strip().startswith("#")] == ["[]"]:
         lines = []
-    entry = re.compile(r'^(\s*)-\s*id:\s*["\']?office-dsh["\']?\s*(?:#.*)?$')
     kept, first, i = [], None, 0
     while i < len(lines):
-        match = entry.match(lines[i])
+        match = DSH_ENTRY.match(lines[i])
         if not match:
             kept.append(lines[i])
             i += 1
@@ -186,6 +190,12 @@ def _dsh_managed_plugin(text, runtime, home):
         while i < len(lines) and (not lines[i].strip()
                                   or len(lines[i]) - len(lines[i].lstrip()) > indent):
             i += 1
+    return kept, first
+
+
+def _dsh_managed_plugin(text, runtime, home):
+    """Insert or update exactly one marked `office-dsh` entry; keep every other plugin."""
+    kept, first = _dsh_take_out(text)
 
     def block(pad, *, insert):
         head = []
@@ -204,7 +214,7 @@ def _dsh_managed_plugin(text, runtime, home):
         at, indent = first
         kept[at:at] = block(" " * indent, insert=False)
     updated = "\n".join(kept).rstrip() + "\n"
-    if sum(1 for line in updated.splitlines() if entry.match(line)) != 1:
+    if sum(1 for line in updated.splitlines() if DSH_ENTRY.match(line)) != 1:
         raise RuntimeError("cordis.patch.yml must end with exactly one office-dsh entry")
     return updated
 
@@ -290,26 +300,28 @@ def _publish_config(path, source, original, record, save):
     _atomic_config_write(target, payload, exclusive=before is None)
 
 
+def _stop_service():
+    service = f"gui/{os.getuid()}/com.agent-postoffice.officed"
+    def launchctl(verb):
+        return subprocess.run(["launchctl", verb, service], capture_output=True, timeout=STOP_TIMEOUT,
+                              **_lock_inheritance()).returncode
+    try:
+        if launchctl("bootout") and not launchctl("print"):
+            raise RuntimeError("Could not stop the Office service")
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Could not stop the Office service") from exc
+
+
 def _recover_install(journal):
     if not journal.exists():
         return
     state = json.loads(journal.read_text())
     backup = Path(state['backup'])
     paths = json.loads((backup / 'paths.json').read_text())
-    domain, label = f"gui/{os.getuid()}", "com.agent-postoffice.officed"
     try:
-        stopped = subprocess.run(
-            ["launchctl", "bootout", f"{domain}/{label}"],
-            capture_output=True, timeout=STOP_TIMEOUT, **_lock_inheritance(),
-        )
-        still_loaded = bool(stopped.returncode and not subprocess.run(
-            ["launchctl", "print", f"{domain}/{label}"],
-            capture_output=True, timeout=STOP_TIMEOUT, **_lock_inheritance(),
-        ).returncode)
-    except subprocess.TimeoutExpired as exc:
+        _stop_service()
+    except RuntimeError as exc:
         raise RuntimeError("Office install recovery could not stop the service; files were not restored") from exc
-    if still_loaded:
-        raise RuntimeError("Office install recovery could not stop the service; files were not restored")
 
     restored, conflicts = [], []
     shared = state.get("shared")
@@ -591,27 +603,23 @@ def _install(package, home, journal, opencode_workspace=None):
     return backup
 
 
-def install(package, home, opencode_workspace=None):
+def _check_test_path(target, label="to modify path"):
+    test_root = os.environ.get("OFFICE_TEST_ROOT")
+    if test_root and not target.resolve().is_relative_to(Path(test_root).resolve()):
+        raise RuntimeError(f"Refusing {label} outside OFFICE_TEST_ROOT: {target}")
+
+
+@contextmanager
+def _install_lock(home):
+    """One user has one set of host configuration and launchd entries, even with multiple Office homes."""
     global _INSTALL_LOCK_FD
-    home, package = Path(home), Path(package).resolve()
     # A test install must not create the lock directory or recover an old journal from
     # the real user's HOME. Do this before the first mkdir/open/recovery side effect.
-    user_home = Path.home()
-    lock_dir = user_home / ".local/share/boxz-office"
-    test_root = os.environ.get("OFFICE_TEST_ROOT")
-    if test_root:
-        guard = Path(test_root).resolve()
-        for label, target in (
-            ("HOME", user_home),
-            ("install lock directory", lock_dir),
-            ("install journal", lock_dir / "install.pending.json"),
-            ("Office home", home),
-        ):
-            if not target.resolve().is_relative_to(guard):
-                raise RuntimeError(f"Refusing {label} outside OFFICE_TEST_ROOT: {target}")
-    elif any(package.is_relative_to(Path(temp).resolve()) for temp in ("/tmp", "/var/tmp", tempfile.gettempdir())):
-        raise RuntimeError(f"Office runs from the package itself, and macOS empties {package.parent}. Move the package somewhere permanent and install again.")
-    # One user has one set of host configuration and launchd entries, even with multiple Office homes.
+    lock_dir = Path.home() / ".local/share/boxz-office"
+    journal = lock_dir / "install.pending.json"
+    for label, target in (("HOME", Path.home()), ("install lock directory", lock_dir),
+                          ("install journal", journal), ("Office home", home)):
+        _check_test_path(target, label)
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(lock_dir / "install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -619,12 +627,26 @@ def install(package, home, opencode_workspace=None):
             raise RuntimeError("Office install lock is not a regular file")
         fcntl.flock(fd, fcntl.LOCK_EX)
         _INSTALL_LOCK_FD = fd
-        journal = lock_dir / 'install.pending.json'
         _recover_install(journal)
-        return _install(package, home, journal, opencode_workspace)
+        yield journal
     finally:
         _INSTALL_LOCK_FD = None
         os.close(fd)
+
+
+def install(package, home, opencode_workspace=None):
+    home, package = Path(home), Path(package).resolve()
+    if not os.environ.get("OFFICE_TEST_ROOT") and any(
+            package.is_relative_to(Path(temp).resolve()) for temp in ("/tmp", "/var/tmp", tempfile.gettempdir())):
+        raise RuntimeError(f"Office runs from the package itself, and macOS empties {package.parent}. Move the package somewhere permanent and install again.")
+    with _install_lock(home) as journal:
+        return _install(package, home, journal, opencode_workspace)
+
+
+def uninstall(home):
+    home = Path(home).resolve()
+    with _install_lock(home):
+        return uninstall_release.uninstall(home, _stop_service, _dsh_take_out, _check_test_path)
 
 
 def next_steps():
@@ -639,8 +661,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, default=Path(os.environ.get("POSTOFFICE_HOME") or Path.home() / "office11"))
     parser.add_argument("--opencode-workspace", type=Path, help="OpenCode workspace used by Office; retained on upgrades")
+    parser.add_argument("--uninstall", action="store_true", help="disconnect every tool and remove Office; letters, Work and files stay in the Office home")
     args = parser.parse_args()
     home = args.home.resolve()
-    backup = install(Path(__file__).resolve().parents[2], home, args.opencode_workspace)
-    print(f"Installed. Open {home / 'BOXZ OFFICE.app'}\nBackup: {backup}")
-    print(next_steps())
+    if args.uninstall:
+        try:
+            backup, workspace = uninstall(home)
+        except (OSError, ValueError, RuntimeError) as exc:
+            sys.exit(f"Office was not removed: {exc}")
+        print(f"Office is removed. Your letters, Work and files are still in {home}. To delete them too, move that folder to the Trash."
+              f"\nThe settings files as they were: {backup}\nReopen the windows that were open.")
+        if workspace:
+            print(f"OpenCode still stays awake when idle in {workspace}. To undo that, delete experimental.location_idle_timeout from its OpenCode settings there.")
+    else:
+        backup = install(Path(__file__).resolve().parents[2], home, args.opencode_workspace)
+        print(f"Installed. Open {home / 'BOXZ OFFICE.app'}\nBackup: {backup}")
+        print(next_steps())
