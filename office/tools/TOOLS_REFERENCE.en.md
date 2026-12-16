@@ -2,13 +2,14 @@
 
 [中文](TOOLS_REFERENCE.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
-All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](../ext/office_tool_spec.mjs). `*` marks a required field; each field is described to the model with the tool.
+All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](../ext/office_tool_spec.mjs). `*` marks a required field; each field is described to the model with the tool.
 
 ## Common rules
 
 - **Identity** comes from the host's controlled connection and is never an argument.
 - **A refusal** returns a `reason_code` and a sentence. Nothing was changed.
 - **Versions**: read a Work with `office_work_get` before changing or delivering it; later calls carry that version. If it changed meanwhile the call is refused as `stale`: read again.
+- **`intent` when writing**: a new letter takes one of three. `fyi` wakes nobody; `notify` wakes the recipient to read, no reply owed; `request` wakes them, and they must act or answer. Leave it out of a reply that only answers: it wakes the recipient if they were waiting for that answer.
 - **Unknown outcome (`outcome_unknown`)**: the call may have taken effect, so read the current state first. Creating Work, sending mail and filing requests accept an `operation_ref` of your choice; repeating the call with it cannot act twice.
 - **After an upgrade**, open sessions see new tool descriptions once they reconnect or reload.
 
@@ -27,9 +28,9 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 |---|---|---|
 | `office_letter_list` | List an inbox, newest first; yours by default. Never resend delivery_unresolved letters yourself. | `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_read` | Read a letter. Reading is not handling it. | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
-| `office_letter_send` | Write a letter. A new letter needs one intent: fyi wakes nobody; notify wakes the recipient to read, no reply owed; request wakes them and they must act or answer. Leave intent out of a reply: that wakes the recipient if they asked for an answer, and otherwise does not. Don't send one that only acknowledges. If the next step is yours, carry on. Don't repeat a notification that a Work receipt lists; add evidence to the Work. | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
+| `office_letter_send` | Write a letter. Don't send one that only acknowledges. If the next step is yours, carry on. Don't report finished Work by letter: publishing it tells whoever assigned it, and evidence goes on the Work. wakes in the result is who this letter woke. | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | Change or retract a letter you sent, before delivery begins. | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
-| `office_letter_archive` | File a letter. This is only tidying: it handles nothing and notifies nobody. Settled letters are filed for you. | `letter_id*`, `unit` |
+| `office_letter_archive` | File a letter. This is only tidying: it handles nothing and notifies nobody. Never needed for letters you answered, which are filed for you, or notices, which are settled once seen. | `letter_id*`, `unit` |
 
 ### Work
 
@@ -39,7 +40,7 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 | `office_work_get` | Open a Work: goal, materials and available actions. If a helper's receipt answers your question, use it. A manager takes over a temporary worker's returned delivery. For re-review, pass review_compare_to to office_work_read. | `work_ref*`, `history`, `material`, `source`, `cursor` |
 | `office_work_create` | Add to the to-do list you share with the user. One request from them is one Work; planned=true if it must wait. With parent_work_ref and temporary=true, a low-cost worker does a piece of it in the background, like a subagent: use it for chores, checks and research. Leave that piece to it: carry on or end the turn, and its receipt wakes you. Full regression or work needing role knowledge goes to a standing assistant. | `project_ref`, `parent_work_ref`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
 | `office_work_update` | Change an open Work, one action per call. Closed Work accepts only references; for follow-up, create a related Work. Return or withdraw a pending submission before changing what was agreed. | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
-| `office_work_publish` | Save a draft or deliver. Use final=true once the result meets the Work's acceptance; Office notifies the reviewer, if any. After a return, fix and publish on the same Work. Anyone listed under notification has already been told. | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
+| `office_work_publish` | Save a draft or deliver. Use final=true once the result meets the Work's acceptance; Office sends your note to the reviewer or whoever assigned it, so no report letter is needed. After a return, fix and publish on the same Work. | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_withdraw` | Withdraw your submission before it is reviewed. | `work_ref*`, `sub_ref*` |
 | `office_work_read` | Read the files in a submission. With compare_to, see what changed: omit path for the list, then pass one for detail. | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | Judge this submission against the Work's acceptance. Reuse existing evidence and check material risks. On re-review, start with the returned issues and the new changes. Return only for issues that block delivery, each with a concrete check. | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |
