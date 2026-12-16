@@ -1,4 +1,4 @@
-// Experimental DSH native-session adapter. The Office Core remains the owner
+// DSH native-session adapter. The Office Core remains the owner
 // of selection, authorization, durable delivery and settlement.
 import {randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
@@ -95,10 +95,18 @@ export function turnOutcome(reason) {
   return 'interrupted';
 }
 
+/** DSH 0.3 moved this function from dsh-session to dsh-session-store. */
+export async function recordWriter() {
+  for (const name of ['dsh-session-store', 'dsh-session']) {
+    const file = join(process.resourcesPath, 'app.asar/dsh/node_modules/@deepseek-ai', name, 'lib/index.js');
+    const {appendPluginRecord} = await import(pathToFileURL(file).href).catch(() => ({}));
+    if (appendPluginRecord) return appendPluginRecord;
+  }
+}
+
 export async function apply(ctx, config) {
   if (!config?.home) throw new Error('Office home must be explicit');
-  const modulePath = join(process.resourcesPath, 'app.asar/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js');
-  const {appendPluginRecord} = await import(pathToFileURL(modulePath).href);
+  const appendPluginRecord = await recordWriter();
   const active = new Map(), newcomers = new Map(), retiring = new Set(), watchers = new Map();
   let unloading = false;
   const locale = () => resolveLocale(config.home);

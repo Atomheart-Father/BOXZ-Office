@@ -1,0 +1,5 @@
+# The Office installer writes an entry with this same id into the profile. The profile's entry wins,
+# so a Mac where the installer already connected DeepSeek Harness keeps exactly one connection.
+- insert:
+    - id: office-dsh
+      name: boxz-office-connect

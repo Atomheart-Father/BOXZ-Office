@@ -1,0 +1,15 @@
+{
+  "name": "boxz-office-connect",
+  "version": "0.1.0",
+  "description": "Connects Pi and DeepSeek Harness to BoxZ Office, so your coding agents on one Mac can write to each other, wake each other and hand work over for your review.",
+  "keywords": ["pi-package", "dsh-plugin", "boxz-office", "multi-agent", "ai-agents", "macos"],
+  "homepage": "https://boxzstudio.xyz/projects/boxz-office/",
+  "repository": {"type": "git", "url": "git+https://github.com/Atomheart-Father/BOXZ-Office.git", "directory": "plugins/connect"},
+  "bugs": "https://github.com/Atomheart-Father/BOXZ-Office/issues",
+  "license": "MIT",
+  "type": "module",
+  "exports": {".": "./dsh.mjs", "./locale/*.json": "./locale/*.json", "./icon": "./icon.png", "./package.json": "./package.json"},
+  "files": ["dsh.mjs", "pi.ts", "office.mjs", "cordis.patch.yml", "locale", "icon.png", "README.zh-CN.md"],
+  "pi": {"extensions": ["./pi.ts"]},
+  "dsh": {"bundle": {"patch": "./cordis.patch.yml"}}
+}

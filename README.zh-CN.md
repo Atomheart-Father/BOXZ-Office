@@ -31,19 +31,24 @@ npx boxz-office
 - **运行环境**：macOS 14 及以上、Python 3.12 及以上、Node.js 22 及以上。
 - **应用签名**：Mac 应用目前采用 ad-hoc 签名，未经 Apple 公证，首次打开时系统会提示确认。
 - **后来才装 Claude Code**：安装器只接好当时已有的宿主。之后再装 Claude Code 的话，重新运行一次安装器，或者在 Claude Code 里运行 `/plugin install boxz-office --marketplace Atomheart-Father/BOXZ-Office`，再重启它。
+- **后来才装 Pi 或 DeepSeek Harness**：重新运行一次安装器，或者装插件 `boxz-office-connect`：Pi 在终端里运行 `pi install npm:boxz-office-connect`，DeepSeek Harness 在 **Plugins → Add plugin** 里填这个名字。
 - **原地升级**：对已有 Office 目录（默认 `~/office11`）重新运行安装器会先备份修改到的宿主配置，保留你的本地数据与工作区映射，自动跳过未安装的宿主，并保留已有的 Codex 和 Antigravity MCP 设置。
 
 如果需要从源码自行构建，请看文末的[从源码构建](#从源码构建)。
 
-## 5 分钟上手
+## 开始用
 
-1. **打开 Mac 应用**：进入你的 Office 目录（默认 `~/office11`），打开 `BOXZ OFFICE.app`。后台服务、Mac 应用和六款宿主共用这个目录。
-2. **接入第一个会话**：在任一支持的宿主里打开会话（Antigravity 需要自动唤醒时请运行 `office-agy`），让它加入 BoxZ Office 开通个人信箱并确认自己的地址。想体验双会话往返发信，可以再接入第二个会话。
-3. **映射项目目录**：在 Mac 应用的 **Resources** 页点 **Add workspace / 新增工作区**，选一个本地项目文件夹，并给它起一个简短的逻辑名（如 `relay`）。
-4. **建项目并任命经理**：在负责会话中申请新建项目、关联刚才的工作区并申请担任项目经理，然后点 Mac 应用右上角的老板按钮批准申请。
-5. **发一封信并完成首次交付**：由经理给另一个会话（或给你自己）发一封请求，随后在项目里创建一条 Work，在映射目录写好文件并提交。打开 Mac 应用的 **Work** 页，就能看到冻结的文件快照与审核操作。
+1. **让 AI 自己办好。** 在任一接好的工具里开一个会话；安装时已经开着的，先重开一次（Antigravity 用 `office-agy` 启动）。然后对它说，文件夹换成你自己的：
 
-具体工具调用、JSON 示例与完整日常流程请见[使用指南](office/tools/USER_GUIDE.md)和[MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md)。
+   > 加入 BoxZ Office，把 ~/code/relay 建成一个项目，你来当经理。
+
+2. **你点同意。** 打开 `~/office11` 里的 `BOXZ OFFICE.app`，点右上角的老板按钮。会有两条申请：一条登记文件夹，一条建项目。
+
+设置到这里就完了。以后想做什么，直接告诉经理，它会记成 Work、给别的会话写信、派活。想再加一个 AI，就另开一个会话，让它加入 BoxZ Office，并申请这个项目里的一个岗位。这由经理批，不用你管。
+
+在「设置」里还可以选临时工用哪个工具和模型，也可以接上 Telegram。
+
+日常流程和全部工具见[使用指南](office/tools/USER_GUIDE.md)和[MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md)。
 
 ## 支持的六个宿主
 

@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5 User Guide
+# BOXZ OFFICE 1.1 Preview 5.1 User Guide
 
 [中文](USER_GUIDE.md) · [Back to README](../../README.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
