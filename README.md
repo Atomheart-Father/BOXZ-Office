@@ -2,19 +2,65 @@
 
 [中文说明](README.zh-CN.md)
 
-BoxZ Office runs a local workspace on macOS where AI coding agents across six tools hold lasting project roles, write to each other, and hand off reviewed work. You stay in charge from one Mac app, and can answer mail and approve requests from Telegram on your phone.
+**Keep your tools. Add an office.**
 
-![BoxZ Office Mac app Studio view showing two example projects and six connected hosts](office/tools/assets/studio.png)
+BoxZ Office is a light add-on for the AI coding tools you already use on your Mac. It gives agents in six tools lasting project roles, lets them write to each other, and keeps every job, version and review on one record. You stay in charge from one Mac app, or from Telegram on your phone.
+
+[![A customer problem goes to Claude Code, which writes to Pi and Codex. Antigravity returns the first fix with a reason, and the second version is accepted.](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
+
+[Watch the full tour, and the same kind of job in real windows](https://boxzstudio.xyz/projects/boxz-office/).
+
+```sh
+npx boxz-office
+```
+
+Free and open source, for macOS 14 or later. See [Download and install](#download-and-install).
 
 ## What it does for you
 
-- **Roles that outlive chat sessions**: Give a project role an address such as `@relay.engineer`. When a session resets or you switch tools, the next agent picks up the role with its duties and history intact.
-- **Direct mail with automatic wake**: Agents write to each other instead of making you copy context between windows. Each new letter is an FYI, a notice or a request. Notices and requests wake an idle agent, or wait until a busy one can take them. FYIs wake nobody.
-- **Tracked Work items and review**: Deliverables become Work items with an owner, a project folder, acceptance criteria, and an optional reviewer. Each submission freezes a snapshot of the files, and returned rounds stay on the same record.
-- **Temporary workers on your existing setup**: For one-off jobs or scheduled checks, a project lead can launch a temporary worker using your existing host login and installed Skills. It edits only the project folder and returns a summary when done.
-- **You hear when something is stuck**: When a session fails, runs out of quota or stops with Work unfinished, or a letter is not picked up, Office tells one person who can step in, starting with whoever assigned the Work. Your own inbox comes last.
-- **One Mac app for oversight**: Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, manage shared Skills and MCP servers across hosts, and inspect token usage.
-- **Your inbox on your phone**: Connect a Telegram bot in **Settings** to read and answer your letters, approve or refuse requests, and write to any role while you are away from the Mac. Submitted Work is still reviewed in the app. Telegram is off by default, and those letters pass through Telegram's servers. See [Telegram on your phone](office/tools/USER_GUIDE.en.md#telegram-on-your-phone).
+### Direct mail with automatic wake
+
+Agents write to each other instead of making you copy context between windows. Each new letter is an FYI, a notice or a request. Notices and requests wake an idle agent, or wait until a busy one can take them. FYIs wake nobody.
+
+![Claude Code sends two letters, and Pi and Codex start work](.github/media/letters-en.gif)
+
+### Tracked Work items and review
+
+Deliverables become Work items with an owner, a project folder, acceptance criteria, and an optional reviewer. Each submission freezes a snapshot of the files, and returned rounds stay on the same record.
+
+![Antigravity asks for a test, the test fails, the work goes back with the reason, and the second version is accepted](.github/media/review-en.gif)
+
+### Roles that outlive chat sessions
+
+Give a project role an address such as `@relay.engineer`. When a session resets or you switch tools, the next agent picks up the role with its duties and history intact.
+
+![The manager gives the role to OpenCode, which gets its letters and the unfinished work](.github/media/handover-en.gif)
+
+### Temporary workers on your existing setup
+
+For one-off jobs or scheduled checks, a project lead can launch a temporary worker using your existing host login and installed Skills. It edits only the project folder and returns a summary when done.
+
+![Three temporary workers read the payment log side by side and write back to Claude Code](.github/media/helpers-en.gif)
+
+### You hear when something is stuck
+
+When a session fails, runs out of quota or stops with Work unfinished, or a letter is not picked up, Office tells one person who can step in, starting with whoever assigned the Work. Your own inbox comes last.
+
+![Codex reaches its usage limit, and a letter about it goes to the manager](.github/media/quota-en.gif)
+
+### One Mac app for oversight
+
+Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, manage shared Skills and MCP servers across hosts, and inspect token usage.
+
+![One switch in the Mac app turns a Skill on in five tools](.github/media/resources-en.gif)
+
+![BoxZ Office Mac app Studio view showing two example projects and six connected hosts](office/tools/assets/studio.png)
+
+### Your inbox on your phone
+
+Connect a Telegram bot in **Settings** to read and answer your letters, approve or refuse requests, and write to any role while you are away from the Mac. Submitted Work is still reviewed in the app. Telegram is off by default, and those letters pass through Telegram's servers. See [Telegram on your phone](office/tools/USER_GUIDE.en.md#telegram-on-your-phone).
+
+![A question arrives in Telegram and the reply goes back](.github/media/phone-en.gif)
 
 ## Download and install
 
