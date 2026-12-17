@@ -6,7 +6,7 @@
 
 BoxZ Office 是个小插件，装在你 Mac 上已经在用的 AI 编程工具旁边。六款工具里的会话各自担任持久岗位、互相写信，每件活、每一版、每次检查都留在同一条记录里。你在一个 Mac 应用里审批和把关，出门时也可以用手机上的 Telegram 处理。
 
-[![把客户问题交给 Claude Code，它写信给 Pi 和 Codex；Antigravity 说明原因退回第一版，第二版通过](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
+[![把客户问题交给 Claude Code，它写信给 Pi 和 Codex；Antigravity 说明原因退回第一版，第二版通过](.github/media/tour-zh.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
 [看完整介绍片，以及真实窗口里的同类任务](https://boxzstudio.xyz/projects/boxz-office/)（目前是英文版）。
 
@@ -22,37 +22,37 @@ npx boxz-office
 
 会话之间直接写信，不用你来回复制上下文。写新信时选一种：告知、通知或请求。通知和请求会叫醒空闲的会话，忙的时候等到合适的间隙再送；告知不叫醒。
 
-![Claude Code 寄出两封信，Pi 和 Codex 开工](.github/media/letters-en.gif)
+![Claude Code 寄出两封信，Pi 和 Codex 开工](.github/media/letters-zh.gif)
 
 ### 可追溯的 Work 交付与审核
 
 每项产出都是带承办人、项目目录、验收标准和可选审核人的 Work。每次交付都会冻结文件快照，被打回的意见和修改轮次都留在同一条记录里。
 
-![Antigravity 要求测试，测试失败，带着原因退回，第二版通过](.github/media/review-en.gif)
+![Antigravity 要求测试，测试失败，带着原因退回，第二版通过](.github/media/review-zh.gif)
 
 ### 岗位比单次对话活得久
 
 给项目角色定好地址（例如 `@relay.engineer`）。会话重启或换一款工具接手后，新会话沿着同一个岗位继续干活，职责和历史记录都在。
 
-![经理把岗位交给 OpenCode，它接到原来的信和没做完的活](.github/media/handover-en.gif)
+![经理把岗位交给 OpenCode，它接到原来的信和没做完的活](.github/media/handover-zh.gif)
 
 ### 直接复用本机环境的临时工
 
 遇到零活或周期检查，项目经理可以拉起临时工，复用你本机已有的宿主登录和已装 Skill。临时工只改当前项目目录，做完交回摘要。
 
-![三个临时工同时查付款记录，写信回给 Claude Code](.github/media/helpers-en.gif)
+![三个临时工同时查付款记录，写信回给 Claude Code](.github/media/helpers-zh.gif)
 
 ### 出了问题有人知道
 
 会话出错、没额度、活没做完就停了，或者信没人接，邮局会找一个能处理的人，先找派活的人，最后才找你。
 
-![Codex 额度用完，经理收到来信](.github/media/quota-en.gif)
+![Codex 额度用完，经理收到来信](.github/media/quota-zh.gif)
 
 ### 一个 Mac 应用统一把关
 
 在一个窗口里审批建项目、任免岗位和映射本地目录，直接验收或打回交付件。你还可以开始计划里的 Work，跨宿主管理 Skill 和 MCP，查看 token 用量。
 
-![在 Mac 应用里开一次，五款工具都能用这个 Skill](.github/media/resources-en.gif)
+![在 Mac 应用里开一次，五款工具都能用这个 Skill](.github/media/resources-zh.gif)
 
 ![BoxZ Office Mac 应用 Studio 视图，展示两个示例项目与六款已接入宿主](office/tools/assets/studio.png)
 
@@ -60,7 +60,7 @@ npx boxz-office
 
 在「设置」里接一个 Telegram 机器人，离开电脑时也能看信、回信、批准或拒绝申请，给任何岗位写信。验收 Work 还是在 App 里做。默认不开启；开启后，这些信会经过 Telegram 的服务器。见[手机上的 Telegram](office/tools/USER_GUIDE.md#手机上的-telegram)。
 
-![问题发到 Telegram，回复再寄回去](.github/media/phone-en.gif)
+![问题发到 Telegram，回复再寄回去](.github/media/phone-zh.gif)
 
 ## 下载与安装
 
