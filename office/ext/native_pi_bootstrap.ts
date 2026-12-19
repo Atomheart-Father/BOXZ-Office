@@ -5,13 +5,14 @@ import {readDescriptor, createRoundClient, releaseVersion} from './office_round.
 import officePiTools from './office_pi_tools.ts';
 import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
 import {hostError, receiptRef, usageEntry} from './office_host.mjs';
-import {endpointHint, officeHome, sameEndpoint} from './office_socket.mjs';
+import {endpointHint, officeHome, sameEndpoint, temporaryWorker} from './office_socket.mjs';
 import {TOOL_NAMES} from './office_tool_spec.mjs';
 import TOOL_TEXT from './office_tool_text.json' with { type: 'json' };
 
 // One installed native Pi extension. Providers, settings, themes and sessions
 // remain Pi's; this extension adds the Office tools and its native mail lifecycle.
 export default async function nativeOffice(pi: any, options: {home?: string} = {}) {
+  if (temporaryWorker()) return;
   const home = officeHome(options.home);
   process.env.POSTOFFICE_HOME = home;
   /** This session's own file. Pi's bash passes PI_SESSION_FILE to every child, so a Pi started

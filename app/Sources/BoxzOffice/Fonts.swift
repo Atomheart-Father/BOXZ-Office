@@ -26,14 +26,18 @@ enum Fonts {
 
     /// size/weight(400–700，可以是 650)/width(75–100)
     static func instrument(_ size: CGFloat, weight: CGFloat = 400, width: CGFloat = 100) -> SwiftUI.Font {
-        guard registered else { return .system(size: size, weight: system(weight)) }
+        guard let f = native(size, weight: weight, width: width) else { return .system(size: size, weight: system(weight)) }
+        return SwiftUI.Font(f as CTFont)
+    }
+
+    static func native(_ size: CGFloat, weight: CGFloat, width: CGFloat = 100) -> NSFont? {
+        guard registered else { return nil }
         let d = NSFontDescriptor(fontAttributes: [
             .family: "Instrument Sans",
             .variation: [wght: weight, wdth: width],
             .cascadeList: [NSFontDescriptor(fontAttributes: [.family: "PingFang SC", .face: cjkFace(weight)])],
         ])
-        guard let f = NSFont(descriptor: d, size: size) else { return .system(size: size, weight: system(weight)) }
-        return SwiftUI.Font(f as CTFont)
+        return NSFont(descriptor: d, size: size)
     }
 
     /// 中文走 PingFang SC，字重只有它自己的档位（和浏览器里一致）：<500 Regular、500 Medium、≥600 Semibold。

@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5.2 User Guide
+# BOXZ OFFICE 1.1 Preview 5.3 User Guide
 
 [中文](USER_GUIDE.md) · [Back to README](../../README.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
@@ -60,7 +60,7 @@ Reusable lessons live on the position so successors inherit working practices:
 
 ### Plan, Start & Deliver
 
-- **To-do list.** Work is the to-do list a manager shares with the user. Each request becomes one Work through `office_work_create(objective)`, titled in the user's words.
+- **To-do list.** Work is the to-do list a manager shares with the user. Each thing the user wants becomes one big Work through `office_work_create(objective, parent_work_ref="new")`, titled in their words. Testing, reviewing, installing or fixing it is a small Work under it, set with `parent_work_ref`, whoever does it.
 - **Plan and start.** A project manager can give future work its own number with `office_work_create(planned: true)` and record the goal and materials. Planned Work has no dispatch, active count, or idle reminder. The assignee or manager can start it with `office_work_update(action: "start")` or from the Work drawer in the app. For work that should begin immediately, create it directly as active.
 - **Delegate as the need comes up.** The project manager owns design, judgment, and integration. A standing assistant handles support work that benefits from experience in the position, such as parallel research, distilling evidence, running checks, and organizing materials. When a portion can be delivered independently, assign a Work and link it to the main Work with `belongs_to`. Lead with decision-relevant findings, exceptions that could change the decision, and exact source references. The lead can inspect the evidence when needed.
 - **Temporary workers.** Choose an installed host and set its model ID in Settings → Temporary worker. Office supports Codex, Claude Code, OpenCode, Pi, DeepSeek Harness and Antigravity CLI. Temporary workers use each host's existing login and setup on this Mac. Pi, OpenCode and DeepSeek Harness use `provider/model`; Codex takes a model name, or `provider/model` for another provider. Project managers use `office_work_create(parent_work_ref: ..., temporary: true)` to create and launch a Work in one call, with no assignee field. Pi and Claude Code workers can search the web (Pi via Exa `mcp.exa.ai`), Codex CLI has network access, and workers can use your installed skills. For an existing self-assigned Planned Work, use `office_work_update(action: "run_once")`. The Work shows Temporary worker (with host and model) as the assignee and retains the result and input, output, and cache usage; Claude temporary workers wait for subagents to finish and record usage per actual model. The worker receives referenced upstream results at their exact completed submissions. A silent or failing host leaves a stopped status and its error text on the Work, and the temporary session is cleared at the end of the run (Antigravity leaves a conversation in its own history). An optional independent reviewer still receives the final submission. Each run puts attachments in its own directory and can edit the Work's project folder directly; other files on the Mac are write-protected. A check pinned to a Git revision only reads that revision. Managers see a short receipt preview on the parent Work. The manager takes over on the original Work after a return.
@@ -95,12 +95,13 @@ Reusable lessons live on the position so successors inherit working practices:
 
 ### Who hears when a session stops, fails or runs out of quota
 
-Office follows one line everywhere: whoever assigned the Work, then the project's other managers, the administrator, and finally the Boss. It tells one person at a time. People who are absent, paused or out of quota are skipped, and a session never receives the notice about itself.
+Office follows one line everywhere: whoever assigned the Work, then the project's other managers, and finally the Boss. The administrator approves requests and is in the line only for those; what has happened to a session, its mail or its Work goes from the managers straight to the Boss. It tells one person at a time. People who are absent, paused or out of quota are skipped, and a session never receives the notice about itself. A manager's own trouble goes straight to the Boss, not to another manager.
 
 - **A session runs out of quota**: one letter goes to the first person on that line, whether or not the session has Work in hand. The session is no longer woken. Its mail is kept and arrives together once it recovers. If it has no Work, Office goes by its project or whoever it reports to.
 - **A turn fails or is interrupted**: one letter as well, if the session still has Work it can do. A failed turn is also reported when requests still wait for its reply or approval.
 - **A command shows no activity for about half an hour**: one letter, along the same line. Office never ends the command for you.
-- **A session has been idle for 15 minutes with Work it can still do, and has neither written to its manager nor delivered**: only the project's managers hear of it, not the administrator or the Boss. If it works again and then stops again, you get one more notice.
+- **A session has been idle for 15 minutes with Work it can still do, and has neither written to its manager nor delivered**: one letter as well. If it works again and then stops again, you get one more notice; an earlier one nobody has read is used again, with its list brought up to date.
+- **These four are one kind of letter**: it follows the same line (a manager, then the Boss), lists the session's unfinished Work, and whoever gets it decides with `office_coord_respond`: `continue` wakes it to carry on, `pause` puts that Work on hold. One answer settles it, with every copy passed on from your mailbox; a manager of another project decides for the Work there.
 - **A letter has not been picked up for 20 minutes**: the next person up is told. Office's own letters that only need a look, such as an accepted delivery or an approved request, are not chased.
 
 ---

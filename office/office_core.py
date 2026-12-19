@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+import traceback
 from functools import partial
 from pathlib import Path
 
@@ -100,6 +101,12 @@ _HANDLE_READ_OPS = frozenset({"office.context", "office.lookup", "letter.read", 
                               "work.list", "work.get", "knowledge.read",
                               "resource.inventory", "usage.read", "release.status", "request.list",
                               "round.owner.show", "round.payload", "position.profile"})
+
+#: One step ends here and the session may stop, so the answer names the Work it still holds. Recording or changing
+#: Work and saving a draft happen in the middle of a job: naming it then would only talk over what is being done.
+_OPEN_WORK_OPS = frozenset({"letter.send", "request.create", "coord.respond", "work.publish", "work.review"})
+#: The same Work is named at most this often (seconds): one that can move on, and one left waiting for this long.
+OPEN_WORK_EVERY, OPEN_WAIT_EVERY = 3600, 86400
 
 def read_only_request(request, ctx):
     """The read contract has one exception: opening an inbox letter may accept it."""
@@ -447,7 +454,15 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         # 都会在开头按当前事实重读它（闭合「校验一次、提交时已撤权」的窗）。
         with self._txn(read_only=True) as conn:
             actor = self._verify_trusted_ctx(conn, tc)
-        return self._with_pending(tc, lambda: getattr(self, method)(actor, **payload))
+        result = self._with_pending(tc, lambda: getattr(self, method)(actor, **payload))
+        ends_step = op in _OPEN_WORK_OPS and (op != "work.publish" or payload.get("final"))
+        if not (ends_step or op == "work.create" and not temporary_work) or actor == self._request_user():
+            return result
+        try:
+            return self._open_work(tc, actor, result, listing=not ends_step)
+        except Exception:                       # noqa: BLE001  The operation itself has already committed.
+            traceback.print_exc()
+            return result
 
     def office_locale_set(self, actor, *, locale, act_key):
         """Boss-only backend locale truth: atomically persist `panel.locale`. Idempotent per act_key."""
@@ -885,17 +900,48 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         positions = [p for p, ref in seats.items() if ref == project_ref]
         return project_ref, positions.pop() if len(positions) == 1 else None
 
-    def _other_work(self, conn, actor, result, now_ts=None):
-        """经理记一件新 Work 时，回执带上手上别的：这就是看一眼待办清单的时候。"""
-        if not self._can_manage_project(conn, actor, result["project_ref"]):
+    def _open_work(self, tc, actor, result, *, listing=False):
+        """Beside the answer, the Work this person still holds: they say what it waits for while still in the turn,
+        instead of Office asking about the silence afterwards.
+
+        `work_runnable` decides what can move on, as it does for the alert about a session that stopped. A wait that
+        has stood for a day is named too, in case it was forgotten. Nothing is named again before its time, and a
+        manager's new Work comes with the whole list instead, Planned included and nothing asked."""
+        now, binding = time.time(), (tc["binding_id"], tc["generation"])
+        with self._txn(read_only=True) as conn:
+            mine = sorted(work_result.principals(conn, actor))
+            rows = {row["work_ref"]: row for row in conn.execute(
+                "SELECT work_ref, state, waiting_json, substr(objective, 1, 80) AS objective FROM work"
+                f" WHERE state IN ('Planned','Active') AND assignee_ref IN ({','.join('?' * len(mine))})"
+                " AND NOT EXISTS(SELECT 1 FROM meta WHERE k IN (?||work_ref, ?||work_ref)) ORDER BY rowid DESC",
+                (*mine, work_once.RUN_PREFIX, work_periodic.PREFIX))}
+            if listing:
+                rows.pop(result["work_ref"], None)              # They have just written this one down.
+                if "recurrence" in result or not self._can_manage_project(conn, actor, result["project_ref"]):
+                    return result
+            if not rows:
+                return result
+            ready = [item["work_ref"] for item in work_runnable.runnable_work(
+                         conn, actor, person=self._request_person(conn, actor), now_ts=now)["items"]
+                     if item["work_ref"] in rows]
+            waits = {ref: work_business._waiting(row) for ref, row in rows.items()}
+            day_ago = work_result.now_text(now - OPEN_WAIT_EVERY)
+            stale = [ref for ref, wait in waits.items() if wait and wait.get("at", day_ago) < day_ago]
+            told = {ref: at for ref, at in self._binding_state(conn, binding, "open_work").items() if ref in rows}
+            named = [ref for refs, every in ((ready, OPEN_WORK_EVERY), (stale, OPEN_WAIT_EVERY))
+                     if any(now - told.get(ref, 0) >= every for ref in refs) for ref in refs]
+        shown = [ref for ref in rows if listing or ref in named][:8]
+        if not shown:
             return result
-        mine = sorted(work_result.principals(conn, actor))
-        rows = conn.execute(
-            "SELECT work_ref, state, substr(objective, 1, 80) AS objective FROM work"
-            f" WHERE state IN ('Planned','Active') AND work_ref<>? AND assignee_ref IN ({','.join('?' * len(mine))})"
-            " AND NOT EXISTS(SELECT 1 FROM meta WHERE k IN (?||work_ref, ?||work_ref)) ORDER BY rowid DESC LIMIT 8",
-            (result["work_ref"], *mine, work_once.RUN_PREFIX, work_periodic.PREFIX)).fetchall()
-        return {**result, "other_work": [dict(r) for r in rows]} if rows else result
+        result = {**result, "open_work": [
+            {"work_ref": ref, "state": rows[ref]["state"], "objective": rows[ref]["objective"],
+             **({"waiting": waits[ref].get("on") or waits[ref].get("reason"), "since": waits[ref].get("at")}
+                if waits[ref] else {})} for ref in shown]}
+        if not listing:
+            with self._txn() as conn:
+                self._save_binding_state(conn, binding, "open_work", {**told, **dict.fromkeys(named, now)}, now)
+            result["open_work_note"] = self.notice_text(actor, "open_work")["note"]
+        return result
 
     def work_create(self, actor, *, project_ref=None, objective, assignee=None, review=None,
                     acceptance=None, references=(), relations=(), scope=None, planned=False, act_key,
@@ -930,8 +976,6 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 if result["state"] == work_flow.WORK_ACTIVE:
                     work_once.notify_waiting_failures(self, conn, result["work_ref"], now_ts)
                 self._record_work_notification(conn, actor, "work.create", act_key, result, sent, "work.assigned")
-                if not _temporary:
-                    return self._other_work(conn, actor, result, now_ts)
             return result
 
     def work_update(self, actor, *, work_ref, action, expected_version=None, assignee=None,
@@ -947,8 +991,14 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             return self._work_action_receipt(conn, actor, result, now_ts)
 
     def _work_update_in_txn(self, conn, actor, *, work_ref, action, reason=None, now_ts=None,
-                            retiring_position=None, **fields):
+                            retiring_position=None, stands_in=False, **fields):
         manage = partial(self._can_manage_project, conn, actor)
+        if action == "wait" and not stands_in and (awaited := work_business.awaited_works(fields.get("on"))):
+            # Waiting for a Work is the waits_for relation: Office ends it, with a word, when that Work is done.
+            on = fields.pop("on").strip()
+            note = "；".join(text for text in (reason, on if on not in awaited else None) if text)
+            fields["add"] = [{"work": ref, "relation": "waits_for", "note": note} for ref in awaited]
+            action, reason, fields["awaits"] = "references", None, True
         periodic = work_periodic.read(conn, work_ref)
         if periodic and action == "schedule":
             manage = partial(work_periodic.manage, self, conn, actor)
@@ -959,8 +1009,11 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             manage = lambda _project: True
         result, before = work_business.update(self.storage, conn, actor, work_ref=work_ref, action=action,
                                     reason=reason, now_ts=now_ts, can_manage=manage,
-                                    is_registered=self._is_registered_principal, **fields)
-        if action == "wait" and (result["was_waiting"] or before is None):
+                                    is_registered=self._is_registered_principal, stands_in=stands_in, **fields)
+        # A Work put on hold from an alert was held by someone standing in. Its assignee saying what it waits for
+        # is a new wait, and whoever settles blocked Work hears of it.
+        own_wait = not ((work_business._waiting(before) or {}).get("stand_in") if before is not None else False)
+        if action == "wait" and not stands_in and own_wait and (result["was_waiting"] or before is None):
             # A retry can outlive the original route. Return the current notices for this waiting segment.
             from delivery import coord
             key = ((result["waiting"] or {}).get("key") if result["was_waiting"]
@@ -996,8 +1049,10 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                     work_periodic.clear_active(self, conn, work_ref, periodic)
                     work_periodic.save(conn, work_ref, periodic)
                     return result
+        if action == "assign" and before["assignee_ref"] != result["assignee"]:
+            work_once.retarget_deliveries(self, conn, work_ref, before["assignee_ref"], now_ts)
         if result["state"] == work_runnable.WORK_PLANNED:
-            if action == "references":
+            if action in ("references", "assign"):
                 work_once.notify_waiting_failures(self, conn, work_ref, now_ts)
             return result
         sent = notice_kind = None
@@ -1007,7 +1062,6 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         elif action == "assign":
             if before["state"] == "Active" and before["assignee_ref"] != result["assignee"]:
                 self._notify_work(conn, result, "unassigned", reason, now_ts, recipient=before["assignee_ref"])
-                work_once.retarget_deliveries(self, conn, work_ref, before["assignee_ref"], now_ts)
             if (before["state"] == "Active" and before["waiting_json"]
                     and before["assignee_ref"] != result["assignee"]):
                 from delivery import coord
@@ -1043,8 +1097,10 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             from delivery import coord
             coord.reroute_blocked(self, conn, before["project_ref"], now_ts)
         elif action == "wait":
+            # Put on hold by whoever answers for it, the Work waits for nobody else to step in: the wait is marked
+            # like any other, so a new assignee is told of it, and no blocked notice goes out.
             from delivery import coord
-            sent = coord.notify_blocked(self, conn, work_ref, was_waiting=False, now_ts=now_ts)["sent"]
+            sent = coord.notify_blocked(self, conn, work_ref, was_waiting=False, tell=not stands_in, now_ts=now_ts)["sent"]
             notice_kind = "work.blocked"
         self._record_work_notification(conn, actor, "work.update", fields["act_key"], result, sent, notice_kind)
         if action in ("assign", "references", "start", "cancel"):
@@ -1148,7 +1204,11 @@ class Core(BindingOperations, PositionOperations, MailOperations,
     _COORD_REFUSALS = {
         # 行为本体（delivery/coord.respond）返回的拒绝词 → 受控拒绝码：不新增码。
         "no_letter": ("not_found", "没有这封信", "No such letter"),
-        "not_a_blocking_letter": ("invalid_request", "这封信不是 Work 阻塞通知", "This letter is not a blocked-Work notice"),
+        "not_a_blocking_letter": ("invalid_request", "这封信不是 Work 阻塞通知，也不是说某个会话出事的提醒", "This letter is neither a blocked-Work notice nor an alert about a session"),
+        "stale_stop": ("stale", "这封提醒说的事已经过去，不用再处理", "What this alert is about is over; nothing is left to decide"),
+        "bad_stop_choice": ("invalid_request", "这类提醒的 choice 只能是 continue / pause", "choice for an alert about a session must be continue or pause"),
+        "nothing_to_pause": ("invalid_request", "它手上没有能暂停的 Work（等它审核的不能暂停）；可以让它继续，或把活改派",
+                             "It has no Work that can be put on hold (a review cannot be); have it carry on, or reassign the Work"),
         "stale_block": ("stale", "这条通知说的是之前的等待，已经结束", "This notice is about an earlier wait that has ended"),
         "not_project_manager": ("unauthorized_attempt", "只有本项目的经理可以处理阻塞通知", "Only a manager of this project can answer a blocked-Work notice"),
         "no_delegate_target": ("invalid_request", "这件 Work 没有可委派的承办人", "This Work has no assignee to delegate to"),
@@ -1169,7 +1229,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             if replay is not None:
                 return replay
             out = coord.respond(self, conn, actor, letter_id=item, choice=choice,
-                                reason=reason, deadline=deadline, now_ts=now_ts)
+                                reason=reason, deadline=deadline, act_key=act_key, now_ts=now_ts)
             if isinstance(out, dict) and out.get("refused"):
                 refusal = out["refused"]
                 code, zh, en = self._COORD_REFUSALS[refusal]
@@ -1177,6 +1237,63 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 raise CoreError(code, zh, en=en, reason_code=refusal, item=item, **detail)
             self.storage.record_action(conn, actor, "coord.respond", act_key, digest, out, now_ts)
             return out
+
+    def _answer_stop(self, conn, actor, letter_id, choice, reason, act_key, now_ts=None):
+        """Whoever an alert about a session reached decides: the session carries on, or its unfinished Work is put on
+        hold. The alert may say it stopped, failed, was interrupted, hangs on a command or ran out of quota; the
+        answer is the same. What waits for its review cannot be put on hold and stays as it is.
+
+        The alert goes up the chain of command, so having it in a mailbox of your own is the authority."""
+        rows = conn.execute(
+            "SELECT l.*, s.box, s.state, s.accepted_at FROM letters l JOIN letter_states s USING(letter_id)"
+            " WHERE l.letter_id=?", (letter_id,)).fetchall()
+        mine = [row for row in rows if row["box"] in work_result.principals(conn, actor)]
+        alert = next((ref for row in mine if (ref := self._session_alert_ref(conn, row))), None)
+        if not alert:
+            return {"refused": "not_a_blocking_letter"}
+        operator = self._request_user()
+        found = [(row, stop) for row in mine if (stop := self._stop_alert(
+            conn, row, self._mail_facts(conn, [row], box=row["box"], now_ts=now_ts, operator=operator),
+            row["box"], operator, actor))]
+        if not found:
+            return {"refused": "stale_stop"}
+        # Someone holding two of the mailboxes it reached answers once, for the Work of both.
+        stop = {"session": found[0][1]["session"],
+                **{part: sorted({ref for _, each in found for ref in each[part]}) for part in ("works", "reviews")}}
+        # The mailboxes the alert was written to; a copy passed on says which one it stands in for.
+        lines = sorted({(self._delivery_alert_origin(row) or {}).get("unit") or row["box"] for row, _ in found})
+        line = ",".join(lines)
+        if choice not in ("continue", "pause"):
+            return {"refused": "bad_stop_choice"}
+        if choice == "pause" and not stop["works"]:
+            return {"refused": "nothing_to_pause"}
+        said = reason.strip() if isinstance(reason, str) else ""
+        out = {"decision": choice, **stop}
+        if choice == "continue":
+            fact = "session-continue:%s:%s" % (alert, line)
+            about = stop["works"] + stop["reviews"]
+            undone = ", ".join(about)
+            # The letter belongs to a project only if all of it is about that one.
+            work_ref = about[0] if len({ref.partition("/")[0] for ref in about}) == 1 else None
+            out["sent"] = self.notice_letter(
+                "session_continue", [stop["session"]],
+                {"by": actor, "works": undone or self.notice_text(stop["session"], "session_alert")["none"],
+                 "reason": said or "-"},
+                conn=conn, letter_id="session-continue-" + hashlib.sha256(fact.encode()).hexdigest()[:24],
+                kind="session.continue", fact_key=fact, now_ts=now_ts,
+                work_ref=work_ref)["letter_id"]
+        else:
+            for work_ref in stop["works"]:
+                self._work_update_in_txn(
+                    conn, actor, work_ref=work_ref, action="wait", on=actor, stands_in=True, now_ts=now_ts,
+                    reason=said or self.notice_text(stop["session"], "session_paused")["reason"].format(
+                        by=self._shown_as(conn, actor)),
+                    act_key="%s:%s" % (act_key, work_ref))
+        # Answered once for that mailbox and everyone it was passed on to: settled like a letter that got its reply,
+        # so none of them decides it again and the next trouble writes a letter of its own. A manager of another
+        # project who got the same alert still decides for the Work there.
+        self._settle_session_alert(conn, alert, lines, now_ts)
+        return out
 
     def _notify_initial_assignment(self, conn, result, objective, now_ts):
         if result["state"] != work_flow.WORK_ACTIVE:
@@ -1766,13 +1883,18 @@ class Core(BindingOperations, PositionOperations, MailOperations,
     MANAGER, ADMIN, USER = range(3)
 
     @classmethod
-    def _chain_of_command(cls, conn, project_ref=None, *, first=(), about=(), operator=None):
+    def _chain_of_command(cls, conn, project_ref=None, *, first=(), about=(), trouble=None, operator=None,
+                          approval=False):
         """Who may step in, nearest first, as (tier, address): the project's managers, the admins, the user.
 
         The only place that orders them. Alerts, overdue mail, blocked and recurring Work and requests all follow it.
+        Admins are there to approve: they are in the line for a request (`approval`) and for nothing else, so what
+        has happened to a session or its mail goes from the managers straight to the user.
         `first` names the managers who come before the others: who assigned the Work, whom a position reports to.
         Without a project they are the only managers. Whoever it is `about` is left out. Vacant positions stay in,
-        because their mail waits for the next holder; `_next_in_command` passes them over."""
+        because their mail waits for the next holder; `_next_in_command` passes them over.
+        `trouble` is the session an alert is about. If it manages any project, only the user is above it: managers
+        told about each other would wake each other for ever."""
         def people(ref):
             return {ref, *cls._live_holders(conn, ref)}
 
@@ -1785,11 +1907,13 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                         (len(ranks), False))
 
         managers = cls._project_managers(conn, project_ref) if project_ref else first
-        admins = active._governance_positions() if active is not None else ()
+        if trouble and any(people(trouble) & people(name) for name in cls._project_managers(conn)):
+            managers = ()
+        admins = active._governance_positions() if approval and active is not None else ()
         chain = [*((cls.MANAGER, name) for name in sorted(managers, key=rank)),
                  *((cls.ADMIN, name) for name in sorted(admins) if cls._is_position_address(conn, name)),
                  *([(cls.USER, operator)] if operator else ())]
-        out = {person for ref in about for person in people(ref)}
+        out = {person for ref in (*about, trouble) if ref for person in people(ref)}
         out.update(cls._archived_recipients(conn, [name for _, name in chain]))
         return [(tier, name) for tier, name in chain if not out & people(name)]
 
@@ -1815,7 +1939,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         projects = {row["project_ref"] for row in rows if row["project_ref"]}
         return (projects.pop() if len(projects) == 1 else None), [up.strip() for row in rows if (up := row["reports_to"])]
 
-    def _monitor_work_managers(self, conn, items, actor, *, escalate=True):
+    def _monitor_work_managers(self, conn, items, actor):
         """One person per project hears of it: the manager who assigned the Work, or the next in command."""
         creators = {}
         for project, creator in conn.execute(
@@ -1824,24 +1948,63 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             creators.setdefault(project, []).append(creator)
         managers = {}
         for project, assigned_by in creators.items():
-            chain = self._chain_of_command(conn, project, first=assigned_by, about=(actor,))
-            name = self._next_in_command(conn, [name for tier, name in chain if escalate or tier == self.MANAGER])
+            chain = self._chain_of_command(conn, project, first=assigned_by, trouble=actor)
+            name = self._next_in_command(conn, [name for _, name in chain])
             if name:
                 managers.setdefault(name, []).append(project)
         return managers
 
     def _monitor_recipients(self, conn, actor, now_ts=None):
-        """Who hears that a session is in trouble, with the Work that made it theirs if there is any."""
+        """Who hears that a session is in trouble, the Work that made it theirs if there is any, and that Work."""
         items = work_runnable.runnable_work(conn, actor, person=self._request_person(conn, actor))['items']
         if items:
             projects = self._monitor_work_managers(conn, items, actor)
-            return list(projects), {'actor': actor, 'projects': projects} if projects else None
+            routed = {project for owned in projects.values() for project in owned}
+            return (list(projects), {'actor': actor, 'projects': projects} if projects else None,
+                    sorted(item['work_ref'] for item in items if item['project_ref'] in routed))
         project, superiors = self._command_scope(conn, actor)
         if not project and not superiors:
-            return [], None
-        chain = self._chain_of_command(conn, project, first=superiors, about=(actor,))
+            return [], None, []
+        chain = self._chain_of_command(conn, project, first=superiors, trouble=actor)
         name = self._next_in_command(conn, [name for _, name in chain])
-        return [name] if name else [], None
+        return [name] if name else [], None, []
+
+    def _session_alert(self, conn, key, kind, actor, boxes, works, fact, *, fields=(), **letter):
+        """Every alert about a session goes out here: what happened, the Work it leaves undone, and the same two
+        answers for whoever reads it (`_answer_stop`)."""
+        subject, body, need = self._session_alert_text(conn, key, boxes[0], actor, works, fields)
+        return self.system_letter(boxes=boxes, conn=conn, subject=subject, body=body, need=need,
+                                  kind=kind, fact_key=fact, about=actor, **letter)
+
+    def _session_alert_text(self, conn, key, box, actor, works, fields=()):
+        said, asks = self.notice_text(box, key), self.notice_text(box, 'session_alert')
+        shown = {**dict(fields), 'actor': self._shown_as(conn, actor), 'works': ', '.join(works) or asks['none']}
+        return (said['subject'].format(**shown), said['body'].format(**shown) + '\n' + asks['body'].format(**shown),
+                asks['need'])
+
+    def _alert_shown(self, conn, letter_id, box):
+        """The text a mailbox shows for a letter now, with what was refreshed in it."""
+        row = conn.execute(
+            "SELECT l.subject, l.need, l.body, l.body_sha256, l.meta_json, s.content_override_json, s.content_version"
+            " FROM letters l JOIN letter_states s USING (letter_id) WHERE s.letter_id=? AND s.box=?",
+            (letter_id, box)).fetchone()
+        return self._letter_content(row, row)['body'] if row else ''
+
+    def _settle_session_alert(self, conn, alert, lines, now_ts=None):
+        """Put away an alert about a session in the mailboxes it was written to and every copy passed on from them."""
+        conn.execute(
+            "UPDATE letter_states SET state='archived', updated_at=?1 WHERE state<>'archived' AND"
+            " ((letter_id=?2 AND box IN (SELECT value FROM json_each(?3))) OR letter_id IN"
+            "  (SELECT letter_id FROM letters WHERE from_actor=?4 AND json_valid(meta_json)"
+            "   AND json_extract(meta_json,'$.system')='delivery.unconfirmed'"
+            "   AND json_extract(meta_json,'$.delivery_alert.ref')=?2"
+            "   AND json_extract(meta_json,'$.delivery_alert.unit') IN (SELECT value FROM json_each(?3))))",
+            (self._now(now_ts), alert, json.dumps(sorted(lines)), self.SYSTEM_MAIL_SENDER))
+
+    def _alert_stands(self, conn, letter_id, box):
+        """Whether this alert is still in that mailbox: not answered, not put away."""
+        return conn.execute("SELECT 1 FROM letter_states WHERE letter_id=? AND box=? AND state<>'archived'",
+                            (letter_id, box)).fetchone() is not None
 
     # ---------------------------------------------------------------- 信件与 due
     # `lib/*.py` 混入本类后经 `self.X` / `cls.X` 读这些常量。
@@ -2373,8 +2536,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             manager = record.get('manager')
             current = responsibilities.get(manager, {})
             matching = {ref: signature for ref, signature in record['works'].items() if current.get(ref) == signature}
-            if not matching:
-                continue
+            if not matching or not self._alert_stands(conn, fact, manager):
+                continue                        # nothing of it is left, or it was answered: the next one is news
             record['works'] = matching
             record['turns'][turn] = at
             record['turns'] = dict(sorted(record['turns'].items(), key=lambda item: (item[1], item[0]))[-32:])
@@ -2389,18 +2552,18 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             fact = 'turn-interruption-' + hashlib.sha256(('%s:%s:%s:%s' % (*binding, episode, manager)).encode()).hexdigest()[:24]
             state['episode'] = episode
             facts[fact] = {'manager': manager, 'works': works, 'turns': {turn: at}}
-            self.notice_letter('turn_interrupted', [manager], {'actor': actor}, conn=conn, letter_id=fact,
-                               kind='turn.interrupted', fact_key=fact, now_ts=now_ts)
+            self._session_alert(conn, 'turn_interrupted', 'turn.interrupted', actor, [manager], sorted(works), fact,
+                                letter_id=fact, now_ts=now_ts)
         state['interruption_facts'] = facts
         state['interruption_visible'] = bool(facts)
         return requeue
 
     def _notify_turn_failure(self, conn, actor, binding, state, reason, status, now_ts):
-        boxes, route = self._monitor_recipients(conn, actor, now_ts)
+        boxes, route, works = self._monitor_recipients(conn, actor, now_ts)
         if not boxes:
             return
-        if state.get('failure_fact') and set(boxes) <= set(self._letter_boxes(conn, state['failure_fact'])):
-            return                              # whoever is responsible now has already been told
+        if state.get('failure_fact') and all(self._alert_stands(conn, state['failure_fact'], box) for box in boxes):
+            return                              # whoever is responsible now has been told and has not answered yet
         if route is None:
             units = dict.fromkeys([actor, *self._carried_position_units(conn, binding[0])])
             if not any(letter for unit in units for letter in self._pending_reply_letters(
@@ -2409,11 +2572,14 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         episode = int(state.get('episode', 0)) + 1
         fact = 'turn-failure-' + hashlib.sha256(('%s:%s:%s' % (*binding, episode)).encode()).hexdigest()[:24]
         state.update(episode=episode, failure_fact=fact)
-        label = reason if isinstance(reason, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,63}', reason) else 'unknown'
+        # The host's category, never its message: that can hold private details. "unknown" tells nobody anything.
+        known = isinstance(reason, str) and re.fullmatch(r'(?!(?:unknown|other)$)[A-Za-z][A-Za-z0-9_.-]{0,63}', reason)
+        parts = [reason] if known else []
         if type(status) is int and 100 <= status <= 599:
-            label += f' (HTTP {status})'
-        self.notice_letter('turn_failed', boxes, {'actor': actor, 'reason': label}, conn=conn, letter_id=fact,
-                           kind='turn.failed', fact_key=fact, now_ts=now_ts, monitor_route=route)
+            parts.append(f'HTTP {status}')
+        label = f" ({', '.join(parts)})" if parts else ''
+        self._session_alert(conn, 'turn_failed', 'turn.failed', actor, boxes, works, fact, fields={'reason': label},
+                            letter_id=fact, now_ts=now_ts, monitor_route=route)
 
     def _monitor_idle(self, conn, binding, ts, turn, now_ts, process_pid):
         state = self._monitor_state(conn, binding)
@@ -2464,7 +2630,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             return {'decision': 'mail_waiting'}
         runnable = work_runnable.runnable_work(
             conn, actor, person=self._request_person(conn, actor), now_ts=at)
-        managers = self._monitor_work_managers(conn, runnable['items'], actor, escalate=False)
+        managers = self._monitor_work_managers(conn, runnable['items'], actor)
         due.fire(conn, 'idle_work', row['subject_ref'], expected_version=row['version'], now_ts=at)
         # Everything since the last long stop is one stretch of work; a report in it already told the manager.
         since = row['last_fired_at'] or state.get('started_ts')
@@ -2479,30 +2645,55 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 prior = old.get(manager) if isinstance(old.get(manager), dict) else {}
                 previous = {entry['fact'] for entry in prior.values()
                             if isinstance(entry, dict) and entry.get('fact')}
-                reusable = []
-                if previous:
-                    rows = conn.execute(
-                        "SELECT s.letter_id"
-                        " FROM letter_states s JOIN letters l USING (letter_id)"
-                        " WHERE s.box=? AND s.letter_id IN (SELECT value FROM json_each(?))"
-                        " AND s.state<>'archived' AND s.accepted_at IS NULL"
-                        " ORDER BY l.created_at, s.letter_id",
-                        (manager, json.dumps(sorted(previous))))
-                    reusable = [letter['letter_id'] for letter in rows]
-                    if len(reusable) > 1:
-                        # Older versions could leave several refs for one manager. Keep an
-                        # uncertain native handoff ahead of any duplicate that can still send.
-                        unresolved = selection.unresolved_refs(conn, manager, only=reusable)
-                        if unresolved:
-                            reusable = [ref for ref in reusable if ref in unresolved]
-                if reusable:
-                    fact = reusable[0]
+                works = sorted(item['work_ref'] for item in runnable['items'] if item['project_ref'] in owned_projects)
+                unread = [letter['letter_id'] for letter in conn.execute(
+                    "SELECT s.letter_id FROM letter_states s JOIN letters l USING (letter_id)"
+                    " WHERE s.box=? AND s.letter_id IN (SELECT value FROM json_each(?))"
+                    " AND s.state<>'archived' AND s.accepted_at IS NULL ORDER BY l.created_at, l.rowid",
+                    (manager, json.dumps(sorted(previous))))] if previous else []
+                # The user's own mailbox shows a letter in the App and on the phone as it arrives, and a copy passed
+                # on may have been taken in: then somebody knows of the earlier stop, and this one is news to them.
+                known = unread and (manager == self._request_user() or conn.execute(
+                    "SELECT 1 FROM letters l JOIN letter_states s USING (letter_id) WHERE l.from_actor=?"
+                    " AND json_valid(l.meta_json) AND json_extract(l.meta_json,'$.system')='delivery.unconfirmed'"
+                    " AND json_extract(l.meta_json,'$.delivery_alert.unit')=?"
+                    " AND json_extract(l.meta_json,'$.delivery_alert.ref') IN (SELECT value FROM json_each(?))"
+                    " AND (s.accepted_at IS NOT NULL OR s.state='archived') LIMIT 1",
+                    (self.SYSTEM_MAIL_SENDER, manager, json.dumps(unread))).fetchone())
+                if known:
+                    for earlier in unread:
+                        self._settle_session_alert(conn, earlier, [manager], at)
+                    unread = []
+                if unread:
+                    # Nobody has read the earlier alert: it stands, with its age and the copies passed on, and says
+                    # what is undone now. One a host may already have taken in comes before any duplicate.
+                    uncertain = selection.unresolved_refs(conn, manager, only=unread)
+                    fact = next((ref for ref in unread if ref in uncertain), unread[0])
                     reactivated[manager] = fact
+                    body = self._session_alert_text(conn, 'idle_work', manager, actor, works)[1]
+                    shown = self._alert_shown(conn, fact, manager)
+                    if shown != body:
+                        copies = [(fact, manager, body)] + [
+                            (copy['letter_id'], copy['box'], text.replace(shown, body))
+                            for copy in conn.execute(
+                                "SELECT s.letter_id, s.box FROM letters l JOIN letter_states s USING (letter_id)"
+                                " WHERE l.from_actor=? AND s.state<>'archived' AND json_valid(l.meta_json)"
+                                " AND json_extract(l.meta_json,'$.system')='delivery.unconfirmed'"
+                                " AND json_extract(l.meta_json,'$.delivery_alert.unit')=?"
+                                " AND json_extract(l.meta_json,'$.delivery_alert.ref')=?",
+                                (self.SYSTEM_MAIL_SENDER, manager, fact)).fetchall()
+                            if shown in (text := self._alert_shown(conn, copy['letter_id'], copy['box']))]
+                        for letter_id, box, text in copies:     # the copies passed on say the same as the letter
+                            conn.execute(
+                                "UPDATE letter_states SET content_override_json=json_set(CASE WHEN"
+                                " json_valid(content_override_json) THEN content_override_json ELSE '{}' END,"
+                                " '$.body', ?), content_version=COALESCE(content_version, 1)+1, updated_at=?"
+                                " WHERE letter_id=? AND box=?", (text, self._now(at), letter_id, box))
                 else:
                     source = canonical_json([*binding, manager, turn])
                     fact = 'idle-work-' + hashlib.sha256(source.encode()).hexdigest()[:24]
-                    notice = self.notice_letter('idle_work', [manager], {'actor': actor}, conn=conn, letter_id=fact,
-                                                kind='idle.work', fact_key=fact, now_ts=at)
+                    notice = self._session_alert(conn, 'idle_work', 'idle.work', actor, [manager], works, fact,
+                                                 letter_id=fact, now_ts=at)
                     sent = sent or not notice.get('deduplicated')
                 state['idle_facts'][fact] = manager
                 # One generic alert covers the current runnable Work for this manager.
@@ -2518,7 +2709,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         return {'decision': 'no_work'}
 
     def _reported_since(self, conn, actor, manager, projects, since):
-        """Whether this session wrote to the manager, or delivered Work in their projects, since then."""
+        """Whether this session wrote to the manager or delivered Work in their projects since then."""
         if type(since) not in (int, float):
             return False
         since = self._now(since)
@@ -2683,13 +2874,12 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             # 段号按故障绑定计算，收件人是此刻能接管的一层。
             letter_id = "quota-%s-%s-%d" % (binding[0].replace("/", "_"), binding[1], episode)
             out["notice_letter"] = letter_id
-            boxes, route = self._monitor_recipients(conn, actor, now_ts)
+            boxes, route, works = self._monitor_recipients(conn, actor, now_ts)
             if boxes:
-                self.notice_letter(
-                    "quota", boxes, {"actor": actor, "status": "unknown" if status is None else status,
-                                     "window": limit_window or "unknown"},
-                    conn=conn, letter_id=letter_id, kind="quota.exhausted",
-                    fact_key=letter_id, now_ts=now_ts, monitor_route=route)
+                self._session_alert(
+                    conn, "quota", "quota.exhausted", actor, boxes, works, letter_id,
+                    fields={"status": "unknown" if status is None else status, "window": limit_window or "unknown"},
+                    letter_id=letter_id, now_ts=now_ts, monitor_route=route)
             else:
                 out.pop("notice_letter")
                 out["notified"] = False
@@ -2752,7 +2942,9 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         """Deliver what waited while the session could not be woken, in the same transaction."""
         units = set()
         for binding in bindings:
-            units.add(conn.execute("SELECT actor FROM bindings WHERE binding_id=? AND generation=?", binding).fetchone()[0])
-            units.update(self._carried_position_units(conn, binding[0]))
+            actor = conn.execute("SELECT actor FROM bindings WHERE binding_id=? AND generation=?", binding).fetchone()[0]
+            units.update((actor, *self._positions_of(conn, actor)))
         for unit in units:
-            delivery_due.push_back(conn, "batch", unit, at, now_ts=at)
+            # Armed, not moved: with no reader at all the deadline was cleared. Nothing waiting clears it again.
+            if delivery_due.get(conn, delivery_due.due_key("batch", unit)):
+                delivery_due.arm_batch(conn, unit, at, payload={"released": True}, now_ts=at)

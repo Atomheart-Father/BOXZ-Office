@@ -1,6 +1,8 @@
 // The shared Office tools, registered as native Pi tools. A host only decides how a tool is registered and
 // what an answer looks like. Without a delivered endpoint a call answers `no_controlled_endpoint`.
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { createOfficeTools, validateArgs } from "./office_tools.mjs";
 import { createOfficeSocket, isReconnectRefusal, officeHome, openControlledEndpoint, requestJoin, resolveLocale, sameEndpoint } from "./office_socket.mjs";
 import { renderToolResult } from "./office_result.mjs";
@@ -32,6 +34,10 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 	 * directory or invents a path: no delivered descriptor means "no controlled endpoint".
 	 */
 	function current(ctx: any) {
+		// Office removes its socket when it stops; this session's own connection is not in question then,
+		// and what it already sent without an answer is still remembered there.
+		if (!existsSync(join(home, "sock", "officed.sock")))
+			return live ? { office: live.office } : { error: "socket_error", message: "ENOENT" };
 		const delivered = process.env.OFFICE_ENDPOINT_FILE || "";
 		const located = openControlledEndpoint({ home, descriptor: delivered });
 		if (!located.ok) {

@@ -71,30 +71,46 @@
       "body": "信件 {ref} 等了 20 分钟，{unit} 的额度用完了。额度恢复后信会自动送。",
       "need": "等额度恢复，或改派急活"
     },
+    "delivery_unconfirmed_passed": {
+      "subject": "转给你：{title}",
+      "body": "{unit} 20 分钟没接到下面这封提醒（{ref}），现在转给你处理。\n\n{text}",
+      "need": "{need}"
+    },
     "quota": {
       "subject": "额度用完：{actor}",
-      "body": "{actor} 的额度用完了，邮局先不叫醒它，信照收。它恢复后信会自动补送。",
-      "need": "等额度恢复，或改派急活"
+      "body": "{actor} 的额度用完了，邮局先不叫醒它，信照收。它恢复后信会自动补送，急活可以改派。"
     },
     "turn_failed": {
       "subject": "会话出错停了：{actor}",
-      "body": "{actor} 这一轮出错停了：{reason}。它手上的活可能停着。",
-      "need": "让它接着做，或改派"
+      "body": "{actor} 这一轮出错停了{reason}。"
     },
     "turn_interrupted": {
       "subject": "会话中断，活没做完：{actor}",
-      "body": "{actor} 这一轮被中断了，原因不明。它手上还有能做的 Work。",
-      "need": "让它接着做，或改派"
+      "body": "{actor} 这一轮被中断了，原因不明。"
     },
     "idle_work": {
       "subject": "停下了，活没做完：{actor}",
-      "body": "{actor} 已经停下来，手上还有能做的 Work。",
-      "need": "问问它，或改派"
+      "body": "{actor} 已经停下来，没有交代。"
+    },
+    "session_alert": {
+      "body": "它手上没做完的 Work：{works}。\n请决定让它继续，还是先暂停这些 Work。会话用 office_coord_respond 答复这封信，choice 填 continue 或 pause；在 App 或手机上点信下面的按钮。也可以直接写信问它。",
+      "need": "决定让它继续，还是暂停这些 Work",
+      "none": "没有"
+    },
+    "open_work": {
+      "note": "这些活还记在你名下。能接着做的先接着做。结束这一轮之前，其余的说清楚：做完的用 office_work_publish 交付（final=true）；在等的用 office_work_update 标 action=wait，on 写等谁，或 Work 编号；不要的就取消，或告诉派活的人。能做的活没说清就停下，15 分钟后邮局会发停工提醒。"
+    },
+    "session_continue": {
+      "subject": "请接着做",
+      "body": "{by} 要你接着做。你手上没做完的 Work：{works}。\n附言：{reason}",
+      "need": "接着做完手上的事"
+    },
+    "session_paused": {
+      "reason": "停工后由 {by} 暂停。要继续时解除等待。"
     },
     "tool_stall": {
       "subject": "可能卡住了：{actor}",
-      "body": "{actor} 有一条命令一直没结束，约半小时没有动静，它也没在做别的事。",
-      "need": "看看那条命令，需要就让它停掉"
+      "body": "{actor} 有一条命令一直没结束，约半小时没有动静，它也没在做别的事。可以去它的窗口看看那条命令。"
     },
     "work_blocked": {
       "subject": "Work 被卡住：{work_ref}",
@@ -149,6 +165,14 @@
       "confirm_approve": "要同意 {ref} 吗？想写原因，就直接回复这条消息。",
       "confirm_refuse": "要拒绝 {ref} 吗？想写原因，就直接回复这条消息。",
       "cancelled": "没有处理 {ref}。",
+      "continue": "让它继续",
+      "pause": "暂停这些 Work",
+      "confirm_continue": "要叫它继续吗？想带句话，就直接回复这条消息。",
+      "confirm_pause": "要暂停这些 Work 吗？想写原因，就直接回复这条消息。",
+      "undecided": "先不决定。",
+      "continue_done": "已经叫它继续。",
+      "pause_done": "已暂停：{works}。",
+      "pause_left": "等它审核的不能暂停：{works}。",
       "done": "{ref} 已同意并执行。",
       "refused": "{ref} 已拒绝。",
       "pending": "已记下你的同意。{ref} 还有项没批完。",
@@ -275,30 +299,46 @@
       "body": "Letter {ref} has waited 20 minutes because {unit} is out of quota. It is delivered once quota returns.",
       "need": "Wait for quota, or reassign urgent work"
     },
+    "delivery_unconfirmed_passed": {
+      "subject": "Passed on to you: {title}",
+      "body": "{unit} has not received the alert below ({ref}) in 20 minutes, so it comes to you.\n\n{text}",
+      "need": "{need}"
+    },
     "quota": {
       "subject": "Out of quota: {actor}",
-      "body": "{actor} is out of quota. Office has stopped waking it and keeps its mail, which is delivered once it recovers.",
-      "need": "Wait for quota, or reassign urgent work"
+      "body": "{actor} is out of quota. Office will not wake it for now and keeps its mail, which is delivered when it recovers. Urgent Work can be reassigned."
     },
     "turn_failed": {
       "subject": "Session stopped on an error: {actor}",
-      "body": "A turn of {actor} failed: {reason}. Its work may be standing still.",
-      "need": "Have it continue, or reassign"
+      "body": "{actor}'s turn failed and stopped{reason}."
     },
     "turn_interrupted": {
       "subject": "Session interrupted, work unfinished: {actor}",
-      "body": "A turn of {actor} was interrupted, cause unknown. It still has Work it can do.",
-      "need": "Have it continue, or reassign"
+      "body": "{actor}'s turn was interrupted; the cause is unknown."
     },
     "idle_work": {
       "subject": "Stopped with work unfinished: {actor}",
-      "body": "{actor} has stopped and still has Work it can do.",
-      "need": "Ask it, or reassign"
+      "body": "{actor} has stopped without a word."
+    },
+    "session_alert": {
+      "body": "Its unfinished Work: {works}.\nDecide whether it carries on or the Work is put on hold. A session answers this letter with office_coord_respond, choice continue or pause; in the App or on the phone, use the buttons under the letter. You can also write to it.",
+      "need": "Have it carry on, or pause the Work",
+      "none": "none"
+    },
+    "open_work": {
+      "note": "Still open in your name. If one can move on now, carry on with it. Before you end the turn, settle the rest: done, deliver it with office_work_publish final=true; waiting, office_work_update action=wait with on=the person or Work ID; no longer needed, cancel it or tell whoever assigned it. Stop with unsettled Work you could be doing and an alert goes out after 15 minutes."
+    },
+    "session_continue": {
+      "subject": "Please carry on",
+      "body": "{by} asks you to carry on. Your unfinished Work: {works}.\nNote: {reason}",
+      "need": "Carry on with what you have"
+    },
+    "session_paused": {
+      "reason": "Put on hold by {by} after a stop. Lift the wait to carry on."
     },
     "tool_stall": {
       "subject": "May be stuck: {actor}",
-      "body": "{actor} has a command that has not ended and has been quiet for about half an hour, and nothing else is happening.",
-      "need": "Look at the command and have it stopped if needed"
+      "body": "{actor} has a command that has not finished and has shown no activity for about half an hour; it is doing nothing else. You can look at that command in its window."
     },
     "work_blocked": {
       "subject": "Work blocked: {work_ref}",
@@ -353,6 +393,14 @@
       "confirm_approve": "Approve {ref}? To give a reason, reply to this message.",
       "confirm_refuse": "Refuse {ref}? To give a reason, reply to this message.",
       "cancelled": "{ref} was left undecided.",
+      "continue": "Carry on",
+      "pause": "Pause the Work",
+      "confirm_continue": "Have it carry on? To add a note, reply to this message.",
+      "confirm_pause": "Pause this Work? To give a reason, reply to this message.",
+      "undecided": "Left undecided.",
+      "continue_done": "Told to carry on.",
+      "pause_done": "On hold: {works}.",
+      "pause_left": "Waiting for its review, cannot be put on hold: {works}.",
       "done": "{ref} approved and carried out.",
       "refused": "{ref} refused.",
       "pending": "Your approval is recorded; {ref} still has items to decide.",

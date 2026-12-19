@@ -7,6 +7,8 @@ struct ActionBox: View {
     @ObservedObject var desk: DeskModel
     let key: String
     var request: PendingRequest? = nil
+    /// 自己有表单的入口被拒后，带着填过的内容重新打开。
+    var editAgain: (() -> Void)? = nil
 
     var body: some View {
         if let a = desk.actions[key] {
@@ -25,11 +27,15 @@ struct ActionBox: View {
                             } else if case .batchWindow = a.intent {
                                 EmptyView()
                             } else if case .periodic = a.intent {
-                                EmptyView()
+                                if let editAgain { BoxButton(title: tr("改后重发", "Edit and resend"), action: editAgain) }
                             } else if case .takeover = a.intent {
                                 EmptyView()
                             } else if case .pauseMail = a.intent {
                                 EmptyView()
+                            } else if case .answerStop = a.intent {
+                                EmptyView()                 // 被拒就是这件事已经过去，改了重发也不会成
+                            } else if case .decide = a.intent, request == nil {
+                                EmptyView()                 // 申请已经不在名单里，没有可改的
                             } else {
                                 BoxButton(title: tr("改后重发", "Edit and resend")) { desk.reeditAction(key) }
                             }
@@ -79,6 +85,7 @@ struct ActionBox: View {
             case .positionDuties: tr("每行一条职责", "One duty per line")
             case .review: tr("退回原因（必填）", "Why you return it (required)")
             case .decide: tr("原因（可不写）", "Reason (optional)")
+            case .answerStop: tr("附言（可不写）", "Note (optional)")
             default: tr("正文（必填）", "Message (required)")
             }
             field(placeholder,
@@ -140,6 +147,10 @@ struct RequestList: View {
         if case .done = desk.requests, desk.requests.value == nil { BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadRequests(cursor: desk.requestCursor) } } }
         PanelBody(panel: desk.requests) { page in
             VStack(alignment: .leading, spacing: 0) {
+                ForEach(desk.lostDecisions(without: page.items), id: \.self) { key in    // 别处先处理了，名单里已经没有它：没成这件事还是要说
+                    Text(key.dropFirst("decide:".count)).font(Theme.Font.mono.weight(.semibold))
+                    ActionBox(desk: desk, key: key).padding(.bottom, 14)
+                }
                 if page.items.isEmpty { Text(tr("无", "None")).font(Theme.Font.body).foregroundStyle(Theme.ink3) }
                 ForEach(page.items) { RequestRow(desk: desk, request: $0) }
             }

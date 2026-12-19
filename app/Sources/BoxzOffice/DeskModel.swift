@@ -117,7 +117,6 @@ final class DeskModel: ObservableObject {
     @Published var work: Panel<WorkList> = .loading
     @Published var workCollaborationSelected = false
     @Published var mainWork: Panel<WorkList> = .loading
-    @Published private(set) var mainWorkCursor: String?
     @Published var projectWork: Panel<WorkList> = .loading
     @Published private(set) var projectCursor: String?
     @Published var reviews: Panel<WorkList> = .loading
@@ -311,7 +310,7 @@ final class DeskModel: ObservableObject {
         inbox = .done(inboxResult)
         if current("requests", requestGeneration), requestCursor == requestPage { requests = .done(requestResult) }
         hosts = .done(hostResult)
-        if page == .work { await fetchMainWork(cursor: mainWorkCursor) }
+        if page == .work { await fetchMainWork() }
         if case .project = drawer { await fetchProjectWork(cursor: projectCursor) }
         guard current("refresh", generation) else { return }
         adminApproval = .done(reads.adminApproval(context: context))
@@ -347,7 +346,6 @@ final class DeskModel: ObservableObject {
 
         if tab != currentWorkTab || scopeChanged(tab) {
             _ = ticket("mainWork")
-            mainWorkCursor = nil
             mainWork = .loading
             workPicked = []
         }
@@ -425,7 +423,7 @@ final class DeskModel: ObservableObject {
         projects.value?.first { $0.ref == project }?.workVisibility ?? .full
     }
 
-    /// 只拉当前项目这一页主线，协作成果留在详情。
+    /// 当前项目的全部主线，协作成果留在详情。
     var mainWorkInTab: [WorkRow] { mainWork.value?.items ?? [] }
     func loadRequests(cursor: String?) async {
         requestCursor = cursor
@@ -443,33 +441,27 @@ final class DeskModel: ObservableObject {
         let result = await Task.detached { reads.reviewPage(cursor: cursor) }.value
         if current("reviews", generation), reviewCursor == cursor { reviews = .done(result) }
     }
-    private func fetchMainWork(cursor: String?) async {
+    private func fetchMainWork() async {
         guard let project = currentWorkTab else { mainWork = .loading; return }
         let generation = ticket("mainWork")
         guard workVisibility(in: project) != .none else {
-            mainWorkCursor = nil
             mainWork = .loading
             workPicked = []
             return
         }
-        mainWorkCursor = cursor
         let reads = self.reads, currentOnly = workPageMode.currentOnly
-        let read = await Task.detached {
-            reads.projectWorkPage(projectRef: project, cursor: cursor, mainOnly: true, currentOnly: currentOnly)
-        }.value
-        if current("mainWork", generation), currentWorkTab == project, mainWorkCursor == cursor,
-           workPageMode.currentOnly == currentOnly {
-            mainWorkCursor = read.cursor
-            mainWork = .done(read.result)
+        let read = await Task.detached { reads.mainWork(projectRef: project, currentOnly: currentOnly) }.value
+        if current("mainWork", generation), currentWorkTab == project, workPageMode.currentOnly == currentOnly {
+            mainWork = .done(read)
             periodicRevision += 1
-            if case .ok(let page) = read.result { workPicked = workPicked.filter { ref in page.items.contains { $0.ref == ref } } }
+            if case .ok(let list) = read { workPicked = workPicked.filter { ref in list.items.contains { $0.ref == ref } } }
         }
     }
 
-    func loadMainWork(cursor: String?) async {
+    func loadMainWork() async {
         workPicked = []
         mainWork = .loading
-        await fetchMainWork(cursor: cursor)
+        await fetchMainWork()
     }
 
     private func fetchProjectWork(cursor: String?) async {
@@ -496,7 +488,6 @@ final class DeskModel: ObservableObject {
 
     private func queueMainWork(includeReviews: Bool = false) {
         workPicked = []
-        mainWorkCursor = nil
         mainWork = .loading
         let project = currentWorkTab
         let prev = loading
@@ -504,7 +495,7 @@ final class DeskModel: ObservableObject {
             await prev?.value
             guard self.page == .work else { return }
             async let review: Void = includeReviews ? self.loadReviews(cursor: self.reviewCursor) : ()
-            if self.currentWorkTab == project { await self.loadMainWork(cursor: nil) }
+            if self.currentWorkTab == project { await self.loadMainWork() }
             await review
         }
     }

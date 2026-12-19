@@ -6,9 +6,11 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { DEFAULT_LOCALE, normLocale, OFFICE_TOOLS } from "./office_tool_spec.mjs";
-import { outcomeOf, OUTCOMES } from "./office_result.mjs";
+import { officeNotRunning, outcomeOf, OUTCOMES } from "./office_result.mjs";
 
 const BY_NAME = Object.fromEntries(OFFICE_TOOLS.map((t) => [t.name, t]));
+//: parent_work_ref for something the user newly wants, which is no step of another Work.
+const NEW_WORK = "new";
 const OPEN_STATES = ["Planned", "Active", "Submitted"];
 /** Writes that replace, end or deliver what a Work says, so they state the version they were decided on. */
 const versioned = (op, action) => op === "work.publish"
@@ -82,10 +84,6 @@ const isBlank = (v) => v === undefined || v === null || (typeof v === "string" &
 export function validateArgs(tool, args = {}) {
 	const { properties = {}, required: always = [] } = tool.parameters ?? {};
 	const required = [...always];
-	if (tool.op === "work.create") {
-		// The main Work is where the worker's receipt goes.
-		if (args.temporary === true && !args.recurrence) required.push("parent_work_ref");
-	}
 	if (tool.op === "work.publish" && !args.files?.length) required.push("note");
 	// Office knows whether a reply is the answer its reader asked for; only the sender knows about a new letter.
 	if (tool.op === "letter.send" && isBlank(args.reply_to)) required.push("intent");
@@ -95,7 +93,8 @@ export function validateArgs(tool, args = {}) {
 	if (!unknown.length && !missing.length) {
 		invalid = invalidField(tool.parameters ?? {}, args, "arguments");
 		const parent = tool.op === "work.create" && args.parent_work_ref;
-		if (!invalid && parent) {
+		// A temporary worker's receipt goes to the Work it helps, so it cannot be a new thing of its own.
+		if (!invalid && parent && (parent !== NEW_WORK || (args.temporary === true && !args.recurrence))) {
 			const match = /^(prj-[0-9]+)\/W[0-9]+$/.exec(parent);
 			if (!match || (args.project_ref && args.project_ref !== match[1])) invalid = "arguments.parent_work_ref";
 		}
@@ -105,10 +104,11 @@ export function validateArgs(tool, args = {}) {
 	const [error, zh, en] = unknown.length ? ["unknown_arguments", `不认识的字段 ${unknown.join("、")}`, `unknown field ${unknown.join(", ")}`]
 		: missing.length ? ["missing_required_arguments", `缺少 ${missing.join("、")}`, `missing ${missing.join(", ")}`]
 		: ["invalid_arguments", `${invalid} 不符合要求`, `${invalid} is not valid`];
+	const asksFor = tool.op === "work.create" && (missing.includes("parent_work_ref") || invalid === "arguments.parent_work_ref");
 	return { ok: false, error, sent: false, allowed,
 		...(unknown.length && { unknown }), ...(missing.length && { missing }),
-		message_zh: `${tool.name}：${zh}，没有发出。可填：${allowed.join("、") || "无"}${required.length ? `；必填：${required.join("、")}` : ""}。`,
-		message_en: `${tool.name}: ${en}. Nothing was sent. Fields: ${allowed.join(", ") || "none"}${required.length ? `; required: ${required.join(", ")}` : ""}.` };
+		message_zh: `${tool.name}：${zh}，没有发出。可填：${allowed.join("、") || "无"}${required.length ? `；必填：${required.join("、")}` : ""}。${asksFor ? "parent_work_ref 填它为之而做的大 Work 的完整编号，如 prj-1/W17；用户要的新事填 new。派临时工必须填编号。" : ""}`,
+		message_en: `${tool.name}: ${en}. Nothing was sent. Fields: ${allowed.join(", ") || "none"}${required.length ? `; required: ${required.join(", ")}` : ""}.${asksFor ? " parent_work_ref is the full ID of the big Work this is for, e.g. prj-1/W17, or new for a new thing the user wants. A temporary worker needs an ID." : ""}` };
 }
 
 /** The request for one call. A few fields and actions have a plainer name in the tool than in Core. */
@@ -139,7 +139,7 @@ export function buildBody(tool, args) {
 		const { parent_work_ref: parent, relations = [] } = body;
 		delete body.parent_work_ref;
 		body.relations = relations;
-		if (!parent) break;
+		if (!parent || parent === NEW_WORK) break;
 		body.project_ref ??= parent.split("/")[0];
 		if (!relations.some((edge) => edge.relation === "belongs_to" && edge.work === parent))
 			body.relations = [...relations, { work: parent, relation: "belongs_to" }];
@@ -149,7 +149,7 @@ export function buildBody(tool, args) {
 		if (body.action === "wait" || body.action === "cancel") rename("note", "reason");
 		break;
 	case "work.list":
-		body.state ??= OPEN_STATES;
+		if (isBlank(body.query)) body.state ??= OPEN_STATES;
 		break;
 	case "usage.read":
 		body.limit ??= 50;
@@ -219,8 +219,8 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 				: dated ? `workv:${digest(body)}` : `${trusted.actor}:${tool.op}:${randomUUID()}`;
 		}
 		const res = await send(body);
-		// Losing authority on a retry says nothing about the first attempt.
-		if (outcomeOf(res) === OUTCOMES.unknown || (pending && res.error === "unauthorized_attempt")) {
+		// Losing authority on a retry, or not getting it out, says nothing about the first attempt.
+		if (outcomeOf(res) === OUTCOMES.unknown || (pending && (res.error === "unauthorized_attempt" || officeNotRunning(res)))) {
 			unresolved.set(call, body);
 			const { message_en, message_zh, ...rest } = res ?? {};
 			return { ...rest, ...refuse("outcome_unknown", "outcome_unknown"), sent: true };

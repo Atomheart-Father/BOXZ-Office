@@ -33,6 +33,8 @@ public enum Intent: Equatable, Sendable, Codable {
     case archiveCompleted(target: String?)
     /// Boss 接手一封当前有效的投递监督兜底告警；真正的受理事实仍由 Core 的 `letter.accept` 写。
     case takeover(letterID: String)
+    /// 答复一封说会话出事的提醒：叫它继续，或暂停它没做完的 Work。能不能答由 Core 按这封信现在是否有效来判。
+    case answerStop(letterID: String, pause: Bool)
     case positionDuties(position: String, expected: [String])
     case startWork(workRef: String, version: Int)
     case periodic(PeriodicMutation)
@@ -55,6 +57,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .unbind, .pauseMail, .startWork, .periodic: false
         case .adminApproval, .batchWindow, .assistantProfile, .archive, .archiveCompleted, .takeover: false
         case .decide(_, _, let d): d == .refuse            // 拒绝可以不写原因，但给框
+        case .answerStop: true                             // 附言可以不写，但给框
         case .reply: true
         case .review(_, _, let d): d == .return            // 退回必须写理由
         }
@@ -62,7 +65,7 @@ public enum Intent: Equatable, Sendable, Codable {
     public var textRequired: Bool {
         switch self {
         case .decide, .unbind, .pauseMail, .startWork, .periodic, .adminApproval, .batchWindow, .assistantProfile,
-             .archive, .archiveCompleted, .positionDuties, .takeover: false
+             .archive, .archiveCompleted, .positionDuties, .takeover, .answerStop: false
         case .reply, .compose: true
         case .review(_, _, let d): d == .return
         }
@@ -77,6 +80,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .archive: tr("归档", "Archive")
         case .archiveCompleted: tr("归档已结清", "Archive completed")
         case .takeover: tr("接手", "Take over")
+        case .answerStop(_, let pause): pause ? tr("暂停这些 Work", "Pause the Work") : tr("让它继续", "Carry on")
         case .positionDuties: tr("保存职责", "Save duties")
         case .compose: tr("写信", "Write")
         case .unbind: tr("下线", "Take offline")

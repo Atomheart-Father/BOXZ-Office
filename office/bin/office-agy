@@ -677,11 +677,14 @@ async function main() {
 		if (shuttingDown) return;
 		shuttingDown = true;
 		cancelAllPendingAuthorizations();
-		cleanupOverlay();
 		rl.close();
 		void adapter.closeAll().finally(() => {
-			if (child.exitCode === null && !child.killed) child.kill("SIGTERM");
-			process.exit(code);
+			// AGY writes into its config root while it stops, so the overlay goes only once AGY is gone.
+			const done = () => { cleanupOverlay(); process.exit(code); };
+			if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return done();
+			child.once("exit", done);
+			child.kill("SIGTERM");
+			setTimeout(() => child.kill("SIGKILL"), 3000).unref();
 		});
 	}
 

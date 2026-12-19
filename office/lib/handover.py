@@ -682,8 +682,9 @@ class HandoverOperations:
                              " VALUES(?,?,'paused','true',?)", [(*binding, at) for binding in bindings])
         else:
             conn.executemany("DELETE FROM binding_state WHERE binding_id=? AND generation=? AND key='paused'", bindings)
-            self._release_pending_mail(conn, bindings, at)
         self._reroute_pending_approvals(conn, before, at)
+        if not paused:
+            self._release_pending_mail(conn, bindings, at)
         return {"paused": paused, "bindings": [binding[0] for binding in bindings]}
 
     def _broadcast_apply(self, conn, subject, rparams, act_key, now_ts):
@@ -726,7 +727,7 @@ class HandoverOperations:
         applicant, kind, target = row["applicant"], row["kind"], row["to_ref"]
         person = result.get("applicant_person") or self._request_person(conn, applicant)
         floor = result.get("tier", 0) if above is None else above + 1
-        chain = self._chain_of_command(conn, item[1], operator=operator)
+        chain = self._chain_of_command(conn, item[1], operator=operator, approval=True)
         for tier, candidates in groupby(chain, key=lambda entry: entry[0]):
             if tier < floor or tier == self.ADMIN and not enabled:
                 continue
@@ -808,7 +809,8 @@ class HandoverOperations:
         return [(row, self._request_route(conn, row, authority)[1]) for row in rows]
 
     def _reroute_pending_approvals(self, conn, before, now_ts, note=""):
-        """审批人变了：原来那一级的信作废，现在这一级补一封。"""
+        """谁能接手变了：没人接的信早点再看一眼，好去找下一个人；审批人也变了的，原来那一级的信作废，现在这一级补一封。"""
+        due.look_sooner(conn, due.now() if now_ts is None else now_ts)
         if not before:
             return
         authority = self._approval_authority(conn)

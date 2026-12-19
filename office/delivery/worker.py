@@ -332,12 +332,26 @@ class WaitDeadlineHandler(Handler):
 class BatchHandler(Handler):
     """A unit's batch deadline: find the current legal readers, then start its round inside."""
 
-    def __init__(self, *, consumers, begin_round, can_wait=None, warn=None, retry_seconds: float = 30.0):
+    #: How often mail is looked at once nothing but an event can change anything. Each such event moves the row
+    #: itself: a new letter, quota back, pause lifted, a session joined, a round released, someone out of reach.
+    SLOW_SECONDS = 300.0
+
+    def __init__(self, *, consumers, begin_round, can_wait=None, warn=None, watch=None,
+                 retry_seconds: float = due_mod.BATCH_RETRY_SECONDS):
         self.consumers = consumers
         self.begin_round = begin_round
         self.can_wait = can_wait
         self.warn = warn
+        self.watch = watch      # How long mail is watched closely, so that the alert about it is on time.
         self.retry_seconds = retry_seconds
+
+    def _look_again(self, conn, row, at):
+        """Queue the next look: soon while the mail is watched closely, then less often."""
+        since = due_mod.watched_since(row)
+        since = at if since is None else since
+        close = self.watch is None or at - since < self.watch(conn)
+        return due_mod.look_again(conn, row, at + (self.retry_seconds if close else self.SLOW_SECONDS),
+                                  since=since, now_ts=at)
 
     def gather(self, row, at, store):
         unit = row["subject_ref"]
@@ -358,8 +372,7 @@ class BatchHandler(Handler):
             # A position's mail waits for a holder: keep the row queued and send to nobody.
             if self.warn is not None:
                 self.warn(conn, facts["unit"], at, "vacant")
-            moved = due_mod.push_back(conn, "batch", facts["unit"],
-                                      at + max(1.0, float(self.retry_seconds)), now_ts=at)
+            moved = self._look_again(conn, current, at)
             return {"decision": "no_incumbent", "version": (moved or {}).get("version")}
         retire_dead_tool_alerts(conn, facts.get("dead_alerts", ()), at)
         started = self.begin_round(conn, row, facts["consumers"])
@@ -373,9 +386,8 @@ class BatchHandler(Handler):
         hold_until = plan.get("hold_until")
         # Pushed back, not cleared: the host builds the round after this commit and may crash first.
         # Asking again is harmless, because refs already active are not selected.
-        moved = due_mod.push_back(conn, "batch", facts["unit"],
-                                  hold_until if hold_until is not None and hold_until > at
-                                  else at + max(1.0, float(self.retry_seconds)), now_ts=at)
+        moved = (due_mod.push_back(conn, "batch", facts["unit"], hold_until, now_ts=at)
+                 if hold_until is not None and hold_until > at else self._look_again(conn, current, at))
         # 这一轮冻结的全部 ref，顺序由供给方给（`officed.begin_round` = `deliver + carry`，正是
         # `round_ref` 的 INSERT 顺序）。这里**不再拆拼一次**：两处各自形成就会一处放宽、一处没改。
         refs = list(plan.get("refs") or ())

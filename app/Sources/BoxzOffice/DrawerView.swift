@@ -137,7 +137,7 @@ private struct LetterLine: View {
                 if canReply {
                     // Your own box: you are reading it. Only a trouble letter you took over needs saying.
                     if letter.needsReply && letter.accepted == true { Text(tr("已接手", "Taken over")).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
-                } else if !["fyi", "notify"].contains(letter.letterClass) {
+                } else if target != nil, !["fyi", "notify"].contains(letter.letterClass) {
                     Text(letter.accepted.map { $0 ? tr("已收到", "Received") : tr("还没收到", "Not received yet") } ?? tr("是否收到未知", "Receipt unknown")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
                 }
             }
@@ -149,9 +149,25 @@ private struct LetterLine: View {
             let key = "reply:" + letter.id
             let archiveKey = "archive:" + letter.id
             let takeoverKey = "takeover:" + letter.id
+            let carryOnKey = "carry-on:" + letter.id
+            let pauseKey = "pause-work:" + letter.id
             if canReply {
                 HStack(spacing: 8) {
-                    if letter.deliveryTakeover == true {
+                    if let stopped = letter.stopped {
+                        // 说会话出事的提醒的两个答复，和会话用的是同一个入口；去它的窗口里直接说也行，它再干活这封信就自己了结。
+                        ActionStart(desk: desk, key: carryOnKey) {
+                            BoxButton(title: tr("让它继续", "Carry on")) {
+                                desk.beginAction(carryOnKey, .answerStop(letterID: letter.id, pause: false), subject: subject)
+                            }
+                        }
+                        if !stopped.works.isEmpty {              // 等它审核的 Work 不能暂停
+                            ActionStart(desk: desk, key: pauseKey) {
+                                BoxButton(title: tr("暂停这些 Work", "Pause the Work")) {
+                                    desk.beginAction(pauseKey, .answerStop(letterID: letter.id, pause: true), subject: subject)
+                                }
+                            }
+                        }
+                    } else if letter.deliveryTakeover == true {
                         ActionStart(desk: desk, key: takeoverKey) {
                             BoxButton(title: tr("接手", "Take over")) {
                                 desk.beginAction(takeoverKey, .takeover(letterID: letter.id), subject: subject)
@@ -174,6 +190,8 @@ private struct LetterLine: View {
                 ActionBox(desk: desk, key: key)
                 ActionBox(desk: desk, key: archiveKey)
                 ActionBox(desk: desk, key: takeoverKey)
+                ActionBox(desk: desk, key: carryOnKey)
+                ActionBox(desk: desk, key: pauseKey)
             }
         }
         .padding(.vertical, 14)
@@ -559,7 +577,7 @@ private struct WorkDetailView: View {
                     && detail.relationsComplete && detail.reversedComplete {
             Text(tr("无", "None")).font(Theme.Font.f14).foregroundStyle(Theme.ink3)
         }
-        ForEach(detail.relations ?? [], id: \.self) { r in relationRow(r.forwardLabel, r.target) }
+        ForEach(detail.relations ?? [], id: \.self) { r in relationRow(r.forwardLabel, r.target, note: r.note) }
         ForEach(reversed ?? [], id: \.self) { r in
             relationRow(r.reverseLabel, r.target)
         }
@@ -568,11 +586,17 @@ private struct WorkDetailView: View {
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 4)
         }
     }
-    private func relationRow(_ label: String, _ target: String) -> some View {
+    private func relationRow(_ label: String, _ target: String, note: String = "") -> some View {
         Button { desk.openWork(target) } label: {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
                 Text(label).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3).frame(width: 92, alignment: .leading)
-                Text(target).font(Theme.Font.mono)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(target).font(Theme.Font.mono)
+                    if !note.isEmpty {
+                        Text(note).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 Spacer(minLength: 0)
             }
             .padding(.vertical, 3).contentShape(Rectangle())
@@ -720,7 +744,8 @@ struct SubmissionFileView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(file.ref).font(Theme.Font.mono).lineLimit(open ? nil : 2)
                         .truncationMode(.middle).help(file.ref).textSelection(.enabled)
-                    Text(open ? "\(file.op) · \(file.version ?? tr("版本未知", "Version unknown"))" : file.op)
+                    let change = file.op == "delete" ? tr("删除", "Deleted") : tr("写入", "Written")
+                    Text(open ? "\(change) · \(file.version ?? tr("版本未知", "Version unknown"))" : change)
                         .font(Theme.Font.small).foregroundStyle(Theme.ink3)
                         .help(file.version ?? "").textSelection(.enabled)
                 }.frame(maxWidth: .infinity, alignment: .leading)

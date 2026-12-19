@@ -249,6 +249,18 @@ def _is_relation(item):
     return isinstance(item, dict) and "work" in item
 
 
+_AWAITED = re.compile(r"\s*(prj-\d+/W\d+)(?:\s*(?:[,，、和&+]|and\b))?", re.ASCII)
+
+
+def awaited_works(on):
+    """The Work a wait opens with: "prj-1/W2 (the totals)" waits for that Work, "the boss, about prj-1/W2" for a person."""
+    refs, at = [], 0
+    while isinstance(on, str) and (found := _AWAITED.match(on, at)):
+        refs.append(found[1])
+        at = found.end()
+    return list(dict.fromkeys(refs))
+
+
 def _live_relation(conn, work_ref, rel):
     """同一段关系**现在还在吗**（撤回过的行不算）。`add` 用它拒重复、`remove` 用它定位那一行。"""
     return conn.execute("SELECT id FROM work_relations WHERE work_ref=? AND target_work_ref=?"
@@ -342,7 +354,7 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         out["review_compare_to"] = feedback["sub_ref"]
     if not summary or history or material is not None:
         out["references"] = _references(conn, work_ref)
-    if (material is not None or not (summary or history)) and row["state"] in (*WORK_OPEN, WORK_PLANNED):
+    if row["state"] in (*WORK_OPEN, WORK_PLANNED):
         relations = out["relations"]
         if any(edge["relation"] == "waits_for" for edge in relations["relations"]) or not relations["relations_complete"]:
             blockers = set(_open_dependencies(conn, [work_ref]).get(work_ref, ()))
@@ -834,7 +846,8 @@ UPDATE_ACTIONS = {
 
 def update(storage, conn, actor, *, work_ref, action, expected_version=None, assignee=None,
            scope=None, review=None, objective=None, acceptance=None, add=None, remove=None,
-           reason=None, on=None, note=None, recurrence=None, act_key, now_ts=None, can_manage, is_registered):
+           reason=None, on=None, note=None, recurrence=None, act_key, now_ts=None, can_manage, is_registered,
+           stands_in=False, awaits=False):
     """改派 / 审核安排 / 修改约定 / 补参考与关系 / 等待 / 继续 / 取消。
 
     每一个动作都在**同一个事务**里：核权 → 核 CAS → 写一处 → 版本 +1 → 写事件 → 记幂等。
@@ -983,6 +996,21 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                                        % ref, field="remove")
             rm_refs.append((cur["seq"], ref))
         removed_waits = {rel["work"] for _, rel in rm_rels if rel["relation"] == "waits_for" and "work" in rel}
+        if awaits:
+            # The assignee says this Work waits for another one, in place of any earlier wait.
+            _require_holder(conn, actor, row, "等待说明", work_ref)
+            over = {rel["work"]: state for rel in add_rels
+                    if (state := _work_row(conn, rel["work"])["state"]) in (WORK_DONE, WORK_CANCELLED)}
+            add_rels = [rel for rel in add_rels if rel["work"] not in over]
+            if not add_rels:
+                raise ResultRefused("conflict", "不用再等：" + "、".join(
+                                        "%s 已%s" % (ref, "完成" if state == WORK_DONE else "取消") for ref, state in over.items()),
+                                    en="Nothing to wait for: " + ", ".join(
+                                        "%s is already %s" % (ref, state.lower()) for ref, state in over.items()),
+                                    work_ref=work_ref, reason_code="wait_is_over")
+            removed_waits.update(rel["work"] for rel in add_rels)
+            if row["waiting_json"]:
+                sets["waiting_json"] = None
         add_rels = [rel for rel in add_rels if not (rel["relation"] == "waits_for"
                                                     and rel["work"] in removed_waits
                                                     and _live_relation(conn, work_ref, rel) is not None)]
@@ -1004,7 +1032,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             conn.execute("UPDATE work_relations SET removed_at=? WHERE id=?", (now, rid))
         payload.update(added=add_refs, removed=[ref for _, ref in rm_refs],
                        relations_added=add_rels, relations_removed=[rel for _, rel in rm_rels])
-        changed = bool(add_refs or rm_refs or add_rels or rm_rels)
+        changed = bool(add_refs or rm_refs or add_rels or rm_rels or sets)
         # Removing several edges can make one assignee runnable only once.
         if (was_blocked and assignee_ready(row["state"], row["waiting_json"], False)
                 and not _open_dependencies(conn, [work_ref])):
@@ -1016,7 +1044,10 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                                      **({"restricted": True} if "work" not in removed else {})}]
     elif action in ("wait", "continue"):
         # 与"能不能补记资料"同一个集合（本人 + 当前持岗），这句话也只说一次。
-        _require_holder(conn, actor, row, "等待说明" if action == "wait" else "解除等待", work_ref)
+        # Whoever an alert about a session reached may put the Work on hold in its assignee's place.
+        held = _waiting(row) or {}
+        if not stands_in and not (action == "continue" and held.get("stand_in") and held.get("by") == actor):
+            _require_holder(conn, actor, row, "等待说明" if action == "wait" else "解除等待", work_ref)
         if action in ("wait", "continue") and row["state"] != WORK_ACTIVE:
             raise ResultRefused("conflict", "等待说明只约束 Active 的承办执行；待审请先退回或撤回",
                                 en="a wait note constrains Active execution only; return or withdraw first",
@@ -1026,11 +1057,18 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                 raise ResultRefused("invalid_request", "%s 必须为字符串" % field,
                                     en="%s must be a string" % field, field=field)
         if action == "continue" and not row["waiting_json"]:
+            if awaited := _open_dependencies(conn, [work_ref]).get(work_ref):
+                raise ResultRefused("conflict", "它在等 %s。不用等了就移除这条 waits_for" % "、".join(awaited),
+                                    en="It waits for %s. To go on without it, use action=references and remove"
+                                       " that waits_for" % ", ".join(awaited),
+                                    work_ref=work_ref, reason_code="dependency_open")
             raise ResultRefused("conflict", "当前没有等待说明",
                                 en="there is no wait note right now", reason_code="not_waiting")
         waiting = {"reason": reason or "", "by": actor, "at": now}
         if on is not None:
             waiting["on"] = on
+        if stands_in:
+            waiting["stand_in"] = True              # held in the assignee's place: nobody is asked to unblock it
         if action == "wait":
             previous = _waiting(row) or {}
             changed = any(waiting.get(key) != previous.get(key) for key in ("reason", "on"))
@@ -1258,6 +1296,7 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
     def picked_key(item):
         return order_key(item[0])
 
+    newest_first = main_only or query is not None  # A search is for something recent more often than not.
     total = len(picked)
     anchor = None
     if cursor is not None:
@@ -1268,7 +1307,7 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
             raise ResultRefused("invalid_request", "此续页位置不可用，请省略 cursor 重新列出",
                                 en="This cursor is unavailable. Omit cursor to start the list again.", field="cursor")
     # The anchor may have left the current filter since the previous page.
-    if main_only:
+    if newest_first:
         picked.sort(key=picked_key)
         end = total if anchor is None else bisect_left(picked, order_key(anchor), key=picked_key)
         start = max(0, end - limit)
@@ -1292,6 +1331,14 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
                                      if row["work_ref"] in current_of else None),
               "version": row["version"]}
              for row, roles in page]
+    if query is not None and page_refs:
+        # Says which hits are small Work, so a new step is not put under one of them.
+        readable, shown = _other_readable(conn, actor, manage), {item["work_ref"]: item for item in items}
+        for ref, parent in conn.execute(
+                "SELECT work_ref, target_work_ref FROM work_relations WHERE relation='belongs_to' AND removed_at IS NULL"
+                " AND work_ref IN (SELECT value FROM json_each(?)) ORDER BY id DESC", (json.dumps(page_refs),)):
+            if readable(parent):
+                shown[ref]["belongs_to"] = parent
     if summary:
         refs = [item["work_ref"] for item in items]
         summaries = _summary_many(conn, refs)

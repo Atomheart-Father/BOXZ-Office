@@ -7,7 +7,7 @@ import OfficeClient
 ///   BOXZ_SNAPSHOT      <路径>[@宽x高]：首轮读完摆好视图后，把窗口自己存成 PNG（默认 1440x900）
 ///   BOXZ_PAGE          org | host | work | resources | usage | settings；可带参数 work:<项目> / resources:<项目> / org:unassigned / host:<绑定>
 ///   BOXZ_DRAWER        inbox | requests | project:<ref> | work:<ref> | seat:<地址>
-///   BOXZ_OPEN_ACTION   decide:<申请>:approve|refuse | reply:<信号> | archive:<信号> | compose:<地址> | review:<work>:accept|return | offline-host:<宿主名> | scan-mcp（仅取证：走顶栏 Refresh 同一入口）
+///   BOXZ_OPEN_ACTION   decide:<申请>:approve|refuse | reply:<信号> | archive:<信号> | compose:<地址> | stop:<信号>:continue|pause | review:<work>:accept|return | offline-host:<宿主名> | scan-mcp（仅取证：走顶栏 Refresh 同一入口）
 /// 外观 / 语言不在这里：走 UserDefaults 的命令行参数域，`--args -appearance dark -uiLanguage en`。
 struct LaunchScript {
     let socket: OfficeSocket
@@ -115,6 +115,11 @@ struct LaunchScript {
         case "archive":
             guard let letter = desk.inbox.value?.letters.first(where: { $0.id == p[1] }) else { return }
             desk.beginAction("archive:" + letter.id, .archive(letterID: letter.id), subject: letter.subject)
+        case "stop":
+            guard p.count >= 3, let letter = desk.inbox.value?.letters.first(where: { $0.id == p[1] && $0.stopped != nil }) else { return }
+            let pause = p[2] == "pause"
+            if pause, letter.stopped?.works.isEmpty != false { return }      // 界面上这时没有“暂停”按钮
+            desk.beginAction((pause ? "pause-work:" : "carry-on:") + letter.id, .answerStop(letterID: letter.id, pause: pause), subject: letter.subject)
         case "compose":
             desk.beginAction("compose:" + p[1], .compose(to: p[1]), subject: tr("演示项目的进度", "Demo project progress"), text: tr("请告诉我现在的进度。", "Please tell me the current progress."))
         case "review":

@@ -178,12 +178,13 @@ struct WorkMark: View {
 
 /// 纵向滚动 + 统一边距 + 最大宽度。
 struct PageScaffold<Content: View>: View {
+    var maxWidth = Theme.maxContent
     @ViewBuilder let content: Content
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 0) { content }
                 .padding(.horizontal, Theme.pad).padding(.top, Theme.blockTop).padding(.bottom, Theme.blockBottom)
-                .frame(maxWidth: Theme.maxContent, alignment: .leading)
+                .frame(maxWidth: maxWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
         }
     }

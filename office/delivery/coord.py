@@ -83,7 +83,7 @@ def wait_notices(core, conn, key):
         (sender, key, sender, key + ":", key + ";")).fetchall()
 
 
-def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
+def notify_blocked(core, conn, work_ref, *, was_waiting, tell=True, now_ts=None):
     """一处阻塞 → 负责经理收唯一一封统筹信。**在调用方的事务里写**，不自己开、不提交。
 
     `was_waiting`＝这次声明之前是否已在等待；返回 `{sent, reason}`（没发时给原因，不静默）。
@@ -102,6 +102,8 @@ def notify_blocked(core, conn, work_ref, *, was_waiting, now_ts=None):
     stamped["key"] = fact
     conn.execute("UPDATE work SET waiting_json=? WHERE work_ref=?",
                  (json.dumps(stamped, ensure_ascii=False), work_ref))
+    if not tell:
+        return {"sent": None, "reason": "held_by_stand_in"}
     target, managed = responsible(core, conn, facts)
     if target is None:
         return {"sent": None, "reason": "declarer_is_manager" if managed else "no_manager"}
@@ -159,7 +161,8 @@ def reroute_blocked(core, conn, project_ref, now_ts):
             "SELECT work_ref, project_ref, assignee_ref AS assignee, created_by, reviewer_ref,"
             " json_extract(waiting_json,'$.key') AS wait_key FROM work"
             " WHERE project_ref=? AND state='Active' AND json_valid(waiting_json)"
-            " AND json_type(waiting_json,'$.key')='text'", (project_ref,)).fetchall():
+            " AND json_type(waiting_json,'$.key')='text' AND json_extract(waiting_json,'$.stand_in') IS NULL",
+            (project_ref,)).fetchall():
         key = row["wait_key"]
         route = supervisors(core, conn, project_ref, about=(row["assignee"],), operator=core._request_user())
         target, managed = responsible(core, conn, row)
@@ -227,7 +230,7 @@ def delegated_waits(conn, position, system_sender):
              "waiting": json.loads(r["waiting_json"])} for r in rows]
 
 
-def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None, now_ts=None):
+def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None, act_key=None, now_ts=None):
     """`coord.respond` 的行为本体：从 `work.blocked` 通知回到同一个等待段。"""
     at = float(now_ts) if now_ts is not None else time.time()
     row = conn.execute("SELECT meta_json FROM letters WHERE letter_id=?", (letter_id,)).fetchone()
@@ -235,7 +238,9 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
         return {"refused": "no_letter"}
     meta = letter_meta(row["meta_json"])
     fact = meta.get("fact_key")
-    if not isinstance(fact, str) or meta.get("system") != "work.blocked":
+    if meta.get("system") != "work.blocked":
+        return core._answer_stop(conn, actor, letter_id, choice, reason, act_key, now_ts)
+    if not isinstance(fact, str):
         return {"refused": "not_a_blocking_letter"}
     fact = block_key(fact)
     parts = fact.split(":")

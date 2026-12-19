@@ -10,18 +10,14 @@ public struct WorkEdge: Sendable, Equatable {
 
 /// Work 的来历图：只算分层，不管怎么画。
 /// - 列 = 从来源到后续的最长路径长度（没有来源的在最左列 0；列 = 各来源的最大列 + 1）。
-/// - 没有任何边的（既无来源也无后续）单独放 `isolated`，画在最右。
+/// - 没有任何边的不在各列里，由画图的一方另外摆。
 /// - 等待 / 属于 / 参考不画；两头不都在 `refs` 里的边不画。
 public struct WorkGraph: Sendable, Equatable {
     public let layers: [[String]]
-    public let isolated: [String]
-    public let incomplete: [String]
     public let edges: [WorkEdge]
 
     /// `relations`：每件 Work 指向谁（work.get 的 relations）；某件没读到 = 缺项，当作没有出边（它仍可能作为别人的来源出现）。
-    public init(refs: [String], relations: [String: [WorkRelation]],
-                reversed: [String: [WorkRelation]] = [:],
-                complete: Set<String>? = nil) {
+    public init(refs: [String], relations: [String: [WorkRelation]], reversed: [String: [WorkRelation]] = [:]) {
         let here = Set(refs)
         var edges: [WorkEdge] = []
         for w in refs.sorted(by: Self.order) {
@@ -64,14 +60,6 @@ public struct WorkGraph: Sendable, Equatable {
             cols[i] = c
         }
         self.layers = cols
-        let known = complete ?? here
-        let related = Set(refs.filter { w in
-            !(relations[w] ?? []).isEmpty || !(reversed[w] ?? []).isEmpty
-        } + refs.flatMap { w in
-            (relations[w] ?? []).map(\.target) + (reversed[w] ?? []).map(\.target)
-        })
-        self.isolated = refs.filter { known.contains($0) && !related.contains($0) }.sorted(by: Self.order)
-        self.incomplete = refs.filter { !known.contains($0) }.sorted(by: Self.order)
         self.edges = edges
     }
 

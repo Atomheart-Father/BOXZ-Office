@@ -28,6 +28,10 @@
 			"en": "Not found; check that the reference came from office_work_list / office_lookup.",
 			"zh": "没有找到这个对象；检查引用是否来自 office_work_list / office_lookup。"
 		},
+		"office_not_running": {
+			"en": "Office is not running right now, most likely restarting. Nothing was sent, and this session's connection to Office has not changed. Try the same call again in a minute; if it still fails, tell the user.",
+			"zh": "邮局现在没在运行，多半是正在重启。这次没有发出，本会话的接入也没有变。过一分钟再试同一调用；还是不行就告诉用户。"
+		},
 		"stale": {
 			"en": "The object changed after you looked at it; nothing was applied. Re-open it with office_work_get, then decide.",
 			"zh": "对象在你查看后已变化，本次未应用。先 office_work_get 重新查看，再决定是否继续。"

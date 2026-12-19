@@ -204,6 +204,11 @@ public struct OfficeWrites: Sendable {
         send("delivery.takeover", ["letter_id": letterID, "act_key": actKey])
     }
 
+    /// 答复说会话出事的提醒，和会话用的 `office_coord_respond` 是同一个入口。
+    public func answerStop(letterID: String, pause: Bool, reason: String, actKey: String) -> WriteOutcome {
+        send("coord.respond", ["item": letterID, "choice": pause ? "pause" : "continue", "reason": reason, "act_key": actKey])
+    }
+
     public func archiveCompleted(target: String?, actKey: String) -> WriteOutcome {
         var args: [String: Any] = ["act_key": actKey]
         args["target"] = target

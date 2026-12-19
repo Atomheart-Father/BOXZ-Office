@@ -677,6 +677,9 @@ class ResourceOperations:
                 _, controls = self._resource_catalog(workspace, writable, discover_sources=discover)
                 found = controls.get((resource_id, host))
             if not found:
+                if is_mcp and (resource_id, "shared") in controls:
+                    raise self.CoreError("capability_missing", "MCP 只能全部宿主一起开关，请用 host=shared",
+                                         en="An MCP server is switched for all hosts at once; use host=shared")
                 raise self.CoreError("capability_missing", "当前范围没有可写的原生开关",
                                      en="No supported native control in this scope")
             current, control = found

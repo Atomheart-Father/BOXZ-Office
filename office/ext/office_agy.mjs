@@ -552,8 +552,13 @@ export function createAgyAdapter({
 		const att = session.attached;
 		if (!att || session.closed) return;
 		const out = turnOutcome(msg);
-		const notice = out.outcome === "completed" && hostNotice(session, entry.said);
-		if (notice) out.error = notice;
+		const notice = out.outcome === "completed" && hostNotice(session, entry.last?.text);
+		// AGY counts every model call that answered. The transcript may lag; a count proves the words are the model's.
+		if (notice && !entry.last.counted) {
+			out.error = notice;
+			// A step of the turn with no count is a call that failed. AGY's answer to its own command, like /usage, is no step.
+			if (entry.last.step) out.outcome = "failed";
+		}
 		if (entry.nativeId) {
 			entry.startedAt ??= at;
 			const sub = att.store.submissions[entry.nativeId];
@@ -599,8 +604,8 @@ export function createAgyAdapter({
 		// Only the response keyed to this ACP invocation can finish that Office batch.
 		if (msg.id !== undefined && !msg.method && internalPrompts.has(msg.id)) {
 			const { session, entry } = internalPrompts.get(msg.id);
-			entry.said = session.said;
-			session.said = "";
+			entry.last = session.last;
+			session.last = null;
 			internalPrompts.delete(msg.id);
 			entry.ended = true;
 			const at = eventSeconds();
@@ -625,8 +630,8 @@ export function createAgyAdapter({
 				const session = sessions.get(req.params.sessionId);
 				const entry = session?.clientPrompts.get(msg.id);
 				if (entry) {
-					entry.said = session.said;
-					session.said = "";
+					entry.last = session.last;
+					session.last = null;
 					session.clientPrompts.delete(msg.id);
 					const at = eventSeconds();
 					enqueue(session, async () => {
@@ -643,6 +648,7 @@ export function createAgyAdapter({
 			if (session && !session.closing && !session.closed) {
 				const kind = update.sessionUpdate;
 				const active = activePrompt(session);
+				if (kind === "usage_update" && session.last) session.last.counted = true;
 				if ((kind === "tool_call" || kind === "tool_call_update")
 					&& !session.attached && String(update.name || update.title || "").includes("office_request_create")) {
 					enqueue(session, () => { attach(session.id); });
@@ -659,8 +665,13 @@ export function createAgyAdapter({
 						}
 					}
 					const text = kind === "agent_message_chunk" ? update.content?.text : "";
-					if (kind === "tool_call") session.said = "";
-					if (typeof text === "string") session.said = `${session.said ?? ""}${text}`.slice(0, 2000);
+					if (kind === "tool_call") session.last = null;
+					if (typeof text === "string" && text) {
+						const step = update.messageId;
+						if (session.last?.step !== step) session.last = null;
+						session.last ??= { step, counted: false, text: "" };
+						session.last.text = `${session.last.text}${text}`.slice(0, 2000);
+					}
 					// Only a thought is surely the model: AGY's own notices arrive as messages.
 					if (kind === "agent_thought_chunk" && active.nativeId && active.started)
 						void session.attached?.loop.modelProgress({ turnId: active.turnId });

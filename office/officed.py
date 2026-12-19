@@ -146,6 +146,8 @@ def build_handlers(core, *, notify=None, begin_round=None, warn=None):
     if begin_round is not None:
         out["batch"] = worker_mod.BatchHandler(
             consumers=core.due_consumers, begin_round=begin_round, warn=warn,
+            # Past the alert about unaccepted mail, with room for a round that has to expire first.
+            watch=lambda conn: core._selection_timing(conn)[0] + core._DELIVERY_ALERT_TIMEOUT + 600,
             can_wait=lambda conn, unit: core._is_registered_principal(unit, conn)
             and not core._archived_recipients(conn, (unit,)))
     if notify is not None:
@@ -1276,12 +1278,18 @@ class Officed:
     def _warn_unaccepted(self, conn, unit, ref, recipient, at, reason=None, *, fallback=False):
         if not recipient or recipient == unit:
             return
-        suffix = {"vacant": "_vacant", "quota_blocked": "_quota"}.get(reason, "")
+        suffix, fields = {"vacant": "_vacant", "quota_blocked": "_quota"}.get(reason, ""), {"unit": unit, "ref": ref}
+        orig = conn.execute("SELECT from_actor, meta_json, subject, body, need FROM letters WHERE letter_id=?", (ref,)).fetchone()
+        if self.core._is_session_alert(orig):
+            # The reader cannot open another mailbox, and what needs doing is the matter itself.
+            suffix = "_passed"
+            fields.update(title=orig["subject"], text=self.core._alert_shown(conn, ref, unit) or orig["body"],
+                          need=orig["need"] or "")
         fact_key = f"delivery-unconfirmed:{unit}:{ref}"
         letter_id = self.core._delivery_alert_letter_id(unit, ref, recipient)
         self.core.notice_letter(
             "delivery_unconfirmed" + suffix, [recipient],
-            {"unit": unit, "ref": ref}, conn=conn, letter_id=letter_id,
+            fields, conn=conn, letter_id=letter_id,
             kind="delivery.unconfirmed", fact_key=fact_key, now_ts=at,
             delivery_alert={"unit": unit, "ref": ref, "fallback": bool(fallback)},
         )
@@ -1306,6 +1314,8 @@ class Officed:
             row = conn.execute(
                 "SELECT created_at, from_actor, meta_json FROM letters WHERE letter_id=?", (ref,)).fetchone()
             sent = selection_mod._epoch(row["created_at"]) if row else None
+            if reason == "quota_blocked" and row and self.core._system_kind(row) == "session.continue":
+                continue                    # Whoever said "carry on" knows it is out of quota: it will when it recovers.
             if sent is not None and at - sent >= threshold:
                 overdue.append((sent, ref, row))
         if not overdue:
@@ -1338,14 +1348,20 @@ class Officed:
                 incidents.append((unit, ref, reason))
         if not incidents:
             return
+        def own_matter(ref):
+            # An alert about a session is passed on as itself; the rest of a mailbox's waiting mail shares one letter.
+            return self.core._is_session_alert(conn.execute(
+                "SELECT from_actor, meta_json FROM letters WHERE letter_id=?", (ref,)).fetchone())
+
         grouped = {}
         for orig_unit, orig_ref, orig_reason in incidents:
             route = self.core._delivery_alert_route(
                 conn, orig_unit, at, orig_ref=orig_ref, window=window, operator=operator)
             for recipient in route["targets"]:
-                grouped.setdefault((orig_unit, recipient, route["fallback"]), []).append((orig_ref, orig_reason))
+                grouped.setdefault((orig_unit, recipient, route["fallback"], orig_ref if own_matter(orig_ref) else None),
+                                   []).append((orig_ref, orig_reason))
         operator_has_host = self.core._has_host(conn, operator)
-        for (orig_unit, recipient, fallback), items in grouped.items():
+        for (orig_unit, recipient, fallback, own), items in grouped.items():
             target_set = {orig_ref for orig_ref, _ in items}
             first_ref, first_reason = items[0]
             first_project = self.core._delivery_alert_work_project(conn, first_ref)
@@ -1365,6 +1381,8 @@ class Officed:
                 ex_ref = row["orig_ref"]
                 if ex_ref in target_set:
                     active.append(row)
+                    continue
+                if own or not isinstance(ex_ref, str) or own_matter(ex_ref):
                     continue
                 if (isinstance(ex_ref, str) and ex_ref
                         and self.core._delivery_alert_work_project(conn, ex_ref) == first_project
@@ -1386,13 +1404,13 @@ class Officed:
         if not binding:
             return None
         actor = binding['actor']
-        boxes, route = self.core._monitor_recipients(conn, actor)
+        boxes, route, works = self.core._monitor_recipients(conn, actor)
         if not boxes:
             return None
         fact = 'tool:%s#%s' % (row['due_key'], row['version'])
-        return self.core.notice_letter('tool_stall', boxes, {'actor': actor}, conn=conn,
-                                       letter_id='tool-' + hashlib.sha256(fact.encode()).hexdigest()[:24],
-                                       kind='tool.due', fact_key=fact, monitor_route=route)['letter_id']
+        return self.core._session_alert(conn, 'tool_stall', 'tool.due', actor, boxes, works, fact,
+                                        letter_id='tool-' + hashlib.sha256(fact.encode()).hexdigest()[:24],
+                                        monitor_route=route)['letter_id']
 
     def box_dir_for(self, unit):
         """Resolve the private wake directory from a validated logical mailbox."""
@@ -1761,7 +1779,9 @@ def main(argv=None):
         plan = selection_mod.select(conn, unit, window=window, batch=batch, now=at)
         deliver = plan.get("deliver") or ()
         # Reuse this round's selection; only a blocked unit pays for another read.
-        daemon._warn_blocked(conn, unit, at, "normal", plan=plan, window=window, cfg=cfg)
+        # Mail that only now can leave is offered first; whoever is next hears of it if the next look still finds it.
+        if not row["payload"].get("released"):
+            daemon._warn_blocked(conn, unit, at, "normal", plan=plan, window=window, cfg=cfg)
         # 帧带上这一轮冻结的全部 ref（`deliver` 与 `carry`），宿主受理的就是整批。
         return {"refs": [*deliver, *(plan.get("carry") or ())],
                 "reason": plan.get("reason"), "hold_until": plan.get("hold_until"),

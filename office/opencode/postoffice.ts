@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
-import { openControlledEndpoint, createOfficeSocket, endpointHint, isReconnectRefusal, nativeDescriptor, officeHome, requestJoin, resolveLocale, sameEndpoint } from '../ext/office_socket.mjs';
+import { openControlledEndpoint, createOfficeSocket, endpointHint, isReconnectRefusal, nativeDescriptor, officeHome, requestJoin, resolveLocale, sameEndpoint, temporaryWorker } from '../ext/office_socket.mjs';
 import { createOfficeTools, validateArgs } from '../ext/office_tools.mjs';
 import { toolSpecs } from '../ext/office_tool_spec.mjs';
 import { renderToolResult } from '../ext/office_result.mjs';
@@ -313,6 +313,7 @@ async function bind(ctx: any, home: string, endpoint: any, expectedSession?: str
 export function createOfficePlugin(configuredHome?: string) { return {
   id: 'postoffice-delivery',
   async setup(ctx: any) {
+    if (temporaryWorker()) return;
     const home = officeHome(configuredHome);
     const sessions = new Map<string, Promise<Awaited<ReturnType<typeof bind>>>>();
     const configured = !configuredHome && process.env.OFFICE_ENDPOINT_FILE;
@@ -377,8 +378,8 @@ export function createOfficePlugin(configuredHome?: string) { return {
         input: spec.parameters, options: {codemode: false},
         execute: async (args: any, {sessionID}: any) => {
           if (!await owns(sessionID)) throw new Error(TOOL_TEXT._opencode_connect.wrong_session);
-          let linked = await attached(sessionID).catch(() => undefined);
-          let result;
+          let down = false, result;
+          let linked = await attached(sessionID).catch(() => { down = true; return undefined; });
           if (linked) {
             result = await linked.office.callTool(spec.name, args);
             if (spec.name === 'office_request_create' && args?.kind === 'join' && isReconnectRefusal(result)) {
@@ -388,10 +389,10 @@ export function createOfficePlugin(configuredHome?: string) { return {
             }
           }
           if (!linked) {
-            if (spec.name !== 'office_request_create' || args?.kind !== 'join') {
-              return {content: TOOL_TEXT._office_join.required[locale()]};
-            }
-            result = validateArgs(spec, args) || await requestJoin(home, {surface: 'opencode', ref: sessionID}, args.reason);
+            const joining = spec.name === 'office_request_create' && args?.kind === 'join';
+            if (!joining && !down) return {content: TOOL_TEXT._office_join.required[locale()]};
+            // This session has a seat; Office is what cannot be reached.
+            result = !joining ? {ok: false, error: 'socket_error', message: 'ENOENT', sent: false} : validateArgs(spec, args) || await requestJoin(home, {surface: 'opencode', ref: sessionID}, args.reason);
             if (result?.ok) await attached(sessionID).catch(() => undefined);
           }
           return {content: renderToolResult(result, locale()).content.map((part: any) => part.text || '').join('\n')};
