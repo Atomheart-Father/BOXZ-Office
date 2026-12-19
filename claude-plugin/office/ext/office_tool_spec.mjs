@@ -47,11 +47,11 @@ export const OFFICE_TOOLS = [
 		}),
 
 	write("office_work_create", "work.create",
-		"在和用户共用的待办清单里记一件。用户的一个需求就是一件 Work，现在做不了的用 planned=true。填 parent_work_ref 和 temporary=true，便宜的临时工就在后台做其中一块，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。",
-		"Add to the to-do list you share with the user. One request from them is one Work; planned=true if it must wait. With parent_work_ref and temporary=true, a low-cost worker does a piece of it in the background, like a subagent: use it for chores, checks and research. Leave that piece to it: carry on or end the turn, and its receipt wakes you. Full regression or work needing role knowledge goes to a standing assistant.", {
+		"在和用户共用的待办清单里记一件。用户要的一件新事是大 Work，有要求、有交付、能验收；几件一起发的一个版本也算。为某件做的每一步（测试、审核、安装、发它自己的版本、再跑一轮、补修、用户看过成果要的修改）是小 Work，挂在那件下面，谁做都行，那件做完了也照样挂。现在做不了的用 planned=true。小 Work 加 temporary=true，便宜的临时工就在后台做，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。",
+		"Add to the to-do list you share with the user. A new thing they want is a big Work, with a result they can accept; so is a version that ships several. Each step for one (a test, review, install, its own release, another run, a fix, a change they ask for after seeing it) is a small Work under it, whoever does it, even if the big Work is done. planned=true if it must wait. A small Work with temporary=true goes to a low-cost worker in the background, like a subagent: use it for chores, checks and research. Leave that piece to it: carry on or end the turn, and its receipt wakes you. Full regression or work needing role knowledge goes to a standing assistant.", {
 			project_ref: S("管多个项目时填，如 prj-1。", "Needed only if you manage several projects, e.g. prj-1."),
-			parent_work_ref: S("派临时工或助手时填所属的主 Work，回执回到那里。",
-				"The main Work a temporary worker or helper belongs to. Its receipt goes there."),
+			parent_work_ref: S("这是为哪件大 Work 做的，填它的编号，做完的也行；不记得就先用 office_work_list(query) 找。用户要的新事和周期 Work 填 new。派给别人时，回执回到那里。",
+				"The big Work this is for, by ID, even a finished one; look it up with office_work_list(query) if unsure. new for a new thing they want or a recurring Work. If someone else does it, the receipt goes there."),
 			objective: S("用户要什么，用用户的话写，让他一眼认出是哪次说的。派给助手时写要做的事。",
 				"What the user asked for, in their words, so they recognise it at a glance. For a helper, the job to do."),
 			assignee: S("不填就是自己。交给别人时填员工或只有一人在岗的岗位。",
@@ -67,14 +67,14 @@ export const OFFICE_TOOLS = [
 			acceptance: S("怎样算做好。容易理解不一致时给个检查办法。", "What a usable result looks like, with a check if it could be read differently."),
 			references: A({ anyOf: [STRING, RESOURCE] }, "参考资料的位置，或 {resource, version?, sub?, note?}。",
 				"Materials: a location, or {resource, version?, sub?, note?}."),
-			relations: A(RELATION, "与其他 Work 的关系。接着做、测试、部署已有成果用 based_on，改它用 modifies，没有它就做不下去才用 waits_for。",
-				"Links to other Work: based_on to continue, test or deploy an existing result, modifies to change it, waits_for only if blocked without it."),
+			relations: A(RELATION, "与其他大 Work 的关系。用到它的成果用 based_on，推翻或改写它用 modifies，没有它就做不下去才用 waits_for。为它做的一步不写在这里，填 parent_work_ref。",
+				"Links to other big Work: based_on to use its result, modifies to change what it decided, waits_for only if blocked without it. A step for it is not a link: use parent_work_ref."),
 			scope: S("项目有多个工作区时选一个，填名字，如 repo/app。", "Which workspace to deliver to if the project has several; a name such as repo/app."),
 			operation_ref: OPERATION_REF,
-		}, ["objective"]),
+		}, ["objective", "parent_work_ref"]),
 	write("office_work_update", "work.update",
-		"改一件没结束的 Work，一次一个 action。已结束的只能用 references，要续做就另建一件并关联。待审的先退回或撤回再改。",
-		"Change an open Work, one action per call. Closed Work accepts only references; for follow-up, create a related Work. Return or withdraw a pending submission before changing what was agreed.", {
+		"改一件没结束的 Work，一次一个 action。已结束的只能用 references，后续要做的用 office_work_create 另建，挂在它下面。待审的先退回或撤回再改。",
+		"Change an open Work, one action per call. Closed Work accepts only references; put what comes next under it with office_work_create. Return or withdraw a pending submission before changing what was agreed.", {
 			work_ref: WORK,
 			expected_version: I("edit、schedule、cancel：office_work_get 给的 work_version。本会话读过就不用填。",
 				"edit, schedule, cancel: work_version from office_work_get. Omit if this session has read the Work.", { minimum: 1 }),
@@ -95,7 +95,7 @@ export const OFFICE_TOOLS = [
 				"references：按 office_work_get 给的值移除：{resource}、{work, relation} 或 {relation_id}。",
 				"references: remove by {resource}, {work, relation} or {relation_id}, as office_work_get shows them."),
 			note: S("wait、continue、cancel：原因或说明。", "wait, continue, cancel: why."),
-			on: S("wait：在等的资料、Work 或人。", "wait: the material, Work or person."),
+			on: S("wait：在等的人或资料，或者 Work 编号，如 prj-1/W17（那件做完就不再等）。", "wait: the person or material, or a Work ID such as prj-1/W17 (that wait ends when it is done)."),
 		}, ["work_ref", "action"]),
 	write("office_work_publish", "work.publish",
 		"存稿或交付成果。达到要求才用 final=true 正式交付，邮局会把交付说明送给审核人或派活的人，不用另写信汇报。退回后在原 Work 改好再交。",
@@ -124,13 +124,13 @@ export const OFFICE_TOOLS = [
 			evidence: A({ type: "object" }, "可选的依据。", "Optional evidence."),
 		}, ["work_ref", "sub_ref", "decision"]),
 	read("office_work_list", "work.list",
-		"查 Work，接到要求先看有没有原单。role=managed 加项目可看管理清单和统筹经验。",
-		"Find Work; look for an existing one before creating another. role=managed with a project adds its planning notes.", {
+		"查 Work，接到要求先看有没有原单；填 query 时做完的也一起找。role=managed 加项目可看管理清单和统筹经验。",
+		"Find Work; look for an existing one before creating another. With query, finished Work is searched too. role=managed with a project adds its planning notes.", {
 			role: S("assigned 我承办，review 待我审，managed 我管理，all 全部可见。", "Assigned to you, for your review, managed by you, or all visible.",
 				{ enum: ["assigned", "review", "managed", "all"] }),
 			project_ref: PROJECT,
 			top_level: B("只列顶层成果，配 role=all。", "Top-level results only, with role=all."),
-			state: S("默认列没结束的。", "Defaults to open Work.", { enum: ["Planned", "Active", "Submitted", "Done", "Cancelled"] }),
+			state: S("不填时列没结束的；填了 query 就全找。", "Defaults to open Work, or to all of it with query.", { enum: ["Planned", "Active", "Submitted", "Done", "Cancelled"] }),
 			query: S("目标里的字，或 Work 编号。", "Words in the objective, or a Work ID.", { minLength: 1, maxLength: 200 }),
 			cursor: CURSOR,
 			limit: LIMIT,
@@ -240,9 +240,11 @@ export const OFFICE_TOOLS = [
 		"交还自己的岗位。信、Work 和待办留在岗位上。", "Give up a position you hold. Its mail, Work and to-dos stay with it.",
 		{ position: POSITION }, ["position"]),
 	write("office_coord_respond", "coord.respond",
-		"答复 Work 受阻的通知。", "Answer a notice that a Work is blocked.", {
+		"答复 Work 受阻的通知，或说某个会话出事的提醒。", "Answer a notice that a Work is blocked, or an alert about a session.", {
 			item: S("通知的信件编号。", "The notice's letter ID."),
-			choice: S("handle 自己接手，delegate 交回承办人，wait 继续等。", "handle it yourself, delegate to the assignee, or wait.", { enum: ["handle", "delegate", "wait"] }),
+			choice: S("受阻：handle 自己接手，delegate 交回承办人，wait 继续等。会话出事（停下、出错、中断、命令卡住、没额度）：continue 叫它继续，pause 暂停它没做完的 Work。",
+				"Blocked: handle it yourself, delegate to the assignee, or wait. A session in trouble (stopped, failed, interrupted, hung command, out of quota): continue wakes it to carry on, pause puts its unfinished Work on hold.",
+				{ enum: ["handle", "delegate", "wait", "continue", "pause"] }),
 			reason: S("理由。", "Why."),
 			deadline: I("wait 必填：等到什么时候，Unix 秒。", "Required for wait: until when, in Unix seconds."),
 		}, ["item", "choice"]),
@@ -325,8 +327,8 @@ export const toolSpecs = (locale = DEFAULT_LOCALE) => OFFICE_TOOLS.map((t) => lo
 const MANAGER = ["你是邮局里的经理 %s。", "You are a manager in Office: %s. "];
 const IF_MANAGER = ["经理看这里：", "For managers: "];
 const WORKFLOW = [
-	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。有一部分要以后做的，那部分再记一件，加 planned=true。2. 再动手。查资料、读很多材料的活派给临时工，和子代理一样，不占你的上下文：再记一件，填 parent_work_ref 和 temporary=true。互不相干的一次派几件，派出去的不用自己再做，没别的事就结束本轮，回执会叫醒你。自己几分钟能做完的不要派：派一次要写任务、等回执、读结果，比自己做还费。3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。返工沿用原单。周期检查等人决定时可暂停。",
-	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. If part of it is for later, record that part as a second Work with planned=true. 2. Do the task. Research and reading-heavy chores go to a temporary worker, like a subagent, to save your context: another Work with parent_work_ref and temporary=true. Send independent ones together and leave that part to them. With nothing else to do, end the turn; the receipt wakes you. Do not hand off what you can finish in a few minutes: each handoff costs you a brief, a wait and a read. 3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. Revisions stay on the same Work. Pause recurring checks while waiting for a decision.",
+	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、再跑一轮、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。2. 再动手。查资料、读很多材料的活派给临时工，和子代理一样，不占你的上下文：小 Work 加 temporary=true。互不相干的一次派几件，派出去的不用自己再做，没别的事就结束本轮，回执会叫醒你。自己几分钟能做完的不要派：派一次要写任务、等回执、读结果，比自己做还费。3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。周期检查等人决定时可暂停。",
+	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, another run, a fix, or a change they ask for after seeing the result goes under the big Work it serves, even a finished one, so anyone can later see what each step was for. If it is not on the list, find it with office_work_list(query). Use new for a new thing they want. Use planned=true for what must wait. 2. Do the task. Research and reading-heavy chores go to a temporary worker, like a subagent, to save your context: a small Work with temporary=true. Send independent ones together and leave that part to them. With nothing else to do, end the turn; the receipt wakes you. Do not hand off what you can finish in a few minutes: each handoff costs you a brief, a wait and a read. 3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. A returned delivery is fixed on the same Work. Pause recurring checks while waiting for a decision.",
 ];
 
 /** The guidance for someone Office knows to be a manager, or "" for anyone else. Naming the position is what makes it followed. */

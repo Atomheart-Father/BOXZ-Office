@@ -173,8 +173,10 @@ def _armed(conn, kind, subject, due_at, now_ts):
     return at, key, due_at, row
 
 
-def push_back(conn, kind: str, subject: str, due_at: float, *, now_ts: float | None = None):
+def push_back(conn, kind: str, subject: str, due_at: float, *, now_ts: float | None = None, payload=None):
     """Move an **armed** deadline later (real progress). Returns the row, or None if not armed.
+
+    `payload` replaces the row's payload in the same step; leaving it out keeps what is there.
 
     None is the honest answer for both "no such row" and "not armed": a `cleared` deadline must not
     be revived by progress on a command that is no longer being watched, and a `fired` one has
@@ -184,8 +186,10 @@ def push_back(conn, kind: str, subject: str, due_at: float, *, now_ts: float | N
     if row is None:
         return None
     version = int(row["version"]) + 1
-    conn.execute("UPDATE due SET due_at=?, version=?, updated_at=? WHERE due_key=?",
-                 (due_at, version, at, key))
+    conn.execute("UPDATE due SET due_at=?, version=?, updated_at=?, payload_json=COALESCE(?, payload_json)"
+                 " WHERE due_key=?",
+                 (due_at, version, at,
+                  None if payload is None else json.dumps(payload, ensure_ascii=False, sort_keys=True), key))
     return _out(_row(conn, key))
 
 
@@ -296,6 +300,30 @@ def arm_batch(conn, unit: str, due_at: float, *, owner_ref=None, payload=None,
               now_ts: float | None = None) -> dict:
     """Register or keep **one** batch deadline for one logical unit."""
     return arm(conn, "batch", unit, due_at, owner_ref=owner_ref, payload=payload, now_ts=now_ts)
+
+
+#: How soon mail is looked at again while something may still take it.
+BATCH_RETRY_SECONDS = 30.0
+
+
+def watched_since(row):
+    """When delivery began looking at this batch row, or None when someone else moved it since."""
+    return row["payload"].get("since") if row["payload"].get("version") == row["version"] else None
+
+
+def look_again(conn, row, due_at, *, since, now_ts):
+    """Move a batch row to its next look. Any other write to the row ends the watch that `since` began."""
+    return push_back(conn, "batch", row["subject_ref"], due_at, now_ts=now_ts,
+                     payload={"since": since, "version": row["version"] + 1})
+
+
+def look_sooner(conn, at: float, *, unit=None):
+    """Something outside the mailbox changed: look at this unit's mail, or everyone's, within the usual retry time."""
+    soon = at + BATCH_RETRY_SECONDS
+    for row in list(armed_rows(conn, kinds=("batch",))):
+        since = watched_since(row)
+        if unit in (None, row["subject_ref"]) and row["due_at"] > soon and since is not None:
+            look_again(conn, row, soon, since=since, now_ts=at)
 
 
 def clear_batch(conn, unit: str, *, expected_version: int | None = None,

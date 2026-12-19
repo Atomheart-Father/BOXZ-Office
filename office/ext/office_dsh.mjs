@@ -3,7 +3,7 @@
 import {randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
-import {nativeDescriptor, openNativeEndpoint, createOfficeSocket, isReconnectRefusal, requestJoin, resolveLocale, sameEndpoint} from './office_socket.mjs';
+import {nativeDescriptor, openNativeEndpoint, createOfficeSocket, isReconnectRefusal, requestJoin, resolveLocale, sameEndpoint, temporaryWorker} from './office_socket.mjs';
 import {toolSpecs} from './office_tool_spec.mjs';
 import {createOfficeTools, validateArgs} from './office_tools.mjs';
 import {renderToolResult} from './office_result.mjs';
@@ -105,6 +105,7 @@ export async function recordWriter() {
 }
 
 export async function apply(ctx, config) {
+  if (temporaryWorker()) return;
   if (!config?.home) throw new Error('Office home must be explicit');
   const appendPluginRecord = await recordWriter();
   const active = new Map(), newcomers = new Map(), retiring = new Set(), watchers = new Map();

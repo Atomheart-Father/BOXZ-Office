@@ -19,6 +19,19 @@ extension DeskModel {
             .filter { $0 == prefix || $0.hasPrefix(prefix + ":") }.sorted()
     }
 
+    /// 没有照你点的办成的审批（别处先决定了、被拒、结果未知），而它的申请已经不在这一页名单里。
+    func lostDecisions(without listed: [PendingRequest]) -> [String] {
+        let shown = Set(listed.map { "decide:" + $0.ref })
+        return actions.filter { key, action in
+            guard key.hasPrefix("decide:"), !shown.contains(key) else { return false }
+            return switch action.phase {
+            case .editing, .sending: false
+            case .done(let receipt): receipt.facts["already_decided"] == "true"
+            default: true
+            }
+        }.keys.sorted()
+    }
+
     func periodicActionBlocks(_ key: String, workVersion: Int) -> Bool {
         if book.isHeld(key) { return true }
         guard let action = actions[key] else { return false }
@@ -93,6 +106,8 @@ extension DeskModel {
                         return writes.archive(letterID: id, actKey: snapshot.actKey)
                     case .takeover(let id):
                         return writes.takeoverDelivery(letterID: id, actKey: snapshot.actKey)
+                    case .answerStop(let id, let pause):
+                        return writes.answerStop(letterID: id, pause: pause, reason: snapshot.text, actKey: snapshot.actKey)
                     case .archiveCompleted(let target):
                         return writes.archiveCompleted(target: target, actKey: snapshot.actKey)
                     case .positionDuties(let position, let expected):
@@ -209,6 +224,9 @@ extension Intent {
             return tr("已归档", "Archived")
         case .takeover:
             return tr("已接手，后续由你负责", "Taken over; you are now responsible")
+        case .answerStop(_, let pause):
+            return pause ? tr("已暂停它承办的 Work，这些不会再提醒", "Its own Work is on hold; no more alerts for it")
+                         : tr("已经叫它继续", "Told to carry on")
         case .archiveCompleted:
             guard let count = d.facts["archived_count"].flatMap(Int.init) else { return tr("归档已完成", "Archiving completed") }
             return tr("已归档 \(count) 封", "Archived \(count) \(pl(count, "letter"))")

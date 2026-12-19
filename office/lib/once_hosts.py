@@ -8,6 +8,7 @@ import secrets
 import signal
 import threading
 import time
+import tomllib
 from contextlib import suppress
 import subprocess
 import sys
@@ -128,6 +129,16 @@ def isolate_writes(args, host, env, directory, temp, project=()):
     return ["/usr/bin/sandbox-exec", "-p", profile, *args]
 
 
+def codex_without_office(env):
+    """Codex passes no mark on to the tool servers it starts, so Office's own is switched off here if it is set up."""
+    try:
+        config = tomllib.loads((Path(env.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    servers = config.get("mcp_servers")
+    return ["-c", "mcp_servers.office.enabled=false"] if isinstance(servers, dict) and "office" in servers else []
+
+
 def session_id(run):
     return "ses_" + run["run_id"]
 
@@ -168,7 +179,7 @@ def command(executable, run, env, workspace, home, *, temp=None, project=()):
         *provider, model_id = model.split("/", 1)
         flags = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "workspace-write",
                  "--disable", "apps", "--disable", "plugins",  # Their tool lists cost over 200k tokens per request.
-                 "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                 *codex_without_office(env), "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                  "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                  "-c", "sandbox_workspace_write.network_access=true",
                  "-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(p) for p in (temp, *project) if p])}",
@@ -226,13 +237,15 @@ def drive(child, reader, prompt, *, startup=60, idle=300, pulse=None, cancelled=
     pulse = pulse or threading.Event()
     done, expired = threading.Event(), threading.Event()
     deadline = time.monotonic() + startup
-    started = False
+    working = False
 
     def events():
-        nonlocal deadline, started
+        nonlocal deadline, working
         for event in records(child.stdout):
-            started = True
-            deadline = time.monotonic() + idle
+            # Codex waits as long as its provider asks: seconds when rushed, hours when the quota is used up.
+            refused = event.get("type") == "error" and "last status: 429" in str(event.get("message"))
+            working = not refused
+            deadline = time.monotonic() + (startup if refused else idle)
             pulse.set()
             yield event
 
@@ -249,11 +262,12 @@ def drive(child, reader, prompt, *, startup=60, idle=300, pulse=None, cancelled=
             if pulse.wait(max(0, deadline - time.monotonic())):
                 pulse.clear()
                 continue
-            before = snapshot() if started else None
+            before = snapshot() if working else None
             if before and child.pid in before and not done.wait(1):
                 after = snapshot() or {}
                 processes = (tree(before, child.pid) - {child.pid}) & after.keys()
-                if any(after[pid][1] == before[pid][1] and after[pid][3] > before[pid][3] for pid in processes):
+                if working and any(after[pid][1] == before[pid][1] and after[pid][3] > before[pid][3]
+                                   for pid in processes):
                     deadline = time.monotonic() + idle
                     continue
             if not done.is_set() and time.monotonic() >= deadline:
@@ -274,7 +288,7 @@ def drive(child, reader, prompt, *, startup=60, idle=300, pulse=None, cancelled=
             raw, usage = reader(child, prompt, events())
         except (HostError, OSError) as exc:
             if reason := failure():
-                raise HostError(reason, getattr(exc, "usage", None)) from exc
+                raise HostError(reason, getattr(exc, "usage", None), getattr(exc, "detail", None)) from exc
             raise
         if reason := failure():
             raise HostError(reason, usage)
@@ -398,10 +412,11 @@ def print_result(child, prompt, stream=None, *, host):
     if host == "codex":
         messages = [e["item"]["text"] for e in events if e.get("type") == "item.completed"
                     and e.get("item", {}).get("type") == "agent_message"]
-        tail = next((e for e in reversed(events) if e.get("type") in ("turn.completed", "turn.failed")), {})
+        tail = next((e for e in reversed(events) if e.get("type") in ("turn.completed", "turn.failed")),
+                    events[-1] if events else {})
         usage = normalized(host, tail.get("usage"))
         if child.returncode or tail.get("type") != "turn.completed" or not messages:
-            raise HostError("model_failed", usage, error_text(tail))
+            raise HostError("model_failed", usage, error_text(tail) or error_text({"error": tail}))
         return messages[-1], usage
     usage = sum_usage(host, (e.get("part", {}).get("tokens") for e in events if e.get("type") == "step_finish"))
     tail = events[-1] if events else {}

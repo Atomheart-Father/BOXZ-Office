@@ -189,6 +189,7 @@ class BindingOperations:
              row["instance"] if row is not None else None,
              (row["channel_lifetime_ref"] or "") if row is not None else None,
              host_session_ref or ""))
+        self._release_pending_mail(conn, [(binding_id, generation)], now_ms / 1000)
         return {"ok": True, "binding_id": binding_id, "actor": actor,
                 "generation": generation, "instance": instance, "state": "active",
                 "host_session_ref": host_session_ref, "changed": True}

@@ -5,6 +5,8 @@ import OfficeClient
 struct WorkPage: View {
     @ObservedObject var desk: DeskModel
     @State private var reviewOpen = false
+    @State private var pageSize = CGSize(width: 1376, height: 836)
+    @State private var plan = MapPlan()
 
     private var workVisibility: ProjectDetail.WorkVisibility {
         desk.workVisibility(in: desk.currentWorkTab)
@@ -12,7 +14,7 @@ struct WorkPage: View {
 
     var body: some View {
         let nodes = desk.mainWorkInTab.map { NodeFacts(row: $0) }
-        PageScaffold {
+        PageScaffold(maxWidth: .infinity) {          // 图用满窗口
             header
             if reviewOpen { reviewList.padding(.top, 12) }
             if let tab = desk.currentWorkTab {
@@ -32,10 +34,7 @@ struct WorkPage: View {
                         }
                     }
                     if case .done = desk.mainWork, desk.mainWork.fact != nil {
-                        HStack {
-                            BoxButton(title: tr("重试", "Retry")) { loadWork(desk.mainWorkCursor) }
-                            PageButtons(cursor: desk.mainWorkCursor, next: nil, go: loadWork)
-                        }
+                        BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadMainWork() } }
                     }
                     RecurringWorkSection(desk: desk, project: tab)
                         .id(tab + "/" + workVisibility.rawValue)
@@ -46,8 +45,9 @@ struct WorkPage: View {
                     Text(tr("0 个项目", "No projects")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
                 }
             }
-            ReadAt(desk: desk, what: "Work", fact: desk.mainWork.fact).padding(.top, 40)
+            ReadAt(desk: desk, what: "Work", fact: desk.currentWorkTab == nil ? desk.projects.fact : workVisibility == .none ? nil : desk.mainWork.fact).padding(.top, 40)
         }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { pageSize = $0 }
         .safeAreaInset(edge: .bottom, spacing: 0) { if desk.workPicked.count >= 2 { CompareBar(desk: desk, refs: desk.workPicked) { desk.workPicked = [] } } }
     }
 
@@ -72,20 +72,15 @@ struct WorkPage: View {
             let names = Self.modelNames(nodes)
             if !names.isEmpty || !desk.workModels.isEmpty { modelFilter(names) }
             if let list = desk.mainWork.value {
-                let count = list.items.count
-                let countLabel = count == list.total ? tr("\(count) 件", "\(count) items")
-                    : tr("本页 \(count) / \(list.total)", "\(count) of \(list.total)")
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(countLabel)
+                    Text(tr("\(list.items.count) 件", "\(list.items.count) items"))
                     if let note = workVisibility.note { Text(note) }
                 }
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize()
-                PageButtons(cursor: desk.mainWorkCursor, next: list.nextCursor, go: loadWork)
             }
         }
     }
 
-    private func loadWork(_ cursor: String?) { Task { await desk.loadMainWork(cursor: cursor) } }
     private func loadReviews(_ cursor: String?) { Task { await desk.loadReviews(cursor: cursor) } }
 
     /// 待你审核的活：点一件打开抽屉，通过 / 退回在那里（原来的审核入口）。
@@ -112,59 +107,21 @@ struct WorkPage: View {
 
     // MARK: 图
 
-    @ViewBuilder private func graph(_ all: [NodeFacts]) -> some View {
-        let outgoing = Dictionary(uniqueKeysWithValues: all.compactMap { f in f.relations.map { (f.row.ref, $0) } })
-        let incoming = Dictionary(uniqueKeysWithValues: all.compactMap { f in f.reversed.map { (f.row.ref, $0) } })
-        let complete = Set(all.filter(\.relationsKnown).map(\.row.ref))
-        let graph = WorkGraph(refs: all.map(\.row.ref), relations: outgoing, reversed: incoming, complete: complete)
-        let layout = GraphLayout(graph: graph)
-        let outside = all.filter { layout.nodes[$0.row.ref] == nil }
-        if layout.nodes.isEmpty {
-            ScrollView {
-                FlowLayout(spacing: GraphLayout.rowGap) {
-                    ForEach(outside, id: \.row.ref) { node($0) }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
-            }.frame(maxHeight: 360)
-        } else {
-            legend.padding(.vertical, 8)
-            let sideHeight = min(290, CGFloat(outside.count) * (GraphLayout.nodeH + GraphLayout.rowGap) + 22)
-            HStack(alignment: .top, spacing: 16) {
-                ScrollView([.horizontal, .vertical]) {
-                    ZStack(alignment: .topLeading) {
-                        Edges(layout: layout)
-                        ForEach(all, id: \.row.ref) { f in
-                            if let rect = layout.nodes[f.row.ref] {
-                                node(f).offset(x: rect.minX, y: rect.minY)
-                            }
-                        }
-                    }
-                    .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
-                    .padding(.horizontal, 14)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .overlay { Rectangle().strokeBorder(Theme.rule).allowsHitTesting(false) }
-                if !outside.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(tr("本页其他主线", "Other project Work")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                        ScrollView {
-                            VStack(spacing: GraphLayout.rowGap) {
-                                ForEach(outside, id: \.row.ref) { node($0) }
-                            }.padding(.vertical, 4)
-                        }
-                    }.frame(width: GraphLayout.nodeW + 8)
-                }
-            }
-            .frame(height: min(380, max(layout.size.height, sideHeight)))
+    private func graph(_ all: [NodeFacts]) -> some View {
+        let room = CGSize(width: max(320, pageSize.width - 2 * Theme.pad - 28), height: max(320, pageSize.height - 300))
+        let layout = plan.layout(all.map(\.row), room)
+        let open: String? = if case .work(let ref) = desk.drawer { ref } else { nil }
+        return WorkMap(layout: layout, nodes: all, maxHeight: room.height, open: open, picked: desk.workPicked, covered: desk.drawer != nil, models: desk.workModels, choose: choose) { f in
+            GraphNode(desk: desk, facts: f, picked: desk.workPicked.contains(f.row.ref), dim: f.isDim(desk.workModels), choose: { choose(f.row.ref) }) { toggle(f.row.ref) }
         }
+        .equatable()
+        .id((desk.currentWorkTab ?? "") + (desk.workPageMode.currentOnly ? "/current" : ""))      // 换项目、换视图就重新看整张
     }
 
-    private func node(_ f: NodeFacts) -> some View {
-        GraphNode(desk: desk, facts: f, picked: desk.workPicked.contains(f.row.ref), dim: dim(f)) { toggle(f.row.ref) }
-            .frame(width: GraphLayout.nodeW, height: GraphLayout.nodeH)
+    /// 点一下打开；按住 ⌘ 点是选中来比较。
+    private func choose(_ ref: String) {
+        if NSEvent.modifierFlags.contains(.command) { toggle(ref) } else { desk.openWork(ref) }
     }
-
-    private func dim(_ f: NodeFacts) -> Bool { !desk.workModels.isEmpty && desk.workModels.isDisjoint(with: f.filterKeys) }
     private func toggle(_ ref: String) { if let i = desk.workPicked.firstIndex(of: ref) { desk.workPicked.remove(at: i) } else { desk.workPicked.append(ref) } }
 
     /// 这个项目里出现过的模型（"未知"排最后）。
@@ -187,20 +144,6 @@ struct WorkPage: View {
             .font(Theme.Font.small).foregroundStyle(active ? Theme.ink : Theme.ink2)
         }.fixedSize()
     }
-
-    private var legend: some View {
-        HStack(spacing: 26) {
-            ForEach([WorkEdge.Kind.basedOn, .modifies], id: \.rawValue) { k in
-                HStack(spacing: 9) {
-                    Path { p in p.move(to: CGPoint(x: 0, y: 6)); p.addLine(to: CGPoint(x: 34, y: 6)) }
-                        .stroke(Theme.ink2, style: StrokeStyle(lineWidth: Theme.Line.outline, dash: Edges.dash(k))).frame(width: 34, height: 12)
-                    Path { p in p.move(to: CGPoint(x: 0, y: 6)); p.addLine(to: CGPoint(x: -9, y: 1)); p.addLine(to: CGPoint(x: -9, y: 11)); p.closeSubpath() }
-                        .fill(Theme.ink2).frame(width: 0, height: 12).offset(x: -3)
-                    Text(k == .basedOn ? tr("依据（箭头：来源 → 后续）", "Based on (source → follow-up)") : tr("修改", "Modifies")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-                }
-            }
-        }
-    }
 }
 
 // MARK: - 节点的事实（节点和比较栏共用）
@@ -213,10 +156,6 @@ struct WorkPage: View {
     var relations: [WorkRelation]? { row.summary?.relations }
     /// 谁指向我；没读到 = nil。
     var reversed: [WorkRelation]? { row.summary?.reversed }
-    var relationsKnown: Bool {
-        guard let s = row.summary, s.relations != nil, s.reversed != nil else { return false }
-        return s.relationsComplete && s.reversedComplete
-    }
     var collaboratorCount: Int { (reversed ?? []).filter { $0.kind == "belongs_to" && $0.target != row.ref }.count }
     var rounds: Int? { row.summary?.reviewRounds }
     var spent: UsageCell? { usage.flatMap { $0.covered ? $0.assignee?.cell : nil } }
@@ -227,6 +166,7 @@ struct WorkPage: View {
         let m = (usage?.models ?? []).map { $0 ?? Self.unknown }
         return m.isEmpty ? [Self.unknown] : Set(m)
     }
+    func isDim(_ models: Set<String>) -> Bool { !models.isEmpty && models.isDisjoint(with: filterKeys) }
     var modelText: String { assigneeModels.isEmpty ? Self.unknown : assigneeModels.joined(separator: tr("、", ", ")) }
 
     static func n(_ v: Int?) -> String { v.map(TokenFmt.short) ?? unknown }
@@ -243,6 +183,7 @@ private struct GraphNode: View {
     let facts: NodeFacts
     let picked: Bool
     let dim: Bool
+    let choose: () -> Void
     let toggle: () -> Void
     @State private var hover = false
 
@@ -250,9 +191,7 @@ private struct GraphNode: View {
         let w = facts.row
         let open = desk.drawer == .work(w.ref)
         ZStack(alignment: .topTrailing) {
-            Button {
-                if NSEvent.modifierFlags.contains(.command) { toggle() } else { desk.openWork(w.ref) }
-            } label: {
+            Button(action: choose) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(w.ref).font(Theme.Font.mark.weight(.semibold)).foregroundStyle(Theme.ink3)
                     Text(w.objective).font(Theme.Font.f14Bold).lineLimit(2).fixedSize(horizontal: false, vertical: true)
@@ -284,25 +223,6 @@ private struct GraphNode: View {
             .buttonStyle(.plain).help(tr("选中，和别的节点并排比较", "Pick to compare side by side"))
         }
         .opacity(dim ? 0.26 : 1)
-    }
-}
-
-// MARK: - 连线
-
-private struct Edges: View {
-    let layout: GraphLayout
-    static func dash(_ k: WorkEdge.Kind) -> [CGFloat] { k == .basedOn ? [] : [6, 4] }
-    var body: some View {
-        ForEach(Array(layout.routes.enumerated()), id: \.offset) { _, r in
-            Path { p in
-                p.move(to: r.points[0]); for q in r.points.dropFirst() { p.addLine(to: q) }
-            }
-            .stroke(Theme.ink2, style: StrokeStyle(lineWidth: Theme.Line.hair, lineJoin: .miter, dash: Self.dash(r.edge.kind)))
-            if let e = r.points.last {
-                Path { p in p.move(to: e); p.addLine(to: CGPoint(x: e.x - 9, y: e.y - 4.5)); p.addLine(to: CGPoint(x: e.x - 9, y: e.y + 4.5)); p.closeSubpath() }
-                    .fill(Theme.ink2)
-            }
-        }
     }
 }
 

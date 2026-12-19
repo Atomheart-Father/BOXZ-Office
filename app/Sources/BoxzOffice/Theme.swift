@@ -21,7 +21,7 @@ enum Theme {
 
     // MARK: 字号（pt = px）。Instrument Sans 可变字体，宽度轴只在数字上用（B §2.1）
     enum Font {
-        private static func f(_ size: CGFloat, _ weight: CGFloat = 400, _ width: CGFloat = 100) -> SwiftUI.Font {
+        static func f(_ size: CGFloat, _ weight: CGFloat = 400, _ width: CGFloat = 100) -> SwiftUI.Font {
             Fonts.instrument(size, weight: weight, width: width)
         }
         static let viewTitle = f(68, 700)

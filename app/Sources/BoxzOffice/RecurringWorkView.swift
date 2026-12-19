@@ -5,15 +5,15 @@ struct RecurringWorkSection: View {
     @ObservedObject var desk: DeskModel
     let project: String
     @State private var historyOpen = false
-    @State private var creating = false
+    @State private var form: PeriodicForm?
     private var actionKey: String { "periodic-create:" + project }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Rule(color: Theme.ink)
-            RecurringWorkList(desk: desk, project: project, showingHistory: false) { creating = true }
+            RecurringWorkList(desk: desk, project: project, showingHistory: false) { form = PeriodicForm() }
             ForEach(desk.periodicKeys(actionKey), id: \.self) { key in
-                PeriodicAttempt(desk: desk, key: key)
+                PeriodicAttempt(desk: desk, key: key) { form = PeriodicForm(draft: $0) }
             }
             DisclosureGroup(tr("已暂停和已结束", "Paused and ended"), isExpanded: $historyOpen) {
                 if historyOpen {
@@ -22,12 +22,18 @@ struct RecurringWorkSection: View {
                 }
             }.font(Theme.Font.small)
         }
-        .sheet(isPresented: $creating) {
-            RecurringWorkEditor(project: project) { operation in
+        .sheet(item: $form) {
+            RecurringWorkEditor(project: project, draft: $0.draft) { operation in
                 desk.submitPeriodic(actionKey + ":" + UUID().uuidString, operation)
             }
         }
     }
+}
+
+/// 打开一次表单：空白的，或带着被拒那一次填的内容。
+private struct PeriodicForm: Identifiable {
+    let id = UUID()
+    var draft: PeriodicMutation? = nil
 }
 
 private struct RecurringWorkList: View {
@@ -95,10 +101,14 @@ private func periodicStatus(_ row: WorkRow, _ recurrence: WorkRecurrence) -> Str
 private struct PeriodicAttempt: View {
     @ObservedObject var desk: DeskModel
     let key: String
+    var edit: ((PeriodicMutation) -> Void)? = nil
 
     var body: some View {
-        if desk.actions[key] != nil {
-            ActionBox(desk: desk, key: key)
+        if let action = desk.actions[key] {
+            ActionBox(desk: desk, key: key, editAgain: edit.flatMap { edit in
+                guard case .periodic(let operation) = action.intent else { return nil }
+                return { desk.cancelAction(key); edit(operation) }
+            })
         } else {
             BoxButton(title: tr("查看未决的周期操作", "Review unresolved schedule change")) {
                 desk.openPeriodicAttempt(key)
@@ -111,7 +121,7 @@ struct RecurringWorkDetails: View {
     @ObservedObject var desk: DeskModel
     let detail: WorkDetail
     let recurrence: WorkRecurrence
-    @State private var editing = false
+    @State private var form: PeriodicForm?
     private var key: String { "periodic-edit:" + detail.row.ref }
     private var pauseKey: String { "periodic-pause:" + detail.row.ref }
     private var closeKey: String { "periodic-close:" + detail.row.ref }
@@ -128,7 +138,7 @@ struct RecurringWorkDetails: View {
         if detail.availableActions?.contains("update:schedule") == true {
             HStack {
                 if !desk.periodicActionBlocks(key, workVersion: row.version) {
-                    BoxButton(title: tr("编辑设置", "Edit schedule")) { editing = true }
+                    BoxButton(title: tr("编辑设置", "Edit schedule")) { form = PeriodicForm() }
                 }
                 if !desk.periodicActionBlocks(pauseKey, workVersion: row.version) {
                     BoxButton(title: recurrence.paused ? tr("继续", "Resume") : tr("暂停", "Pause")) {
@@ -142,7 +152,10 @@ struct RecurringWorkDetails: View {
                 }
             }
         }
-        ForEach(desk.periodicKeys(key) + desk.periodicKeys(pauseKey) + desk.periodicKeys(closeKey), id: \.self) { key in
+        ForEach(desk.periodicKeys(key), id: \.self) { key in
+            PeriodicAttempt(desk: desk, key: key) { form = PeriodicForm(draft: $0) }
+        }
+        ForEach(desk.periodicKeys(pauseKey) + desk.periodicKeys(closeKey), id: \.self) { key in
             PeriodicAttempt(desk: desk, key: key)
         }
         if !recurrence.recent.isEmpty {
@@ -159,8 +172,8 @@ struct RecurringWorkDetails: View {
                 }
             }
         }
-        VStack {}.sheet(isPresented: $editing) {
-            RecurringWorkEditor(project: row.projectRef, row: row) { operation in
+        VStack {}.sheet(item: $form) {
+            RecurringWorkEditor(project: row.projectRef, row: row, draft: $0.draft) { operation in
                 desk.submitPeriodic(key, operation)
             }
         }
@@ -189,15 +202,23 @@ private struct RecurringWorkEditor: View {
     @State private var count: String
     @State private var recipient: String
 
-    init(project: String, row: WorkRow? = nil, save: @escaping (PeriodicMutation) -> Void) {
+    /// `draft` 是刚被拒的那一次填的内容：接着改，不用从头填。
+    init(project: String, row: WorkRow? = nil, draft: PeriodicMutation? = nil, save: @escaping (PeriodicMutation) -> Void) {
         self.project = project
         self.row = row
         self.save = save
-        let settings = row?.recurrence?.settings
-        _objective = State(initialValue: row?.objective ?? "")
-        _assignee = State(initialValue: row?.assignee ?? "")
+        var settings = row?.recurrence?.settings
+        var objective = row?.objective ?? "", assignee = row?.assignee ?? ""
+        var scope = row?.scope.count == 1 ? row?.scope.first ?? "" : ""
+        switch draft {
+        case .create(_, let what, let who, let place, let filled): (objective, assignee, scope, settings) = (what, who, place, filled)
+        case .edit(_, _, let who, let place, let filled): (assignee, scope, settings) = (who, place ?? scope, filled)
+        default: break
+        }
+        _objective = State(initialValue: objective)
+        _assignee = State(initialValue: assignee)
         _temporary = State(initialValue: settings?.temporary == true)
-        _scope = State(initialValue: row?.scope.count == 1 ? row?.scope.first ?? "" : "")
+        _scope = State(initialValue: scope)
         _timezone = State(initialValue: settings?.timezone ?? TimeZone.current.identifier)
         let days = settings?.at?.days ?? Array(0...6)
         let initialCadence: Cadence = if settings?.interval != nil { .interval }
@@ -210,7 +231,7 @@ private struct RecurringWorkEditor: View {
         _runDay = State(initialValue: settings?.at?.days.first ?? 0)
         _seconds = State(initialValue: String(settings?.interval ?? 3600))
         _reporting = State(initialValue: settings?.reportAt != nil ? .clock :
-            (settings?.reportEvery != nil || row == nil ? .count : .exceptions))
+            (settings?.reportEvery != nil || settings == nil ? .count : .exceptions))
         _reportTime = State(initialValue: settings?.reportAt?.time ?? "16:00")
         let digestDays = settings?.reportAt?.days ?? Array(0...6)
         _reportDay = State(initialValue: digestDays.count == 1 ? digestDays[0] : digestDays == Array(0...6) ? 7 : 8)

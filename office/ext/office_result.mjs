@@ -14,6 +14,10 @@ const GUIDE = Object.fromEntries(
 const NO_ENDPOINT_STATE = Object.fromEntries(
 	Object.entries(RESULT_TEXT.no_endpoint_state).map(([k, e]) => [k, [e.zh, e.en]]));
 
+/** Office itself is not running: the connection was refused before anything was sent. Usually a short restart. */
+export const officeNotRunning = (res) => res?.ok === false && res.sent === false && res.error === "socket_error"
+	&& ["ENOENT", "ECONNREFUSED"].includes(res.message);
+
 // Fields the model never acts on: the adapter's concurrency baseline (the integer Work version), digests,
 // Binding/source bookkeeping and legacy fields from older Office servers.
 // Letter ids and times are not bookkeeping: they stay.
@@ -56,7 +60,8 @@ export function renderToolResult(result, locale = DEFAULT_LOCALE, options = {}) 
 		const {message_en: english, message_zh: chinese, ...fields} = result;
 		const localizedMessage = (idx ? english : chinese) || result.message;
 		// the wire message is "code: text"; the head line already names the code
-		const endpointGuide = code === "no_controlled_endpoint" && NO_ENDPOINT_STATE[result.state]?.[idx];
+		const endpointGuide = officeNotRunning(result) ? GUIDE.office_not_running[idx]
+			: code === "no_controlled_endpoint" && NO_ENDPOINT_STATE[result.state]?.[idx];
 		const msg = !endpointGuide && localizedMessage ? String(localizedMessage).replace(new RegExp(`^${code}: `), "") : "";
 		if (msg) lines.push(msg);
 		const g = endpointGuide || GUIDE[code]?.[idx];

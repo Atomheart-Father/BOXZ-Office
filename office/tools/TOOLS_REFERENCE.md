@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5.2 工具与 CLI 参考
+# BOXZ OFFICE 1.1 Preview 5.3 工具与 CLI 参考
 
 [English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [宿主接入与行为差异](HOSTS.md)
 
@@ -36,15 +36,15 @@
 
 | 工具 | 用途 | 字段 |
 |---|---|---|
-| `office_work_list` | 查 Work，接到要求先看有没有原单。role=managed 加项目可看管理清单和统筹经验。 | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
+| `office_work_list` | 查 Work，接到要求先看有没有原单；填 query 时做完的也一起找。role=managed 加项目可看管理清单和统筹经验。 | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | 打开一件 Work，看目标、材料和可用动作。助手的回执已经答了问题就直接用。临时工的交付被退回后由经理接手。复审时把 review_compare_to 交给 office_work_read 看改动。 | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | 在和用户共用的待办清单里记一件。用户的一个需求就是一件 Work，现在做不了的用 planned=true。填 parent_work_ref 和 temporary=true，便宜的临时工就在后台做其中一块，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。 | `project_ref`, `parent_work_ref`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能用 references，要续做就另建一件并关联。待审的先退回或撤回再改。 | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
+| `office_work_create` | 在和用户共用的待办清单里记一件。用户要的一件新事是大 Work，有要求、有交付、能验收；几件一起发的一个版本也算。为某件做的每一步（测试、审核、安装、发它自己的版本、再跑一轮、补修、用户看过成果要的修改）是小 Work，挂在那件下面，谁做都行，那件做完了也照样挂。现在做不了的用 planned=true。小 Work 加 temporary=true，便宜的临时工就在后台做，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
+| `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能用 references，后续要做的用 office_work_create 另建，挂在它下面。待审的先退回或撤回再改。 | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
 | `office_work_publish` | 存稿或交付成果。达到要求才用 final=true 正式交付，邮局会把交付说明送给审核人或派活的人，不用另写信汇报。退回后在原 Work 改好再交。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_withdraw` | 撤回自己还没审的提交。 | `work_ref*`, `sub_ref*` |
 | `office_work_read` | 读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。 | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | 按 Work 的要求判断这份提交。已有的证据直接用，重点查实质风险。复审先看上次的问题和这次的改动。只为影响交付的问题退回，并写清怎么复查。 | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |
-| `office_coord_respond` | 答复 Work 受阻的通知。 | `item*`, `choice*`, `reason`, `deadline` |
+| `office_coord_respond` | 答复 Work 受阻的通知，或说某个会话出事的提醒。 | `item*`, `choice*`, `reason`, `deadline` |
 
 ### 申请与授权
 
@@ -78,7 +78,7 @@
 交付、退回与再交付：
 
 ```js
-office_work_create({ project_ref: "prj-1", objective: "导出报告", acceptance: "支持 TXT",
+office_work_create({ project_ref: "prj-1", parent_work_ref: "new", objective: "导出报告", acceptance: "支持 TXT",
   assignee: "@dev.seat", reviewer: "@qa.seat", scope: "promo" })
 office_work_get({ work_ref: "prj-1/W1" })
 office_work_publish({ work_ref: "prj-1/W1", files: ["export.py"], final: true })

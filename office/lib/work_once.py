@@ -42,17 +42,22 @@ def read(conn, key):
 
 def parent_links(conn, child, *, waits):
     # One responsibility per parent: a hard prerequisite takes precedence over a collaboration link.
+    # A temporary worker also reports on a Work that was planned, handed in or done when it was sent out: its sender
+    # is waiting for the result. Delivering that Work afterwards drops the receipts left unread.
     return conn.execute(
         "SELECT r.id, p.work_ref, p.assignee_ref, p.project_ref, r.relation,"
         " (SELECT coalesce(max(seq),0) FROM work_events e WHERE e.work_ref=p.work_ref"
         " AND e.op='work.assign' AND json_extract(e.payload_json,'$.from') IS NOT json_extract(e.payload_json,'$.to'))"
         " FROM work_relations r JOIN work p ON p.work_ref=CASE WHEN r.relation='waits_for'"
         " THEN r.work_ref ELSE r.target_work_ref END"
-        " WHERE r.removed_at IS NULL AND p.state='Active' AND ((? AND r.relation='waits_for' AND r.target_work_ref=?)"
+        " WHERE r.removed_at IS NULL AND (p.state='Active' OR (r.relation='belongs_to' AND r.work_ref=?"
+        " AND EXISTS (SELECT 1 FROM meta m WHERE m.k=? AND (p.state='Planned' OR (p.state IN ('Submitted','Done')"
+        " AND json_extract(m.v,'$.sent_seq') >= (SELECT coalesce(max(seq),0) FROM work_events f"
+        " WHERE f.work_ref=p.work_ref AND f.op='work.publish')))))) AND ((? AND r.relation='waits_for' AND r.target_work_ref=?)"
         " OR (r.relation='belongs_to' AND r.work_ref=?"
         " AND NOT EXISTS (SELECT 1 FROM work_relations d WHERE d.work_ref=p.work_ref"
         " AND d.target_work_ref=r.work_ref AND d.relation='waits_for' AND d.removed_at IS NULL)))",
-        (waits, child, child))
+        (child, RUN_PREFIX + child, waits, child, child))
 
 
 def receipt_readable(core, conn, unit, child, managers):
@@ -149,6 +154,20 @@ def _delivered_work(conn, sub):
     return child if final is not None and final["sub_ref"] == sub else None
 
 
+def _last_event(conn):
+    return conn.execute("SELECT coalesce(max(seq),0) FROM work_events").fetchone()[0]
+
+
+def _did_it(conn, child, sub):
+    submitter = conn.execute("SELECT submitted_by FROM subs WHERE sub_ref=?", (sub,)).fetchone()[0]
+    return {child["assignee_ref"]} | work_result.principals(conn, submitter)
+
+
+def _by_worker(conn, ref):
+    # After a failed run somebody did the Work themselves.
+    return (read(conn, RUN_PREFIX + ref) or {"status": "blocked"})["status"] != "blocked"
+
+
 def delivery_routes(core, conn, sub, now_ts=None):
     child = _delivered_work(conn, sub)
     if child is None:
@@ -156,7 +175,8 @@ def delivery_routes(core, conn, sub, now_ts=None):
     managers = set(core._project_managers(conn, child["project_ref"]))
     routes = {}
     for edge, ref, unit, _, _, assignment in parent_links(conn, child["work_ref"], waits=False):
-        if unit == child["assignee_ref"] and not read(conn, RUN_PREFIX + child["work_ref"]):
+        # Whoever did this step already knows, whether the Work it is for names them or a position they hold.
+        if unit in _did_it(conn, child, sub) and not _by_worker(conn, child["work_ref"]):
             continue
         if receipt_readable(core, conn, unit, child, managers):
             routes[ref] = (unit, f"{DELIVERY_PREFIX}{ref}:{sub}:{edge}:{assignment}")
@@ -182,7 +202,7 @@ def _assigner_route(core, conn, sub):
         if creator is None:
             return {}
     own = work_result.principals(conn, creator)
-    told = own | {child["assignee_ref"]}
+    told = own | _did_it(conn, child, sub)
     if (creator == core._request_user() or own & {child["assignee_ref"], child["reviewer_ref"]}
             or any(link["assignee_ref"] in told for link in parent_links(conn, ref, waits=True))):
         return {}
@@ -372,7 +392,7 @@ def can_run(core, conn, actor, work, *, cycle=None):
 
 
 def public_receipt(value):
-    return {k: v for k, v in value.items() if k not in ("actor", "act_key", "run_id", "usage", "report") and not k.startswith("_")}
+    return {k: v for k, v in value.items() if k not in ("actor", "act_key", "run_id", "sent_seq", "usage", "report") and not k.startswith("_")}
 
 
 def save(conn, key, value):
@@ -469,7 +489,7 @@ class Assistant:
                 started, digest = self.core.storage.action_replay(conn, actor, ACTION, start_key, params)
                 if started is None:
                     refusal = self.endpoint.refused(exc)
-                    started = {**params, "status": "blocked", "run_id": start_key,
+                    started = {**params, "status": "blocked", "run_id": start_key, "sent_seq": _last_event(conn),
                                "reason": refusal.get("reason_code") or refusal["code"],
                                "message": refusal["message"]}
                     if not read(conn, RUN_PREFIX + ref):
@@ -546,7 +566,7 @@ class Assistant:
                     raise self.error("conflict", "这件 Work 的临时工还在运行",
                                      "A temporary worker is already running for this Work")
                 run = {**profile, "run_id": uuid.uuid4().hex, "status": "running", "expected_version": version,
-                       "work_ref": ref}
+                       "work_ref": ref, "sent_seq": _last_event(conn)}
                 if cycle is not None:
                     periodic = work_periodic.read(conn, ref)
                     if (periodic["paused"] or not periodic["active"].get("launch") or row["waiting_json"]
@@ -919,8 +939,10 @@ class RunError(RuntimeError):
 
 
 def assistant_env():
-    return {k: v for k, v in os.environ.items()
-            if not k.startswith(("OFFICE_", "POSTOFFICE_", "PI_STAFF_")) and k != "PI_SESSION_FILE"}
+    """A temporary worker has no seat or mailbox, so Office's own integrations load nothing when they see the mark."""
+    return {**{k: v for k, v in os.environ.items()
+               if not k.startswith(("OFFICE_", "POSTOFFICE_", "PI_STAFF_")) and k != "PI_SESSION_FILE"},
+            "OFFICE_TEMPORARY_WORKER": "1"}
 
 
 def write_material_index(index, materials):

@@ -50,10 +50,10 @@ def _bump(conn, row, op, payload, actor, now, act_key, sets):
 def _require_open(row, work_ref, what):
     """终结态那道门（`publish` 与 `update` 共用）：Done/Cancelled 不再改，只有 `references` 豁免。"""
     if row["state"] not in (*WORK_OPEN, WORK_PLANNED):
-        raise ResultRefused("conflict", "%s 已%s，不能再%s；后续修改请新建关联 Work"
+        raise ResultRefused("conflict", "%s 已%s，不能再%s；后续要做的另建一件小 Work，挂在它下面"
                             % (work_ref, row["state"], what),
-                            en="%s is already %s and cannot be changed any more; continue in a related "
-                               "Work" % (work_ref, row["state"]),
+                            en="%s is already %s and cannot be changed any more; record what comes next as "
+                               "a small Work under it" % (work_ref, row["state"]),
                             work_ref=work_ref, state=row["state"], reason_code="work_closed")
 
 

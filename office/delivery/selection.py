@@ -59,7 +59,7 @@ def candidates(conn, box, *, only=None, own_round=None, include_reserved=False, 
         " AND COALESCE(s.category,'to')<>'cc'" +
         (" AND s.letter_id IN (SELECT value FROM json_each(?))" if keep is not None else "") +
         # Sorted in Python: `created_at` holds both text and epoch rows, which SQLite orders apart.
-        " ORDER BY s.letter_id", (box,) if keep is None else (box, json.dumps(sorted(keep)))).fetchall()
+        " ORDER BY l.rowid", (box,) if keep is None else (box, json.dumps(sorted(keep)))).fetchall()
     drop = set() if include_reserved else set(_reserved_refs(conn, box, own_round))
     rows = [row for row in rows if row["letter_id"] not in drop]
     if formal_only:
@@ -84,10 +84,9 @@ def candidates(conn, box, *, only=None, own_round=None, include_reserved=False, 
             item = _item(row, origins)
         out.append(item)
     if not formal_only:
-        # Unparseable rows last, then oldest first, then by ref.
+        # Unparseable rows last, then oldest first. Letters of one second stay in the order they were written.
         out.sort(key=lambda item: (item["created_at"] is None,
-                                   item["created_at"] if item["created_at"] is not None else 0.0,
-                                   item["ref"]))
+                                   item["created_at"] if item["created_at"] is not None else 0.0))
     return out
 
 

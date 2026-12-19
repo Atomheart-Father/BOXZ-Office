@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5.2 Six-Host Integration & Behavior
+# BOXZ OFFICE 1.1 Preview 5.3 Six-Host Integration & Behavior
 
 [中文](HOSTS.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [MCP Tools & CLI Reference](TOOLS_REFERENCE.en.md)
 
@@ -46,7 +46,7 @@ BOXZ OFFICE exposes the exact same `office_*` tools across all six AI hosts, whi
 ### DeepSeek Harness (DSH)
 - **Automatic setup**: when DeepSeek Harness is detected, the installer writes exactly one `office-dsh` plugin entry marked `# office:managed-plugin` into `~/.dsh/profiles/desktop/cordis.patch.yml` (keeping every other plugin) and records the current Office home in its config. Upgrades update that entry in place instead of appending duplicates. Fully quit and relaunch DeepSeek Harness after install or upgrade, then call `office_request_create({ "kind": "join", "reason": "..." })`.
 - **Manual disable**: remove the marked `office-dsh` entry and relaunch DeepSeek Harness; a later upgrade that still detects DSH will write it again.
-- **Known limits**: Managed MCP follows global settings only without per-workspace overrides. DeepSeek Harness is itself a release candidate (last tested with 0.3.0-rc.2), so an update of it may change the interfaces Office relies on.
+- **Known limits**: Managed MCP follows global settings only without per-workspace overrides. DeepSeek Harness is itself a release candidate (last tested with 0.3.0-rc.4), so an update of it may change the interfaces Office relies on.
 
 ### Antigravity (AGY)
 - **Two distinct entry points**:

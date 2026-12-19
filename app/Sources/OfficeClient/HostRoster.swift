@@ -8,7 +8,7 @@ public struct HostThread: Sendable, Equatable, Identifiable {
     public var id: String { primary.bindingID }
 
     /// release.status 返回的是绑定。同一宿主会话可同时持有个人邮箱和多个岗位。
-    static func derive(_ bindings: [HostBinding]) -> [HostThread] {
+    public static func derive(_ bindings: [HostBinding]) -> [HostThread] {
         var groups: [String: [HostBinding]] = [:]
         var order: [String] = []
         for binding in bindings {
@@ -57,6 +57,17 @@ public struct HostThread: Sendable, Equatable, Identifiable {
               !thread.positionAddresses.isEmpty else { return nil }
         return thread.positionAddresses.joined(separator: " · ")
     }
+
+    /// 用量按“还连着的”和“已下线的”分开；临时工那一行算在前面。还没读到会话名单时不猜，全部算前面。
+    public static func splitUsage(_ usage: [ThreadUsage], online: [HostThread]?) -> (online: [ThreadUsage], offline: [ThreadUsage]) {
+        guard let online else { return (usage, []) }
+        let here = Set(online.flatMap { $0.bindings.map(\.bindingID) })
+        let isOnline = { (u: ThreadUsage) in u.isTemporary || u.bindingID.map(here.contains) == true }
+        return (usage.filter(isOnline), usage.filter { !isOnline($0) })
+    }
+
+    /// 这个会话收信的地址：有岗位就写岗位，没有就写个人信箱。
+    public var addresses: [String] { positionAddresses.isEmpty ? [primary.mailbox] : positionAddresses }
 
     public var title: String {
         if !positionAddresses.isEmpty { return positionAddresses.joined(separator: " · ") }

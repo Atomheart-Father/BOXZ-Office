@@ -158,6 +158,14 @@ public struct NativeResourceInventory: Decodable, Sendable {
     }
 }
 
+/// 一封仍有效的、说会话出事的提醒说的事：是哪个会话，它自己哪些 Work 没做完，哪些在等它审核（审核不能暂停）。
+public struct StopAlert: Sendable, Equatable {
+    public let session: String
+    public let works: [String]
+    public let reviews: [String]
+    public init(session: String, works: [String], reviews: [String] = []) { self.session = session; self.works = works; self.reviews = reviews }
+}
+
 public struct LetterRow: Sendable, Equatable, Identifiable {
     public let id: String
     public let from: String
@@ -176,18 +184,20 @@ public struct LetterRow: Sendable, Equatable, Identifiable {
     public var deliveryUnresolved: Bool? = nil
     /// Core 现算的“当前操作者本人箱里、仍有效且未受理的投递监督兜底告警”。只有它为 true 才出现接手动作。
     public let deliveryTakeover: Bool?
+    /// Core 现算的“这封说会话出事的提醒还有效”：出事的会话和它没做完的 Work。只有它不为 nil 才出现“让它继续 / 暂停”。
+    public let stopped: StopAlert?
     /// 这一箱看到的正文版本；修订会递增。展开正文用它做身份，刷新不改则不重读。
     public let contentVersion: Int
 
     public init(id: String, from: String, subject: String, createdAt: String, state: String,
                 letterClass: String, needsReply: Bool, accepted: Bool?, terminal: Bool?,
                 system: Bool, systemKind: String?, deliveryUnresolved: Bool? = nil,
-                deliveryTakeover: Bool? = nil, contentVersion: Int = 1) {
+                deliveryTakeover: Bool? = nil, stopped: StopAlert? = nil, contentVersion: Int = 1) {
         self.id = id; self.from = from; self.subject = subject; self.createdAt = createdAt
         self.state = state; self.letterClass = letterClass; self.needsReply = needsReply
         self.accepted = accepted; self.terminal = terminal; self.system = system
         self.systemKind = systemKind; self.deliveryUnresolved = deliveryUnresolved
-        self.deliveryTakeover = deliveryTakeover; self.contentVersion = contentVersion
+        self.deliveryTakeover = deliveryTakeover; self.stopped = stopped; self.contentVersion = contentVersion
     }
 
     /// 申请类的系统信只在"待批权限"里处理，信件列表不重复显示。批准 / 拒绝的回执照常留在信件页。
@@ -359,10 +369,17 @@ public struct WorkDetail: Sendable, Equatable {
 public struct WorkRelation: Sendable, Equatable, Hashable {
     public let target: String
     public let kind: String
+    public var note = ""
+    /// 后端说还在等。只对没结束的 Work 给。
+    public var pending = false
+
+    public init(target: String, kind: String, note: String = "", pending: Bool = false) {
+        (self.target, self.kind, self.note, self.pending) = (target, kind, note, pending)
+    }
 
     public var forwardLabel: String {
         switch kind {
-        case "waits_for": tr("等待", "Waits for")
+        case "waits_for": pending ? tr("在等", "Waiting for") : tr("等过", "Waited for")
         case "belongs_to": tr("属于", "Belongs to")
         case "based_on": tr("依据", "Based on")
         case "modifies": tr("修改", "Modifies")
@@ -532,17 +549,32 @@ public struct OfficeReads: Sendable {
     }
 
     /// 一个游标失效时只重读一次首页，把实际读取的游标交还给调用方。
-    public func projectWorkPage(projectRef: String, cursor: String?, mainOnly: Bool = false, currentOnly: Bool = false)
-        -> (cursor: String?, result: Outcome<WorkList>) {
-        func read(_ cursor: String?) -> Outcome<WorkList> {
-            workList(projectRef: projectRef, cursor: cursor, limit: mainOnly ? 30 : 200,
-                     summary: mainOnly, mainOnly: mainOnly, currentOnly: currentOnly)
-        }
+    public func projectWorkPage(projectRef: String, cursor: String?) -> (cursor: String?, result: Outcome<WorkList>) {
+        func read(_ cursor: String?) -> Outcome<WorkList> { workList(projectRef: projectRef, cursor: cursor) }
         let page = read(cursor)
         if cursor != nil, case .refused("invalid_request", _, "cursor") = page {
             return (nil, read(nil))
         }
         return (cursor, page)
+    }
+
+    /// 一个项目的全部主线，一页接一页读完。读到一半名单变了，游标会失效，就从头再读一次。
+    public func mainWork(projectRef: String, currentOnly: Bool) -> Outcome<WorkList> {
+        func all() -> Outcome<WorkList> {
+            var items: [WorkRow] = [], seen = Set<String>(), cursor: String?
+            while true {
+                let page = workList(projectRef: projectRef, cursor: cursor, summary: true, mainOnly: true, currentOnly: currentOnly)
+                guard case .ok(let list) = page else { return page }
+                items += list.items.filter { seen.insert($0.ref).inserted }
+                guard let next = list.nextCursor else {
+                    return .ok(WorkList(total: items.count, hasMore: false, items: items, nextCursor: nil, canSchedule: list.canSchedule))
+                }
+                cursor = next
+            }
+        }
+        let read = all()
+        if case .refused("invalid_request", _, "cursor") = read { return all() }
+        return read
     }
 
     /// 服务端筛选本人及现任岗位实际可审核的提交，再按候选页续读。
@@ -589,7 +621,8 @@ public struct OfficeReads: Sendable {
         guard let o = raw as? [String: Any], let rows = o[key] as? [[String: Any]] else { return nil }
         let out = rows.compactMap { r -> WorkRelation? in
             guard let t = r["work"] as? String, let k = r["relation"] as? String else { return nil }
-            return WorkRelation(target: t, kind: k)
+            return WorkRelation(target: t, kind: k, note: r["note"] as? String ?? "",
+                                pending: r["dependency_pending"] as? Bool ?? false)
         }
         return out.count == rows.count ? out : nil
     }
@@ -647,6 +680,9 @@ public struct OfficeReads: Sendable {
                                  system: system,
                                  systemKind: l["system_kind"] as? String, deliveryUnresolved: l["delivery_unresolved"] as? Bool,
                                  deliveryTakeover: l["delivery_takeover"] as? Bool,
+                                 stopped: (l["stopped"] as? [String: Any]).flatMap { s in
+                                     (s["session"] as? String).map { StopAlert(session: $0, works: s["works"] as? [String] ?? [], reviews: s["reviews"] as? [String] ?? []) }
+                                 },
                                  contentVersion: l["content_version"] as? Int ?? 1)
             }
             // 有一封读不懂就是整页读不懂：宁可"未知"，也不把少了的行当成零。

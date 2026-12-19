@@ -4,8 +4,8 @@
 
 import { OFFICE_TOOLS, startupInstructions, toolSpecs } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
-import { renderToolResult } from "../ext/office_result.mjs";
-import { claudeSessionRef, isReconnectRefusal, openSession, requestJoin, resolveLocale, sameEndpoint, splitFlags } from "../ext/office_socket.mjs";
+import { officeNotRunning, renderToolResult } from "../ext/office_result.mjs";
+import { claudeSessionRef, isReconnectRefusal, openSession, requestJoin, resolveLocale, sameEndpoint, splitFlags, temporaryWorker } from "../ext/office_socket.mjs";
 import { releaseVersion } from "../ext/office_round.mjs";
 import { askContext } from "../ext/office_host.mjs";
 import { spawnSync } from "node:child_process";
@@ -25,12 +25,7 @@ const locale = () => resolveLocale(CFG.home, CFG.locale);
 const loadedVersion = releaseVersion(import.meta.url)?.version ?? null;
 const joinTool = OFFICE_TOOLS.find(({ op }) => op === "request.create");
 const CODEX_READ_RETRY_DELAYS_MS = [100, 200, 300, 400, 500, 500];
-const UNSENT_CONNECT_ERRORS = new Set(["ENOENT", "ECONNREFUSED"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const isUnsentConnectError = (res) => Boolean(
-	res && res.ok === false && res.sent === false && res.error === "socket_error"
-	&& UNSENT_CONNECT_ERRORS.has(res.message)
-);
 
 function connect(ref) {
 	const key = surface ? ref : "";
@@ -117,13 +112,13 @@ async function handle(msg) {
 				protocolVersion: "2024-11-05",
 				capabilities: { tools: { listChanged: false } },
 				serverInfo: { name: "office-tools", version: "1.1.0" },
-				instructions: startupInstructions(locale(), await startupContext()),
+				...(temporaryWorker() ? {} : { instructions: startupInstructions(locale(), await startupContext()) }),
 			};
 		case "tools/list": {
 			// Capabilities are unknown before the first whoami, so the table is the honest full set:
 			// hiding a management entry would hide it forever (no listChanged), and authorization is
 			// decided per call by Core anyway.
-			return { tools: toolSpecs(locale()).map(mcpTool) };
+			return { tools: temporaryWorker() ? [] : toolSpecs(locale()).map(mcpTool) };
 		}
 		case "tools/call": {
 			const name = params?.name;
@@ -143,7 +138,7 @@ async function handle(msg) {
 				res = await joinEntry(params.arguments, home || CFG.home, ref);
 				joinFallback = true;
 			}
-			if (surface === "codex" && name === "office_letter_read" && isUnsentConnectError(res)) {
+			if (surface === "codex" && name === "office_letter_read" && officeNotRunning(res)) {
 				const initial = activeSession.endpoint;
 				for (const delayMs of CODEX_READ_RETRY_DELAYS_MS) {
 					await sleep(delayMs);
@@ -151,7 +146,7 @@ async function handle(msg) {
 					if (!next.office || !sameEndpoint(next.endpoint, initial)) break;
 					activeSession = next;
 					res = await activeSession.office.callTool(name, params?.arguments);
-					if (!isUnsentConnectError(res)) break;
+					if (!officeNotRunning(res)) break;
 				}
 			}
 			if (surface && !joinFallback && res?.ok !== false && !activeSession.loaded) {

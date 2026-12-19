@@ -22,10 +22,15 @@ _READ_ONLY_NOTICES = ("accepted", "cancelled", "unassigned", "review_unassigned"
 #: The same for what Office's letters are called, with the answer to a request. Left unread, they are nobody else's concern.
 _READ_ONLY_SYSTEMS = {"request.done", "request.refused", *("work." + notice for notice in _READ_ONLY_NOTICES)}
 #: Office's letters that wake their reader and leave nothing owed.
-_NOTIFY_SYSTEMS = _READ_ONLY_SYSTEMS | {"position.welcome", "position.duties_updated", "work.once", "work.cycle", "work.digest"}
+_NOTIFY_SYSTEMS = _READ_ONLY_SYSTEMS | {"position.welcome", "position.duties_updated", "work.once", "work.cycle", "work.digest",
+                                        "session.continue"}
 #: Trouble reported to whoever is next in command.
 _INCIDENT_NOTICES = ("tool.due", "model.silent", "quota.exhausted", "turn.failed",
                      "turn.interrupted", "idle.work", "delivery.unconfirmed")
+#: Letters that ask their reader to step in for somebody else. Unreceived, the matter itself moves on.
+_SUPERVISION_NOTICES = (*_INCIDENT_NOTICES, "work.blocked", "work.cycle_issue")
+#: Office's alerts about a session. What they say is the same for every reader, so the next one is given it whole.
+_SESSION_ALERTS = ("tool.due", "quota.exhausted", "turn.failed", "turn.interrupted", "idle.work")
 _APPROVAL_NOTICES = {"request.pending": "request-pending", "request.to_user": "request-to_user"}
 
 NEED_PURE_NEG = frozenset({"仅告知", "无需回复", "无需单独回复", "不用回复", "无需操作", "无需处理",
@@ -178,7 +183,7 @@ class MailOperations:
 
     def system_letter(self, *, letter_id, boxes, subject, body, need="", kind, now_ts=None,
                       fact_key=None, work_ref=None, sub_ref=None, conn=None, _observed_ctx=None, monitor_route=None,
-                      delivery_alert=None):
+                      delivery_alert=None, about=None):
         """邮局自己的系统信（闹钟、广播汇总、交接、对外发送被拒）：由持有 Core 的进程内宿主（邮差）记入同一信件账，
         发信人固定为 postoffice。不是线路操作（不在 handle 里），会话无法以它的名义发信。
         幂等 = letter_id + 正文；不是普通信（meta 标 system），不能被改撤。
@@ -200,6 +205,9 @@ class MailOperations:
             meta['monitor_route'] = monitor_route
         if delivery_alert is not None:
             meta["delivery_alert"] = delivery_alert
+        if about is not None:
+            # Whose trouble this is. Passed on unreceived, it still never goes to them.
+            meta["about"] = about
         if fact_key is not None:
             if not isinstance(fact_key, str) or not fact_key.strip():
                 raise self.CoreError("invalid_request", "fact_key 必须是非空字符串",
@@ -510,7 +518,7 @@ class MailOperations:
                     "FROM letters l JOIN letter_states s ON s.letter_id=l.letter_id "
                     "WHERE l.from_actor=? AND (s.category IS NULL OR s.category='to') "
                     "AND s.state<>'archived' AND s.retracted_at IS NULL "
-                    "ORDER BY l.created_at DESC, l.letter_id, s.box", (box,)).fetchall()
+                    "ORDER BY l.created_at DESC, l.rowid DESC, s.box", (box,)).fetchall()
                 out = []
                 for r in rows:
                     c = self._letter_content(r, r)
@@ -568,6 +576,7 @@ class MailOperations:
                     **_life,
                     "delivery_unresolved": unresolved,
                     "delivery_takeover": self._delivery_takeover_fact(row, facts, box, operator, st),
+                    "stopped": self._stop_alert(conn, row, facts, box, operator, actor),
                     "accepted_at": st["accepted_at"],
                     "accepted_channel": (st["accepted_channel"]
                                          if "accepted_channel" in st.keys() else None),
@@ -601,18 +610,18 @@ class MailOperations:
                 limit = limit or 50
                 count = conn.execute("SELECT count(*)" + where, params).fetchone()[0]
                 if cursor is not None:
-                    anchor = (conn.execute("SELECT l.created_at, l.letter_id, l.from_actor, l.meta_json"
+                    anchor = (conn.execute("SELECT l.created_at, l.rowid AS seq, l.from_actor, l.meta_json"
                                            " FROM letter_states s JOIN letters l USING(letter_id)"
                                            " WHERE s.box=? AND l.letter_id=?",
                                            (box, cursor)).fetchone() if isinstance(cursor, str) else None)
                     if anchor is None or not may_read_receipt(anchor):
                         raise self.CoreError("invalid_request", "请使用本箱列表返回的 next_cursor",
                                              en="Use this inbox's next_cursor", field="cursor")
-                    where += " AND (l.created_at,l.letter_id)<(?,?)"
-                    params.extend((anchor["created_at"], anchor["letter_id"]))
-            order = " ORDER BY l.created_at, l.letter_id"
+                    where += " AND (l.created_at,l.rowid)<(?,?)"
+                    params.extend((anchor["created_at"], anchor["seq"]))
+            order = " ORDER BY l.created_at, l.rowid"
             if paged:
-                order = " ORDER BY l.created_at DESC, l.letter_id DESC LIMIT ?"
+                order = " ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?"
                 params.append(limit + 1)
             rows = conn.execute(
                 "SELECT l.letter_id, l.from_actor, l.created_at, l.subject, l.need, l.meta_json, l.body_sha256,"
@@ -641,6 +650,7 @@ class MailOperations:
                             **self._letter_lifecycle(r, r, facts=_facts, box=box),
                             "delivery_unresolved": r["letter_id"] in unresolved,
                             "delivery_takeover": self._delivery_takeover_fact(r, _facts, box, operator),
+                            "stopped": self._stop_alert(conn, r, _facts, box, operator, actor),
                             # 受理事实的原始字段（通道 + 时间）：`terminal` 的判据就在它上面，
                             # 读侧要核"凭什么说送到了"时不必再问一次。
                             "accepted_at": r["accepted_at"],
@@ -708,13 +718,45 @@ class MailOperations:
             "SELECT from_actor, meta_json FROM letters WHERE letter_id=?", (letter_id,)).fetchone()
         if not row:
             return None
-        if cls._system_kind(row) not in _WORK_NOTICE_SYSTEMS:
+        if cls._system_kind(row) not in (*_WORK_NOTICE_SYSTEMS, "session.continue"):
             return None
         work_ref = cls._notice_work_ref(row["meta_json"])
         if not work_ref:
             return None
         work = conn.execute("SELECT project_ref FROM work WHERE work_ref=?", (work_ref,)).fetchone()
         return work["project_ref"] if work and work["project_ref"] else None
+
+    @classmethod
+    def _is_supervision(cls, row):
+        """Whether Office wrote this letter to have its reader step in for somebody else."""
+        return bool(row) and cls._system_kind(row) in _SUPERVISION_NOTICES
+
+    @classmethod
+    def _is_session_alert(cls, row):
+        """Whether this is one of Office's alerts about a session, which reads the same to whoever gets it."""
+        return bool(row) and cls._system_kind(row) in _SESSION_ALERTS
+
+    @classmethod
+    def _supervision_subject(cls, conn, letter_id):
+        """Whom one of Office's supervision letters is about. Unreceived, it is never passed on to them."""
+        row = conn.execute("SELECT from_actor, meta_json FROM letters WHERE letter_id=?",
+                           (letter_id,)).fetchone() if isinstance(letter_id, str) and letter_id else None
+        if not cls._is_supervision(row):
+            return ()
+        kind, meta = cls._system_kind(row), letter_meta(row["meta_json"])
+        route = meta.get("monitor_route")
+        about = [meta.get("about"), route.get("actor") if isinstance(route, dict) else None]
+        if kind in ("work.blocked", "work.cycle_issue") and (work_ref := cls._notice_work_ref(row["meta_json"])):
+            work = conn.execute("SELECT assignee_ref FROM work WHERE work_ref=?", (work_ref,)).fetchone()
+            about.append(work and work["assignee_ref"])
+        if not any(about) and kind in ("idle.work", "turn.interrupted") and isinstance(meta.get("fact_key"), str):
+            # Written before these letters said whom they are about: the session that still holds the fact.
+            about.extend(actor for (actor,) in conn.execute(
+                "SELECT b.actor FROM bindings b JOIN binding_state s ON s.binding_id=b.binding_id"
+                " AND s.generation=b.generation AND s.key='turn_monitor' AND json_valid(s.value_json)"
+                " JOIN json_each(s.value_json, ?) e WHERE e.key=?",
+                ("$.idle_facts" if kind == "idle.work" else "$.interruption_facts", meta["fact_key"])))
+        return tuple(dict.fromkeys(who for who in about if isinstance(who, str) and who))
 
     _DELIVERY_ALERT_TIMEOUT = 20 * 60
 
@@ -757,7 +799,7 @@ class MailOperations:
         A paused session keeps its own mail too. Only trouble it was told about as a supervisor, or blocked Work, moves on."""
         system = cls._system_kind(row) if row else None
         if paused:
-            return system not in (*_INCIDENT_NOTICES, "work.blocked", "work.cycle_issue")
+            return not cls._is_supervision(row)
         return system in _READ_ONLY_SYSTEMS
 
     @classmethod
@@ -781,6 +823,44 @@ class MailOperations:
         if row["letter_id"] != cls._delivery_alert_letter_id(unit, ref, operator):
             return False
         return bool((facts or {}).get("_derived_alerts", {}).get(row["letter_id"]))
+
+    @classmethod
+    def _session_alert_ref(cls, conn, row):
+        """The alert about a session this letter is, or passes on; None for any other letter."""
+        ref = row["letter_id"]
+        if alert := cls._delivery_alert_origin(row):
+            ref = alert.get("ref")
+            row = conn.execute("SELECT from_actor, meta_json FROM letters WHERE letter_id=?", (ref,)).fetchone()
+        return ref if cls._is_session_alert(row) else None
+
+    @classmethod
+    def _session_alert_about(cls, conn, row):
+        """The session an alert, or a copy passed on, is about; None for any other letter."""
+        ref = cls._session_alert_ref(conn, row)
+        return next(iter(cls._supervision_subject(conn, ref)), None) if ref else None
+
+    @classmethod
+    def _stop_alert(cls, conn, row, facts, reader, operator=None, actor=None):
+        """What a current alert about a session leaves its reader to decide: the session, its own Work still
+        undone in the projects the reader answers for, and what waits there for its review. None otherwise.
+
+        The same for every such alert, and for one passed on, whose new reader decides in the same way."""
+        if not (facts or {}).get("_derived_alerts", {}).get(row["letter_id"]):
+            return None
+        if conn.execute("SELECT 1 FROM letter_states WHERE letter_id=? AND box=? AND state='archived'",
+                        (row["letter_id"], reader)).fetchone():
+            return None                              # Put away: its reader has dealt with it.
+        session = cls._session_alert_about(conn, row)
+        if not session or session == actor:
+            return None                              # Nobody decides an alert about themselves.
+        from delivery.coord import supervisors
+        from work_runnable import runnable_work
+        undone = sorted(
+            (item["action"] == "review", item["work_ref"])
+            for item in runnable_work(conn, session, person=cls._request_person(conn, session))["items"]
+            if reader in supervisors(cls, conn, item["project_ref"], about=(session,), operator=operator))
+        return {"session": session, "works": [ref for reviewing, ref in undone if not reviewing],
+                "reviews": [ref for reviewing, ref in undone if reviewing]}
 
     @classmethod
     def _delivery_alert_window(cls, conn, window=None):
@@ -879,8 +959,12 @@ class MailOperations:
         win = cls._delivery_alert_window(conn, window)
         op = cls._delivery_alert_operator(operator)
         project, superiors = cls._command_scope(conn, unit)
-        chain = cls._chain_of_command(conn, cls._delivery_alert_work_project(conn, orig_ref) or project,
-                                      first=superiors, about=(unit,), operator=op)
+        subject = cls._supervision_subject(conn, orig_ref)
+        alert = subject and cls._is_session_alert(conn.execute(
+            "SELECT from_actor, meta_json FROM letters WHERE letter_id=?", (orig_ref,)).fetchone())
+        chain = cls._chain_of_command(conn, cls._delivery_alert_work_project(conn, orig_ref) or project, first=superiors,
+                                      about=(unit, *subject), operator=op,
+                                      trouble=subject[0] if alert else None)
         managers = [name for tier, name in chain if tier != cls.USER]
         if cls._delivery_boss_taken_over(conn, unit, orig_ref, op):
             return {"managers": managers, "fallback": True, "boss_taken": True,
@@ -1066,7 +1150,7 @@ class MailOperations:
                                 if (isinstance(entry := entries.get(item['work_ref']), dict)
                                     and entry.get('fact') == row['fact']
                                     and entry.get('fingerprint') == cls._idle_fingerprint(item))}
-                if supervises(manager, projects, (True, False) if kind == 'interruption_facts' else (True,)):
+                if supervises(manager, projects):
                     valid[row['fact']] = row['host_session_ref']
             record_origins(refs, valid)
 

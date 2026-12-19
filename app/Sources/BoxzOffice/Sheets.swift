@@ -49,15 +49,22 @@ struct OfflineConfirm: View {
             }
             if draft.bindings.contains(where: { $0.generation == nil }) { Text(tr("会话信息不完整，请刷新后再试", "Session details are incomplete; refresh and try again")).font(Theme.Font.small) }
             if desk.offlineStarted { tally.padding(.bottom, 8) }
-            ForEach(draft.bindings) { b in
-                let key = "unbind:" + b.bindingID
+            // 一个会话一行；它的个人信箱和每个岗位各有一份回执，分别列在下面。
+            ForEach(HostThread.derive(draft.bindings)) { thread in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 10) {
-                        Text(desk.seatName(b.mailbox)).font(Theme.Font.bodyBold).lineLimit(1)
-                        Text(hostName(b.harness)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        Text(thread.addresses.map(desk.seatName).joined(separator: " · ")).font(Theme.Font.bodyBold).lineLimit(1)
+                        Text(hostName(thread.primary.harness)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
                     }
-                    if let a = desk.actions[key] { status(a, key) }
-                    if desk.offlineFinished, isOnline(b) { Text(tr("仍在线", "Still online")).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
+                    ForEach(thread.bindings) { b in
+                        if let a = desk.actions["unbind:" + b.bindingID] {
+                            if thread.bindings.count > 1 { Text(desk.seatName(b.mailbox)).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
+                            status(a, "unbind:" + b.bindingID)
+                        }
+                    }
+                    if desk.offlineFinished, thread.bindings.contains(where: isOnline) {
+                        Text(tr("仍在线", "Still online")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                    }
                 }
                 .padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .bottom) { Rule() }
@@ -79,7 +86,12 @@ struct OfflineConfirm: View {
 
     /// 按每项的确切回执分类。
     private var tally: some View {
-        let counts = OfflineSummary(phases: draft.bindings.map { desk.actions["unbind:" + $0.bindingID]?.phase })
+        // 按会话数：全办完才算一个"已下线"，否则算它还没办完的那几份。
+        let counts = OfflineSummary(phases: HostThread.derive(draft.bindings).flatMap { thread in
+            let all = thread.bindings.map { desk.actions["unbind:" + $0.bindingID]?.phase }
+            let open = all.filter { OfflineSummary(phases: [$0]).done == 0 }
+            return open.isEmpty ? Array(all.prefix(1)) : open
+        })
         let parts = [(counts.done, tr("已下线", "Offline")), (counts.pending, tr("待批准", "Pending")), (counts.accepted, tr("已受理", "Accepted")),
                      (counts.refused, tr("被拒", "Refused")), (counts.unknown, tr("未知", "Unknown")), (counts.sending, tr("发送中", "Sending")),
                      (counts.unsent, tr("未发", "Not sent"))]

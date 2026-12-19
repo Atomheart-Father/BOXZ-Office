@@ -68,6 +68,7 @@ class Telegram:
         self._log = log
         self._lock = threading.Lock()  # Guards the saved connection, which the App and the loop both change.
         self._stop = threading.Event()
+        self._turn = threading.Lock()  # One loop at a time, so a letter being sent is never sent by the next loop too.
         self._error = ""
         try:
             self._saved = json.loads(self.path.read_text("utf-8"))
@@ -155,6 +156,16 @@ class Telegram:
 
     # ---------------------------------------------------------------- one loop: letters out, messages in
     def _run(self, stop, saved):
+        # A pause lifted at once starts this loop while the one before may still be sending a letter it has not marked.
+        while not self._turn.acquire(timeout=0.2):
+            if stop.is_set():
+                return
+        try:
+            self._loop(stop, saved)
+        finally:
+            self._turn.release()
+
+    def _loop(self, stop, saved):
         offset, menu = 0, False
         while not stop.is_set():
             try:
@@ -202,16 +213,21 @@ class Telegram:
     def _send_new(self, stop, saved):
         core, boss = self.core, self.core._request_user()
         with core._txn(read_only=True) as conn:
-            letters = [(row["seq"], row["letter_id"], core._shown_as(conn, row["from_actor"]),
-                        core._letter_content(row, row), letter_wakes(row, row),
-                        letter_meta(row["meta_json"]).get("system")) for row in conn.execute(
+            rows = conn.execute(
                 "SELECT l.rowid AS seq, l.*, s.category, s.content_override_json, s.content_version"
                 " FROM letters l JOIN letter_states s USING(letter_id) WHERE l.rowid>? AND s.box=?"
-                " AND s.state='delivered' AND s.retracted_at IS NULL ORDER BY l.rowid LIMIT 20", (saved["seen"], boss))]
-        for seq, letter_id, sender, content, wakes, system in letters:
+                " AND s.state='delivered' AND s.retracted_at IS NULL ORDER BY l.rowid LIMIT 20", (saved["seen"], boss)).fetchall()
+            facts = core._mail_facts(conn, rows, box=boss, operator=boss)
+            letters = [(row["seq"], row["letter_id"], core._shown_as(conn, row["from_actor"]),
+                        core._letter_content(row, row), letter_wakes(row, row),
+                        letter_meta(row["meta_json"]).get("system"), core._stop_alert(conn, row, facts, boss, boss)) for row in rows]
+        for seq, letter_id, sender, content, wakes, system, stopped in letters:
             if stop.is_set():
                 return
             ref, buttons, need = letter_id, (), content["need"]
+            if stopped:                                      # A session stopped: the same two answers as in the App.
+                # A button carries 64 bytes at most and a letter's id can be longer: its number in the ledger is sent.
+                buttons = [(what, f"{what} #{seq}") for what in ("continue", "pause") if what == "continue" or stopped["works"]]
             if system == "request.pending":
                 asked = next((r for r in self._as_boss("request.list", limit=100)["requests"] if r["can_decide"] and
                               core._request_notice_id("pending", r["request_ref"], boss, r["version"])[1] == letter_id), None)
@@ -292,20 +308,32 @@ class Telegram:
             self._say(saved, text, title=title, reply_markup={"inline_keyboard": rows})
 
     def _tapped(self, saved, data, message_id, key):
-        """Approve and refuse work as in the App: press, add a reason if you like, confirm."""
+        """Requests and alerts about a session are decided as in the App: press, add a reason if you like, confirm."""
         if data.startswith("@"):
             self._say(saved, self._text("write").format(to=data), data, reply_markup={"force_reply": True})
             return
         data = data.split(" ")
-        step, ref = data[0], data[1]
-        if step in ("approve", "refuse"):
+        step, ref = data[0], " ".join(data[1:2])
+        if step in ("approve", "refuse", "continue", "pause"):
+            named = "" if step in ("continue", "pause") else " " + ref       # A letter's number says nothing to a reader.
             self._say(saved, self._text("confirm_" + step).format(ref=ref), " ".join(data),
-                      [("confirm", "confirm " + " ".join(data)), ("cancel", f"cancel {ref}")])
+                      [("confirm", "confirm " + " ".join(data)), ("cancel", "cancel" + named)])
             return
-        done = self._decide(*data[1:], "", key) if step == "confirm" else self._text("cancelled").format(ref=ref)
+        done = (self._decide(*data[1:3], " ".join(data[3:4]), "", key) if step == "confirm"
+                else self._text("cancelled" if ref else "undecided").format(ref=ref))
         self._say(saved, done, method="editMessageText", message_id=message_id)
 
     def _decide(self, decision, ref, version, reason, key):
+        if decision in ("continue", "pause"):
+            if ref.startswith("#") and ref[1:].isdigit():
+                with self.core._txn(read_only=True) as conn:
+                    found = conn.execute("SELECT letter_id FROM letters WHERE rowid=?", (int(ref[1:]),)).fetchone()
+                ref = found[0] if found else ref
+            done = self._as_boss("coord.respond", item=ref, choice=decision, reason=reason, act_key=key)
+            if decision == "continue":
+                return self._text("continue_done")
+            return " ".join(self._text(key).format(works=", ".join(refs)) for key, refs in (
+                ("pause_done", done["works"]), ("pause_left", done["reviews"])) if refs)
         done = self._as_boss("request.decide", request_ref=ref, decision=decision, reason=reason,
                              expected_version=int(version), act_key=key)
         if not done.get("already_decided"):
@@ -323,11 +351,18 @@ class Telegram:
             ref = (about.get("text") or "").rsplit("\n", 1)[-1].strip()
             if deciding := re.fullmatch(r"(approve|refuse) (\S+) (\d+)", ref):
                 return self._decide(*deciding.groups(), text, key)
+            if deciding := re.fullmatch(r"(continue|pause) (\S+)", ref):
+                return self._decide(*deciding.groups(), "", text, key)
             if re.fullmatch(r"HR-\d+", ref):
                 return self._text("use_buttons")
             if ref.startswith("@"):
                 return self._new_letter(ref, text, key)
             letter = self._as_boss("letter.read", letter_id=ref, include_archived=True, limit=1)["letter"]
+            with self.core._txn(read_only=True) as conn:     # An alert about a session: the words go to that session.
+                row = conn.execute("SELECT * FROM letters WHERE letter_id=?", (ref,)).fetchone()
+                session = self.core._session_alert_about(conn, row)
+            if session:
+                return self._new_letter(session, text, key)
             self._as_boss("letter.send", reply_to=ref, subject="Re: " + letter["subject"].removeprefix("Re: "), body=text,
                           intent="request", act_key=key)
             return self._text("sent")

@@ -1078,8 +1078,8 @@ class Storage:
 
     @staticmethod
     def record_action(conn, actor, op, act_key, digest, result, now_ts):
-        created_at = (time.strftime("%Y-%m-%d %H:%M:%S") if now_ts is None else
-                      time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts)))
+        # One clock for the ledger and everything it is compared with.
+        created_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() if now_ts is None else now_ts))
         conn.execute(
             "INSERT INTO actions(actor, op, act_key, param_digest, result_json, created_at)"
             " VALUES(?,?,?,?,?,?)",

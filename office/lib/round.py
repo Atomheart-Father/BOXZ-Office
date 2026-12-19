@@ -321,6 +321,9 @@ class RoundOperations:
             args += (json.dumps(only),)
         released = [r["ref"] for r in conn.execute("SELECT ref FROM round_ref" + where, args)]
         conn.execute("UPDATE round_ref SET ref_state='released'" + where, args)
+        if released:
+            from delivery import due
+            due.look_sooner(conn, time.time(), unit=conn.execute("SELECT box FROM round WHERE token=?", (token,)).fetchone()[0])
         return released
 
     def _round_not_in_unit(self, token):

@@ -57,8 +57,9 @@ export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
 			try {
 				const root = realpathSync(process.env.OFFICE_TEST_ROOT);
 				for (const path of [socketPath, tokenPath].filter(Boolean)) {
-					// Bun on macOS cannot realpath an actual Unix socket. Resolve its parents; leaf symlinks still use realpath.
-					const actual = lstatSync(path).isSocket() ? join(realpathSync(dirname(path)), basename(path)) : realpathSync(path);
+					// Bun on macOS cannot realpath an actual Unix socket, nor anyone one that is gone. Resolve its parents; leaf symlinks still use realpath.
+					const leaf = lstatSync(path, { throwIfNoEntry: false });
+					const actual = !leaf || leaf.isSocket() ? join(realpathSync(dirname(path)), basename(path)) : realpathSync(path);
 					const location = relative(root, actual);
 					if (isAbsolute(location) || location === ".." || location.startsWith(`..${sep}`))
 						throw new Error("test endpoint outside OFFICE_TEST_ROOT");
@@ -244,6 +245,9 @@ export function createOfficeSocket({ socketPath, tokenFile, timeouts } = {}) {
 		},
 	};
 }
+
+/** Office started this process for one job and delivers its result itself: no seat, no mailbox, no Office tools. */
+export const temporaryWorker = () => process.env.OFFICE_TEMPORARY_WORKER === "1";
 
 /** The Office home: named, inherited, or the default. */
 export const officeHome = (home) => home || process.env.POSTOFFICE_HOME || join(homedir(), "office11");

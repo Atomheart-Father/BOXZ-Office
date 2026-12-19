@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5.2 统一发布与安装说明
+# BOXZ OFFICE 1.1 Preview 5.3 统一发布与安装说明
 
 暂存需 Git、Node、Bun、Python 3.12+，构建 macOS App 另需 Xcode。安装只使用当前用户和所选 Office home。
 

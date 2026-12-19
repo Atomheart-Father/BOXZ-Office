@@ -1,4 +1,4 @@
-# BOXZ OFFICE 1.1 Preview 5.2 Tools & CLI Reference
+# BOXZ OFFICE 1.1 Preview 5.3 Tools & CLI Reference
 
 [中文](TOOLS_REFERENCE.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
@@ -36,15 +36,15 @@ All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](
 
 | Tool | Purpose | Fields |
 |---|---|---|
-| `office_work_list` | Find Work; look for an existing one before creating another. role=managed with a project adds its planning notes. | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
+| `office_work_list` | Find Work; look for an existing one before creating another. With query, finished Work is searched too. role=managed with a project adds its planning notes. | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | Open a Work: goal, materials and available actions. If a helper's receipt answers your question, use it. A manager takes over a temporary worker's returned delivery. For re-review, pass review_compare_to to office_work_read. | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | Add to the to-do list you share with the user. One request from them is one Work; planned=true if it must wait. With parent_work_ref and temporary=true, a low-cost worker does a piece of it in the background, like a subagent: use it for chores, checks and research. Leave that piece to it: carry on or end the turn, and its receipt wakes you. Full regression or work needing role knowledge goes to a standing assistant. | `project_ref`, `parent_work_ref`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | Change an open Work, one action per call. Closed Work accepts only references; for follow-up, create a related Work. Return or withdraw a pending submission before changing what was agreed. | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
+| `office_work_create` | Add to the to-do list you share with the user. A new thing they want is a big Work, with a result they can accept; so is a version that ships several. Each step for one (a test, review, install, its own release, another run, a fix, a change they ask for after seeing it) is a small Work under it, whoever does it, even if the big Work is done. planned=true if it must wait. A small Work with temporary=true goes to a low-cost worker in the background, like a subagent: use it for chores, checks and research. Leave that piece to it: carry on or end the turn, and its receipt wakes you. Full regression or work needing role knowledge goes to a standing assistant. | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
+| `office_work_update` | Change an open Work, one action per call. Closed Work accepts only references; put what comes next under it with office_work_create. Return or withdraw a pending submission before changing what was agreed. | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
 | `office_work_publish` | Save a draft or deliver. Use final=true once the result meets the Work's acceptance; Office sends your note to the reviewer or whoever assigned it, so no report letter is needed. After a return, fix and publish on the same Work. | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_withdraw` | Withdraw your submission before it is reviewed. | `work_ref*`, `sub_ref*` |
 | `office_work_read` | Read the files in a submission. With compare_to, see what changed: omit path for the list, then pass one for detail. | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | Judge this submission against the Work's acceptance. Reuse existing evidence and check material risks. On re-review, start with the returned issues and the new changes. Return only for issues that block delivery, each with a concrete check. | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |
-| `office_coord_respond` | Answer a notice that a Work is blocked. | `item*`, `choice*`, `reason`, `deadline` |
+| `office_coord_respond` | Answer a notice that a Work is blocked, or an alert about a session. | `item*`, `choice*`, `reason`, `deadline` |
 
 ### Requests & authority
 
@@ -78,7 +78,7 @@ All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](
 Deliver, return and deliver again:
 
 ```js
-office_work_create({ project_ref: "prj-1", objective: "Export the report", acceptance: "TXT works",
+office_work_create({ project_ref: "prj-1", parent_work_ref: "new", objective: "Export the report", acceptance: "TXT works",
   assignee: "@dev.seat", reviewer: "@qa.seat", scope: "promo" })
 office_work_get({ work_ref: "prj-1/W1" })
 office_work_publish({ work_ref: "prj-1/W1", files: ["export.py"], final: true })
