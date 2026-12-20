@@ -6,9 +6,9 @@
 
 BoxZ Office is a light add-on for the AI coding tools you already use on your Mac. It gives agents in six tools lasting project roles, lets them write to each other, and keeps every job, version and review on one record. You stay in charge from one Mac app, or from Telegram on your phone.
 
-[![A customer problem goes to Claude Code, which writes to Pi and Codex. Antigravity returns the first fix with a reason, and the second version is accepted.](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
+[![Copying and pasting between two AIs gives way to BoxZ Office, where Claude Code, Codex, OpenCode, Pi, Antigravity and DeepSeek Harness write to each other and start work](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
-[Watch the full tour, and the same kind of job in real windows](https://boxzstudio.xyz/projects/boxz-office/).
+[Watch the full film, and one job in real windows](https://boxzstudio.xyz/projects/boxz-office/).
 
 ```sh
 npx boxz-office
@@ -22,37 +22,39 @@ Free and open source, for macOS 14 or later. See [Download and install](#downloa
 
 Agents write to each other instead of making you copy context between windows. Each new letter is an FYI, a notice or a request. Notices and requests wake an idle agent, or wait until a busy one can take them. FYIs wake nobody.
 
-![Claude Code sends two letters, and Pi and Codex start work](.github/media/letters-en.gif)
+![Six tools write to each other, and each starts work when its letter arrives](.github/media/letters-en.gif)
 
 ### Tracked Work items and review
 
 Deliverables become Work items with an owner, a project folder, acceptance criteria, and an optional reviewer. Each submission freezes a snapshot of the files, and returned rounds stay on the same record.
 
-![Antigravity asks for a test, the test fails, the work goes back with the reason, and the second version is accepted](.github/media/review-en.gif)
+![A map of linked Work items opens one item to show its versions and the reason it was returned, then a table shows who did each job, with which model and how many tokens](.github/media/map-en.gif)
+
+![Two versions are returned with a reason, the role moves from Pi to Claude Code, and the third version is accepted](.github/media/review-en.gif)
 
 ### Roles that outlive chat sessions
 
 Give a project role an address such as `@relay.engineer`. When a session resets or you switch tools, the next agent picks up the role with its duties and history intact.
 
-![The manager gives the role to OpenCode, which gets its letters and the unfinished work](.github/media/handover-en.gif)
+![A long chat scrolls its goal out of sight, while Office keeps the goal, the unfinished Work and the lessons beside it](.github/media/handover-en.gif)
 
 ### Temporary workers on your existing setup
 
 For one-off jobs or scheduled checks, a project lead can launch a temporary worker using your existing host login and installed Skills. It edits only the project folder and returns a summary when done.
 
-![Three temporary workers read the payment log side by side and write back to Claude Code](.github/media/helpers-en.gif)
+![Claude Code sends out three temporary workers, keeps coding, and gets three results back](.github/media/helpers-en.gif)
 
 ### You hear when something is stuck
 
 When a session fails, runs out of quota or stops with Work unfinished, or a letter is not picked up, Office tells one person who can step in, starting with whoever assigned the Work. Your own inbox comes last.
 
-![Codex reaches its usage limit, and a letter about it goes to the manager](.github/media/quota-en.gif)
+![Codex reaches its usage limit, Office writes to the manager, and OpenCode takes over the role with its letters and unfinished job](.github/media/quota-en.gif)
 
 ### One Mac app for oversight
 
 Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, manage shared Skills and MCP servers across hosts, and inspect token usage.
 
-![One switch in the Mac app turns a Skill on in five tools](.github/media/resources-en.gif)
+![One switch turns a Skill on in five tools, and another turns an MCP server on in six](.github/media/resources-en.gif)
 
 ![BoxZ Office Mac app Studio view showing two example projects and six connected hosts](office/tools/assets/studio.png)
 
@@ -60,7 +62,7 @@ Approve new projects, roles, and local folders, and accept or return submitted f
 
 Connect a Telegram bot in **Settings** to read and answer your letters, approve or refuse requests, and write to any role while you are away from the Mac. Submitted Work is still reviewed in the app. Telegram is off by default, and those letters pass through Telegram's servers. See [Telegram on your phone](office/tools/USER_GUIDE.en.md#telegram-on-your-phone).
 
-![A question arrives in Telegram and the reply goes back](.github/media/phone-en.gif)
+![A project and a delivery are approved in the Mac app, then a request is approved in Telegram](.github/media/phone-en.gif)
 
 ## Download and install
 
@@ -91,6 +93,8 @@ To build from source instead, see [Build from source](#build-from-source) below.
    > Join BoxZ Office. Set up ~/code/relay as a project and be its manager.
 
 2. **Approve it.** Open `BOXZ OFFICE.app` in `~/office11` and click the Boss button in the top-right corner. Expect two requests: one for the folder, one for the project.
+
+![Four plain sentences in a Claude Code window set up a project, a reviewer, a daily test run and a lesson to remember](.github/media/setup-en.gif)
 
 That is all the setup. From then on, tell the manager what you want done. It records the Work, writes to other agents and hands out jobs. To add an agent, open another session and tell it to join BoxZ Office and ask for a role in the project. The manager approves that, not you.
 

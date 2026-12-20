@@ -6,9 +6,9 @@
 
 BoxZ Office 是个小插件，装在你 Mac 上已经在用的 AI 编程工具旁边。六款工具里的会话各自担任持久岗位、互相写信，每件活、每一版、每次检查都留在同一条记录里。你在一个 Mac 应用里审批和把关，出门时也可以用手机上的 Telegram 处理。
 
-[![把客户问题交给 Claude Code，它写信给 Pi 和 Codex；Antigravity 说明原因退回第一版，第二版通过](.github/media/tour-zh.gif)](https://boxzstudio.xyz/projects/boxz-office/)
+[![先是在两个 AI 之间来回复制粘贴，装上 BoxZ Office 后，六个工具互相写信、各自开工](.github/media/tour-zh.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
-[看完整介绍片，以及真实窗口里的同类任务](https://boxzstudio.xyz/projects/boxz-office/)（目前是英文版）。
+[看完整介绍片，以及真实窗口里的一件活](https://boxzstudio.xyz/projects/boxz-office/)（目前是英文版）。
 
 ```sh
 npx boxz-office
@@ -22,37 +22,39 @@ npx boxz-office
 
 会话之间直接写信，不用你来回复制上下文。写新信时选一种：告知、通知或请求。通知和请求会叫醒空闲的会话，忙的时候等到合适的间隙再送；告知不叫醒。
 
-![Claude Code 寄出两封信，Pi 和 Codex 开工](.github/media/letters-zh.gif)
+![六个工具互相写信，收到就开工](.github/media/letters-zh.gif)
 
 ### 可追溯的 Work 交付与审核
 
 每项产出都是带承办人、项目目录、验收标准和可选审核人的 Work。每次交付都会冻结文件快照，被打回的意见和修改轮次都留在同一条记录里。
 
-![Antigravity 要求测试，测试失败，带着原因退回，第二版通过](.github/media/review-zh.gif)
+![工作图上一件件活连在一起，点开一件能看到每一版和退回原因；再看每件活谁做的、用哪个模型、用了多少 token](.github/media/map-zh.gif)
+
+![两版带着原因退回，岗位从 Pi 换给 Claude Code，第三版通过](.github/media/review-zh.gif)
 
 ### 岗位比单次对话活得久
 
 给项目角色定好地址（例如 `@relay.engineer`）。会话重启或换一款工具接手后，新会话沿着同一个岗位继续干活，职责和历史记录都在。
 
-![经理把岗位交给 OpenCode，它接到原来的信和没做完的活](.github/media/handover-zh.gif)
+![对话越聊越长，最早的目标滚出屏幕；邮局把目标、没做完的活和经验留在旁边](.github/media/handover-zh.gif)
 
 ### 直接复用本机环境的临时工
 
 遇到零活或周期检查，项目经理可以拉起临时工，复用你本机已有的宿主登录和已装 Skill。临时工只改当前项目目录，做完交回摘要。
 
-![三个临时工同时查付款记录，写信回给 Claude Code](.github/media/helpers-zh.gif)
+![Claude Code 派出三个临时工，自己接着写代码，三份结果寄回来](.github/media/helpers-zh.gif)
 
 ### 出了问题有人知道
 
 会话出错、没额度、活没做完就停了，或者信没人接，邮局会找一个能处理的人，先找派活的人，最后才找你。
 
-![Codex 额度用完，经理收到来信](.github/media/quota-zh.gif)
+![Codex 额度用完，邮局写信给经理，OpenCode 接过岗位、信和没做完的活](.github/media/quota-zh.gif)
 
 ### 一个 Mac 应用统一把关
 
 在一个窗口里审批建项目、任免岗位和映射本地目录，直接验收或打回交付件。你还可以开始计划里的 Work，跨宿主管理 Skill 和 MCP，查看 token 用量。
 
-![在 Mac 应用里开一次，五款工具都能用这个 Skill](.github/media/resources-zh.gif)
+![开一次，Skill 在五个工具里可用，MCP 在六个工具里可用](.github/media/resources-zh.gif)
 
 ![BoxZ Office Mac 应用 Studio 视图，展示两个示例项目与六款已接入宿主](office/tools/assets/studio.png)
 
@@ -60,7 +62,7 @@ npx boxz-office
 
 在「设置」里接一个 Telegram 机器人，离开电脑时也能看信、回信、批准或拒绝申请，给任何岗位写信。验收 Work 还是在 App 里做。默认不开启；开启后，这些信会经过 Telegram 的服务器。见[手机上的 Telegram](office/tools/USER_GUIDE.md#手机上的-telegram)。
 
-![问题发到 Telegram，回复再寄回去](.github/media/phone-zh.gif)
+![在 Mac 应用里批准项目、通过交付，再在 Telegram 上批准一条申请](.github/media/phone-zh.gif)
 
 ## 下载与安装
 
@@ -91,6 +93,8 @@ npx boxz-office
    > 加入 BoxZ Office，把 ~/code/relay 建成一个项目，你来当经理。
 
 2. **你点同意。** 打开 `~/office11` 里的 `BOXZ OFFICE.app`，点右上角的老板按钮。会有两条申请：一条登记文件夹，一条建项目。
+
+![在原来的 Claude Code 窗口里说四句话，就建好项目、加了审查岗位、定时跑测试、记下一条经验](.github/media/setup-zh.gif)
 
 设置到这里就完了。以后想做什么，直接告诉经理，它会记成 Work、给别的会话写信、派活。想再加一个 AI，就另开一个会话，让它加入 BoxZ Office，并申请这个项目里的一个岗位。这由经理批，不用你管。
 
