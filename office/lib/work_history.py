@@ -11,6 +11,7 @@ EVENT_ZH = {
     "work.assign": "改派",
     "work.reviewer": "改审核安排",
     "work.edit": "改约定",
+    "work.place": "改挂到别处",
     "work.references": "补材料",
     "work.wait": "写等待说明",
     "work.continue": "解除等待",
@@ -28,6 +29,7 @@ EVENT_EN = {
     "work.assign": "reassigned",
     "work.reviewer": "changed the review arrangement",
     "work.edit": "edited the goal",
+    "work.place": "changed which big Work this is for",
     "work.references": "added material",
     "work.wait": "declared a wait",
     "work.continue": "cleared the wait",
@@ -50,7 +52,7 @@ def _payload(raw):
     return got if isinstance(got, dict) else {}
 
 
-def events(conn, work_ref, *, loc="zh"):
+def events(conn, work_ref, *, loc="zh", may_read=None):
     """这件 Work 的每一次受控动作，按发生顺序。
 
     每一步给：序号、时刻、谁、op、一句话、以及那一步真正指向的东西（`ref` / `review_ref`）。
@@ -99,6 +101,10 @@ def events(conn, work_ref, *, loc="zh"):
                 step["evidence"] = p["evidence"]
         elif op in ("work.wait", "work.continue"):
             step["waiting"] = p.get("waiting")
+            if awaited := [ref for ref in p.get("waits_for") or () if may_read is None or may_read(ref)]:
+                step["waiting"] = {"on": "、".join(awaited)}
+        elif op == "work.place" and p.get("parent_work_ref") and (may_read is None or may_read(p["parent_work_ref"])):
+            step["to"] = p["parent_work_ref"]
         elif op == "work.references":
             step["added"] = p.get("added") or []
             step["removed"] = p.get("removed") or []
@@ -274,9 +280,10 @@ def attribute_usage(conn, actor=None, since=""):
             "SELECT work_ref, actor, iif(op='work.review','reviewer','assignee') AS role,"
             " CAST(strftime('%s',acted_at,'utc') AS INTEGER) AS ended,"
             " (SELECT CAST(strftime('%s',p.acted_at,'utc') AS INTEGER) FROM work_events p WHERE p.work_ref=e.work_ref"
-            " AND p.seq<e.seq AND p.op NOT IN ('work.edit','work.references','work.reviewer','work.schedule')"
-            " ORDER BY p.seq DESC LIMIT 1) AS began FROM work_events e"
+            " AND p.seq<e.seq AND p.op NOT IN ('work.edit','work.place','work.references','work.reviewer','work.schedule')"
+            " AND json_extract(p.payload_json,'$.for_assignee') IS NULL ORDER BY p.seq DESC LIMIT 1) AS began FROM work_events e"
             " WHERE op IN ('work.publish','work.wait','work.review') AND (? IS NULL OR actor=?) AND acted_at>=?"
+            " AND json_extract(payload_json,'$.for_assignee') IS NULL"
             " AND (op='work.review' OR NOT EXISTS (SELECT 1 FROM meta WHERE k='work.once:'||e.work_ref)) ORDER BY ended, seq",
             (actor, actor, since)).fetchall():
         conn.execute("UPDATE usage SET work_ref=?, role_in_work=?, attribution='estimated'"
@@ -331,7 +338,7 @@ def history(conn, work_ref, *, loc="zh", may_read=None):
     每一块各自按自己的表取一次，不做交叉推导（"事件里有几条 review"不等于"审了几轮"——
     撤回、替换、改派也会写事件；判"审了几轮"只有 `reviews` 算数）。
     """
-    return {"events": events(conn, work_ref, loc=loc),
+    return {"events": events(conn, work_ref, loc=loc, may_read=may_read),
             "reviews": review_rounds(conn, work_ref),
             "materials": material_changes(conn, work_ref),
             "relations": relation_changes(conn, work_ref, may_read=may_read),

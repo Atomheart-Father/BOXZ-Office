@@ -79,8 +79,11 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     wakeLoopEndpoint = null;
   };
   const startWakeLoop = (ctx: any) => {
-    const box = boxForSession(ctx);
-    if (!box) { stopWakeLoop(); return; }
+    const {match, box} = deliveredEndpoint(ctx);
+    // Office takes its endpoints away while it restarts and puts the same ones back, so one that cannot be
+    // read says nothing about this session: the loop it has keeps trying.
+    if (match === 'unknown' && wakeLoop && process.env.OFFICE_ENDPOINT_FILE) return;
+    if (match !== 'same' || !box) { stopWakeLoop(); return; }
     const endpointPath = process.env.OFFICE_ENDPOINT_FILE || '';
     const desc: any = readDescriptor(endpointPath);
     if (!desc) return;

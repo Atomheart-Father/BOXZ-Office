@@ -12,9 +12,11 @@ const BY_NAME = Object.fromEntries(OFFICE_TOOLS.map((t) => [t.name, t]));
 //: parent_work_ref for something the user newly wants, which is no step of another Work.
 const NEW_WORK = "new";
 const OPEN_STATES = ["Planned", "Active", "Submitted"];
+const TEMPORARY = "temporary";
 /** Writes that replace, end or deliver what a Work says, so they state the version they were decided on. */
-const versioned = (op, action) => op === "work.publish"
-	|| (op === "work.update" && ["edit", "schedule", "cancel"].includes(action));
+const versioned = (op, { action, objective, acceptance }) => op === "work.publish"
+	|| (op === "work.update" && (["schedule", "cancel"].includes(action)
+		|| (action === "edit" && (objective !== undefined || acceptance !== undefined))));
 const BUSY_RETRIES = 3;
 const BUSY_BACKOFF_MS = 200;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -92,9 +94,10 @@ export function validateArgs(tool, args = {}) {
 	let invalid;
 	if (!unknown.length && !missing.length) {
 		invalid = invalidField(tool.parameters ?? {}, args, "arguments");
-		const parent = tool.op === "work.create" && args.parent_work_ref;
+		const parent = args.parent_work_ref;
 		// A temporary worker's receipt goes to the Work it helps, so it cannot be a new thing of its own.
-		if (!invalid && parent && (parent !== NEW_WORK || (args.temporary === true && !args.recurrence))) {
+		if (!invalid && parent && (parent !== NEW_WORK
+			|| (tool.op === "work.create" && args.assignee === TEMPORARY && !args.recurrence))) {
 			const match = /^(prj-[0-9]+)\/W[0-9]+$/.exec(parent);
 			if (!match || (args.project_ref && args.project_ref !== match[1])) invalid = "arguments.parent_work_ref";
 		}
@@ -104,7 +107,7 @@ export function validateArgs(tool, args = {}) {
 	const [error, zh, en] = unknown.length ? ["unknown_arguments", `不认识的字段 ${unknown.join("、")}`, `unknown field ${unknown.join(", ")}`]
 		: missing.length ? ["missing_required_arguments", `缺少 ${missing.join("、")}`, `missing ${missing.join(", ")}`]
 		: ["invalid_arguments", `${invalid} 不符合要求`, `${invalid} is not valid`];
-	const asksFor = tool.op === "work.create" && (missing.includes("parent_work_ref") || invalid === "arguments.parent_work_ref");
+	const asksFor = ["work.create", "work.update"].includes(tool.op) && (missing.includes("parent_work_ref") || invalid === "arguments.parent_work_ref");
 	return { ok: false, error, sent: false, allowed,
 		...(unknown.length && { unknown }), ...(missing.length && { missing }),
 		message_zh: `${tool.name}：${zh}，没有发出。可填：${allowed.join("、") || "无"}${required.length ? `；必填：${required.join("、")}` : ""}。${asksFor ? "parent_work_ref 填它为之而做的大 Work 的完整编号，如 prj-1/W17；用户要的新事填 new。派临时工必须填编号。" : ""}`,
@@ -136,13 +139,9 @@ export function buildBody(tool, args) {
 			return { op: `request.${body.decision}`, request_ref: body.request_ref };
 		break;
 	case "work.create": {
-		const { parent_work_ref: parent, relations = [] } = body;
-		delete body.parent_work_ref;
-		body.relations = relations;
-		if (!parent || parent === NEW_WORK) break;
-		body.project_ref ??= parent.split("/")[0];
-		if (!relations.some((edge) => edge.relation === "belongs_to" && edge.work === parent))
-			body.relations = [...relations, { work: parent, relation: "belongs_to" }];
+		const { parent_work_ref: parent } = body;
+		if (parent === NEW_WORK) delete body.parent_work_ref;
+		else if (parent) body.project_ref ??= parent.split("/")[0];
 		break;
 	}
 	case "work.update":
@@ -208,7 +207,7 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 		const pending = unresolved.get(call);
 		const body = pending ?? buildBody(tool, args);
 		if (!pending) {
-			const dated = versioned(tool.op, args.action);
+			const dated = versioned(tool.op, args);
 			if (body.expected_version === undefined && versions.has(body.work_ref) && (dated || tool.op === "work.withdraw"))
 				body.expected_version = versions.get(body.work_ref);
 			if (dated && body.expected_version === undefined)

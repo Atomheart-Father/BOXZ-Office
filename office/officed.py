@@ -847,16 +847,12 @@ class Officed:
             if type(pid) is int and pid > 0:
                 from delivery.process_observer import birth
                 ctx['observed_process_birth'] = birth(pid)
-        if req.get("op") == "work.create" and "temporary" in req and isinstance(req.get("recurrence"), dict):
-            # One choice for one-off and recurring Work alike; a schedule keeps it with its other settings.
-            req["recurrence"] = {**req["recurrence"], "temporary": req.pop("temporary")}
-        if (req.get("op") == "office.assistant.set"
-                or req.get("op") == "work.update" and req.get("action") == "run_once"
-                or req.get("op") == "work.create" and req.get("temporary") is True):
+        # `assignee: "temporary"` is a run on this computer now. On a schedule it is a setting Core keeps.
+        if (req.get("op") == "office.assistant.set" or req.get("assignee") == "temporary" and (
+                req.get("op") == "work.create" and req.get("recurrence") is None
+                or req.get("op") == "work.update" and req.get("action") == "assign")):
             frame = self.assistant.request(req, ctx)
         else:
-            if req.get("op") == "work.create" and req.get("temporary") is False:
-                req.pop("temporary")
             frame = self.ep.dispatch(req, ctx)
         op, result = req.get("op"), frame.get("result") or {}
         unchanged_due = (op == "usage.record" or (op == "host.event" and (

@@ -23,9 +23,12 @@ from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_de
                            assignee_ready, can_replace_submission, can_review_submission,
                            runnable_work, same_submitter, same_submitter_many)
 
-#: 关系词表。
-RELATIONS = ("belongs_to", "modifies", "waits_for", "based_on", "references")
-#: 单值的两种"属于/修正"关系：一个 Work 只属于一个父、只修正一个源。
+#: 大 Work 之间的关系。归属（`belongs_to`）和等待（`waits_for`）存在同一张表里，但各有自己的入口：
+#: 归属写 `parent_work_ref`，等待用 wait / continue。
+LINKS = ("based_on", "modifies", "references")
+#: `assignee` 填它就交给临时工，`parent_work_ref` 填它就是一件新的大 Work。
+TEMPORARY = "temporary"
+NEW_WORK = "new"
 #: 列表能筛的角色。`all` 是"我能看到的每一件"，逐项判权。
 LIST_ROLES = ("assigned", "review", "managed", "all")
 RESULT_PREVIEW_CHARS = 240
@@ -89,8 +92,10 @@ def _require_independent_review(conn, assignee, reviewer, pending=None):
 
 def create(storage, conn, actor, *, project_ref, objective, assignee, review=None,
            acceptance=None, references=(), relations=(), scope=None, planned=False, act_key,
-           now_ts=None, can_manage, is_registered, temporary=False, recurrence=None):
-    """建一件 Work 并在**同一事务**里派工、定审核、挂关系。返回可直接执行的结果。
+           now_ts=None, can_manage, is_registered, temporary=False, recurrence=None, parent_work_ref=None):
+    """建一件 Work 并在**同一事务**里派工、定审核、归位、挂关系。返回可直接执行的结果。
+
+    `parent_work_ref`：它为哪件大 Work 而做；不填或 `new` 就是一件新的大 Work。
 
     `can_manage(project_ref) -> bool`：调用方在同一事务里给的判权（有没有本项目的 `project.manage`），
     **必传** —— 判据只有那一份，本模块不写第二份、也没有缺省实现。
@@ -104,6 +109,8 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
     params = {"project_ref": project_ref, "objective": objective, "assignee": assignee,
               "review": review, "acceptance": acceptance, "references": list(references or ()),
               "relations": list(relations or ()), "scope": scope}
+    if parent_work_ref is not None:
+        params["parent_work_ref"] = parent_work_ref
     if planned:
         params["planned"] = True
     if temporary:
@@ -129,7 +136,10 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
     _require_independent_review(conn, who, reviewer)
     scopes = _scope_list(conn, prow, scope)
     state = WORK_PLANNED if planned else WORK_ACTIVE
-    refs, rels = _check_additions(conn, actor, project_ref, references, relations, manage)
+    parent = _parent(conn, actor, parent_work_ref, manage)
+    if parent and relations:
+        raise _small_has_no_links()
+    refs, rels = _check_additions(conn, actor, references, relations, manage)
 
     now = now_text(now_ts)
     seq = conn.execute("SELECT COUNT(*) AS n FROM work WHERE project_ref=?",
@@ -143,8 +153,10 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
         (work_ref, project_ref, objective, scopes[0], mode, who, state, now, actor,
          acceptance, reviewer, json.dumps(scopes, ensure_ascii=False)))
     _insert_additions(conn, work_ref, refs, rels, actor, now, act_key)
+    if parent:
+        _insert_relation(conn, work_ref, {"work": parent, "relation": "belongs_to", "note": ""}, actor, now, act_key)
     payload = {"objective": objective, "assignee": who, "reviewer": reviewer, "state": state,
-               "review_mode": mode, "scope": scopes, "relations": rels,
+               "review_mode": mode, "scope": scopes, "relations": rels, "parent_work_ref": parent,
                "references": [r["resource"] for r in refs]}
     conn.execute("INSERT INTO work_events(work_ref, op, payload_json, version_after, epoch_after,"
                  " actor, acted_at, act_key) VALUES(?,?,?,1,1,?,?,?)",
@@ -154,7 +166,8 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
     result = {"ok": True, "work_ref": work_ref, "version": 1, "state": state,
               "project_ref": project_ref, "objective": objective, "assignee": who,
               "review": {"mode": mode, "reviewer": reviewer}, "scope": scopes,
-              "references": refs, "relations": rels, "created_at": now}
+              "references": refs, "relations": rels, "created_at": now,
+              **({"parent_work_ref": parent} if parent else {})}
     storage.record_action(conn, actor, "work.create", act_key, digest, result, now_ts)
     return result, True
 
@@ -171,15 +184,92 @@ def _given(judge, work_ref, what="管理判据"):
 
 # --------------------------------------------------------------------------- references / relations
 
-def _check_additions(conn, actor, project_ref, references, relations, may_read):
+def big_of(conn, work_ref):
+    """The big Work a Work stands for: itself, or the one it is a step of."""
+    seen = set()
+    while work_ref not in seen:
+        seen.add(work_ref)
+        row = conn.execute("SELECT target_work_ref FROM work_relations WHERE work_ref=? AND relation='belongs_to'"
+                           " AND removed_at IS NULL ORDER BY id DESC LIMIT 1", (work_ref,)).fetchone()
+        work_ref = row[0] if row else work_ref
+    return work_ref
+
+
+def _readable_big(conn, actor, ref, may_read, field):
+    """给了小 Work 的编号，就算它那件大 Work。不可读与不存在给同一个回答，不泄露存在性。"""
+    row = conn.execute("SELECT * FROM work WHERE work_ref=?", (ref,)).fetchone() if isinstance(ref, str) else None
+    big = big_of(conn, ref) if row is not None else None
+    if big is None or not all(may_read_work(conn, actor, _work_row(conn, one), management=may_read) for one in {ref, big}):
+        raise ResultRefused("not_found", "Work %r 不存在或你无权读取" % (ref,),
+                            en="Work %r does not exist or is not readable" % (ref,), field=field)
+    return big
+
+
+def _parent(conn, actor, ref, may_read):
+    return None if ref in (None, NEW_WORK) else _readable_big(conn, actor, ref, may_read, "parent_work_ref")
+
+
+def _small_has_no_links():
+    return ResultRefused("invalid_request", "小 Work 归在大 Work 下面，不另记关系。要用别的成果，把那件 Work 的编号放进 references 资料里",
+                         en="A small Work sits under its big Work and has no links of its own. To use another result, put"
+                            " that Work's ID in its references (materials)", field="relations", reason_code="small_work_has_no_links")
+
+
+def _move(conn, row, parent, actor, now, act_key):
+    """Put a Work under another big one, or make it big. Its own steps come along: there are only two layers."""
+    ref = row["work_ref"]
+    if parent == ref:
+        raise ResultRefused("conflict", "%s 不能归在自己或自己的小 Work 下面" % ref,
+                            en="%s cannot go under itself or one of its own steps" % ref,
+                            work_ref=ref, reason_code="parent_is_itself")
+    live = conn.execute("SELECT work_ref, target_work_ref FROM work_relations WHERE relation='belongs_to'"
+                        " AND removed_at IS NULL AND (work_ref=? OR (? AND target_work_ref=?))",
+                        (ref, parent is not None, ref)).fetchall()
+    if [edge["target_work_ref"] for edge in live if edge["work_ref"] == ref] == ([parent] if parent else []):
+        return False
+    for moved in dict.fromkeys((ref, *(edge["work_ref"] for edge in live))):
+        conn.execute("UPDATE work_relations SET removed_at=? WHERE work_ref=? AND relation='belongs_to'"
+                     " AND removed_at IS NULL", (now, moved))
+        if parent:
+            _insert_relation(conn, moved, {"work": parent, "relation": "belongs_to", "note": ""}, actor, now, act_key)
+    # A Work and its own step need no link. What else the moved Work was linked to stays as a record.
+    conn.execute("UPDATE work_relations SET removed_at=? WHERE removed_at IS NULL AND relation IN (SELECT value FROM json_each(?))"
+                 " AND ((work_ref=? AND target_work_ref=?) OR (work_ref=? AND target_work_ref=?))",
+                 (now, json.dumps(list(LINKS)), ref, parent, parent, ref))
+    return True
+
+
+def moved_with(conn, work_ref, actor, act_key):
+    """What one move took along: the Work itself and its steps."""
+    return [work_ref, *(row[0] for row in conn.execute(
+        "SELECT work_ref FROM work_relations WHERE relation='belongs_to' AND actor=? AND act_key=? AND work_ref<>? ORDER BY id",
+        (actor, act_key, work_ref)))]
+
+
+def open_steps(conn, work_ref, readable):
+    """The small Work under this one that nobody has finished, as far as the reader may see it."""
+    return [dict(row) for row in conn.execute(
+        "SELECT w.work_ref, w.state, w.assignee_ref AS assignee, substr(w.objective, 1, 80) AS objective"
+        " FROM work_relations r JOIN work w ON w.work_ref=r.work_ref WHERE r.target_work_ref=? AND r.relation='belongs_to'"
+        " AND r.removed_at IS NULL AND w.state NOT IN (?,?) ORDER BY w.rowid", (work_ref, WORK_DONE, WORK_CANCELLED))
+            if readable(row["work_ref"])]
+
+
+def _check_additions(conn, actor, references, relations, may_read, *, source=None):
     """一批**新增**（资料引用 + 关系）在写之前全验完：`(refs, rels)`。形状由形状自己说明。
 
     `create` 与 `update(action="references")` 的 `add` 那一半是同一件事，所以只有这一份；
     `update` 的 `remove` / 冲突判定 / 撤回 / 解锁事实不在这里 —— 它换的是已有事实，不是同一段。
     """
     refs = [_check_reference(conn, it, actor) for it in (references or ())]
-    rels = [_check_relation(conn, it, actor, project_ref, may_read) for it in (relations or ())]
-    return refs, rels
+    rels = {}
+    for it in relations or ():
+        rel = _check_relation(conn, it, actor, may_read)
+        if rel["work"] == source:
+            raise ResultRefused("invalid_request", "%s 就是它自己，或是它自己的小 Work，不用记关系" % it["work"],
+                                en="%s is this Work or one of its own steps and needs no link" % it["work"], field="relations")
+        rels.setdefault((rel["work"], rel["relation"]), rel)
+    return refs, list(rels.values())
 
 
 def _insert_additions(conn, work_ref, refs, rels, actor, now, act_key):
@@ -262,7 +352,7 @@ def awaited_works(on):
 
 
 def _live_relation(conn, work_ref, rel):
-    """同一段关系**现在还在吗**（撤回过的行不算）。`add` 用它拒重复、`remove` 用它定位那一行。"""
+    """同一段关系**现在还在吗**（撤回过的行不算）。`add` 用它拒重复。"""
     return conn.execute("SELECT id FROM work_relations WHERE work_ref=? AND target_work_ref=?"
                         " AND relation=? AND removed_at IS NULL ORDER BY id DESC LIMIT 1",
                         (work_ref, rel["work"], rel["relation"])).fetchone()
@@ -275,30 +365,20 @@ def _insert_relation(conn, work_ref, rel, actor, now, act_key):
                  (work_ref, rel["work"], rel["relation"], rel["note"], actor, now, act_key))
 
 
-def _check_relation(conn, item, actor, project_ref, may_read):
-    """一条关系：`{work, relation?, note?}`。目标 Work 必须存在，且**这一方读得到它**。
-
-    不可读与不存在给同一个回答（不泄露存在性）：否则"关联到一个私密 Work"就成了把私密引用
-    写进公开 Work 的通道。
-    """
+def _check_relation(conn, item, actor, may_read):
+    """一条关系：`{work, relation?, note?}`，两头都是大 Work。"""
     if not isinstance(item, dict) or set(item) - {"work", "relation", "note"}:
         raise ResultRefused("invalid_request", 'relations 每项须为 {"work","relation","note"?}',
                             en='each relations item must be {"work","relation","note"?}',
                             field="relations")
-    target = item.get("work")
     rel = item.get("relation") or "references"
-    if rel not in RELATIONS:
-        raise ResultRefused("invalid_request", "relation 只能是 %s" % (list(RELATIONS),),
-                            en="relation must be one of %s" % (list(RELATIONS),), field="relations")
-    if not isinstance(target, str) or not target:
-        raise ResultRefused("invalid_request", "relations.work 必须是 Work 引用",
-                            en="relations.work must be a Work reference", field="relations")
-    other = conn.execute("SELECT * FROM work WHERE work_ref=?", (target,)).fetchone()
-    if not may_read_work(conn, actor, other, management=may_read):
-        raise ResultRefused("not_found", "关联的 Work %r 不存在或你无权读取" % target,
-                            en="the related Work %r does not exist or is not readable" % target,
-                            field="relations")
-    return {"work": target, "relation": rel, "note": item.get("note") or ""}
+    if rel not in LINKS:
+        raise ResultRefused("invalid_request", "relation 只能是 %s。归在哪件下面写 parent_work_ref，等待用 action=wait。工具说明对不上的话，重启这个会话，换上新版邮局工具" % (list(LINKS),),
+                            en="relation must be one of %s. Where it sits is parent_work_ref; waiting is action=wait. If that is"
+                               " not what your tools say, restart this session to load the current Office tools"
+                               % (list(LINKS),), field="relations")
+    return {"work": _readable_big(conn, actor, item.get("work"), may_read, "relations"),
+            "relation": rel, "note": item.get("note") or ""}
 
 
 # --------------------------------------------------------------------------- get
@@ -349,6 +429,8 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         "available_actions": _available_actions(conn, row, roles, current, person or actor),
         "created_at": row["created_at"], "created_by": row["created_by"],
     }
+    if (big := big_of(conn, work_ref)) != work_ref and _may_read(conn, actor, big, can_manage):
+        out["parent_work_ref"] = big
     if ("review" in out["available_actions"] and current is not None and feedback is not None
             and feedback["sub_ref"] != current["sub_ref"]):
         out["review_compare_to"] = feedback["sub_ref"]
@@ -624,12 +706,10 @@ def _relations_many(conn, work_refs, *, include_reverse=False, may_read=None):
     result = {}
     for ref, ch in changes.items():
         mine = ch["mine"]
-        parents = [row["work"] for row in mine if row["relation"] == "belongs_to"]
         children = [{"work": row["work"], "relation": row["relation"]}
                     for row in ch["toward_me"] if row["relation"] in (
                         "belongs_to", "waits_for", "modifies", "references", "based_on")]
-        result[ref] = {"relations": mine, "belongs_to": parents[0] if parents else None,
-                       "belongs_to_all": parents, "reversed": children,
+        result[ref] = {"relations": mine, "reversed": children,
                        "relations_complete": ch["mine_complete"],
                        "reversed_complete": ch["toward_me_complete"]}
     return result
@@ -775,9 +855,9 @@ def _available_actions(conn, row, roles, current, person):
         # `references` is the documented terminal exception; it is still the
         # same permission and CAS path as any other Work update.
         acts.append("update:references")
-        if row["state"] == WORK_ACTIVE:
+        if planned or row["state"] == WORK_ACTIVE:
             acts.append("update:wait")
-            if row["waiting_json"]:
+            if row["waiting_json"] or _open_dependencies(conn, [row["work_ref"]]):
                 acts.append("update:continue")
     if "reviewer" in roles and can_review_submission(row["state"], current, submitter):
         acts.append("review")
@@ -786,28 +866,72 @@ def _available_actions(conn, row, roles, current, person):
     if "manager" in roles and (open_ or terminal):
         mgr_acts = ("update:assign", "update:reviewer", "update:cancel", "update:references")
         if planned or row["state"] == WORK_ACTIVE:
-            mgr_acts = ("update:assign", "update:reviewer", "update:edit", "update:cancel",
-                        "update:references")
+            mgr_acts = ("update:assign", "update:reviewer", "update:edit", "update:cancel", "update:references")
         elif terminal:
-            mgr_acts = ("update:references",)
+            mgr_acts = ("update:edit", "update:references")         # edit: only which big Work it is for
+        if (planned or row["state"] == WORK_ACTIVE) and not row["waiting_json"]:
+            mgr_acts += ("update:wait", *(["update:continue"] if _open_dependencies(conn, [row["work_ref"]]) else ()))
         acts += [a for a in mgr_acts if a not in acts]
     return acts
 
 
-def _validate_waits_batch(conn, work_ref, state, add_rels):
-    """Validate hard waits_for additions against the graph's actual blocking predecessors."""
-    added = [rel for rel in add_rels if rel["relation"] == "waits_for"]
-    if not added:
-        return
-    if state not in (WORK_PLANNED, WORK_ACTIVE):
-        raise ResultRefused("conflict", "只有已计划或进行中的 Work 可以新增硬依赖；待审请先退回或撤回",
-                            en="only Planned or Active Work may add a hard waits_for; return or withdraw first",
-                            work_ref=work_ref, reason_code="dependency_requires_active")
-    for rel in added:
-        if rel["work"] == work_ref:
-            raise ResultRefused("conflict", "Work 不能依赖自己",
-                                en="a Work cannot wait for itself",
-                                work_ref=work_ref, reason_code="dependency_cycle")
+def _links_named(conn, work_ref, item, readable):
+    """The live links an item to remove means: `{relation_id}` or `{work, relation?}`, as office_work_get shows them."""
+    key, value = ("id", item["relation_id"]) if "relation_id" in item else ("target_work_ref", item["work"])
+    wanted = item.get("relation")
+    if type(value) is not (int if key == "id" else str) or key == "id" and value >> 63 or wanted is not None and not isinstance(wanted, str):
+        raise ResultRefused("invalid_request", 'remove 里的关系写 {"relation_id"} 或 {"work","relation"?}',
+                            en='a relation to remove is {"relation_id"} or {"work","relation"?}', field="remove")
+    def live(value):
+        return conn.execute("SELECT id, target_work_ref AS work, relation FROM work_relations WHERE work_ref=?"
+                            " AND removed_at IS NULL AND %s=? ORDER BY id" % key, (work_ref, value)).fetchall()
+    def meant(rows):
+        return [row for row in rows if row["relation"] in LINKS and wanted in (None, row["relation"])]
+    rows = live(value) if key == "id" or readable(value) else []
+    found = meant(rows)
+    if key != "id" and not found and readable(value):
+        found = meant(row for row in live(big_of(conn, value)) if readable(row["work"]))    # As when it was added.
+    if found:
+        return [(row["id"], {"work": row["work"], "relation": row["relation"]}) for row in found]
+    kinds = {row["relation"] for row in rows} & ({wanted} if wanted else {"belongs_to", "waits_for"})
+    zh, en = (("。归在哪件下面用 action=edit 改 parent_work_ref", ". Change where it sits with action=edit, parent_work_ref")
+              if "belongs_to" in kinds else ("。不用再等就用 action=continue", ". To stop waiting use action=continue")
+              if "waits_for" in kinds else ("", ""))
+    raise ResultRefused("not_found", "要撤回的关系不存在或已撤回" + zh,
+                        en="the relation to withdraw does not exist or is already withdrawn" + en, field="remove")
+
+
+def _wait_receipt(payload, row):
+    if not payload["waits_for"]:
+        return {"was_waiting": bool(row["waiting_json"])}
+    return {"waiting": {"on": "、".join(payload["waits_for"])}}
+
+
+def _still_to_wait_for(conn, actor, work_ref, refs, may_read):
+    """The Work named in a wait that is not over yet. All of them over: nothing to wait for."""
+    over, left = [], []
+    for ref in refs:
+        target = _work_row(conn, ref, or_none=True)
+        if not may_read_work(conn, actor, target, management=may_read):
+            raise ResultRefused("not_found", "Work %r 不存在或你无权读取" % ref,
+                                en="Work %r does not exist or is not readable" % ref, field="on")
+        if target["state"] in (WORK_DONE, WORK_CANCELLED):
+            over.append((ref, target["state"]))
+        else:
+            left.append(ref)
+    if not left:
+        raise ResultRefused("conflict", "不用再等：" + "、".join(
+                                "%s 已%s" % (ref, "完成" if state == WORK_DONE else "取消") for ref, state in over),
+                            en="Nothing to wait for: " + ", ".join("%s is already %s" % (ref, state.lower()) for ref, state in over),
+                            work_ref=work_ref, reason_code="wait_is_over")
+    return left
+
+
+def _refuse_wait_cycle(conn, work_ref, added):
+    """Validate new waits against the graph's actual blocking predecessors."""
+    if work_ref in added:
+        raise ResultRefused("conflict", "Work 不能等自己", en="a Work cannot wait for itself",
+                            work_ref=work_ref, reason_code="dependency_cycle")
     # Who (still open) waits for this Work, transitively? The index is target_work_ref,
     # so the reverse walk is one recursive query. Finished nodes cannot be part of a live cycle.
     rows = conn.execute(
@@ -822,10 +946,10 @@ def _validate_waits_batch(conn, work_ref, state, add_rels):
         "  AND w.state NOT IN ('Done','Cancelled'))"
         " SELECT ref FROM pred", (work_ref,)).fetchall()
     predecessors = {r["ref"] for r in rows}
-    for rel in added:
-        if rel["work"] in predecessors:
-            raise ResultRefused("conflict", "这会形成间接依赖环：%s" % _rel_text(rel),
-                                en="this would create an indirect waits_for cycle: %s" % _rel_text(rel),
+    for ref in added:
+        if ref in predecessors:
+            raise ResultRefused("conflict", "%s 正直接或间接地在等 %s，不能互相等" % (ref, work_ref),
+                                en="%s is already waiting for %s, directly or through others" % (ref, work_ref),
                                 work_ref=work_ref, reason_code="dependency_cycle")
 
 
@@ -835,7 +959,7 @@ UPDATE_ACTIONS = {
     "assign": ("assignee", "scope"),
     "start": (),
     "reviewer": ("review",),
-    "edit": ("objective", "acceptance"),
+    "edit": ("objective", "acceptance", "parent_work_ref"),
     "references": ("add", "remove"),
     "wait": ("reason", "on"),
     "continue": ("note",),
@@ -846,8 +970,8 @@ UPDATE_ACTIONS = {
 
 def update(storage, conn, actor, *, work_ref, action, expected_version=None, assignee=None,
            scope=None, review=None, objective=None, acceptance=None, add=None, remove=None,
-           reason=None, on=None, note=None, recurrence=None, act_key, now_ts=None, can_manage, is_registered,
-           stands_in=False, awaits=False):
+           reason=None, on=None, note=None, recurrence=None, parent_work_ref=None, act_key, now_ts=None,
+           can_manage, is_registered, stands_in=False):
     """改派 / 审核安排 / 修改约定 / 补参考与关系 / 等待 / 继续 / 取消。
 
     每一个动作都在**同一个事务**里：核权 → 核 CAS → 写一处 → 版本 +1 → 写事件 → 记幂等。
@@ -858,7 +982,8 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                             en="action must be one of %s" % sorted(UPDATE_ACTIONS), field="action")
     offered = {k: v for k, v in dict(assignee=assignee, scope=scope, review=review,
                                    objective=objective, acceptance=acceptance, add=add,
-                                   remove=remove, reason=reason, on=on, note=note, recurrence=recurrence).items()
+                                   remove=remove, reason=reason, on=on, note=note, recurrence=recurrence,
+                                   parent_work_ref=parent_work_ref).items()
                if v is not None}
     given = {k: v for k, v in offered.items() if k in UPDATE_ACTIONS[action]}
     # A field this action has no use for changes nothing, and the result says which ones those were.
@@ -871,7 +996,9 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
 
     row = _work_row(conn, work_ref)
     prow = _project_row(conn, row["project_ref"])
-    if action != "references":
+    # What a finished Work was agreed to be stays. Where it sits and what it used can still be put right.
+    placing = action == "edit" and given.keys() == {"parent_work_ref"}
+    if action != "references" and not placing:
         _require_open(row, work_ref, "修改")
     require_version(row, expected_version, work_ref)
     manage = _given(can_manage, work_ref)
@@ -908,7 +1035,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             raise ResultRefused("conflict", "只有已计划的 Work 可以开工",
                                 en="only Planned Work can start", work_ref=work_ref, reason_code="not_planned")
         changed = row["state"] == WORK_PLANNED
-        sets = {"state": WORK_ACTIVE}
+        sets = {"state": WORK_ACTIVE, **({"waiting_json": None} if changed else {})}
     elif action == "reviewer":
         _require_manage(manage, row["project_ref"], "改审核安排", "change the reviewer", work_ref)
         mode, reviewer = _review_mode(conn, review, is_registered)
@@ -936,7 +1063,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                 raise ResultRefused("invalid_request", "acceptance 必须是字符串",
                                     en="acceptance must be a string", field="acceptance")
             sets["acceptance_text"] = acceptance
-        if not sets:
+        if not given:
             raise ResultRefused("invalid_request", "action=%s 没有可应用的变化" % action,
                                 en="action=%s has nothing to apply" % action, field="action")
         objective_changed = "objective" in sets and sets["objective"] != row["objective"]
@@ -952,8 +1079,13 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                 en="Cannot edit objective or acceptance while a submission awaits review; return or withdraw it first, then edit and resubmit",
                 work_ref=work_ref, state=row["state"], reason_code="submitted_contract_frozen",
             )
-        payload.update(objective=sets.get("objective", row["objective"]),
-                       acceptance=sets.get("acceptance_text", row["acceptance_text"]))
+        if not placing:
+            payload.update(objective=sets.get("objective", row["objective"]),
+                           acceptance=sets.get("acceptance_text", row["acceptance_text"]))
+        if parent_work_ref is not None:
+            payload["parent_work_ref"] = _parent(conn, actor, parent_work_ref, manage)
+            moved = _move(conn, row, payload["parent_work_ref"], actor, now, act_key)
+            changed = changed or moved
     elif action == "references":
         # 判权与其它写动作同一条线：**当前执行者或这个项目的管理者**。它豁免终态（已完成/已取消
         # 仍可把既有事实记准），但不豁免"谁能改"——工具说明里那句"判权与版本核对不变"就是这条。
@@ -963,27 +1095,15 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                                "the references")
         # add/remove 里可以混着资料引用和关系（`{work,…}` 是关系）。整批先验后写。
         add_refs, add_rels = _check_additions(
-            conn, actor, row["project_ref"],
+            conn, actor,
             [it for it in (add or ()) if not _is_relation(it)],
-            [it for it in (add or ()) if _is_relation(it)], manage)
-        rm_refs, rm_rels = [], []
+            [it for it in (add or ()) if _is_relation(it)], manage, source=work_ref)
+        if add_rels and big_of(conn, work_ref) != work_ref:
+            raise _small_has_no_links()
+        rm_refs, rm_rels, readable = [], [], _other_readable(conn, actor, manage)
         for it in (remove or ()):
-            if isinstance(it, dict) and set(it) == {"relation_id"} and type(it["relation_id"]) is int:
-                from lib.work_once import waiting_failures
-                rid = it["relation_id"]
-                if not any(run["relation_id"] == rid for run in waiting_failures(conn, work_ref)):
-                    raise ResultRefused("not_found", "没有这条可移除的失效前置",
-                                        en="No such unavailable prerequisite on this Work", field="remove")
-                rm_rels.append((rid, {"relation": "waits_for", "relation_id": rid}))
-                continue
-            if _is_relation(it):
-                rel = _check_relation(conn, it, actor, row["project_ref"], manage)
-                cur = _live_relation(conn, work_ref, rel)
-                if cur is None:
-                    raise ResultRefused("not_found", "要撤回的关系不存在或已撤回：%s" % _rel_text(rel),
-                                        en="the relation to withdraw does not exist or is already "
-                                           "withdrawn: %s" % _rel_text(rel), field="remove")
-                rm_rels.append((cur["id"], rel))
+            if isinstance(it, dict) and ("relation_id" in it or "work" in it):
+                rm_rels += _links_named(conn, work_ref, it, readable)
                 continue
             # 与 `add` 走同一个形状校验：这里原先自己 `it.get("resource")`，于是"加的时候
             # 去掉了空白、撤的时候没去掉" —— 同一份输入加得进、撤不掉（`not_found`）。
@@ -995,34 +1115,10 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                                     en="the reference to remove does not exist or is already removed: %r"
                                        % ref, field="remove")
             rm_refs.append((cur["seq"], ref))
-        removed_waits = {rel["work"] for _, rel in rm_rels if rel["relation"] == "waits_for" and "work" in rel}
-        if awaits:
-            # The assignee says this Work waits for another one, in place of any earlier wait.
-            _require_holder(conn, actor, row, "等待说明", work_ref)
-            over = {rel["work"]: state for rel in add_rels
-                    if (state := _work_row(conn, rel["work"])["state"]) in (WORK_DONE, WORK_CANCELLED)}
-            add_rels = [rel for rel in add_rels if rel["work"] not in over]
-            if not add_rels:
-                raise ResultRefused("conflict", "不用再等：" + "、".join(
-                                        "%s 已%s" % (ref, "完成" if state == WORK_DONE else "取消") for ref, state in over.items()),
-                                    en="Nothing to wait for: " + ", ".join(
-                                        "%s is already %s" % (ref, state.lower()) for ref, state in over.items()),
-                                    work_ref=work_ref, reason_code="wait_is_over")
-            removed_waits.update(rel["work"] for rel in add_rels)
-            if row["waiting_json"]:
-                sets["waiting_json"] = None
-        add_rels = [rel for rel in add_rels if not (rel["relation"] == "waits_for"
-                                                    and rel["work"] in removed_waits
-                                                    and _live_relation(conn, work_ref, rel) is not None)]
         for rel in add_rels:                          # `update` 才有的那一条：不许重复加
             if _live_relation(conn, work_ref, rel) is not None:
                 raise ResultRefused("conflict", "这段关系已经在：%s" % _rel_text(rel),
                                     en="this relation is already there: %s" % _rel_text(rel), field="add")
-        _validate_waits_batch(conn, work_ref, row["state"], add_rels)
-        # 撤回 `waits_for` 之后，"我"是不是真的从**被依赖挡住**变成可续：判据只有既有那一份
-        # （`work_runnable._open_dependencies`）—— 撤之前有没有开着的依赖、撤之后还开不开。
-        waits_dropped = any(rel["relation"] == "waits_for" for _, rel in rm_rels)
-        was_blocked = bool(waits_dropped and _open_dependencies(conn, [work_ref]).get(work_ref))
         _insert_inputs(conn, work_ref, add_refs, actor, now)
         for rel in add_rels:
             _insert_relation(conn, work_ref, rel, actor, now, act_key)
@@ -1032,59 +1128,82 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             conn.execute("UPDATE work_relations SET removed_at=? WHERE id=?", (now, rid))
         payload.update(added=add_refs, removed=[ref for _, ref in rm_refs],
                        relations_added=add_rels, relations_removed=[rel for _, rel in rm_rels])
-        changed = bool(add_refs or rm_refs or add_rels or rm_rels or sets)
-        # Removing several edges can make one assignee runnable only once.
-        if (was_blocked and assignee_ready(row["state"], row["waiting_json"], False)
-                and not _open_dependencies(conn, [work_ref])):
-            relation_id, removed = next((rid, rel) for rid, rel in rm_rels if rel["relation"] == "waits_for")
-            payload["unblocked"] = [{"work_ref": work_ref, "assignee": row["assignee_ref"],
-                                     "reviewer": row["reviewer_ref"], "objective": row["objective"],
-                                     "because": "dependency_withdrawn",
-                                     "relation_id": relation_id, "version": row["version"] + 1,
-                                     **({"restricted": True} if "work" not in removed else {})}]
+        changed = bool(add_refs or rm_refs or add_rels or rm_rels)
     elif action in ("wait", "continue"):
-        # 与"能不能补记资料"同一个集合（本人 + 当前持岗），这句话也只说一次。
+        # 等待是这件 Work 现在的状态，一次一个说法：等人、等资料，或等某几件 Work。再说一次就换成新的，
+        # continue 就不再等。等 Work 记成 `waits_for` 那一行，所以那件做完时邮局会替它结束。
         # Whoever an alert about a session reached may put the Work on hold in its assignee's place.
-        held = _waiting(row) or {}
-        if not stands_in and not (action == "continue" and held.get("stand_in") and held.get("by") == actor):
+        held, holder = _waiting(row) or {}, _is_holder(conn, actor, row)
+        awaited = [] if stands_in or action == "continue" else awaited_works(on)
+        open_waits = conn.execute(
+            "SELECT r.id, r.target_work_ref AS work, r.note FROM work_relations r JOIN work t ON t.work_ref=r.target_work_ref"
+            " WHERE r.work_ref=? AND r.relation='waits_for' AND r.removed_at IS NULL AND t.state<>? ORDER BY r.id",
+            (work_ref, WORK_DONE)).fetchall()
+        # Which Work comes first is the manager's to say as well as the assignee's. What it needs from a person is
+        # the assignee's word, and a manager's does not replace it.
+        if not (stands_in or (action == "continue" and held.get("stand_in") and held.get("by") == actor)
+                or (not held and (awaited or action == "continue") and manage(row["project_ref"]))):
             _require_holder(conn, actor, row, "等待说明" if action == "wait" else "解除等待", work_ref)
-        if action in ("wait", "continue") and row["state"] != WORK_ACTIVE:
-            raise ResultRefused("conflict", "等待说明只约束 Active 的承办执行；待审请先退回或撤回",
-                                en="a wait note constrains Active execution only; return or withdraw first",
+        if row["state"] not in (WORK_PLANNED, WORK_ACTIVE):
+            raise ResultRefused("conflict", "待审的 Work 不能改等待说明；请先退回或撤回",
+                                en="a Work under review cannot be put on or off hold; return or withdraw first",
                                 work_ref=work_ref, reason_code="wait_requires_active")
         for field, value in (("reason", reason), ("on", on)):
             if value is not None and not isinstance(value, str):
                 raise ResultRefused("invalid_request", "%s 必须为字符串" % field,
                                     en="%s must be a string" % field, field=field)
-        if action == "continue" and not row["waiting_json"]:
-            if awaited := _open_dependencies(conn, [work_ref]).get(work_ref):
-                raise ResultRefused("conflict", "它在等 %s。不用等了就移除这条 waits_for" % "、".join(awaited),
-                                    en="It waits for %s. To go on without it, use action=references and remove"
-                                       " that waits_for" % ", ".join(awaited),
-                                    work_ref=work_ref, reason_code="dependency_open")
+        if action == "continue" and not row["waiting_json"] and not open_waits:
             raise ResultRefused("conflict", "当前没有等待说明",
                                 en="there is no wait note right now", reason_code="not_waiting")
-        waiting = {"reason": reason or "", "by": actor, "at": now}
-        if on is not None:
-            waiting["on"] = on
-        if stands_in:
-            waiting["stand_in"] = True              # held in the assignee's place: nobody is asked to unblock it
-        if action == "wait":
-            previous = _waiting(row) or {}
-            changed = any(waiting.get(key) != previous.get(key) for key in ("reason", "on"))
+        if awaited:
+            named = on.strip()
+            note_text = "；".join(text for text in (reason, named if named not in awaited else None) if text)
+            awaited = _still_to_wait_for(conn, actor, work_ref, awaited, manage)
+        # Someone who put the Work on hold in its assignee's place, or ends that hold, leaves its own waits alone.
+        keep = stands_in or action == "continue" and held.get("stand_in")
+        dropped = [] if keep else [edge for edge in open_waits if edge["work"] not in awaited]
+        added = [ref for ref in awaited if ref not in {edge["work"] for edge in open_waits}]
+        for edge in dropped:
+            conn.execute("UPDATE work_relations SET removed_at=? WHERE id=?", (now, edge["id"]))
+        if added:
+            _refuse_wait_cycle(conn, work_ref, added)
+        for ref in added:
+            _insert_relation(conn, work_ref, {"work": ref, "relation": "waits_for", "note": note_text}, actor, now, act_key)
+        reworded = [edge for edge in open_waits if edge["work"] in awaited and note_text and edge["note"] != note_text]
+        for edge in reworded:
+            conn.execute("UPDATE work_relations SET note=? WHERE id=?", (note_text, edge["id"]))
+        payload["waits_for"] = awaited
+        if not holder:
+            payload["for_assignee"] = True          # whoever said it did not spend their time on this Work
+        if action == "wait" and not awaited:
+            waiting = {"reason": reason or "", "by": actor, "at": now}
+            if on is not None:
+                waiting["on"] = on
+            if stands_in:
+                waiting["stand_in"] = True          # held in the assignee's place: nobody is asked to unblock it
+            changed = any(waiting.get(key) != held.get(key) for key in ("reason", "on"))
             if not changed:
-                waiting = previous
-            elif "key" in previous:
-                waiting["key"] = previous["key"]
+                waiting = held
+            elif "key" in held:
+                waiting["key"] = held["key"]
             sets = {"waiting_json": json.dumps(waiting, ensure_ascii=False)}
             payload.update(waiting=waiting)
             # D3 接线用：跃迁判据需要「改之前是否已在等」。row 是改之前的行，
             # 这里把事实随结果带出（纯数据，不在这里发信 —— 统筹信在 Core 的同一事务里发）。
             payload.update(was_waiting=bool(row["waiting_json"]))
         else:
-            changed = True
+            changed = bool(added or dropped or reworded or row["waiting_json"])
             sets = {"waiting_json": None}
             payload.update(waiting=None, note=note or "")
+            if action == "continue" and dropped and not holder and assignee_ready(row["state"], None, False):
+                # The assignee hears of it once, whoever lifted the wait for them.
+                first = dropped[0]
+                readable = may_read_work(conn, actor, _work_row(conn, first["work"]), management=manage)
+                payload["unblocked"] = [{"work_ref": work_ref, "assignee": row["assignee_ref"],
+                                         "reviewer": row["reviewer_ref"], "objective": row["objective"],
+                                         "because": "dependency_withdrawn",
+                                         "relation_id": first["id"], "version": row["version"] + 1,
+                                         **({} if readable else {"restricted": True})}]
     elif action == "schedule":
         _require_manage(manage, row["project_ref"], "定时设置", "schedule", work_ref)
         periodic = work_periodic.read(conn, work_ref)
@@ -1093,7 +1212,8 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         if set(recurrence) in ({"paused"}, {"close_cycle"}) and (assignee is not None or scope is not None):
             raise ResultRefused("invalid_request", "请在编辑周期设置时更换承办人或工作区",
                                 en="Edit the recurring settings to change the assignee or workspace")
-        who = _resolve_person(conn, assignee, "assignee", is_registered) if assignee is not None else row["assignee_ref"]
+        who = (actor if work_periodic.by_temporary(periodic, recurrence, assignee)
+               else _resolve_person(conn, assignee, "assignee", is_registered) if assignee is not None else row["assignee_ref"])
         old_scope = _scopes(row)
         scopes = _scope_list(conn, prow, scope) if scope is not None else old_scope
         if who != row["assignee_ref"] or scopes != old_scope:
@@ -1112,7 +1232,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         sets = {"state": WORK_CANCELLED, "waiting_json": None}
         payload.update(reason=reason or "")
 
-    if not sets and action not in ("references", "schedule"):
+    if not sets and action not in ("references", "schedule") and not placing:
         raise ResultRefused("invalid_request", "action=%s 没有可应用的变化" % action,
                             en="action=%s has nothing to apply" % action, field="action")
     if changed is False:
@@ -1120,12 +1240,13 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                   "state": row["state"], "assignee": row["assignee_ref"],
                   "reviewer": row["reviewer_ref"], "waiting": _waiting(row), **ignored}
         if action == "wait":
-            result["was_waiting"] = bool(row["waiting_json"])
+            result.update(_wait_receipt(payload, row))
         storage.record_action(conn, actor, "work.update", act_key, digest, result, now_ts)
         return result, None
     # `references` 的变化落在 `inputs`/`work_relations` 行上，不是 `work` 的某一列 —— 版本照样
     # +1（业务动作，读面据"有没有变过"判引用），所以它不参与上面那条"没有变化"的拒绝。
-    version = _bump(conn, row, "work." + action, payload, actor, now, act_key, sets)
+    # Moving a Work changes nothing it was asked to do: a temporary worker on it keeps going.
+    version = _bump(conn, row, "work.place" if placing else "work." + action, payload, actor, now, act_key, sets)
     after = _work_row(conn, work_ref)
     result = {"ok": True, "work_ref": work_ref, "action": action, "version": version,
               "state": after["state"], "assignee": after["assignee_ref"],
@@ -1134,11 +1255,18 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         result["added"] = payload["added"]
         result["removed"] = payload["removed"]
         result["added_relations"] = payload["relations_added"]
-        result["removed_relations"] = payload["relations_removed"]
-        if payload.get("unblocked"):
-            result["unblocked"] = payload["unblocked"]
+        result["removed_relations"] = [rel if readable(rel["work"]) else {"relation_id": rid} for rid, rel in rm_rels]
+    if "parent_work_ref" in payload:
+        result["parent_work_ref"] = payload["parent_work_ref"] or NEW_WORK
+    if payload.get("unblocked"):
+        result["unblocked"] = payload["unblocked"]
     if action == "wait":
-        result["was_waiting"] = payload["was_waiting"]
+        result.update(_wait_receipt(payload, row))
+    if action == "continue":
+        readable = _other_readable(conn, actor, manage)
+        for key, edges in (("no_longer_waits_for", dropped), ("still_waits_for", open_waits if keep else ())):
+            if named := [edge["work"] for edge in edges if readable(edge["work"])]:
+                result[key] = named
     storage.record_action(conn, actor, "work.update", act_key, digest, result, now_ts)
     if changed is None:
         changed = any(row[key] != value for key, value in sets.items())
@@ -1334,11 +1462,9 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
     if query is not None and page_refs:
         # Says which hits are small Work, so a new step is not put under one of them.
         readable, shown = _other_readable(conn, actor, manage), {item["work_ref"]: item for item in items}
-        for ref, parent in conn.execute(
-                "SELECT work_ref, target_work_ref FROM work_relations WHERE relation='belongs_to' AND removed_at IS NULL"
-                " AND work_ref IN (SELECT value FROM json_each(?)) ORDER BY id DESC", (json.dumps(page_refs),)):
-            if readable(parent):
-                shown[ref]["belongs_to"] = parent
+        for ref, item in shown.items():
+            if (big := big_of(conn, ref)) != ref and readable(big):
+                item["parent_work_ref"] = big
     if summary:
         refs = [item["work_ref"] for item in items]
         summaries = _summary_many(conn, refs)

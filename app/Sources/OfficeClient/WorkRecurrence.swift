@@ -46,7 +46,7 @@ public struct RecurringSettings: Codable, Sendable, Equatable {
     }
 
     var fields: [String: Any] {
-        var result: [String: Any] = ["timezone": timezone, "temporary": temporary, "recipient": recipient]
+        var result: [String: Any] = ["timezone": timezone, "recipient": recipient]
         result["interval"] = interval
         result["at"] = at?.fields
         result["report_every"] = reportEvery

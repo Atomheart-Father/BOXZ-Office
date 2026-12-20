@@ -251,13 +251,13 @@ public struct OfficeWrites: Sendable {
         case .create(let project, let objective, let assignee, let scope, let settings):
             var payload: [String: Any] = ["project_ref": project, "objective": objective,
                                            "recurrence": settings.fields, "act_key": actKey]
-            if !settings.temporary { payload["assignee"] = assignee }
+            payload["assignee"] = settings.temporary ? "temporary" : assignee
             if !scope.trimmingCharacters(in: .whitespaces).isEmpty { payload["scope"] = scope }
             return send("work.create", payload)
         case .edit(let work, let version, let assignee, let scope, let settings):
             var payload: [String: Any] = ["work_ref": work, "expected_version": version,
                                            "action": "schedule", "recurrence": settings.fields, "act_key": actKey]
-            if !settings.temporary { payload["assignee"] = assignee }
+            payload["assignee"] = settings.temporary ? "temporary" : assignee
             if let scope, !scope.trimmingCharacters(in: .whitespaces).isEmpty { payload["scope"] = scope }
             return send("work.update", payload)
         case .pause(let work, let version, let paused):

@@ -97,6 +97,19 @@ def dependency_waiters(core, conn, source, *, cancelled=False):
     return result
 
 
+def _sender(conn, ref):
+    """With no big Work and nobody waiting, an interrupted run is news for whoever sent the worker out.
+
+    Once the Work was given to somebody else, they never sent it, and whoever gave it away knows."""
+    row = work_flow._work_row(conn, ref)
+    sent = (read(conn, RUN_PREFIX + ref) or {}).get("sent_seq", 0)
+    if (row["state"] != work_business.WORK_PLANNED or work_business.big_of(conn, ref) != ref
+            or parent_links(conn, ref, waits=True).fetchone() or conn.execute(
+                "SELECT 1 FROM work_events WHERE work_ref=? AND op='work.assign' AND seq>?", (ref, sent)).fetchone()):
+        return {}
+    return {ref: (ref, row["assignee_ref"], True, 0, "sent_out")}
+
+
 def _dependency_fact(relation, run_id, unit, visible, assignment):
     occurrence = hashlib.sha256(run_id.encode()).hexdigest()[:24] if run_id else "cancelled"
     return f"work-dependency:{relation}:{occurrence}:{assignment}:{int(visible)}:{unit}"
@@ -109,17 +122,25 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
     if not cancelled and not run_id:
         return
     own = work_result.principals(conn, by) if by else ()
-    for relation, (parent, unit, visible, assignment, kind) in dependency_waiters(core, conn, ref, cancelled=cancelled).items():
-        if cancelled and kind == "belongs_to" and unit in own:
-            continue  # Whoever cancelled their own helper already knows.
+    waiters = dependency_waiters(core, conn, ref, cancelled=cancelled)
+    if not waiters and not cancelled and not work_periodic.read(conn, ref):
+        waiters = _sender(conn, ref)
+    for relation, (parent, unit, visible, assignment, kind) in waiters.items():
+        if kind in ("belongs_to", "sent_out") and unit in own:
+            continue  # Whoever did this, be it cancelling, moving or sending, already knows.
         fact = _dependency_fact(relation, None if cancelled else run_id, unit, visible, assignment)
         zh = core._locale_of(core._config(), unit) == "zh"
         if not visible:
             subject = "前置已失效" if zh else "Prerequisite unavailable"
             need = "检查或更换依赖" if zh else "Check or replace the dependency"
-            body = (f"{parent} 的受限前置（关系 {relation}）已失效。可按 relation_id 移除，或请经理安排替代。"
+            body = (f"{parent} 的受限前置（关系 {relation}）已失效。可用 continue 不再等它，或请经理安排替代。"
                     if zh else f"{parent} has an unavailable restricted prerequisite (relation {relation}). "
-                    "Remove it by relation_id or ask the manager to arrange a replacement.")
+                    "Use action=continue to stop waiting, or ask the manager to arrange a replacement.")
+        elif kind == "sent_out":
+            subject = "临时工未能交付" if zh else "Temporary worker could not deliver"
+            need = "重试、接手或取消" if zh else "Retry, take over or cancel"
+            detail = ": ".join(filter(None, (run["reason"], (run.get("report") or "")[:300])))
+            body = f"{ref} 未交付（{detail}）。" if zh else f"{ref} ended without a delivery ({detail})."
         elif kind == "belongs_to":
             subject = ("协作已取消" if zh else "Helper cancelled") if cancelled else (
                 "临时工未能交付" if zh else "Temporary worker could not deliver")
@@ -130,14 +151,15 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
                     "If the result is still needed, open that Work to decide whether to retry.")
         elif cancelled:
             subject = "前置 Work 已取消" if zh else "Prerequisite cancelled"
-            need = "更换或移除前置" if zh else "Replace or remove the prerequisite"
-            body = (f"{parent} 仍在等 {ref}。该前置已取消，请更换或移除这条依赖。"
-                    if zh else f"{parent} still depends on {ref}. It was cancelled. Replace or remove the dependency.")
+            need = "改等别的，或不再等" if zh else "Wait for something else, or stop waiting"
+            body = (f"{parent} 仍在等 {ref}，它已取消。用 action=wait 改等别的，或用 action=continue 不再等。"
+                    if zh else f"{parent} still waits for {ref}, which was cancelled. Use action=wait to name another, or"
+                    " action=continue to stop waiting.")
         else:
             subject = "临时工未能交付" if zh else "Temporary worker could not deliver"
             need = "处理临时工中断" if zh else "Resolve the interrupted assignment"
-            body = (f"{parent} 正在等 {ref}。先用 office_work_get 查看回执，再决定重试、接手或移除前置。"
-                    if zh else f"{parent} is waiting for {ref}. Read its receipt with office_work_get, then retry, take over, or remove the prerequisite.")
+            body = (f"{parent} 正在等 {ref}。先用 office_work_get 查看回执，再决定重试、接手，或用 action=continue 不再等。"
+                    if zh else f"{parent} is waiting for {ref}. Read its receipt with office_work_get, then retry, take over, or stop waiting with action=continue.")
         core.system_letter(
             letter_id="assistant-blocked-" + hashlib.sha256(fact.encode()).hexdigest()[:24],
             boxes=[unit], kind="work.once", fact_key=fact, work_ref=parent, conn=conn, now_ts=now_ts,
@@ -192,7 +214,12 @@ def _assigner_route(core, conn, sub):
     child = _delivered_work(conn, sub)
     if child is None:
         return {}
-    ref, creator = child["work_ref"], child["created_by"]
+    ref = child["work_ref"]
+    # On a Work of its own a temporary worker answers to whoever sent it, who holds the Work meanwhile and
+    # hears of a review anyway. Under a big Work it answers to that.
+    sent_out = (child["review_mode"] == "none" and work_business.big_of(conn, ref) == ref
+                and _by_worker(conn, ref) and not work_periodic.read(conn, ref))
+    creator = child["assignee_ref"] if sent_out else child["created_by"]
     managers = set(core._project_managers(conn, child["project_ref"]))
     if creator != core._request_user() and not conn.execute(
             "SELECT 1 FROM bindings WHERE actor=? AND state='active' AND revoked_at IS NULL", (creator,)).fetchone():
@@ -203,7 +230,7 @@ def _assigner_route(core, conn, sub):
             return {}
     own = work_result.principals(conn, creator)
     told = own | _did_it(conn, child, sub)
-    if (creator == core._request_user() or own & {child["assignee_ref"], child["reviewer_ref"]}
+    if (creator == core._request_user() or not sent_out and own & {child["assignee_ref"], child["reviewer_ref"]}
             or any(link["assignee_ref"] in told for link in parent_links(conn, ref, waits=True))):
         return {}
     unit = min(own & managers, default=creator)
@@ -300,6 +327,22 @@ def retarget_deliveries(core, conn, parent, old_unit, now_ts):
         notify_delivery(core, conn, row["fact"].split(":")[2], now_ts, parent=parent)
 
 
+def follow_move(core, conn, moved, now_ts, *, by):
+    """Moved Work now reports to whoever has the big Work it is under: unread receipts and failures go there."""
+    for row in conn.execute(
+            "SELECT s.box, l.letter_id, json_extract(l.meta_json,'$.fact_key') AS fact"
+            " FROM letter_states s JOIN letters l USING(letter_id)"
+            " WHERE s.state='delivered' AND s.accepted_at IS NULL AND l.from_actor=? AND json_extract(l.meta_json,'$.fact_key') GLOB ?",
+            (core.SYSTEM_MAIL_SENDER, DELIVERY_PREFIX + "*")).fetchall():
+        sub = row["fact"].split(":")[2]
+        if (sub.rsplit("/", 1)[0] in moved and not delivery_notice_current(core, conn, row["fact"], row["box"], {}, now_ts)
+                and delivery_routes(core, conn, sub) and notify_delivery(core, conn, sub, now_ts)):
+            conn.execute("UPDATE letter_states SET state='archived', state_reason='obsolete'"
+                         " WHERE box=? AND letter_id=?", (row["box"], row["letter_id"]))
+    for child in moved:
+        notify_waiting_failures(core, conn, child, now_ts, by=by)
+
+
 def receipt_work_refs(conn, meta):
     """Work whose current read permission covers the material in a receipt."""
     fact = meta.get("fact_key")
@@ -311,7 +354,7 @@ def receipt_work_refs(conn, meta):
     if fact.startswith(DELIVERY_PREFIX) and len(parts) >= 3:
         parent, sub = parts[1:3]
         child = sub.rsplit("/", 1)[0]
-    elif parts[0] == "work-dependency" and len(parts) == 6 and parts[4] == "1":
+    elif parts[0] == "work-dependency" and len(parts) == 6 and parts[4] == "1" and parts[1] != parent:
         # The restricted variant names only the parent. Keep the source of a
         # visible receipt protected even after its relationship is detached.
         edge = conn.execute(
@@ -340,6 +383,8 @@ def failure_notice_current(core, conn, fact, box, route_cache):
     if len(parts) != 6:
         return False
     _, edge_id, occurrence, stamp, visibility, recipient = parts
+    if "/" in edge_id:      # sent out for no big Work: see _sender
+        return _current_failure(conn, edge_id, occurrence) and _sender(conn, edge_id).get(edge_id, (None, None))[1] == recipient == (box or recipient)
     if not edge_id.isascii() or not edge_id.isdecimal() or not stamp.isascii() or not stamp.isdecimal():
         return False
     if box not in (None, recipient):
@@ -412,19 +457,25 @@ class Assistant:
             op = req["op"]
             fields, action = {
                 "office.assistant.set": ({"host", "model"}, self.configure),
-                "work.create": ({"project_ref", "objective", "relations", "temporary"}, self.create),
-                "work.update": ({"action", "work_ref", "expected_version"}, self.start),
+                "work.create": ({"project_ref", "objective", "assignee"}, self.create),
+                "work.update": ({"action", "work_ref", "assignee"}, self.start),
             }[op]
             fields = fields | {"op", "act_key"}
-            optional = {"acceptance", "scope", "review", "references"} if op == "work.create" else set()
+            optional = {"work.create": {"acceptance", "scope", "review", "references", "relations", "parent_work_ref"},
+                        "work.update": {"expected_version", "scope"}}.get(op, set())
             missing, extra = sorted(fields - req.keys()), sorted(req.keys() - fields - optional)
+            ignored = {}
+            if op == "work.update":     # As for any other assignee: what assign has no use for is named, not refused.
+                spare = {name for names in work_business.UPDATE_ACTIONS.values() for name in names}
+                ignored = {"ignored": sorted(spare.intersection(extra))} if spare.intersection(extra) else {}
+                extra = sorted(set(extra) - spare)
             if missing or extra or not isinstance(req["act_key"], str) or not req["act_key"]:
                 raise self.error("invalid_request", "临时工这一步的参数不对。缺：%s。不能带：%s" % (
                                      "、".join(missing) or "无", "、".join(extra) or "无"),
                                  "Wrong parameters for a temporary worker. Missing: %s. Not accepted: %s" % (
                                      ", ".join(missing) or "none", ", ".join(extra) or "none"))
             result = self.core._with_pending(ctx, lambda: action(req, ctx))
-            return {"ok": True, "result": public_receipt(result)}
+            return {"ok": True, "result": {**public_receipt(result), **ignored}}
         except (self.core.CoreError, work_flow.ResultRefused) as exc:
             return self.endpoint.refused(exc)
 
@@ -460,13 +511,13 @@ class Assistant:
 
     def one_workspace(self, scopes):
         if len(scopes) != 1:
-            raise self.error("invalid_request", "临时工只在一个工作区里做；用 scope 选一个，已有的 Work 用 assign 改：%s" % "、".join(scopes),
-                             "A temporary worker works in one workspace; choose it with scope, or with assign for an existing Work: %s" % ", ".join(scopes))
+            raise self.error("invalid_request", "临时工只在一个工作区里做；用 scope 选一个：%s" % "、".join(scopes),
+                             "A temporary worker works in one workspace; choose it with scope: %s" % ", ".join(scopes))
         return scopes[0]
 
     def create(self, req, ctx):
         actor, key = ctx["actor"], req["act_key"]
-        details = {k: v for k, v in req.items() if k not in ("op", "temporary", "act_key")}
+        details = {k: v for k, v in req.items() if k not in ("op", "assignee", "act_key")}
         with self.core._txn(read_only=True) as conn:
             if not self.core._can_manage_project(conn, actor, req["project_ref"]):
                 raise self.error("unauthorized_attempt", "没有这个项目的派工权限",
@@ -494,7 +545,7 @@ class Assistant:
                                "message": refusal["message"]}
                     if not read(conn, RUN_PREFIX + ref):
                         save(conn, RUN_PREFIX + ref, started)
-                        notify_failure(self.core, conn, started)
+                        notify_failure(self.core, conn, started, by=actor)     # The answer tells the sender.
                     self.core.storage.record_action(conn, actor, ACTION, start_key, digest, started, None)
         return {**started, "version": version}
 
@@ -522,6 +573,29 @@ class Assistant:
             with self.core._txn() as conn:
                 work_periodic.failed(self.core, conn, ref, cycle, str(exc), time.time())
 
+    def take_over(self, conn, actor, row, scope, key):
+        """Handing a Work over starts it afresh, and the manager answers for it."""
+        ref = row["work_ref"]
+        if row["waiting_json"] or work_flow._open_dependencies(conn, [ref]).get(ref):
+            # What the assignee needs from a person ends with their word, so it takes holding the Work.
+            mine = not row["waiting_json"] or work_flow._is_holder(conn, actor, row)
+            raise self.core.CoreError(
+                "conflict", "这件 Work 还在等，先%s用 action=continue 不再等，再交给临时工" % ("" if mine else "改派给自己，"),
+                reason_code="still_waiting",
+                en="This Work is still waiting. First %suse action=continue, then hand it to a temporary worker"
+                % ("" if mine else "assign it to yourself and "))
+        if scope or not work_flow._is_holder(conn, actor, row):
+            self.core._work_update_in_txn(conn, actor, work_ref=ref, action="assign", assignee=actor,
+                                          scope=scope, act_key=key + ":assign")
+            row = work_flow._work_row(conn, ref)
+        if row["state"] == work_business.WORK_ACTIVE:
+            own = {"from": row["assignee_ref"], "to": row["assignee_ref"], "temporary": True}
+            work_flow._bump(conn, row, "work.assign", own, actor, work_result.now_text(None), key,
+                            {"state": work_business.WORK_PLANNED})
+            self.core._archive_work_notices(conn, ref, "work.assigned")
+            row = work_flow._work_row(conn, ref)
+        return row
+
     def start(self, req, ctx, *, cycle=None):
         ref, version, actor, key = req["work_ref"], req.get("expected_version"), ctx["actor"], req["act_key"]
         if not isinstance(ref, str) or version is not None and (type(version) is not int or version < 1):
@@ -531,9 +605,9 @@ class Assistant:
             if self.stopping:
                 raise self.error("busy", "邮局正在停止", "Office is stopping")
             work = self.core.work_get(actor, work_ref=ref, compact=False)
-            version = version or work["version"]
             params = {"work_ref": ref, "expected_version": version}
-            if ((cycle is not None or "update:run_once" in work["available_actions"]) and work["version"] == version
+            version = version or work["version"]
+            if ((cycle is not None or "update:assign=temporary" in work["available_actions"]) and work["version"] == version
                     and (work.get("one_shot") or {}).get("reason") == "host_cleanup_pending"
                     and ref not in self.running):
                 with self.core._txn(read_only=True) as conn:
@@ -543,12 +617,23 @@ class Assistant:
                 self.recover(ref)
             with self.core._txn() as conn:
                 row = work_flow._work_row(conn, ref)
-                if not can_run(self.core, conn, actor, row, cycle=cycle):
-                    raise self.error("unauthorized_attempt", "只能委托自己承办的项目 Work",
-                                     "You can only delegate Work you manage and are assigned to")
+                if not (can_run(self.core, conn, actor, row, cycle=cycle)
+                        or cycle is None and self.core._can_manage_project(conn, actor, row["project_ref"])):
+                    raise self.error("unauthorized_attempt", "只有这个项目的经理能把 Work 交给临时工",
+                                     "Only a manager of this project can hand a Work to a temporary worker")
                 replay, digest = self.core.storage.action_replay(conn, actor, ACTION, key, params)
                 if replay is not None:
                     return replay
+                if cycle is None:
+                    work_flow.require_version(row, version, ref)
+                    if work_periodic.read(conn, ref):
+                        raise self.error("invalid_request", "周期 Work 用 action=schedule 换承办",
+                                         "Use action=schedule to change who does a recurring Work")
+                    if ref not in self.running and "action" in req:
+                        row = self.take_over(conn, actor, row, req.get("scope"), key)
+                        version = row["version"]
+                        work.update(version=version, state=row["state"], assignee=row["assignee_ref"],
+                                    scope=work_flow._scopes(row))
                 work_flow.plan(conn, actor, work_ref=ref, change_set=[], expected_version=version,
                                final=cycle is None, once=True)
                 work_flow.require_version(work, version, ref)
@@ -848,7 +933,11 @@ class Assistant:
                 "SELECT w.* FROM work_relations r JOIN work w ON w.work_ref=r.target_work_ref"
                 " WHERE r.work_ref=? AND r.removed_at IS NULL AND r.relation IN ('waits_for','based_on')"
                 " GROUP BY w.work_ref ORDER BY max(r.relation='waits_for') DESC, w.rowid DESC",
-                (work["work_ref"],))
+                (work["work_ref"],)).fetchall()
+            # A step has no links of its own: it names the Work whose result it needs among its materials.
+            cited = {reference["resource"] for reference in work["references"] if not reference.get("sub")}
+            targets += conn.execute("SELECT * FROM work WHERE work_ref IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC",
+                                    (json.dumps(sorted(cited - {target["work_ref"] for target in targets})),)).fetchall()
             for target in targets:
                 if not work_business.may_read_work(conn, actor, target, management=manage):
                     raise RunError("upstream_unavailable")

@@ -38,8 +38,8 @@
 |---|---|---|
 | `office_work_list` | 查 Work，接到要求先看有没有原单；填 query 时做完的也一起找。role=managed 加项目可看管理清单和统筹经验。 | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | 打开一件 Work，看目标、材料和可用动作。助手的回执已经答了问题就直接用。临时工的交付被退回后由经理接手。复审时把 review_compare_to 交给 office_work_read 看改动。 | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | 在和用户共用的待办清单里记一件。用户要的一件新事是大 Work，有要求、有交付、能验收；几件一起发的一个版本也算。为某件做的每一步（测试、审核、安装、发它自己的版本、再跑一轮、补修、用户看过成果要的修改）是小 Work，挂在那件下面，谁做都行，那件做完了也照样挂。现在做不了的用 planned=true。小 Work 加 temporary=true，便宜的临时工就在后台做，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `temporary`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能用 references，后续要做的用 office_work_create 另建，挂在它下面。待审的先退回或撤回再改。 | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
+| `office_work_create` | 在和用户共用的待办清单里记一件。用户要的一件新事是大 Work，有要求、有交付、能验收；几件一起发的一个版本也算。为某件做的每一步（测试、审核、安装、发它自己的版本、再跑一轮、补修、用户看过成果要的修改）是小 Work，挂在那件下面，谁做都行，那件做完了也照样挂。现在做不了的用 planned=true。小 Work 的 assignee 填 temporary，便宜的临时工就在后台做，和子代理一样，适合杂活、核对和调研。派出去的不用自己再做，接着做别的或结束本轮，回执会叫醒你。整套回归或需要岗位经验的交常驻助理。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
+| `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能改 parent_work_ref 和 references，后续要做的用 office_work_create 另建，挂在它下面。待审的先退回或撤回再改。 | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on`, `parent_work_ref` |
 | `office_work_publish` | 存稿或交付成果。达到要求才用 final=true 正式交付，邮局会把交付说明送给审核人或派活的人，不用另写信汇报。退回后在原 Work 改好再交。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_withdraw` | 撤回自己还没审的提交。 | `work_ref*`, `sub_ref*` |
 | `office_work_read` | 读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。 | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
@@ -93,6 +93,7 @@ office_work_review({ work_ref: "prj-1/W1", sub_ref: "prj-1/W1/S2", decision: "ac
 office_work_update({ work_ref: "prj-1/W2", action: "wait", note: "等对方给接口密钥", on: "供应商" })
 office_coord_respond({ item: "<阻塞通知的信件编号>", choice: "delegate" })
 office_work_update({ work_ref: "prj-1/W2", action: "continue", note: "密钥已到" })
+office_work_update({ work_ref: "prj-1/W2", action: "wait", on: "prj-1/W5" })   // W5 做完自动不再等
 ```
 
 ## 命令行

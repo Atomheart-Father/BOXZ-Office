@@ -43,9 +43,9 @@ def manage(core, conn, actor, project):
 def _invalid():
     return ResultRefused(
         "invalid_request", "周期设置不对。写法：{interval:秒} 或 {at:{time:'HH:mm',days:[0..6]},timezone}，"
-        "可加 report_every 或 report_at、temporary、recipient",
+        "可加 report_every 或 report_at、recipient。谁来做写在 assignee",
         en="That recurrence is not valid. Write {interval:seconds} or {at:{time:'HH:mm',days:[0..6]},timezone},"
-        " optionally with report_every or report_at, temporary, recipient", field="recurrence")
+        " optionally with report_every or report_at, recipient. Who does it goes in assignee", field="recurrence")
 
 
 def _clock(value):
@@ -61,6 +61,13 @@ def _clock(value):
     if not isinstance(days, list) or not days or any(type(day) is not int or not 0 <= day <= 6 for day in days):
         raise _invalid()
     return {"time": f"{hour:02}:{minute:02}", "days": sorted(set(days))}
+
+
+def by_temporary(state, spec, assignee):
+    """Whether these new settings give the runs to a temporary worker. Left out, whoever does them now keeps them."""
+    if not isinstance(spec, dict) or set(spec) in ({"paused"}, {"close_cycle"}):
+        return False
+    return assignee == "temporary" or assignee is None and bool(state and state["settings"]["temporary"])
 
 
 def settings(value):
@@ -87,6 +94,13 @@ def settings(value):
             "timezone": zone, "temporary": temporary, "recipient": recipient.strip().removeprefix("@"),
             **({"report_every": report_every} if report_every else {}),
             **({"report_at": _clock(report_at)} if report_at is not None else {})}
+
+
+def requested(spec, temporary):
+    """The settings a caller asks for. Who runs them comes from the Work's assignee, not from the settings."""
+    if not isinstance(spec, dict) or "temporary" in spec:
+        raise _invalid()
+    return settings({**spec, "temporary": temporary})
 
 
 def _next(spec, at, key):
@@ -399,12 +413,12 @@ def _evidence(sub_ref, files, omitted, zh):
 
 
 def compatible_version(conn, work, initial):
-    """A run stays valid until its goal or owner changes. Materials, reviewer and schedule may change under it."""
+    """A run stays valid until its goal or owner changes. Materials, reviewer, schedule and where the Work sits may change."""
     if type(initial) is not int or not 1 <= initial <= work["version"]:
         return False
     return not conn.execute(
         "SELECT 1 FROM work_events WHERE work_ref=? AND version_after>?"
-        " AND op NOT IN ('work.schedule','work.references','work.reviewer') LIMIT 1",
+        " AND op NOT IN ('work.schedule','work.references','work.reviewer','work.place') LIMIT 1",
         (work["work_ref"], initial)).fetchone()
 
 

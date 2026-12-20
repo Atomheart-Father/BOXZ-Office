@@ -306,7 +306,9 @@ class Endpoints:
         version = req.get("expected_version")
         if type(version) is int and version > 0:
             return
-        if version is None and op == "work.update" and req.get("action") not in ("edit", "schedule", "cancel"):
+        if version is None and op == "work.update" and not (
+                req.get("action") in ("schedule", "cancel")
+                or req.get("action") == "edit" and {"objective", "acceptance"} & req.keys()):
             return
         raise self.mod.CoreError(
             "work_version_required",

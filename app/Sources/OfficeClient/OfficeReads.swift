@@ -615,7 +615,7 @@ public struct OfficeReads: Sendable {
         }
     }
 
-    /// work.get 的 relations 是 `{relations:[{work,relation,note}], belongs_to, reversed:[{work,relation}]}`；
+    /// work.get 的 relations 是 `{relations:[{work,relation,note}], reversed:[{work,relation}]}`；
     /// `key` 选一向："relations" = 我指向谁，"reversed" = 谁指向我。一行读不懂 = 整向未知。
     static func relations(_ raw: Any?, _ key: String = "relations") -> [WorkRelation]? {
         guard let o = raw as? [String: Any], let rows = o[key] as? [[String: Any]] else { return nil }
