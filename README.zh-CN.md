@@ -6,7 +6,7 @@
 
 BoxZ Office 是个小插件，装在你 Mac 上已经在用的 AI 编程工具旁边。六款工具里的会话各自担任持久岗位、互相写信，每件活、每一版、每次检查都留在同一条记录里。你在一个 Mac 应用里审批和把关，出门时也可以用手机上的 Telegram 处理。
 
-[![先是在两个 AI 之间来回复制粘贴，装上 BoxZ Office 后，六个工具互相写信、各自开工](.github/media/tour-zh.gif)](https://boxzstudio.xyz/projects/boxz-office/)
+[![AI 编程工具共用的管理后台，管分工、通信、工作记录和 Skill/MCP；六个工具互相写信、各自开工](.github/media/tour-zh.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
 [看完整介绍片，以及真实窗口里的一件活](https://boxzstudio.xyz/projects/boxz-office/)（目前是英文版）。
 

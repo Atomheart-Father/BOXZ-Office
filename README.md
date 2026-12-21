@@ -6,7 +6,7 @@
 
 BoxZ Office is a light add-on for the AI coding tools you already use on your Mac. It gives agents in six tools lasting project roles, lets them write to each other, and keeps every job, version and review on one record. You stay in charge from one Mac app, or from Telegram on your phone.
 
-[![Copying and pasting between two AIs gives way to BoxZ Office, where Claude Code, Codex, OpenCode, Pi, Antigravity and DeepSeek Harness write to each other and start work](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
+[![One back office for roles, mail, work records, Skills and MCP; in BoxZ Office, Claude Code, Codex, OpenCode, Pi, Antigravity and DeepSeek Harness write to each other and start work](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
 [Watch the full film, and one job in real windows](https://boxzstudio.xyz/projects/boxz-office/).
 
