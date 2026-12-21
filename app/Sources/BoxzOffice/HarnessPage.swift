@@ -106,11 +106,7 @@ private struct BindingCard: View {
                         mailbox(address, label: tr("个人信箱", "Personal inbox"), secondary: true)
                     }
                 }
-                if binding.paused {
-                    Text(tr("已暂停收信", "Mail paused")).font(Theme.Font.small).foregroundStyle(Theme.bad)
-                } else if binding.quotaBlocked {
-                    Text(tr("额度用完", "Quota exhausted")).font(Theme.Font.small).foregroundStyle(Theme.bad)
-                }
+                if let held = mailPausedText(binding) { Text(held).font(Theme.Font.small).foregroundStyle(Theme.bad) }
                 if binding.outdated {
                     Text(outdatedText).font(Theme.Font.small).foregroundStyle(Theme.ink2)
                 }
@@ -151,7 +147,9 @@ private struct BindingCard: View {
                 NSPasteboard.general.setString(thread.sessionRef, forType: .string)
             })
         }
-        let pause = Intent.pauseMail(bindingID: thread.primary.bindingID, paused: !thread.primary.paused)
+        // Out of quota is the same stop with another reason, so it resumes the same way.
+        let held = thread.primary.paused || thread.primary.quotaBlocked
+        let pause = Intent.pauseMail(bindingID: thread.primary.bindingID, paused: !held)
         rows.append(MenuRow(title: pause.title) { desk.submit(pauseKey, pause) })
         rows.append(MenuRow(title: tr("下线", "Take offline"), danger: true) {
             desk.askOffline(title: tr("下线 · ", "Take offline · ") + thread.title, bindings: thread.bindings)

@@ -11,6 +11,7 @@ from work_runnable import (ASSIGNEE_NOTICE_EVENTS, _open_dependencies, assignee_
 from delivery.round import MESSAGES, delivery_messages
 from delivery.selection import letter_meta
 from lib import host_discovery
+from lib.fields import TEXT, fields, one_of, optional
 
 SYSTEM_MAIL_SENDER = "postoffice"
 _WORK_NOTICE_SYSTEMS = {
@@ -459,14 +460,12 @@ class MailOperations:
             return all(map(can_read, receipt_work_refs(conn, meta)))
         return permitted
 
+    @fields(direction=one_of("inbox", "sent"))
     def letter_read(self, actor, *, letter_id=None, target=None, direction="inbox", include_archived=False, archived_only=False,
                     cursor=None, limit=None, accept_on_read=False, with_waiting_count=False, without_requests=False,
                     now_ts=None):
         """A native tool opening an inbound letter can record delivery in the same transaction."""
         self._check_actor(actor)
-        if direction not in ("inbox", "sent"):
-            raise self.CoreError("invalid_request", "direction 必须是 inbox 或 sent",
-                                 en="direction must be inbox or sent")
         if type(archived_only) is not bool or (archived_only and (letter_id or direction != "inbox")):
             raise self.CoreError("invalid_request", "archived_only 仅适用于列出收件箱",
                                  en="archived_only is a boolean for inbox listings only", field="archived_only")
@@ -1374,15 +1373,14 @@ class MailOperations:
         self._check_actor(actor)
         params = {"letter_id": letter_id, "channel": "app_boss_takeover", "unit": None}
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(conn, actor, "letter.accept", act_key, params)
-            if replay is not None:
-                return replay
-            row = self._delivery_takeover_guard(conn, actor, letter_id, now_ts)
-            result = self._write_letter_accept(conn, actor, row["box"], letter_id, row,
-                                               "app_boss_takeover", now_ts)
-            self.storage.record_action(conn, actor, "letter.accept", act_key, digest, result, now_ts)
-            return result
+            def act():
+                row = self._delivery_takeover_guard(conn, actor, letter_id, now_ts)
+                return self._write_letter_accept(conn, actor, row["box"], letter_id, row,
+                                                 "app_boss_takeover", now_ts)
 
+            return self.storage.once(conn, actor, "letter.accept", act_key, params, now_ts, act)
+
+    @fields(unit=optional(TEXT))
     def letter_accept(self, actor, *, letter_id, channel, act_key, unit=None, now_ts=None):
         """Record the first delivery receipt for an exact current recipient, with replay."""
         self._check_actor(actor)
@@ -1390,20 +1388,14 @@ class MailOperations:
             raise self.CoreError("invalid_request", "channel 必须是非空单行字符串",
                                  en="channel must be a non-empty single-line string")
         channel = channel.strip()[:64]
-        if unit is not None and (not isinstance(unit, str) or not unit):
-            raise self.CoreError("invalid_request",
-                                 "unit 显式给了就必须是非空字符串",
-                                 en="unit, when given, must be a non-empty string", field="unit")
         # 幂等参数包含 unit：同一 act_key 不能给不同单元表态。
         params = {"letter_id": letter_id, "channel": channel, "unit": unit}
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(conn, actor, "letter.accept", act_key, params)
-            if replay is not None:
-                return replay
-            box, st = self._letter_recipient_state(conn, actor, letter_id, unit, now_ts)
-            result = self._write_letter_accept(conn, actor, box, letter_id, st, channel, now_ts)
-            self.storage.record_action(conn, actor, "letter.accept", act_key, digest, result, now_ts)
-            return result
+            def act():
+                box, st = self._letter_recipient_state(conn, actor, letter_id, unit, now_ts)
+                return self._write_letter_accept(conn, actor, box, letter_id, st, channel, now_ts)
+
+            return self.storage.once(conn, actor, "letter.accept", act_key, params, now_ts, act)
 
     def _write_letter_accept(self, conn, actor, box, letter_id, state, channel, now_ts):
         now = self._now(now_ts)
@@ -1518,19 +1510,17 @@ class MailOperations:
         self._check_actor(actor)
         params = {"letter_id": letter_id, "box": box, "content_version": content_version}
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(conn, actor, "letter.retract", act_key, params)
-            if replay is not None:
-                return replay
-            self._letter_mutation_target(conn, actor, letter_id, box, content_version)
-            now = self._now(now_ts)
-            conn.execute("UPDATE letter_states SET state='archived', state_reason='retracted', retracted_at=?,"
-                         " updated_at=? WHERE letter_id=? AND box=?", (now, now, letter_id, box))
-            result = {"ok": True, "letter_id": letter_id, "box": box, "retracted_at": now,
-                      "cc_boxes": [r["box"] for r in conn.execute(
-                          "SELECT box FROM letter_states WHERE letter_id=? AND category='cc' ORDER BY box",
-                          (letter_id,))], "acted_at": now}
-            self.storage.record_action(conn, actor, "letter.retract", act_key, digest, result, now_ts)
-            return result
+            def act():
+                self._letter_mutation_target(conn, actor, letter_id, box, content_version)
+                now = self._now(now_ts)
+                conn.execute("UPDATE letter_states SET state='archived', state_reason='retracted', retracted_at=?,"
+                             " updated_at=? WHERE letter_id=? AND box=?", (now, now, letter_id, box))
+                return {"ok": True, "letter_id": letter_id, "box": box, "retracted_at": now,
+                        "cc_boxes": [r["box"] for r in conn.execute(
+                            "SELECT box FROM letter_states WHERE letter_id=? AND category='cc' ORDER BY box",
+                            (letter_id,))], "acted_at": now}
+
+            return self.storage.once(conn, actor, "letter.retract", act_key, params, now_ts, act)
     def letter_archive(self, actor, *, letter_id, act_key, unit=None, now_ts=None):
         """归档 = 该箱的状态迁移（不删行、不删正文）；重放幂等。"""
         self._check_actor(actor)
@@ -1540,19 +1530,17 @@ class MailOperations:
                 raise self.CoreError("invalid_request", "unit 要填收件信箱", en="unit must name a recipient mailbox", field="unit")
             params["unit"] = unit
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(conn, actor, "letter.archive", act_key, params)
-            if replay is not None:
-                return replay
-            box, st = self._letter_recipient_state(conn, actor, letter_id, unit, now_ts)
-            now = self._now(now_ts)
-            already = (st["state"] == "archived")
-            if not already:
-                conn.execute("UPDATE letter_states SET state='archived', updated_at=?"
-                             " WHERE letter_id=? AND box=?", (now, letter_id, box))
-            result = {"ok": True, "letter_id": letter_id, "box": box, "state": "archived",
-                      "already_archived": already, "acted_at": now}
-            self.storage.record_action(conn, actor, "letter.archive", act_key, digest, result, now_ts)
-            return result
+            def act():
+                box, st = self._letter_recipient_state(conn, actor, letter_id, unit, now_ts)
+                now = self._now(now_ts)
+                already = (st["state"] == "archived")
+                if not already:
+                    conn.execute("UPDATE letter_states SET state='archived', updated_at=?"
+                                 " WHERE letter_id=? AND box=?", (now, letter_id, box))
+                return {"ok": True, "letter_id": letter_id, "box": box, "state": "archived",
+                        "already_archived": already, "acted_at": now}
+
+            return self.storage.once(conn, actor, "letter.archive", act_key, params, now_ts, act)
 
     def letter_archive_completed(self, actor, *, target=None, act_key, now_ts=None):
         """Archive settled copies in one inbox, using the same lifecycle as the read side."""

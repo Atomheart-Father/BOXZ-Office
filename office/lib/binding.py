@@ -94,17 +94,16 @@ class BindingOperations:
                 raise self.CoreError("unauthorized_attempt", "撤销别人的绑定需要组织审批",
                                      en="Revoking another person's binding requires an organization request.",
                                      reason_code="organization_request_required", permission_tier=3)
-            replay, digest = self.storage.action_replay(conn, actor, "binding.revoke", act_key, params)
-            if replay is not None:
-                return replay
-            if row["generation"] != expect_generation:
-                raise self.CoreError("stale", "绑定代次已变",
-                                     en="The binding generation changed.",
-                                     reason_code="generation_changed", current=row["generation"])
-            now_ms = self._now_ms(now_ts)
-            result = self._binding_revoke_apply(conn, target, now_ms=now_ms, now=self._now_from_ms(now_ms))
-            self.storage.record_action(conn, actor, "binding.revoke", act_key, digest, result, now_ts)
-            return result
+
+            def act():
+                if row["generation"] != expect_generation:
+                    raise self.CoreError("stale", "绑定代次已变",
+                                         en="The binding generation changed.",
+                                         reason_code="generation_changed", current=row["generation"])
+                now_ms = self._now_ms(now_ts)
+                return self._binding_revoke_apply(conn, target, now_ms=now_ms, now=self._now_from_ms(now_ms))
+
+            return self.storage.once(conn, actor, "binding.revoke", act_key, params, now_ts, act)
 
     def binding_register(self, binding_id, actor, generation, instance, *,
                          channel_lifetime_ref=None, host_session_ref=None,

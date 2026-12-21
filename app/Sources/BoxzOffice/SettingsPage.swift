@@ -24,6 +24,7 @@ struct SettingsPage: View {
     @State private var batchDraft: (expected: Int, text: String)?
     @State private var assistantDraft: String?
     @State private var assistantHostDraft: String?
+    @State private var assistantEffortDraft: String?
     private let batchAction = "batch-window"
     private let assistantAction = "assistant-profile"
 
@@ -71,7 +72,7 @@ struct SettingsPage: View {
                         assistantSettings(profile)
                         ActionBox(desk: desk, key: assistantAction)
                     }
-                    .onChange(of: [assistantHostDraft, assistantDraft]) { desk.cancelAction(assistantAction) }
+                    .onChange(of: [assistantHostDraft, assistantDraft, assistantEffortDraft]) { desk.cancelAction(assistantAction) }
                 }
                 section("Telegram") { TelegramSetting(desk: desk) }
                 section(tr("界面", "Interface")) {
@@ -98,12 +99,14 @@ struct SettingsPage: View {
     @ViewBuilder private func assistantSettings(_ profile: AssistantProfile) -> some View {
         let host = assistantHostDraft ?? profile.host
         let model = host.isEmpty ? "" : (assistantDraft ?? profile.model).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort = host.isEmpty ? "" : assistantEffortDraft ?? profile.effort
         let waiting = desk.book.unresolved[assistantAction]
         row(tr("宿主", "Host"), sub: nil) {
             let missing = host.isEmpty || desk.assistantHosts.contains(host) ? [] : [host]
             BoxPicker(title: tr("宿主", "Host"), selection: Binding(get: { host }, set: { value in
                 assistantHostDraft = value
                 assistantDraft = value == profile.host ? profile.model : ""
+                assistantEffortDraft = value == profile.host ? profile.effort : ""
             }), options: [("", tr("关闭", "Off"))] + desk.assistantHosts.map { ($0, hostName($0)) }
                 + missing.map { ($0, hostName($0) + tr("（未安装）", " (uninstalled)")) })
             .disabled(waiting != nil)
@@ -116,6 +119,18 @@ struct SettingsPage: View {
                     .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
                     .disabled(waiting != nil)
             }
+            row(tr("思考强度", "Thinking level"), sub: nil) {
+                let levels = ["low", "medium", "high", "xhigh", "max"]
+                BoxPicker(title: tr("思考强度", "Thinking level"),
+                          selection: Binding(get: { effort }, set: { assistantEffortDraft = $0 }),
+                          options: [("", tr("模型默认", "Model default"))]
+                              + (levels + (effort.isEmpty || levels.contains(effort) ? [] : [effort])).map { ($0, $0) })
+                    .disabled(waiting != nil)
+            }
+        }
+        if !host.isEmpty {
+            Text(tr("这里是默认。它没额度时，项目经理派活可以另指定一个。模型没有这档思考强度，就用最接近的。", "This is the default. If it runs out of quota, a project manager can name another one. If the model lacks this thinking level, the nearest one is used."))
+                .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 8)
         }
         HStack {
             Spacer()
@@ -125,9 +140,9 @@ struct SettingsPage: View {
                 }
             } else {
                 BoxButton(title: tr("保存", "Save"), disabled: waiting != nil
-                          || (host == profile.host && model == profile.model)
+                          || (host == profile.host && model == profile.model && effort == profile.effort)
                           || (!host.isEmpty && (model.isEmpty || !desk.assistantHosts.contains(host)))) {
-                    desk.beginAction(assistantAction, .assistantProfile(host: host, model: model))
+                    desk.beginAction(assistantAction, .assistantProfile(host: host, model: model, effort: effort))
                     if desk.actions[assistantAction]?.phase == .editing { desk.confirmAction(assistantAction) }
                 }
             }

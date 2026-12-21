@@ -191,6 +191,7 @@ private struct RecurringWorkEditor: View {
     @State private var assignee: String
     @State private var scope: String
     @State private var temporary: Bool
+    @State private var temporaryHost: String
     @State private var timezone: String
     @State private var cadence: Cadence
     @State private var runTime: String
@@ -218,6 +219,7 @@ private struct RecurringWorkEditor: View {
         _objective = State(initialValue: objective)
         _assignee = State(initialValue: assignee)
         _temporary = State(initialValue: settings?.temporary == true)
+        _temporaryHost = State(initialValue: settings?.temporaryHost ?? "")
         _scope = State(initialValue: scope)
         _timezone = State(initialValue: settings?.timezone ?? TimeZone.current.identifier)
         let days = settings?.at?.days ?? Array(0...6)
@@ -253,6 +255,8 @@ private struct RecurringWorkEditor: View {
                 if !temporary {
                     TextField(tr("岗位地址", "Position address"), text: $assignee, prompt: Text("@team.assist"))
                 } else {
+                    TextField(tr("宿主和模型（不填用默认）", "Host and model (blank for the default)"), text: $temporaryHost,
+                              prompt: Text("codex gpt-5.5 high"))
                     TextField(tr("工作区（项目有多个时填写）", "Workspace (for projects with multiple workspaces)"), text: $scope)
                 }
                 picker(tr("执行频率", "Run cadence"), $cadence, cadences)
@@ -315,8 +319,9 @@ private struct RecurringWorkEditor: View {
         guard !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               temporary || !assignee.trimmingCharacters(in: .whitespaces).isEmpty,
               TimeZone(identifier: timezone) != nil else { return nil }
-        let allDays = Array(0...6)
-        var settings = RecurringSettings(timezone: timezone, temporary: temporary, recipient: recipient)
+        let allDays = Array(0...6), host = temporaryHost.trimmingCharacters(in: .whitespaces)
+        var settings = RecurringSettings(timezone: timezone, temporary: temporary,
+                                         temporaryHost: temporary && !host.isEmpty ? host : nil, recipient: recipient)
         if cadence == .interval {
             guard let number = Int(seconds), (1...31536000).contains(number) else { return nil }
             settings.interval = number

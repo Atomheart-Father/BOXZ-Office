@@ -239,6 +239,8 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
     meta = letter_meta(row["meta_json"])
     fact = meta.get("fact_key")
     if meta.get("system") != "work.blocked":
+        if deadline is not None:
+            return {"refused": "stop_no_deadline"}
         return core._answer_stop(conn, actor, letter_id, choice, reason, act_key, now_ts)
     if not isinstance(fact, str):
         return {"refused": "not_a_blocking_letter"}
@@ -255,6 +257,9 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
     waiting = facts["waiting"] or {}
     if facts["state"] != "Active" or waiting.get("key") != fact:
         return {"refused": "stale_block"}
+    # The two answers every alert takes. Carry on hands it back to the assignee; on hold keeps the Work waiting
+    # and ends this notice, with a reminder at the deadline if one is given. The older words still work.
+    choice = {"continue": "delegate", "pause": "handle" if deadline is None else "wait"}.get(choice, choice)
     if choice not in ("handle", "delegate", "wait"):
         return {"refused": "bad_choice"}
     who = facts["assignee"]

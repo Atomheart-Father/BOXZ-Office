@@ -204,7 +204,10 @@ private struct SeatRow: View {
                         if let submitted = party.submittedWorkCount, submitted > 0 { Text(tr("待审 \(submitted)", "In review \(submitted)")) }
                     } else { Text(tr("进行中 Work 未知", "Active Work unknown")) }
                 }
-                Text(pendingDeliveryText(desk.deliveryPending(mailbox) ?? party.deliveryPending))
+                HStack(spacing: 12) {
+                    Text(pendingDeliveryText(desk.deliveryPending(mailbox) ?? party.deliveryPending))
+                    if let held = threads.lazy.compactMap({ mailPausedText($0.primary) }).first { Text(held).foregroundStyle(Theme.bad) }
+                }
             }
             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
             ForEach(personalMailboxes, id: \.self) { address in
@@ -263,6 +266,7 @@ private struct UnassignedBlock: View {
                                         Text(hostName(b.harness)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
                                         Text(b.hostSessionRef ?? tr("会话 未知", "Session unknown")).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(1)
                                     }
+                                    if let held = mailPausedText(b) { Text(held).font(Theme.Font.small).foregroundStyle(Theme.bad) }
                                 }
                                 Spacer(minLength: 0)
                                 BoxButton(title: tr("在宿主页", "On Hosts")) { desk.showOnHostPage(b.bindingID) }

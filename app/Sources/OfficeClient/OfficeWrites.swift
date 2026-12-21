@@ -251,13 +251,13 @@ public struct OfficeWrites: Sendable {
         case .create(let project, let objective, let assignee, let scope, let settings):
             var payload: [String: Any] = ["project_ref": project, "objective": objective,
                                            "recurrence": settings.fields, "act_key": actKey]
-            payload["assignee"] = settings.temporary ? "temporary" : assignee
+            payload["assignee"] = settings.worker ?? assignee
             if !scope.trimmingCharacters(in: .whitespaces).isEmpty { payload["scope"] = scope }
             return send("work.create", payload)
         case .edit(let work, let version, let assignee, let scope, let settings):
             var payload: [String: Any] = ["work_ref": work, "expected_version": version,
                                            "action": "schedule", "recurrence": settings.fields, "act_key": actKey]
-            payload["assignee"] = settings.temporary ? "temporary" : assignee
+            payload["assignee"] = settings.worker ?? assignee
             if let scope, !scope.trimmingCharacters(in: .whitespaces).isEmpty { payload["scope"] = scope }
             return send("work.update", payload)
         case .pause(let work, let version, let paused):
@@ -269,8 +269,8 @@ public struct OfficeWrites: Sendable {
         }
     }
 
-    public func setAssistant(host: String, model: String, actKey: String) -> WriteOutcome {
-        send("office.assistant.set", ["host": host, "model": model, "act_key": actKey])
+    public func setAssistant(host: String, model: String, effort: String?, actKey: String) -> WriteOutcome {
+        send("office.assistant.set", ["host": host, "model": model, "effort": effort ?? "", "act_key": actKey])
     }
 
     /// 连上一个 Telegram 机器人；空密钥 = 断开。密钥不进操作记录，所以不走 ActionBook。

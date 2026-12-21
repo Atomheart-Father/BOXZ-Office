@@ -67,9 +67,8 @@ function toolResult(res) {
 const CLAUDE_IN_VIEW = new Set(["office_work_create", "office_letter_read", "office_work_get", "office_work_publish"]);
 
 // These replace, remove or end something that was there. Every other write adds to the record.
-const CLAUDE_OVERWRITES = new Set(["office_work_update", "office_work_withdraw", "office_position_duties_set",
-	"office_position_knowledge_update", "office_request_decide", "office_resource_set", "office_letter_revise",
-	"office_handover_return"]);
+const CLAUDE_OVERWRITES = new Set(["office_work_update", "office_position_update",
+	"office_position_knowledge_update", "office_request_decide", "office_resource_set", "office_letter_revise"]);
 
 function mcpTool(spec) {
 	const tool = { name: spec.name, description: spec.description, inputSchema: spec.parameters };

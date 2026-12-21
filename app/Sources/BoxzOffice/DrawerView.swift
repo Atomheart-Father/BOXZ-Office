@@ -10,6 +10,9 @@ struct DrawerView: View {
             HStack(spacing: 16) {
                 Text(title).font(Theme.Font.blockTitle).tracking(Theme.Track.blockTitle).lineLimit(1)
                 Spacer(minLength: 0)
+                if case .work = desk.drawer, let seat = desk.workFrom {
+                    BoxButton(title: tr("返回", "Back")) { desk.drawer = .seat(seat) }.help(desk.seatName(seat))
+                }
                 BoxButton(title: tr("关闭", "Close")) { desk.drawer = nil }
             }
             .padding(.leading, Theme.drawerPadLeading).padding(.trailing, Theme.drawerPad).padding(.vertical, Theme.drawerPad)
@@ -330,6 +333,7 @@ private struct MailboxContents: View {
     let inbox: Panel<Inbox>
     var target: String? = nil
     @State private var archived = false
+    @State private var showsWork = false
     @State private var page: Panel<Inbox> = .loading
     @State private var cursors: [String] = []
     @State private var pageRequest = 0
@@ -340,16 +344,19 @@ private struct MailboxContents: View {
         let panel = readsPage ? page : inbox
         let count = panel.value.map { "\($0.count)" }
         VStack(alignment: .leading, spacing: 0) {
-            Sec(title: tr("信箱", "Mailbox"), count: count)
+            Sec(title: showsWork ? "Work" : tr("信箱", "Mailbox"), count: showsWork ? nil : count)
             HStack(spacing: 8) {
-                BoxButton(title: tr("收件箱", "Inbox"), primary: !archived) {
+                BoxButton(title: tr("收件箱", "Inbox"), primary: !archived && !showsWork) {
+                    showsWork = false
                     if archived { archived = false; cursors = [] }
                 }
-                BoxButton(title: tr("归档", "Archive"), primary: archived) {
+                BoxButton(title: tr("归档", "Archive"), primary: archived && !showsWork) {
+                    showsWork = false
                     if !archived { archived = true; cursors = []; loadPage() }
                 }
+                if target != nil { BoxButton(title: "Work", primary: showsWork) { showsWork = true } }
                 Spacer(minLength: 0)
-                if !archived, let box = inbox.value, !box.letters.isEmpty, desk.actions[key] == nil {
+                if !archived, !showsWork, let box = inbox.value, !box.letters.isEmpty, desk.actions[key] == nil {
                     BoxButton(title: tr("归档已结清", "Archive completed")) {
                         desk.beginAction(key, .archiveCompleted(target: target))
                         if desk.actions[key]?.phase == .editing { desk.confirmAction(key) }
@@ -358,28 +365,9 @@ private struct MailboxContents: View {
                     HeldMark(desk: desk, key: key)
                 }
             }.padding(.bottom, 8)
-            ActionBox(desk: desk, key: key)
-            PanelBody(panel: panel) { box in
-                if box.letters.isEmpty { Text(tr("0 封", "0 letters")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 10) }
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(box.letters) {
-                        LetterLine(desk: desk, letter: $0, holders: desk.holders, target: target,
-                                   canReply: target == nil && !archived, archived: archived)
-                    }
-                }.id(pageRequest)
-            }
-            HStack(spacing: 8) {
-                if !cursors.isEmpty {
-                    BoxButton(title: tr("上一页", "Previous page")) { cursors.removeLast(); loadPage() }
-                }
-                if let next = panel.value?.nextCursor {
-                    BoxButton(title: tr("下一页", "Next page")) { cursors.append(next); loadPage() }
-                }
-                if readsPage, page.value == nil, case .done = page {
-                    BoxButton(title: tr("重新读取", "Read again"), action: loadPage)
-                }
-            }.padding(.top, 10)
+            if showsWork, let target { SeatWork(desk: desk, address: target) } else { letters(panel, key: key) }
         }
+        .onAppear { showsWork = target != nil && target == desk.workFrom }
         .task(id: readsPage ? pageRequest : nil) {
             guard readsPage else { return }
             let reads = desk.reads, cursor = cursors.last, archiveMode = archived
@@ -394,9 +382,79 @@ private struct MailboxContents: View {
         }
     }
 
+    @ViewBuilder private func letters(_ panel: Panel<Inbox>, key: String) -> some View {
+        ActionBox(desk: desk, key: key)
+        PanelBody(panel: panel) { box in
+            if box.letters.isEmpty { Text(tr("0 封", "0 letters")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 10) }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(box.letters) {
+                    LetterLine(desk: desk, letter: $0, holders: desk.holders, target: target,
+                               canReply: target == nil && !archived, archived: archived)
+                }
+            }.id(pageRequest)
+        }
+        HStack(spacing: 8) {
+            if !cursors.isEmpty {
+                BoxButton(title: tr("上一页", "Previous page")) { cursors.removeLast(); loadPage() }
+            }
+            if let next = panel.value?.nextCursor {
+                BoxButton(title: tr("下一页", "Next page")) { cursors.append(next); loadPage() }
+            }
+            if readsPage, page.value == nil, case .done = page {
+                BoxButton(title: tr("重新读取", "Read again"), action: loadPage)
+            }
+        }.padding(.top, 10)
+    }
+
     private func loadPage() {
         page = .loading
         pageRequest += 1
+    }
+}
+
+/// 这个地址承办的 Work：没做完的按状态分组排在前面，已结束的在后面翻页。
+private struct SeatWork: View {
+    @ObservedObject var desk: DeskModel
+    let address: String
+    @State private var open: Panel<WorkList> = .loading
+    @State private var ended: Panel<WorkList> = .loading
+    @State private var cursor: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PanelBody(panel: open) { list in
+                if list.items.isEmpty { Text(tr("没有未结束的 Work", "No open Work")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 10) }
+                ForEach([WorkState.active, .submitted, .planned], id: \.number) { state in
+                    let rows = list.items.filter { $0.state == state }
+                    if !rows.isEmpty { group(state.displayName, bounded(rows.count, atLeast: list.hasMore), rows) { $0.waiting ? tr("等待中", "Waiting") : "" } }
+                }
+            }
+            PanelBody(panel: ended) { list in
+                if list.total > 0 { group(tr("已结束", "Ended"), "\(list.total)", list.items) { $0.state == .cancelled ? $0.state.displayName : "" } }
+            }
+            PageButtons(cursor: cursor, next: ended.value?.nextCursor) { cursor = $0 }.padding(.top, 12)
+        }
+        .task(id: desk.refreshedAt) {
+            let result = await read(ended: false, cursor: nil)
+            if !Task.isCancelled { open = .done(result) }
+        }
+        .task(id: "\(cursor ?? "")/\(desk.refreshedAt?.description ?? "")") {
+            let result = await read(ended: true, cursor: cursor)
+            if !Task.isCancelled { ended = .done(result) }
+        }
+    }
+
+    private func read(ended: Bool, cursor: String?) async -> Outcome<WorkList> {
+        let reads = desk.reads, address = address
+        return await Task.detached { reads.assignedWork(address, ended: ended, cursor: cursor) }.value
+    }
+
+    private func group(_ title: String, _ count: String, _ rows: [WorkRow], trailing: @escaping (WorkRow) -> String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) { Text(title); Text(count).monospacedDigit().foregroundStyle(Theme.ink3) }.font(Theme.Font.f14Bold).padding(.bottom, 4)
+            ForEach(rows) { row in WorkLine(row: row, trailing: trailing(row)) { desk.openWork(row.ref) } }
+        }
+        .padding(.top, 14).padding(.bottom, 8)
     }
 }
 
@@ -518,7 +576,7 @@ private struct WorkDetailView: View {
         let w = detail.row
         KV(k: tr("状态", "State"), v: "\(w.state.number) \(w.state.displayName)")
         KV(k: tr("承办", "Assignee"), v: w.temporaryWorker || w.recurrence?.settings.temporary == true
-           ? [tr("临时工", "Temporary worker"), detail.assistantHost.map(hostName), detail.assistantModel].compactMap { $0 }.joined(separator: " · ")
+           ? [tr("临时工", "Temporary worker"), detail.assistantHost.map(hostName), detail.assistantModel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
            : desk.seatName(w.assignee))
         KV(k: tr("审核", "Reviewer"), v: w.reviewer.isEmpty ? tr("无", "None") : desk.seatName(w.reviewer) + (detail.reviewRounds.map { tr(" · \($0) 轮", " · \($0) \(pl($0, "round"))") } ?? ""))
         KV(k: tr("创建", "Created"), v: shortTime(detail.createdAt))
@@ -613,7 +671,9 @@ private struct WorkDetailView: View {
         else if let c = card {
             roleUsage(tr("承办", "Assignee"), c.assignee)
             roleUsage(tr("审核", "Reviewer"), c.reviewer)
-            if let t = c.total { UsageLine(label: tr("合计", "Total"), cell: t, caption: c.estimated ? tr("含估算", "Incl. estimate") : nil) }
+            // All of it is counted the same way (deliveries, reviews and the time from taking a Work to handing it in),
+            // so the card does not single out part of it as an estimate.
+            if let t = c.total { UsageLine(label: tr("合计", "Total"), cell: t, caption: nil) }
         }
     }
     @ViewBuilder private func roleUsage(_ label: String, _ r: RoleUsage?) -> some View {

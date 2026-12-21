@@ -9,6 +9,7 @@ from pathlib import Path
 from delivery.process_observer import births
 from delivery.selection import delivery_projection
 from delivery.worker import quota_state
+from lib.fields import STRING, between, fields, optional
 from work_history import USAGE_KEYS, UsageSum, attribute_usage, combine_usage
 from work_release import not_releaser, release_projects
 from work_result import may_read_work, now_text, principals
@@ -30,7 +31,7 @@ def running_version():
 def record_temporary_usage(conn, run, manager, usage):
     """An ephemeral process uses its Work as the only attribution target."""
     # Claude names each model it used. The others run one, recorded as sessions do: without the provider.
-    models = usage if run["host"] == "claude" else {run["model"].split("/", 1)[-1]: usage}
+    models = usage if run["host"] == "claude" else {run["model"].split("/", 1)[-1] or None: usage}
     for model, tokens in models.items():
         if not any(tokens.values()):
             continue
@@ -112,6 +113,7 @@ class UsageOperations:
             self.storage.record_action(conn, actor, ACTION, act_key, digest, out, now_ts)
             return out
 
+    @fields(limit=optional(between(1, 200)), cursor=optional(STRING))
     def usage_read(self, actor, *, project_ref=None, group_by=None, limit=None, cursor=None, now_ts=None):
         """`project_ref` 缺省 = 我自己的用量；给了 = 这个项目里我读得到的 Work（读权 = `work.list role=all`）。
         `counted` 已计入（逐 Work×角色，只合计 token）；`uncovered`：`missing` 宿主没报的格各缺几条，
@@ -121,12 +123,6 @@ class UsageOperations:
         if group_by not in (None, "binding") or (group_by == "binding" and project_ref is not None):
             raise self.CoreError("invalid_request", "group_by=binding 不与 project_ref 同用",
                                  en="group_by must be binding, without project_ref", field="group_by")
-        if limit is not None and (type(limit) is not int or not 1 <= limit <= 200):
-            raise self.CoreError("invalid_request", "limit 须为 1..200 的整数",
-                                 en="limit must be an integer from 1 to 200", field="limit")
-        if cursor is not None and not isinstance(cursor, str):
-            raise self.CoreError("invalid_request", "请使用上一页的 next_cursor",
-                                 en="Use the previous page's next_cursor", field="cursor")
         by_binding = group_by == "binding"
         fields = ("binding_id", "actor", "harness", "position") if by_binding else ("work_ref", "role_in_work")
         # Temporary workers have no thread of their own and share one row.
@@ -207,12 +203,10 @@ class UsageOperations:
         if "works" in uncovered:
             uncovered["works"] = [item for _, item in page if isinstance(item, str)]
 
+    @fields(project_ref=optional(STRING))
     def release_status(self, actor, *, project_ref=None, now_ts=None):
         """本项目的发版和窗口。跨项目发版沿用登记时的全项目授权要求。"""
         self._check_actor(actor)
-        if project_ref is not None and not isinstance(project_ref, str):
-            raise self.CoreError("invalid_request", "project_ref 必须是字符串",
-                                 en="project_ref must be a string.", field="project_ref")
         with self._txn(read_only=True) as conn:
             if project_ref is None and actor == self._request_user():
                 return {"ok": True, "project_ref": None, "latest": None, "releases": [],

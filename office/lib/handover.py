@@ -11,6 +11,7 @@ from pathlib import Path
 import storage
 from delivery import due
 from lib import work_flow, work_result
+from lib.fields import BOOL, fields
 
 
 class HandoverOperations:
@@ -150,28 +151,26 @@ class HandoverOperations:
             status["position"] = "office.admin" if "office.admin" in admins else next(iter(admins))
         return status
 
+    @fields(enabled=BOOL)
     def request_admin_set(self, actor, *, enabled, act_key, now_ts=None):
         self._check_actor(actor)
-        if type(enabled) is not bool:
-            raise self.CoreError("invalid_request", "enabled 必须是布尔值", en="enabled must be a boolean", field="enabled")
         with self._txn() as conn:
             if actor != self._request_user():
                 raise self.CoreError("forbidden", "只有老板可以设置管理员审批", en="Only the Boss can set admin approval")
-            replay, digest = self.storage.action_replay(conn, actor, "request.admin_set", act_key, {"enabled": enabled})
-            if replay is not None:
-                return replay
-            _, was_enabled, admins = self._approval_authority(conn)
-            if enabled and not admins:
-                raise self.CoreError("conflict", "请先为管理员岗位指定已登记的会话",
-                                     en="Assign a registered session to the admin position first",
-                                     reason_code="no_admin_session")
-            before = self._pending_approval_routes(conn) if enabled != was_enabled else ()
-            conn.execute("INSERT INTO meta(k,v) VALUES('admin_approval_enabled',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                         ("true" if enabled else "false",))
-            self._reroute_pending_approvals(conn, before, now_ts)
-            out = {"ok": True, **self._admin_approval(conn)}
-            self.storage.record_action(conn, actor, "request.admin_set", act_key, digest, out, now_ts)
-            return out
+
+            def act():
+                _, was_enabled, admins = self._approval_authority(conn)
+                if enabled and not admins:
+                    raise self.CoreError("conflict", "请先为管理员岗位指定已登记的会话",
+                                         en="Assign a registered session to the admin position first",
+                                         reason_code="no_admin_session")
+                before = self._pending_approval_routes(conn) if enabled != was_enabled else ()
+                conn.execute("INSERT INTO meta(k,v) VALUES('admin_approval_enabled',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                             ("true" if enabled else "false",))
+                self._reroute_pending_approvals(conn, before, now_ts)
+                return {"ok": True, **self._admin_approval(conn)}
+
+            return self.storage.once(conn, actor, "request.admin_set", act_key, {"enabled": enabled}, now_ts, act)
 
     def _request_item(self, conn, kind, position, rparams):
         """这条申请批的是什么 `(名称, 项目|None, 严格)`：一条申请只归一个人批。
@@ -672,7 +671,7 @@ class HandoverOperations:
         return [tuple(row) for row in rows]
 
     def _pause_apply(self, conn, target, paused, now_ts):
-        """暂停：信照收，不叫醒。恢复：积压的信一起送到。与额度用完走同一处判断（`quota_state`）。"""
+        """暂停：信照收，不叫醒。恢复：积压的信一起送到，额度用完的暂停也一并结束。与额度用完走同一处判断（`quota_state`）。"""
         from delivery.worker import quota_bindings
         at = due.now() if now_ts is None else now_ts
         bindings = list({peer for binding in self._pause_bindings(conn, target) for peer in quota_bindings(conn, *binding)})
@@ -682,6 +681,13 @@ class HandoverOperations:
                              " VALUES(?,?,'paused','true',?)", [(*binding, at) for binding in bindings])
         else:
             conn.executemany("DELETE FROM binding_state WHERE binding_id=? AND generation=? AND key='paused'", bindings)
+            # Resuming also ends a hold that ran out of quota: it is the same stop with another reason. The episode
+            # stays, so running out again is a new one and is reported again.
+            for binding in bindings:
+                state = self._binding_state(conn, binding, "quota")
+                if state.get("blocked"):
+                    state.update(blocked=False, recovered_at=float(at), recovered_by="resume")
+                    self._save_binding_state(conn, binding, "quota", state, float(at))
         self._reroute_pending_approvals(conn, before, at)
         if not paused:
             self._release_pending_mail(conn, bindings, at)

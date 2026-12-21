@@ -89,6 +89,11 @@ struct CountBlock: View {
     }
 }
 
+func mailPausedText(_ binding: HostBinding) -> String? {
+    if binding.paused { return tr("已暂停收信", "Mail paused") }
+    return binding.quotaBlocked ? tr("已暂停收信（额度用完）", "Mail paused (out of quota)") : nil
+}
+
 func pendingDeliveryText(_ count: Int?) -> String {
     count.map { tr("待投递 \($0)", "Pending delivery: \($0)") }
         ?? tr("待投递 未知", "Pending delivery: unknown")

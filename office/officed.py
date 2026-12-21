@@ -848,7 +848,7 @@ class Officed:
                 from delivery.process_observer import birth
                 ctx['observed_process_birth'] = birth(pid)
         # `assignee: "temporary"` is a run on this computer now. On a schedule it is a setting Core keeps.
-        if (req.get("op") == "office.assistant.set" or req.get("assignee") == "temporary" and (
+        if (req.get("op") == "office.assistant.set" or work_periodic.temporary_worker(req.get("assignee")) is not None and (
                 req.get("op") == "work.create" and req.get("recurrence") is None
                 or req.get("op") == "work.update" and req.get("action") == "assign")):
             frame = self.assistant.request(req, ctx)
@@ -1775,8 +1775,9 @@ def main(argv=None):
         plan = selection_mod.select(conn, unit, window=window, batch=batch, now=at)
         deliver = plan.get("deliver") or ()
         # Reuse this round's selection; only a blocked unit pays for another read.
-        # Mail that only now can leave is offered first; whoever is next hears of it if the next look still finds it.
-        if not row["payload"].get("released"):
+        # Mail that only now can leave is offered first, however old it is; whoever is next hears of it
+        # if the next look still finds it.
+        if due_mod.watched_since(row) is not None:
             daemon._warn_blocked(conn, unit, at, "normal", plan=plan, window=window, cfg=cfg)
         # 帧带上这一轮冻结的全部 ref（`deliver` 与 `carry`），宿主受理的就是整批。
         return {"refs": [*deliver, *(plan.get("carry") or ())],

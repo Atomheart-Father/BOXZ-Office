@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from delivery import due
 from delivery.worker import Handler
+from lib import once_hosts
 from work_result import ResultRefused
 from storage import PROJECT_ARCHIVE_PREFIX
 
@@ -15,6 +16,13 @@ DIGEST = "work_digest"
 TICK = "work.cycle"
 REPORT = "work.digest"
 ISSUE = "work.cycle_issue"
+TEMPORARY = "temporary"
+
+
+def temporary_worker(assignee):
+    """What follows `temporary` (a host, model and thinking level, usually nothing), or None for anyone else."""
+    words = assignee.split() if isinstance(assignee, str) else []
+    return words[1:] if words[:1] == [TEMPORARY] else None
 
 
 def supervision_notice(fact):
@@ -67,11 +75,12 @@ def by_temporary(state, spec, assignee):
     """Whether these new settings give the runs to a temporary worker. Left out, whoever does them now keeps them."""
     if not isinstance(spec, dict) or set(spec) in ({"paused"}, {"close_cycle"}):
         return False
-    return assignee == "temporary" or assignee is None and bool(state and state["settings"]["temporary"])
+    return (temporary_worker(assignee) is not None
+            or assignee is None and bool(state and state["settings"]["temporary"]))
 
 
 def settings(value):
-    fields = {"interval", "at", "timezone", "report_every", "report_at", "temporary", "recipient"}
+    fields = {"interval", "at", "timezone", "report_every", "report_at", "temporary", "worker", "recipient"}
     if not isinstance(value, dict) or value.keys() - fields:
         raise _invalid()
     interval, at = value.get("interval"), value.get("at")
@@ -88,19 +97,25 @@ def settings(value):
     if report_every is not None and (report_at is not None or type(report_every) is not int or report_every < 1):
         raise _invalid()
     temporary, recipient = value.get("temporary", False), value.get("recipient", "")
-    if type(temporary) is not bool or not isinstance(recipient, str):
+    worker = value.get("worker", "")
+    if type(temporary) is not bool or not isinstance(recipient, str) or not isinstance(worker, str):
         raise _invalid()
+    if worker:
+        once_hosts.pick(worker.split())
     return {**({"at": _clock(at)} if at is not None else {"interval": interval}),
             "timezone": zone, "temporary": temporary, "recipient": recipient.strip().removeprefix("@"),
+            **({"worker": worker} if worker and temporary else {}),
             **({"report_every": report_every} if report_every else {}),
             **({"report_at": _clock(report_at)} if report_at is not None else {})}
 
 
-def requested(spec, temporary):
+def requested(spec, temporary, assignee, state=None):
     """The settings a caller asks for. Who runs them comes from the Work's assignee, not from the settings."""
-    if not isinstance(spec, dict) or "temporary" in spec:
+    if not isinstance(spec, dict) or spec.keys() & {"temporary", "worker"}:
         raise _invalid()
-    return settings({**spec, "temporary": temporary})
+    named = " ".join(temporary_worker(assignee) or ()) if assignee is not None else (
+        state["settings"].get("worker", "") if state else "")
+    return settings({**spec, "temporary": temporary, "worker": named})
 
 
 def _next(spec, at, key):

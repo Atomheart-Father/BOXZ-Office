@@ -344,7 +344,7 @@ struct WorkLine: View {
             }
             .padding(.vertical, 9).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).focusRing()
+        .buttonStyle(.plain).focusRing().help(row.objective)
         .overlay(alignment: .bottom) { Rule() }
     }
 }

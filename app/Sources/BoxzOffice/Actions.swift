@@ -100,8 +100,8 @@ extension DeskModel {
                         return writes.adminApproval(enabled: enabled, actKey: snapshot.actKey)
                     case .batchWindow(let seconds, let expected):
                         return writes.setBatchWindow(seconds: seconds, expected: expected, actKey: snapshot.actKey)
-                    case .assistantProfile(let host, let model):
-                        return writes.setAssistant(host: host, model: model, actKey: snapshot.actKey)
+                    case .assistantProfile(let host, let model, let effort):
+                        return writes.setAssistant(host: host, model: model, effort: effort, actKey: snapshot.actKey)
                     case .archive(let id):
                         return writes.archive(letterID: id, actKey: snapshot.actKey)
                     case .takeover(let id):

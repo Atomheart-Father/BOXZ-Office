@@ -1085,5 +1085,14 @@ class Storage:
             " VALUES(?,?,?,?,?,?)",
             (actor, op, act_key, digest, canonical_json(result), created_at))
 
+    def once(self, conn, actor, op, act_key, params, now_ts, act):
+        """Run `act` once per act_key: a repeat gets the recorded result, and a refusal records nothing."""
+        replay, digest = self.action_replay(conn, actor, op, act_key, params)
+        if replay is not None:
+            return replay
+        result = act()
+        self.record_action(conn, actor, op, act_key, digest, result, now_ts)
+        return result
+
 def canonical_json(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

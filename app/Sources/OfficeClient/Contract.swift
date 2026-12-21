@@ -200,11 +200,13 @@ public struct OfficeContext: Sendable {
 public struct AssistantProfile: Equatable, Sendable {
     public let host: String
     public let model: String
+    /// 思考强度；空 = 用模型自己的默认。
+    public let effort: String
 
     static func parse(_ raw: Any?) -> Self? {
         guard let values = raw as? [String: Any], let host = values["host"] as? String,
               let model = values["model"] as? String else { return nil }
-        return Self(host: host, model: model)
+        return Self(host: host, model: model, effort: values["effort"] as? String ?? "")
     }
 }
 

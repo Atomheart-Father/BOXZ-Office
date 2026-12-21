@@ -27,7 +27,7 @@ public enum Intent: Equatable, Sendable, Codable {
     case decide(ref: String, version: Int, decision: RequestDecision)
     case adminApproval(enabled: Bool)
     case batchWindow(seconds: Int, expected: Int)
-    case assistantProfile(host: String, model: String)
+    case assistantProfile(host: String, model: String, effort: String?)
     case reply(to: String, replyTo: String)
     case archive(letterID: String)
     case archiveCompleted(target: String?)

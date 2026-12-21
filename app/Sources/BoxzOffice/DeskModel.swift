@@ -564,11 +564,19 @@ final class DeskModel: ObservableObject {
 
     // MARK: 视图用的小方法
 
+    /// 从哪个岗位的 Work 页签点进来的：抽屉里的“返回”回到那里。
+    private(set) var workFrom: String?
+
     func openWork(_ ref: String, collaboration: Bool = false) {
+        switch drawer {
+        case .seat(let address): workFrom = address
+        case .work: break
+        default: workFrom = nil
+        }
         workCollaborationSelected = collaboration
         drawer = .work(ref)
     }
-    func openSeat(_ addr: String) { drawer = .seat(addr) }
+    func openSeat(_ addr: String) { workFrom = nil; drawer = .seat(addr) }
 
     /// 从组织页的"未分配"跳到宿主页对应的那张卡。
     func showOnHostPage(_ bindingID: String) {

@@ -22,7 +22,7 @@ const VERBS = {
 	"request create": { tool: "office_request_create", positional: ["kind", "target"] },
 	"request list": { tool: "office_request_list", positional: [] },
 	"request decide": { tool: "office_request_decide", positional: ["request_ref", "decision"] },
-	"handover return": { tool: "office_handover_return", positional: ["position"] },
+	"handover return": { tool: "office_position_update", positional: ["position"], fixed: { action: "return" } },
 	"identity join": { name: "identity join", op: "identity.join", positional: ["session_ref"],
 		parameters: { properties: { session_ref: { type: "string" }, surface: { type: "string" } },
 			required: ["session_ref"], additionalProperties: false } },
@@ -38,7 +38,7 @@ const VERBS = {
 	"work read": { tool: "office_work_read", positional: ["work_ref"] },
 	"work create": { tool: "office_work_create", positional: [] },
 	"work update": { tool: "office_work_update", positional: ["work_ref"] },
-	"work withdraw": { tool: "office_work_withdraw", positional: ["work_ref"] },
+	"work withdraw": { tool: "office_work_update", positional: ["work_ref"], fixed: { action: "withdraw" } },
 	"work publish": { tool: "office_work_publish", positional: ["work_ref"] },
 	"work review": { tool: "office_work_review", positional: ["work_ref"] },
 	"resources list": { tool: "office_resource_list", positional: [] },
@@ -236,7 +236,7 @@ function main(argv) {
 	const tool = BY_NAME[spec.tool];
 	let args;
 	try {
-		args = toArgs(tool ?? spec, spec.positional, tail);
+		args = { ...toArgs(tool ?? spec, spec.positional, tail), ...spec.fixed };
 		if (spec.op) {
 			const invalid = validateArgs(spec, args);
 			if (invalid) throw new Error(invalid.message_zh);

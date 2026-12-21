@@ -82,6 +82,16 @@ def release_dependents(conn, work_ref):
 
 # --------------------------------------------------------------------------- publish
 
+def stop_waiting(conn, work_ref, now):
+    """Delivered or accepted while still waiting for other Work: those waits are over. Returns what it waited for."""
+    open_waits = _open_dependencies(conn, [work_ref]).get(work_ref) or []
+    if open_waits:      # Only the unfinished ones: a finished one stays on record as waited for.
+        conn.execute("UPDATE work_relations SET removed_at=? WHERE work_ref=? AND relation='waits_for'"
+                     " AND removed_at IS NULL AND target_work_ref IN (%s)" % ",".join("?" * len(open_waits)),
+                     (now, work_ref, *open_waits))
+    return open_waits
+
+
 def assist_parent_cancelled(conn, work_ref):
     """A cancelled parent ends a temporary run only if no open Work still uses it."""
     parents = conn.execute(
@@ -122,11 +132,6 @@ def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=N
         raise ResultRefused("conflict", "不能在待审期间存档；请先退回或撤回",
                             en="Cannot save a draft while review is pending; first return or withdraw the submission",
                             work_ref=work_ref, reason_code="submitted_contract_frozen")
-    if final and _open_dependencies(conn, [work_ref]).get(work_ref):
-        raise ResultRefused("conflict",
-                            "%s 还有未完成的前置，不能正式提交" % work_ref,
-                            en="%s still waits for unfinished prerequisites and cannot be submitted"
-                               % work_ref, work_ref=work_ref, reason_code="dependency_open")
     scope = _scopes(row)
     require_registered_scopes(conn, row["project_ref"], scope)
     out_of_scope = _outside_scope(scope, change_set)
@@ -202,8 +207,11 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
         sets = {"state": WORK_SUBMITTED, "waiting_json": None}
     else:
         sets = {"state": row["state"]}
+    stopped = stop_waiting(conn, work_ref, now) if final else []
     payload = {"sub_ref": recorded["sub_ref"], "submitted_person": person, "change_set": recorded["change_set"],
                "note": note, "final": bool(final), "replaces": replaces}
+    if stopped:
+        payload["stopped_waiting"] = stopped
     if cycle is not None:
         payload.update(cycle=cycle, issue=issue, cycle_blocked=bool(once and issue))
     version = _bump(conn, row, "work.publish", payload, actor, now, act_key, sets)
@@ -213,6 +221,8 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
               "content_verified": verified, "content_unverified": unverified,
               "replaced": replaces, "completion_basis": sets.get("completion_basis"),
               "unblocked": release_dependents(conn, work_ref) if completed else []}
+    if stopped:
+        result["stopped_waiting"] = stopped
     if cycle is not None and once and issue:
         result["cycle_blocked"] = True
     storage.record_action(conn, actor, "work.publish", act_key, request_digest or digest, result, now_ts)
@@ -271,11 +281,6 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
 
     now = now_text(now_ts)
     accepted = decision == "accept"
-    if accepted and _open_dependencies(conn, [work_ref]).get(work_ref):
-        raise ResultRefused("conflict",
-                            "%s 还有未完成的前置，不能通过审核" % work_ref,
-                            en="%s still waits for unfinished prerequisites and cannot be accepted"
-                               % work_ref, work_ref=work_ref, reason_code="dependency_open")
     closes = accepted and bool(current["final"])      # 只有"最终版通过"才结束 Work
     # 审核**自己**那一行：`reviews` 是"这一份提交被怎么判的"的唯一出处。履历的轮次、退回意见、
     # 依据都从它读；只改 `subs.state` 会让"审过几轮"没有事实，读面只能靠事件去猜。
@@ -299,10 +304,15 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
         else {"state": WORK_ACTIVE, "waiting_json": None}
     payload = {"sub_ref": sub_ref, "decision": decision, "reason": reason or "",
                "evidence": evidence or []}
+    stopped = stop_waiting(conn, work_ref, now) if accepted else []
+    if stopped:
+        payload["stopped_waiting"] = stopped
     version = _bump(conn, row, "work.review", payload, actor, now, act_key, sets)
     result = {"ok": True, "work_ref": work_ref, "sub_ref": sub_ref, "review_ref": review_ref,
               "decision": decision, "version": version, "state": sets["state"],
               "completion_basis": sets.get("completion_basis"),
               "unblocked": release_dependents(conn, work_ref) if closes else []}
+    if stopped:
+        result["stopped_waiting"] = stopped
     storage.record_action(conn, actor, "work.review", act_key, digest, result, now_ts)
     return result, True

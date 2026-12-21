@@ -6,6 +6,7 @@ import work_result
 import work_runnable
 from delivery import coord
 from delivery.selection import delivery_projection
+from lib.fields import FILLED, INTEGER, fields, optional
 from storage import PROJECT_ARCHIVE_PREFIX
 
 
@@ -116,12 +117,8 @@ class PositionOperations:
         """归档本人的个人信箱；他人的个人信箱须走申请。会话绑定及岗位授权不受影响。"""
         self._check_actor(actor)
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(conn, actor, "identity.deactivate", act_key, {})
-            if replay is not None:
-                return replay
-            result = self._identity_deactivate_apply(conn, actor, actor, act_key, now_ts)
-            self.storage.record_action(conn, actor, "identity.deactivate", act_key, digest, result, now_ts)
-            return result
+            return self.storage.once(conn, actor, "identity.deactivate", act_key, {}, now_ts,
+                                     lambda: self._identity_deactivate_apply(conn, actor, actor, act_key, now_ts))
 
     def position_retire(self, actor, *, position, cancel_work=False, act_key, now_ts=None):
         """撤**普通**岗位（第 2 档）：本项目的经理直接办，和申请里批这一项走同一个 `_position_retire_apply`。
@@ -130,17 +127,15 @@ class PositionOperations:
         position = (position or "").strip().lstrip("@")
         params = {"position": position, "cancel_work": bool(cancel_work)}
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(conn, actor, "position.retire", act_key, params)
-            if replay is not None:
-                return replay
-            if not self._position_exists(conn, position):
-                raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field="position")
-            project = self._position_management_project(conn, position)
-            if project is None or not self._can_manage_project(conn, actor, project):
-                self._refuse_position(position, project)
-            result = {"op": "position.retire", **self._position_retire_apply(conn, actor, position, params["cancel_work"], act_key, now_ts)}
-            self.storage.record_action(conn, actor, "position.retire", act_key, digest, result, now_ts)
-            return result
+            def act():
+                if not self._position_exists(conn, position):
+                    raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field="position")
+                project = self._position_management_project(conn, position)
+                if project is None or not self._can_manage_project(conn, actor, project):
+                    self._refuse_position(position, project)
+                return {"op": "position.retire", **self._position_retire_apply(conn, actor, position, params["cancel_work"], act_key, now_ts)}
+
+            return self.storage.once(conn, actor, "position.retire", act_key, params, now_ts, act)
 
     def _identity_deactivate_apply(self, conn, actor, person, act_key, now_ts):
         """归档人名信箱（`box_archive`）：此后发给他的信被退回，`position_ref` 写停用那一刻他担任的岗位（没任过岗就空）。授权由调用方核过。"""
@@ -342,13 +337,10 @@ class PositionOperations:
                 if facts["work_ref"] not in pending_delegated:
                     coord.notify_delegated(self, conn, None, facts, now_ts=now_ts, handover=generation)
 
+    @fields(query=optional(FILLED), project_ref=optional(FILLED))
     def office_lookup(self, actor, *, query=None, project_ref=None, roster=False, now_ts=None):
         """Model and UI contact projection. Mail still acts on the registered address in to."""
         self._check_actor(actor)
-        for field, value in (("query", query), ("project_ref", project_ref)):
-            if value is not None and (not isinstance(value, str) or not value.strip()):
-                raise self.CoreError("invalid_request", f"{field} 须为非空字符串",
-                                     en=f"{field} must be a non-empty string", field=field)
         project_ref = project_ref.strip() if project_ref else None
         project_search = roster is True and query is not None
         query = (query or "").strip().lstrip("@").casefold()
@@ -500,12 +492,10 @@ class PositionOperations:
                                  reason_code="position_knowledge_role_required", actor=actor, position=position)
         return position
 
+    @fields(version=optional(INTEGER))
     def knowledge_read(self, actor, *, position, version=None, now_ts=None):
         """`knowledge.read`：现行条目 + 岗位版本 + 快照索引；给 `version`（快照号）再附那一版的整版正文。"""
         self._check_actor(actor)
-        if version is not None and (isinstance(version, bool) or not isinstance(version, int)):
-            raise self.CoreError("invalid_request", "version 必须是整数快照号", en="version must be an integer snapshot number",
-                                 field="version")
         with self._txn(read_only=True) as conn:
             position = self._knowledge_gate(conn, actor, position, now_ts)
             out = position_knowledge.read(conn, position)
@@ -526,17 +516,16 @@ class PositionOperations:
             params["use_for"] = use_for
         with self._txn() as conn:
             position = params["position"] = self._knowledge_gate(conn, actor, position, now_ts)
-            replay, digest = self.storage.action_replay(conn, actor, "knowledge.update", act_key, params)
-            if replay is not None:
-                return replay
-            try:
-                result = position_knowledge.apply(conn, position, actor, self._now(now_ts), op=action, id=id, text=text,
-                                  section=section, why=why, when=when, use_for=use_for, expected_version=expected_version,
-                                  to_version=to_version)
-            except position_knowledge.Refused as e:
-                raise self._knowledge_refusal(e)
-            self.storage.record_action(conn, actor, "knowledge.update", act_key, digest, result, now_ts)
-            return result
+
+            def act():
+                try:
+                    return position_knowledge.apply(conn, position, actor, self._now(now_ts), op=action, id=id, text=text,
+                                                    section=section, why=why, when=when, use_for=use_for,
+                                                    expected_version=expected_version, to_version=to_version)
+                except position_knowledge.Refused as e:
+                    raise self._knowledge_refusal(e)
+
+            return self.storage.once(conn, actor, "knowledge.update", act_key, params, now_ts, act)
 
     def position_summaries(self, conn, actor):
         """`office.context` 的岗位摘要：每个**本人在任**的岗位加上职责与通用经验（别的岗位不碰）。"""

@@ -4,7 +4,8 @@ import json
 import os
 import time
 import uuid
-from delivery.round import ROUND_SETTLE_RESULTS as _ROUND_SETTLE_RESULTS
+from delivery.round import ROUND_SETTLE_RESULTS
+from lib.fields import BOOL, FILLED, OBJECT, POSITIVE, STRING, TEXT, between, fields, one_of, optional
 
 _ROUND_UNSET = object()
 _ROUND_HARNESS_REF_NO_NATIVE = "no_native_key"
@@ -27,6 +28,7 @@ def _round_harness_ref_value(harness_ref, fallback=None):
 class RoundOperations:
     """Round facts and their state transitions, on Core's transaction primitives."""
 
+    @fields(channel=FILLED, proto=optional(FILLED), deadline=optional(POSITIVE))
     def round_begin(self, actor, *, channel, unit=None, proto=None, deadline=None,
                     only_refs=None, expected_refs=None, due_version=None, owner_token=None):
         """Select current file-backed candidates and create a delivery round atomically in Core.
@@ -36,17 +38,8 @@ class RoundOperations:
         Presentation rendering remains an adapter concern; this method returns the selected refs.
         """
         self._check_actor(actor)
-        if not isinstance(channel, str) or not channel.strip():
-            raise self.CoreError("invalid_request", "channel must be a non-empty string",
-                                 en="channel must be a non-empty string", field="channel")
         channel = channel.strip()
-        if proto is not None and (not isinstance(proto, str) or not proto.strip()):
-            raise self.CoreError("invalid_request", "proto must be a non-empty string when supplied",
-                                 en="proto must be a non-empty string when supplied", field="proto")
         proto = proto.strip() if isinstance(proto, str) else None
-        if deadline is not None and (type(deadline) is not int or deadline <= 0):
-            raise self.CoreError("invalid_request", "deadline must be a positive integer",
-                                 en="deadline must be a positive integer", field="deadline")
         for field, values in (("only_refs", only_refs), ("expected_refs", expected_refs)):
             if values is not None and (not isinstance(values, list)
                                        or any(not isinstance(ref, str) or not ref for ref in values)):
@@ -168,12 +161,10 @@ class RoundOperations:
         saved = conn.execute("SELECT v FROM meta WHERE k='delivery_batch_window_seconds'").fetchone()
         return (int(saved[0]) if saved else values["normal_window"]), values["max_formal_batch"]
 
+    @fields(seconds=between(0, 86400))
     def delivery_batch_window_set(self, actor, *, seconds, expected_seconds, act_key, now_ts=None):
         from delivery import due, selection
 
-        if type(seconds) is not int or not 0 <= seconds <= 86_400:
-            raise self.CoreError("invalid_request", "合批时间须为 0 到 86400 之间的整数秒",
-                                 en="Batch window must be a whole number of seconds from 0 to 86400")
         op = "delivery.batch_window.set"
         params = {"seconds": seconds, "expected_seconds": expected_seconds}
         with self._txn() as conn:
@@ -331,14 +322,9 @@ class RoundOperations:
         return self.CoreError("not_found", "round token does not belong to this unit",
                               en="round token does not belong to this unit", round_token=token)
 
+    @fields(token=TEXT, harness_ref=optional(STRING))
     def round_run_begin(self, actor, *, token, owner_token=None, unit=None, harness_ref=None, native_text=None):
         round_token = token
-        if not isinstance(round_token, str) or not round_token:
-            raise self.CoreError("invalid_request", "round_token must be non-empty",
-                                 en="round_token must be non-empty", field="round_token")
-        if harness_ref is not None and not isinstance(harness_ref, str):
-            raise self.CoreError("invalid_request", "harness_ref must be a string when supplied",
-                                 en="harness_ref must be a string when supplied", field="harness_ref")
         with self._txn() as conn:
             unit, binding_id, generation, instance = self._round_unit_identity(conn, actor, unit)
             native = native_text is not None
@@ -445,20 +431,15 @@ class RoundOperations:
         return {"token": round_token, "run_state": state, "created": 1,
                 "run_instance": instance, "released_refs": released}
 
+    @fields(state=one_of("settled", "not_run"), instance=FILLED)
     def round_run_end(self, actor, *, token=None, state="settled", unit=None, instance=_ROUND_UNSET,
                       native_ref=None):
         round_token = token
         if native_ref is None and (not isinstance(round_token, str) or not round_token):
             raise self.CoreError("invalid_request", "round_token must be non-empty",
                                  en="round_token must be non-empty", field="round_token")
-        if state not in ("settled", "not_run"):
-            raise self.CoreError("invalid_request", "state must be settled or not_run",
-                                 en="state must be settled or not_run", field="state")
         if instance is _ROUND_UNSET:
             instance = None
-        elif not isinstance(instance, str) or not instance.strip():
-            raise self.CoreError("invalid_request", "explicit instance must be non-empty",
-                                 en="explicit instance must be non-empty", field="instance")
         with self._txn() as conn:
             if native_ref is not None:
                 _unit, binding_id, generation, current_instance = self._round_unit_identity(conn, actor, None)
@@ -500,6 +481,7 @@ class RoundOperations:
             return "own_alert_only"
         return None
 
+    @fields(token=TEXT, attempt_key=TEXT, send_id=TEXT, previous_send_id=optional(TEXT))
     def round_authorize_send(self, actor, *, token, attempt_key, send_id, previous_send_id=None,
                              owner_token=None, unit=None):
         """Consume the only automatic send opportunity for this frozen batch.
@@ -509,12 +491,6 @@ class RoundOperations:
         """
         from delivery import due, worker
 
-        for field, value in (("token", token), ("attempt_key", attempt_key), ("send_id", send_id),
-                             ("previous_send_id", previous_send_id)):
-            if field == "previous_send_id" and value is None:
-                continue
-            if not isinstance(value, str) or not value:
-                raise self.CoreError("invalid_request", "invalid %s" % field, field=field)
         if send_id == "-":
             raise self.CoreError("invalid_request", "invalid send_id", field="send_id")
         if previous_send_id == send_id:
@@ -579,17 +555,9 @@ class RoundOperations:
         return {"box": unit, "recovered": len(rows), "tokens": [row["token"] for row in rows],
                 "released_refs": released}
 
+    @fields(event=OBJECT, round_token=TEXT, reported_instance=FILLED)
     def round_consume(self, actor, *, round_token, owner_token, event, reported_instance, unit=None):
-        if not isinstance(event, dict):
-            raise self.CoreError("invalid_request", "event must be an object",
-                                 en="event must be an object", field="event")
-        if not isinstance(round_token, str) or not round_token:
-            raise self.CoreError("invalid_request", "round_token must be non-empty",
-                                 en="round_token must be non-empty", field="round_token")
         instance = reported_instance
-        if not isinstance(instance, str) or not instance.strip():
-            raise self.CoreError("invalid_request", "instance must be a non-empty string",
-                                 en="instance must be a non-empty string", field="reported_instance")
         if event.get("instance") is not None and event.get("instance") != instance:
             return {"recorded": False, "refused": True, "reason_code": "instance_mismatch"}
         if event.get("type") != "agent_settled":
@@ -607,23 +575,13 @@ class RoundOperations:
             out["event_type"] = "agent_settled"
             return out
 
-    ROUND_SETTLE_RESULTS = _ROUND_SETTLE_RESULTS
-
+    @fields(token=TEXT, status=one_of(*ROUND_SETTLE_RESULTS), harness_ref=optional(STRING))
     def round_settle(self, actor, *, token, status, unit=None, detail=None, harness_ref=None):
         """Normalize one settle request, then apply it in Core's own short transaction.
 
         Validation happens **before** the transaction opens: a bad status or token must not take a
         write lock to say so.
         """
-        if status not in self.ROUND_SETTLE_RESULTS:
-            raise self.CoreError("invalid_request", "status must be accepted, rejected, or unknown",
-                                 en="status must be accepted, rejected, or unknown", field="status")
-        if not isinstance(token, str) or not token:
-            raise self.CoreError("invalid_request", "round_token must be non-empty",
-                                 en="round_token must be non-empty", field="round_token")
-        if harness_ref is not None and not isinstance(harness_ref, str):
-            raise self.CoreError("invalid_request", "harness_ref must be a string when supplied",
-                                 en="harness_ref must be a string when supplied", field="harness_ref")
         detail_text = detail if isinstance(detail, str) else (
             json.dumps(detail, ensure_ascii=False, sort_keys=True) if detail is not None else None)
         with self._txn() as conn:
@@ -711,21 +669,11 @@ class RoundOperations:
         if state["content_version"] > 1:
             act_key += f":v{state['content_version']}"
         params = {"letter_id": letter_id, "channel": channel, "unit": unit}
-        replay, digest = self.storage.action_replay(conn, actor, "letter.accept", act_key, params)
-        if replay is not None:
-            return replay
-        result = self._write_letter_accept(conn, actor, unit, letter_id, state, channel, now_ts)
-        self.storage.record_action(conn, actor, "letter.accept", act_key, digest, result, now_ts)
-        return result
+        return self.storage.once(conn, actor, "letter.accept", act_key, params, now_ts,
+                                 lambda: self._write_letter_accept(conn, actor, unit, letter_id, state, channel, now_ts))
 
+    @fields(token=TEXT, fallback=optional(OBJECT), before_enqueue=BOOL)
     def round_record_admission(self, actor, *, token, harness_ref=None, fallback=None, unit=None, before_enqueue=False, send_id=None):
-        if not isinstance(token, str) or not token:
-            raise self.CoreError("invalid_request", "token must be non-empty", en="token must be non-empty", field="token")
-        if fallback is not None and not isinstance(fallback, dict):
-            raise self.CoreError("invalid_request", "fallback must be an object",
-                                 en="fallback must be an object", field="fallback")
-        if type(before_enqueue) is not bool:
-            raise self.CoreError("invalid_request", "before_enqueue must be a boolean", field="before_enqueue")
         value = _round_harness_ref_value(harness_ref, fallback)
         with self._txn() as conn:
             unit, binding_id, generation, instance = self._round_unit_identity(conn, actor, unit)
@@ -750,25 +698,11 @@ class RoundOperations:
             return {"token": token, "recorded": cur.rowcount > 0,
                     "rows": int(cur.rowcount or 0), "value": value}
 
+    @fields(token=TEXT, ref=TEXT, attempt_key=TEXT, reported_binding_id=optional(FILLED),
+            reported_binding_gen=optional(POSITIVE), reported_pi_instance=optional(FILLED))
     def round_record_payload(self, actor, *, token, ref, attempt_key, text=None,
                              capture_reason=None, reported_binding_id=None, reported_binding_gen=None,
                              reported_pi_instance=None, unit=None):
-        if not isinstance(token, str) or not token:
-            raise self.CoreError("invalid_request", "token must be non-empty", en="token must be non-empty", field="token")
-        if not isinstance(ref, str) or not ref:
-            raise self.CoreError("invalid_request", "ref must be non-empty", en="ref must be non-empty", field="ref")
-        if not isinstance(attempt_key, str) or not attempt_key:
-            raise self.CoreError("invalid_request", "attempt_key must be non-empty",
-                                 en="attempt_key must be non-empty", field="attempt_key")
-        if reported_binding_id is not None and (not isinstance(reported_binding_id, str) or not reported_binding_id.strip()):
-            raise self.CoreError("invalid_request", "reported_binding_id must be non-empty when supplied",
-                                 en="reported_binding_id must be non-empty when supplied", field="reported_binding_id")
-        if reported_binding_gen is not None and (type(reported_binding_gen) is not int or reported_binding_gen <= 0):
-            raise self.CoreError("invalid_request", "reported_binding_gen must be a positive integer when supplied",
-                                 en="reported_binding_gen must be a positive integer when supplied", field="reported_binding_gen")
-        if reported_pi_instance is not None and (not isinstance(reported_pi_instance, str) or not reported_pi_instance.strip()):
-            raise self.CoreError("invalid_request", "reported_pi_instance must be non-empty when supplied",
-                                 en="reported_pi_instance must be non-empty when supplied", field="reported_pi_instance")
         if text is not None and not isinstance(text, str):
             text = str(text)
         if text is None and not capture_reason:
@@ -847,12 +781,10 @@ class RoundOperations:
                     "capture_reason": got["capture_reason"], "binding_id": auth["binding_id"],
                     "binding_gen": auth["binding_gen"], "owner_instance": auth["owner_instance"]}
 
+    @fields(ref=optional(TEXT))
     def round_payload(self, actor, *, token=None, ref=None, unit=None, native_ref=None):
         if native_ref is None and (not isinstance(token, str) or not token):
             raise self.CoreError("invalid_request", "token must be non-empty", en="token must be non-empty", field="token")
-        if ref is not None and (not isinstance(ref, str) or not ref):
-            raise self.CoreError("invalid_request", "ref must be non-empty when supplied",
-                                 en="ref must be non-empty when supplied", field="ref")
         with self._txn(read_only=True) as conn:
             if native_ref is not None:
                 if (token is not None or not isinstance(native_ref, str) or not native_ref

@@ -7,6 +7,7 @@ from functools import cache
 from bisect import bisect_left, bisect_right
 
 from lib.position import archived_recipients
+from lib.fields import BOOL, TEXT, between, fields, one_of, optional
 from storage import PROJECT_ARCHIVE_PREFIX
 
 from work_history import (history as _history, material_changes as _material_changes,
@@ -27,7 +28,6 @@ from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_de
 #: 归属写 `parent_work_ref`，等待用 wait / continue。
 LINKS = ("based_on", "modifies", "references")
 #: `assignee` 填它就交给临时工，`parent_work_ref` 填它就是一件新的大 Work。
-TEMPORARY = "temporary"
 NEW_WORK = "new"
 #: 列表能筛的角色。`all` 是"我能看到的每一件"，逐项判权。
 LIST_ROLES = ("assigned", "review", "managed", "all")
@@ -850,8 +850,8 @@ def _available_actions(conn, row, roles, current, person):
             if can_replace_submission(row["state"], current, submitter):
                 if row["state"] != WORK_SUBMITTED:
                     acts.append("save")
-                if not planned and not _open_dependencies(conn, [row["work_ref"]]):
-                    acts.append("publish")
+                if not planned:
+                    acts.append("publish")          # Delivering while still waiting ends those waits.
         # `references` is the documented terminal exception; it is still the
         # same permission and CAS path as any other Work update.
         acts.append("update:references")
@@ -1159,9 +1159,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             named = on.strip()
             note_text = "；".join(text for text in (reason, named if named not in awaited else None) if text)
             awaited = _still_to_wait_for(conn, actor, work_ref, awaited, manage)
-        # Someone who put the Work on hold in its assignee's place, or ends that hold, leaves its own waits alone.
-        keep = stands_in or action == "continue" and held.get("stand_in")
-        dropped = [] if keep else [edge for edge in open_waits if edge["work"] not in awaited]
+        dropped = [edge for edge in open_waits if edge["work"] not in awaited]
         added = [ref for ref in awaited if ref not in {edge["work"] for edge in open_waits}]
         for edge in dropped:
             conn.execute("UPDATE work_relations SET removed_at=? WHERE id=?", (now, edge["id"]))
@@ -1264,7 +1262,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         result.update(_wait_receipt(payload, row))
     if action == "continue":
         readable = _other_readable(conn, actor, manage)
-        for key, edges in (("no_longer_waits_for", dropped), ("still_waits_for", open_waits if keep else ())):
+        for key, edges in (("no_longer_waits_for", dropped), ("still_waits_for", ())):
             if named := [edge["work"] for edge in edges if readable(edge["work"])]:
                 result[key] = named
     storage.record_action(conn, actor, "work.update", act_key, digest, result, now_ts)
@@ -1311,25 +1309,12 @@ def _overview_roots(conn, visible, project_ref, *, include_revisions=True):
     return roots
 
 
+@fields(role=optional(one_of(*LIST_ROLES)), limit=between(1, 200), top_level=BOOL, main_only=BOOL, reviewable=BOOL,
+        assignee=optional(TEXT))
 def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20, cursor=None, top_level=False,
-              reviewable=False, summary=False, main_only=False, periodic=None, query=None, person=None, now_ts=None,
+              reviewable=False, summary=False, main_only=False, periodic=None, query=None, assignee=None, person=None, now_ts=None,
               can_manage):
     """我相关的 Work（服务端过滤 + 分页）。`role` 缺省 = assigned + review + managed。"""
-    if role is not None and role not in LIST_ROLES:
-        raise ResultRefused("invalid_request", "role 只能是 %s" % (list(LIST_ROLES),),
-                            en="role must be one of %s" % (list(LIST_ROLES),), field="role")
-    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
-        raise ResultRefused("invalid_request", "limit 须为 1..200 的整数",
-                            en="limit must be an integer 1..200", field="limit")
-    if not isinstance(top_level, bool):
-        raise ResultRefused("invalid_request", "top_level 须为布尔值",
-                            en="top_level must be a boolean", field="top_level")
-    if not isinstance(main_only, bool):
-        raise ResultRefused("invalid_request", "main_only 须为布尔值",
-                            en="main_only must be a boolean", field="main_only")
-    if not isinstance(reviewable, bool):
-        raise ResultRefused("invalid_request", "reviewable 须为布尔值",
-                            en="reviewable must be a boolean", field="reviewable")
     states = None
     if state is not None:
         states = [state] if isinstance(state, str) else list(state)
@@ -1367,6 +1352,9 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
                                 en="query must contain 1..200 characters", field="query")
         where.append("(lower(work_ref)=lower(?) OR instr(lower(objective),lower(?))>0)")
         args.extend([query.strip()] * 2)
+    if assignee is not None:
+        where.append("assignee_ref=?")
+        args.append(assignee.removeprefix("@"))
     if reviewable:
         where.append("state=?")
         args.append(WORK_SUBMITTED)
@@ -1416,15 +1404,17 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         # A visible parent still owns its children after leaving the selected states.
         picked = [(row, roles) for row, roles in picked if row["state"] in states]
 
+    # A search, or what someone has done, is for something recent more often than not.
+    newest_first = main_only or query is not None or assignee is not None
+
     def order_key(row):
         ref = row["work_ref"]
         # Within a project, a longer canonical Work number is newer at the same timestamp.
-        return row["created_at"], row["project_ref"] if main_only else "", len(ref) if main_only else 0, ref
+        return row["created_at"], row["project_ref"] if newest_first else "", len(ref) if newest_first else 0, ref
 
     def picked_key(item):
         return order_key(item[0])
 
-    newest_first = main_only or query is not None  # A search is for something recent more often than not.
     total = len(picked)
     anchor = None
     if cursor is not None:

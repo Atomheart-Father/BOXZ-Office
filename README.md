@@ -98,7 +98,7 @@ To build from source instead, see [Build from source](#build-from-source) below.
 
 That is all the setup. From then on, tell the manager what you want done. It records the Work, writes to other agents and hands out jobs. To add an agent, open another session and tell it to join BoxZ Office and ask for a role in the project. The manager approves that, not you.
 
-In **Settings** you can also choose which tool and model temporary workers use, and connect Telegram.
+In **Settings** you can also choose the default tool, model and thinking level for temporary workers, and connect Telegram. If that plan runs out, a project lead can pick another tool for the job.
 
 For daily workflows and every tool, see the [User Guide](office/tools/USER_GUIDE.en.md) and [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md).
 
@@ -122,7 +122,7 @@ See [Host Integration & Behavior](office/tools/HOSTS.en.md) for Skills and MCP s
 | Topic | English | 中文 | What it covers |
 |---|---|---|---|
 | Features & workflows | [User Guide](office/tools/USER_GUIDE.en.md) | [使用指南](office/tools/USER_GUIDE.md) | Roles, duties and knowledge, mail and wake, Work lifecycle, temporary and recurring work, approvals, Telegram, Resources, usage, backup, and troubleshooting |
-| Tools & CLI reference | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | All 28 public Office tools, field schemas, examples, and `office-cli` / `office-agy` commands |
+| Tools & CLI reference | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | All 26 public Office tools, field schemas, examples, and `office-cli` / `office-agy` commands |
 | Six-host matrix | [Host Integration & Behavior](office/tools/HOSTS.en.md) | [宿主接入与行为差异](office/tools/HOSTS.md) | Host installation, auto-wake, busy-turn handling, permissions, resource support, and host limits |
 | Packaging & upgrades | (Chinese only) | [统一发布与安装说明](office/tools/README_deploy_release.md) | Immutable-commit staging, installation, upgrades, rollback, and OpenCode workspace setup |
 

@@ -25,16 +25,22 @@ public struct RecurringSettings: Codable, Sendable, Equatable {
     public var reportEvery: Int?
     public var reportAt: Clock?
     public var temporary: Bool
+    /// 经理给这件周期 Work 另指定的宿主、模型和思考强度；空 = 用设置里的默认。
+    public var temporaryHost: String?
     public var recipient: String
 
+    /// 承办人那一栏要写的临时工；常驻助理 = nil。
+    var worker: String? { temporary ? ["temporary", temporaryHost].compactMap { $0 }.joined(separator: " ") : nil }
+
     public init(interval: Int? = nil, at: Clock? = nil, timezone: String = TimeZone.current.identifier,
-                reportEvery: Int? = nil, reportAt: Clock? = nil, temporary: Bool = false, recipient: String = "") {
+                reportEvery: Int? = nil, reportAt: Clock? = nil, temporary: Bool = false, temporaryHost: String? = nil, recipient: String = "") {
         self.interval = interval
         self.at = at
         self.timezone = timezone
         self.reportEvery = reportEvery
         self.reportAt = reportAt
         self.temporary = temporary
+        self.temporaryHost = temporaryHost
         self.recipient = recipient
     }
 
@@ -42,7 +48,8 @@ public struct RecurringSettings: Codable, Sendable, Equatable {
         guard let dict = raw as? [String: Any], let timezone = dict["timezone"] as? String else { return nil }
         self.init(interval: dict["interval"] as? Int, at: Clock(dict["at"]), timezone: timezone,
                   reportEvery: dict["report_every"] as? Int, reportAt: Clock(dict["report_at"]),
-                  temporary: dict["temporary"] as? Bool == true, recipient: dict["recipient"] as? String ?? "")
+                  temporary: dict["temporary"] as? Bool == true, temporaryHost: dict["worker"] as? String,
+                  recipient: dict["recipient"] as? String ?? "")
     }
 
     var fields: [String: Any] {

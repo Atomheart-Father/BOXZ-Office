@@ -15,7 +15,8 @@ import sys
 from pathlib import Path
 
 from delivery.process_observer import snapshot, tree
-from lib.host_discovery import HOSTS
+from lib.host_discovery import HOSTS, binary, installed
+from work_result import ResultRefused
 
 
 class HostError(RuntimeError):
@@ -68,6 +69,57 @@ def launch(args, *, cwd, env, stderr):
     finally:
         os.close(watcher)
     return child, keepalive
+
+
+#: Thinking levels, lowest first. Each host and model takes some of them.
+LEVELS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def pick(words, default=None):
+    """Read `codex gpt-5.5 high`: a host, then its model and thinking level if given.
+
+    With no model, it is the App's default on that host, or else the one the host itself would use."""
+    host, *rest = words
+    effort = rest.pop() if rest and rest[-1] in LEVELS else ""
+    model = rest.pop(0) if rest else ""
+    if not rest and not model and default and default["host"] == host:
+        model, effort = default["model"], effort or default.get("effort", "")
+    if rest or host not in HOSTS or not binary(host) or model and not valid_selection(host, model) or (
+            effort and not model and host in ("opencode", "dsh", "agy")):  # Their level is set together with the model.
+        ready = [name for name, path in installed().items() if path]
+        raise ResultRefused(
+            "invalid_request", "临时工写成 temporary 宿主 [模型] [思考强度]。这台电脑上可用的宿主：%s。Pi、OpenCode、dsh 的模型写 provider/model；"
+            "OpenCode、dsh、AGY 要写思考强度就得写模型。强度：%s" % ("、".join(ready), "、".join(LEVELS)),
+            en="Write temporary host [model] [thinking level]. Hosts on this computer: %s. For Pi, OpenCode and dsh the model is "
+               "provider/model. OpenCode, dsh and AGY need a model to take a level. Levels: %s" % (", ".join(ready), ", ".join(LEVELS)),
+            field="assignee")
+    return {"host": host, "model": model, **({"effort": effort} if effort else {})}
+
+
+#: How a host refuses the model itself, before any work: try another host, as when out of quota.
+MODEL_REFUSED = re.compile(r"\bmodel\b[^\n]{0,80}?\b(?:is not supported|not found|does not exist|is not available)|unknown model|invalid model", re.I)
+
+#: How Codex, OpenCode, dsh and AGY refuse a level, before any work. Pi and Claude pick another by themselves.
+_LEVEL_REFUSED = re.compile(r"variant unavailable|reasoning[ ._]effort|unknown model id", re.I)
+
+
+def other_levels(run, error, untried=None):
+    """The levels to try when a model lacks this one: the nearest lower first, then higher, then the model's own."""
+    if not run.get("effort") or any((error.usage or {}).values()) or not _LEVEL_REFUSED.search(error.detail or ""):
+        return []
+    if untried is not None:
+        return untried
+    asked = LEVELS.index(run["effort"])
+    return [*reversed(LEVELS[LEVELS.index("low"):asked]), *LEVELS[asked + 1:], ""]
+
+
+def native_model(host, model, effort):
+    """OpenCode and AGY name the thinking level inside the model ID."""
+    if effort and host == "opencode":
+        return model.partition("#")[0] + "#" + effort
+    if effort and host == "agy":
+        return re.sub(rf"-(?:{'|'.join(LEVELS)})$", "", model) + "-" + effort
+    return model
 
 
 def valid_selection(host, model):
@@ -154,7 +206,8 @@ def cleanup_run(executable, run, env, workspace):
 
 
 def command(executable, run, env, workspace, home, *, temp=None, project=()):
-    host, model = run["host"], run["model"]
+    host, effort = run["host"], run.get("effort")
+    model = native_model(host, run["model"], effort)
     directory = scratch(home, run)
     cleanup = functools.partial(cleanup_run, executable, run, env, workspace)
     if temp:
@@ -164,8 +217,9 @@ def command(executable, run, env, workspace, home, *, temp=None, project=()):
         temp.mkdir(mode=0o700)
         env["TMPDIR"] = str(temp)
     if host == "pi":
-        provider, model_id = model.split("/", 1)
-        flags = ["--provider", provider, "--model", model_id, "--mode", "rpc", "--no-session",
+        provider, _, model_id = model.partition("/")
+        flags = [*(["--provider", provider, "--model", model_id] if model else []),
+                 *(["--thinking", effort] if effort else []), "--mode", "rpc", "--no-session",
                  "--no-approve", "--no-context-files", "--no-prompt-templates",
                  "--offline", "--tools", "read,bash,edit,write,grep,find,ls,mcp__*web*"]
         if not os.environ.get("OFFICE_TEST_ROOT"):
@@ -183,27 +237,33 @@ def command(executable, run, env, workspace, home, *, temp=None, project=()):
                  "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                  "-c", "sandbox_workspace_write.network_access=true",
                  "-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(p) for p in (temp, *project) if p])}",
-                 *(["-c", "model_provider=" + json.dumps(provider[0])] if provider else []), "-m", model_id, "-"]
+                 *(["-c", "model_provider=" + json.dumps(provider[0])] if provider else []),
+                 *(["-c", "model_reasoning_effort=" + json.dumps(effort)] if effort else []),
+                 *(["-m", model_id] if model_id else []), "-"]
         reader = functools.partial(print_result, host=host)
     elif host == "claude":
         env["CLAUDE_CODE_TMPDIR"] = str(temp)  # Its shell ignores TMPDIR and would start outside the write guard.
         flags = ["--print", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config",
                  "--setting-sources", "user", "--settings", '{"disableAllHooks": true}', "--permission-mode", "dontAsk",
-                 "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash,Skill,WebSearch,WebFetch", "--model", model]
+                 "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash,Skill,WebSearch,WebFetch",
+                 *(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
         reader = functools.partial(print_result, host=host)
     elif host == "opencode":
         flags = ["run", "--standalone", "--archived", "--format", "json", "--auto", "--title", "Office temporary Work",
-                 "--session", session_id(run), "--model", model]
+                 "--session", session_id(run), *(["--model", model] if model else [])]
         reader = functools.partial(print_result, host=host)
     elif host == "dsh":
-        provider, model_id = model.split("/", 1)
+        provider, _, model_id = model.partition("/")
         desktop = next(own_files(host, env)) / "profiles/desktop/cordis.patch.yml"
         # A headless run ignores the providers set in the desktop app, and its sign-in, unless told otherwise.
-        providers = re.findall(r"^- id: llm-.*\n(?:(?:[ \t].*)?\n)*", desktop.read_text() + "\n", re.M) if desktop.is_file() else ()
+        # With no model named, the one chosen in the desktop app applies too.
+        own = "llm-" if model else "(?:llm-|agent-default-model$)"
+        providers = re.findall(rf"^- id: {own}.*\n(?:(?:[ \t].*)?\n)*", desktop.read_text() + "\n", re.M) if desktop.is_file() else ()
         patch = directory / "office-model.yml"
         patch.write_text("".join((
             *providers, *(f"- id: {name}\n  disabled: false\n" for name in ("authorization", "deepseek-account", "credentials")),
-            f"- id: agent-default-model\n  config:\n    provider: {json.dumps(provider)}\n    model: {json.dumps(model_id)}\n",
+            *([f"- id: agent-default-model\n  config:\n    provider: {json.dumps(provider)}\n    model: {json.dumps(model_id)}\n"
+               + (f"    reasoningEffort: {effort}\n" if effort else "")] if model else []),
             *(f"- id: {name}\n  disabled: true\n" for name in ("session-title-llm", "session-persistence-jsonl",
                                                                "session-query-sqlite")))))
         flags = ["--profile", "headless", "--patch", str(patch), "--approval-policy", "never",
@@ -351,7 +411,7 @@ def pi(child, prompt, stream=None, *, provider, model):
 
     send(child, {"id": "model", "type": "get_state"})
     selected = receive(lambda e: e.get("id") == "model").get("data", {}).get("model") or {}
-    if (selected.get("provider"), selected.get("id")) != (provider, model):
+    if model and (selected.get("provider"), selected.get("id")) != (provider, model):
         raise HostError("model_unavailable")
     send(child, {"id": "work", "type": "prompt", "message": prompt})
     answers, last, turns = [], None, []
@@ -452,7 +512,7 @@ def agy(child, prompt, stream=None, *, model, workspace):
     session = call(2, "session/new", {"cwd": workspace, "mcpServers": []})
     ident = {"sessionId": session["sessionId"]}
     models = session.get("models", {})
-    if model != models.get("currentModelId"):
+    if model and model != models.get("currentModelId"):
         call(3, "session/set_model", {**ident, "modelId": model})
     result = call(4, "session/prompt", {**ident, "prompt": [{"type": "text", "text": prompt}]})
     usage = normalized("agy", result.get("usage"))

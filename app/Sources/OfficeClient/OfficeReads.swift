@@ -512,10 +512,12 @@ public struct OfficeReads: Sendable {
     }
 
     /// 老板可读的全部 Work（role=all），一页 200；还有更多时 `hasMore` 为真，不装作读全了。
-    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, mainOnly: Bool = false, periodic: String? = nil, currentOnly: Bool = false) -> Outcome<WorkList> {
+    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, mainOnly: Bool = false, periodic: String? = nil, currentOnly: Bool = false, endedOnly: Bool = false, assignee: String? = nil) -> Outcome<WorkList> {
         var params: [String: Any] = ["role": role, "limit": limit]
         if currentOnly { params["state"] = ["Planned", "Active", "Submitted"] }
+        else if endedOnly { params["state"] = ["Done", "Cancelled"] }
         else { params["state"] = state }
+        params["assignee"] = assignee
         params["project_ref"] = projectRef
         params["cursor"] = cursor
         params["reviewable"] = reviewable
@@ -577,6 +579,13 @@ public struct OfficeReads: Sendable {
         return read
     }
 
+    /// 一个地址承办的 Work，新的在前：没做完的一次读全，已结束的一页 20 条。游标失效就从第一页重读。
+    public func assignedWork(_ address: String, ended: Bool, cursor: String? = nil) -> Outcome<WorkList> {
+        let page = workList(cursor: cursor, limit: ended ? 20 : 200, currentOnly: !ended, endedOnly: ended, assignee: address)
+        if cursor != nil, case .refused("invalid_request", _, "cursor") = page { return assignedWork(address, ended: ended) }
+        return page
+    }
+
     /// 服务端筛选本人及现任岗位实际可审核的提交，再按候选页续读。
     public func reviewPage(cursor: String? = nil) -> Outcome<WorkList> {
         workList(cursor: cursor, limit: 20, reviewable: true)
@@ -603,7 +612,9 @@ public struct OfficeReads: Sendable {
                               assistantReason: (r["one_shot"] as? [String: Any])?["reason"] as? String,
                               assistantReport: (r["one_shot"] as? [String: Any])?["report"] as? String,
                               assistantHost: (r["one_shot"] as? [String: Any])?["host"] as? String,
-                              assistantModel: (r["one_shot"] as? [String: Any])?["model"] as? String,
+                              assistantModel: (r["one_shot"] as? [String: Any]).map { run in
+                                  ["model", "effort"].compactMap { run[$0] as? String }.filter { !$0.isEmpty }.joined(separator: " ")
+                              },
                               collaboration: collaboration,
                               relations: Self.relations(r["relations"]), reversed: Self.relations(r["relations"], "reversed"),
                               relationsComplete: ((r["relations"] as? [String: Any])?["relations_complete"] as? Bool)

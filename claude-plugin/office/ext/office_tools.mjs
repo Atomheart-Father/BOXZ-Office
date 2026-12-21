@@ -12,7 +12,7 @@ const BY_NAME = Object.fromEntries(OFFICE_TOOLS.map((t) => [t.name, t]));
 //: parent_work_ref for something the user newly wants, which is no step of another Work.
 const NEW_WORK = "new";
 const OPEN_STATES = ["Planned", "Active", "Submitted"];
-const TEMPORARY = "temporary";
+const TEMPORARY = /^\s*temporary(\s|$)/;
 /** Writes that replace, end or deliver what a Work says, so they state the version they were decided on. */
 const versioned = (op, { action, objective, acceptance }) => op === "work.publish"
 	|| (op === "work.update" && (["schedule", "cancel"].includes(action)
@@ -97,7 +97,7 @@ export function validateArgs(tool, args = {}) {
 		const parent = args.parent_work_ref;
 		// A temporary worker's receipt goes to the Work it helps, so it cannot be a new thing of its own.
 		if (!invalid && parent && (parent !== NEW_WORK
-			|| (tool.op === "work.create" && args.assignee === TEMPORARY && !args.recurrence))) {
+			|| (tool.op === "work.create" && TEMPORARY.test(args.assignee) && !args.recurrence))) {
 			const match = /^(prj-[0-9]+)\/W[0-9]+$/.exec(parent);
 			if (!match || (args.project_ref && args.project_ref !== match[1])) invalid = "arguments.parent_work_ref";
 		}
@@ -145,7 +145,13 @@ export function buildBody(tool, args) {
 		break;
 	}
 	case "work.update":
+		if (body.action === "withdraw")
+			return { op: "work.withdraw", work_ref: body.work_ref, sub_ref: body.sub_ref };
 		if (body.action === "wait" || body.action === "cancel") rename("note", "reason");
+		break;
+	case "position.duties.set":
+		if (body.action === "return") return { op: "handover.return", position: body.position };
+		delete body.action;
 		break;
 	case "work.list":
 		if (isBlank(body.query)) body.state ??= OPEN_STATES;
@@ -208,7 +214,7 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 		const body = pending ?? buildBody(tool, args);
 		if (!pending) {
 			const dated = versioned(tool.op, args);
-			if (body.expected_version === undefined && versions.has(body.work_ref) && (dated || tool.op === "work.withdraw"))
+			if (body.expected_version === undefined && versions.has(body.work_ref) && (dated || body.op === "work.withdraw"))
 				body.expected_version = versions.get(body.work_ref);
 			if (dated && body.expected_version === undefined)
 				return refuse("work_version_required", "version_required");

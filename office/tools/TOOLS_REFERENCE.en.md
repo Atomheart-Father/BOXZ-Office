@@ -1,8 +1,8 @@
-# BOXZ OFFICE 1.1 Preview 5.3 Tools & CLI Reference
+# BOXZ OFFICE Tools & CLI Reference
 
 [中文](TOOLS_REFERENCE.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
-All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](../ext/office_tool_spec.mjs). `*` marks a required field; each field is described to the model with the tool.
+All six hosts offer the same 26 public tools, defined in [office_tool_spec.mjs](../ext/office_tool_spec.mjs). `*` marks a required field; each field is described to the model with the tool.
 
 ## Common rules
 
@@ -27,24 +27,23 @@ All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](
 | Tool | Purpose | Fields |
 |---|---|---|
 | `office_letter_list` | List an inbox, newest first; yours by default. Never resend delivery_unresolved letters yourself. | `target`, `include_archived`, `cursor`, `limit` |
-| `office_letter_read` | Read a letter. Reading is not handling it. | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
-| `office_letter_send` | Write a letter. Don't send one that only acknowledges. If the next step is yours, carry on. Don't report finished Work by letter: publishing it tells whoever assigned it, and evidence goes on the Work. wakes in the result is who this letter woke. | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
+| `office_letter_read` | Read a letter. | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
+| `office_letter_send` | Write a letter. Skip one that only acknowledges; finished Work needs no report, as delivering it tells them. wakes in the result is who it woke. | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | Change or retract a letter you sent, before delivery begins. | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
-| `office_letter_archive` | File a letter. This is only tidying: it handles nothing and notifies nobody. Never needed for letters you answered, which are filed for you, or notices, which are settled once seen. | `letter_id*`, `unit` |
+| `office_letter_archive` | File a letter; nobody is told. A request is done once answered or filed, and answering files it; a notice or FYI is done once delivered. | `letter_id*`, `unit` |
 
 ### Work
 
 | Tool | Purpose | Fields |
 |---|---|---|
-| `office_work_list` | Find Work; look for an existing one before creating another. With query, finished Work is searched too. role=managed with a project adds its planning notes. | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
-| `office_work_get` | Open a Work: goal, materials and available actions. If a helper's receipt answers your question, use it. A manager takes over a temporary worker's returned delivery. For re-review, pass review_compare_to to office_work_read. | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | Add to the to-do list you share with the user. A new thing they want is a big Work, with a result they can accept; so is a version that ships several. Each step for one (a test, review, install, its own release, another run, a fix, a change they ask for after seeing it) is a small Work under it, whoever does it, even if the big Work is done. planned=true if it must wait. A small Work with assignee=temporary goes to a low-cost worker in the background, like a subagent: use it for chores, checks and research. Leave that piece to it: carry on or end the turn, and its receipt wakes you. Full regression or work needing role knowledge goes to a standing assistant. | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | Change an open Work, one action per call. Closed Work accepts only parent_work_ref and references; put what comes next under it with office_work_create. Return or withdraw a pending submission before changing what was agreed. | `work_ref*`, `expected_version`, `action*`, `assignee`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on`, `parent_work_ref` |
-| `office_work_publish` | Save a draft or deliver. Use final=true once the result meets the Work's acceptance; Office sends your note to the reviewer or whoever assigned it, so no report letter is needed. After a return, fix and publish on the same Work. | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
-| `office_work_withdraw` | Withdraw your submission before it is reviewed. | `work_ref*`, `sub_ref*` |
+| `office_work_list` | Find Work; with query, finished Work too. role=managed with a project adds its planning notes. | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
+| `office_work_get` | Open a Work: goal, materials and available actions. No need when a receipt already answers. For re-review, pass review_compare_to to office_work_read. | `work_ref*`, `history`, `material`, `source`, `cursor` |
+| `office_work_create` | Add to the to-do list you share with the user. A new thing they want is a big Work; each step for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A small Work with assignee=temporary goes to a temporary worker, good for chores, checks and research; its receipt wakes you. | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
+| `office_work_update` | Change an open Work, one action per call. Closed Work takes only parent_work_ref and references. | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
+| `office_work_publish` | Save a draft or deliver. final=true delivers, and Office sends your note to the reviewer or whoever assigned it; no letter needed. After a return, fix it on the same Work. | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_read` | Read the files in a submission. With compare_to, see what changed: omit path for the list, then pass one for detail. | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | Judge this submission against the Work's acceptance. Reuse existing evidence and check material risks. On re-review, start with the returned issues and the new changes. Return only for issues that block delivery, each with a concrete check. | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |
-| `office_coord_respond` | Answer a notice that a Work is blocked, or an alert about a session. | `item*`, `choice*`, `reason`, `deadline` |
+| `office_coord_respond` | Answer a notice that a Work is stuck, or an alert about a session. | `item*`, `choice*`, `reason`, `deadline` |
 
 ### Requests & authority
 
@@ -53,14 +52,13 @@ All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](
 | `office_request_create` | Apply for a mailbox, position, project or authority. What you may already do is done at once; the rest goes to whoever can approve it. To take a position, find the project with office_lookup, then use kind=holder. | `kind*`, `target`, `reason*`, `position`, `params`, `create`, `operation_ref` |
 | `office_request_list` | Your requests, and those you can decide. | `state`, `limit`, `cursor` |
 | `office_request_decide` | Decide a request sent to you, or take back your own. | `request_ref*`, `decision*`, `reason`, `expected_version` |
-| `office_handover_return` | Give up a position you hold. Its mail, Work and to-dos stay with it. | `position*` |
 
 ### Positions
 
 | Tool | Purpose | Fields |
 |---|---|---|
 | `office_position_profile` | A position's duties, and whether you may edit them. | `position*` |
-| `office_position_duties_set` | Replace a position's duties. Its holder is told. | `position*`, `duties*`, `expected_duties*` |
+| `office_position_update` | Change a position's duties, or give up one you hold. | `position*`, `action*`, `duties`, `expected_duties` |
 | `office_position_knowledge_read` | Read a position's knowledge. | `position*`, `version` |
 | `office_position_knowledge_update` | Maintain a position's knowledge. Read it before editing. | `position*`, `action*`, `id`, `text`, `section`, `why`, `use_for`, `when`, `expected_version`, `to_version` |
 
@@ -91,7 +89,7 @@ Wait and continue:
 
 ```js
 office_work_update({ work_ref: "prj-1/W2", action: "wait", note: "Waiting for the API key", on: "vendor" })
-office_coord_respond({ item: "<letter ID of the blocked notice>", choice: "delegate" })
+office_coord_respond({ item: "<letter ID of the blocked notice>", choice: "continue" })
 office_work_update({ work_ref: "prj-1/W2", action: "continue", note: "Key received" })
 office_work_update({ work_ref: "prj-1/W2", action: "wait", on: "prj-1/W5" })   // ends by itself when W5 is done
 ```

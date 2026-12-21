@@ -78,7 +78,7 @@
     },
     "quota": {
       "subject": "额度用完：{actor}",
-      "body": "{actor} 的额度用完了，邮局先不叫醒它，信照收。它恢复后信会自动补送，急活可以改派。"
+      "body": "{actor} 的额度用完了，邮局暂停了它的收信，信先存着。它重新跑通一轮，或有人在 App 里恢复收信，信会自动补送。急活可以改派。"
     },
     "turn_failed": {
       "subject": "会话出错停了：{actor}",
@@ -306,7 +306,7 @@
     },
     "quota": {
       "subject": "Out of quota: {actor}",
-      "body": "{actor} is out of quota. Office will not wake it for now and keeps its mail, which is delivered when it recovers. Urgent Work can be reassigned."
+      "body": "{actor} is out of quota, so Office has paused its mail and keeps it. It is delivered once the session runs a turn again or someone resumes its mail in the App. Urgent Work can be reassigned."
     },
     "turn_failed": {
       "subject": "Session stopped on an error: {actor}",

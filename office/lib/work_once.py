@@ -32,6 +32,8 @@ RUN_PREFIX = "work.once:"
 ACTION = "work.run_once"
 DELIVERY_PREFIX = "work-assist-delivery:"
 ASSIGNER = "assigner"
+#: The host or its plan is what failed, so the same Work can go ahead on another one.
+SWITCH_HOST = ("quota_exhausted", "host_authentication_required", "model_unavailable", "host_unavailable", "host_unresponsive")
 REPORT_FILE = ".office-temporary-worker-report.md"
 
 
@@ -160,6 +162,12 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
             need = "处理临时工中断" if zh else "Resolve the interrupted assignment"
             body = (f"{parent} 正在等 {ref}。先用 office_work_get 查看回执，再决定重试、接手，或用 action=continue 不再等。"
                     if zh else f"{parent} is waiting for {ref}. Read its receipt with office_work_get, then retry, take over, or stop waiting with action=continue.")
+        if visible and run.get("reason") in SWITCH_HOST and (others := [
+                name for name, binary in host_discovery.installed().items() if binary and name != run.get("host")]):
+            body += (f"\n\n要换一个重派：office_work_update action=assign，assignee 写 temporary 加宿主，如 temporary {others[0]}。"
+                     f"可用：{'、'.join(others)}。" if zh else
+                     f"\n\nTo send it out on another host: office_work_update action=assign, assignee=temporary and the host,"
+                     f" e.g. temporary {others[0]}. Available: {', '.join(others)}.")
         core.system_letter(
             letter_id="assistant-blocked-" + hashlib.sha256(fact.encode()).hexdigest()[:24],
             boxes=[unit], kind="work.once", fact_key=fact, work_ref=parent, conn=conn, now_ts=now_ts,
@@ -462,7 +470,8 @@ class Assistant:
             }[op]
             fields = fields | {"op", "act_key"}
             optional = {"work.create": {"acceptance", "scope", "review", "references", "relations", "parent_work_ref"},
-                        "work.update": {"expected_version", "scope"}}.get(op, set())
+                        "work.update": {"expected_version", "scope"},
+                        "office.assistant.set": {"effort"}}.get(op, set())
             missing, extra = sorted(fields - req.keys()), sorted(req.keys() - fields - optional)
             ignored = {}
             if op == "work.update":     # As for any other assignee: what assign has no use for is named, not refused.
@@ -485,8 +494,10 @@ class Assistant:
     def configure(self, req, ctx):
         actor = ctx["actor"]
         host, model = req["host"], req["model"]
-        profile = {"host": host, "model": model}
-        if (host, model) != ("", "") and not once_hosts.valid_selection(host, model):
+        effort = req.get("effort") or ""
+        profile = {"host": host, "model": model, **({"effort": effort} if effort else {})}
+        if (host, model, effort) != ("", "", "") and not (
+                once_hosts.valid_selection(host, model) and effort in ("", *once_hosts.LEVELS)):
             raise self.error("invalid_request", "请选择宿主并填写模型标识",
                              "Select a host and enter its model ID")
         with self.core._txn() as conn:
@@ -501,8 +512,11 @@ class Assistant:
             self.core.storage.record_action(conn, actor, op, key, digest, profile, None)
         return profile
 
-    def profile(self, conn):
+    def profile(self, conn, worker=()):
+        """The Boss's setting in the App, unless whoever sends the worker out names another host or model."""
         profile = read(conn, PROFILE) or {}
+        if worker and profile.get("host"):
+            profile = once_hosts.pick(worker, profile)
         executable = host_discovery.binary(profile["host"]) if profile.get("host") else None
         if not executable:
             raise self.error("invalid_request", "请在 App 设置中选择已安装的宿主和模型",
@@ -517,6 +531,7 @@ class Assistant:
 
     def create(self, req, ctx):
         actor, key = ctx["actor"], req["act_key"]
+        worker = work_periodic.temporary_worker(req["assignee"])
         details = {k: v for k, v in req.items() if k not in ("op", "assignee", "act_key")}
         with self.core._txn(read_only=True) as conn:
             if not self.core._can_manage_project(conn, actor, req["project_ref"]):
@@ -525,14 +540,14 @@ class Assistant:
             prior = conn.execute("SELECT 1 FROM actions WHERE actor=? AND op='work.create' AND act_key=?",
                                  (actor, key)).fetchone()
             if prior is None:
-                self.profile(conn)
+                self.profile(conn, worker)
                 project = work_business._project_row(conn, req["project_ref"])
                 self.one_workspace(work_business._scope_list(conn, project, req.get("scope")))
         created = self.core.handle(
             {"op": "work.create", **details, "assignee": actor, "planned": True, "act_key": key},
             ctx, temporary_work=True)
         ref, version, start_key = created["work_ref"], created["version"], "assistant-run-" + key
-        params = {"work_ref": ref, "expected_version": version}
+        params = {"work_ref": ref, "expected_version": version, **({"worker": worker} if worker else {})}
         try:
             started = self.start({**params, "act_key": start_key}, ctx)
         except (self.core.CoreError, work_flow.ResultRefused) as exc:
@@ -566,8 +581,9 @@ class Assistant:
                     raise self.error("forbidden", "周期 Work 设置人已离线或撤权", "The scheduler has no active binding")
                 ctx = dict(binding)
                 version = work_flow._work_row(conn, ref)["version"]
+                worker = state["settings"].get("worker", "").split()
             self.core._with_pending(ctx, lambda: self.start(
-                {"work_ref": ref, "expected_version": version, "act_key": f"periodic:{ref}:{cycle}"},
+                {"work_ref": ref, "expected_version": version, "worker": worker, "act_key": f"periodic:{ref}:{cycle}"},
                 ctx, cycle=cycle))
         except (self.core.CoreError, work_flow.ResultRefused) as exc:
             with self.core._txn() as conn:
@@ -577,13 +593,16 @@ class Assistant:
         """Handing a Work over starts it afresh, and the manager answers for it."""
         ref = row["work_ref"]
         if row["waiting_json"] or work_flow._open_dependencies(conn, [ref]).get(ref):
-            # What the assignee needs from a person ends with their word, so it takes holding the Work.
-            mine = not row["waiting_json"] or work_flow._is_holder(conn, actor, row)
-            raise self.core.CoreError(
-                "conflict", "这件 Work 还在等，先%s用 action=continue 不再等，再交给临时工" % ("" if mine else "改派给自己，"),
-                reason_code="still_waiting",
-                en="This Work is still waiting. First %suse action=continue, then hand it to a temporary worker"
-                % ("" if mine else "assign it to yourself and "))
+            # Whoever hands it to a temporary worker means it to go ahead now: the waits end first, so it is
+            # reassigned without them, and history says who ended them.
+            now = work_result.now_text(None)
+            dropped = work_flow.stop_waiting(conn, ref, now)
+            work_flow._bump(conn, row, "work.continue",
+                            {"waiting": None, "waits_for": [], "dropped": dropped, "for_assignee": True,
+                             "note": "交给临时工 / handed to a temporary worker"},
+                            actor, now, key + ":continue", {"waiting_json": None})
+            self.core._clear_wait_due_if_ended(conn, ref)
+            row = work_flow._work_row(conn, ref)
         if scope or not work_flow._is_holder(conn, actor, row):
             self.core._work_update_in_txn(conn, actor, work_ref=ref, action="assign", assignee=actor,
                                           scope=scope, act_key=key + ":assign")
@@ -598,6 +617,7 @@ class Assistant:
 
     def start(self, req, ctx, *, cycle=None):
         ref, version, actor, key = req["work_ref"], req.get("expected_version"), ctx["actor"], req["act_key"]
+        worker = req.get("worker") or work_periodic.temporary_worker(req.get("assignee"))
         if not isinstance(ref, str) or version is not None and (type(version) is not int or version < 1):
             raise self.error("invalid_request", "需要 Work 编号，版本要填就填正整数",
                              "A Work reference is required, and the version, if given, must be a positive integer")
@@ -605,7 +625,7 @@ class Assistant:
             if self.stopping:
                 raise self.error("busy", "邮局正在停止", "Office is stopping")
             work = self.core.work_get(actor, work_ref=ref, compact=False)
-            params = {"work_ref": ref, "expected_version": version}
+            params = {"work_ref": ref, "expected_version": version, **({"worker": worker} if worker else {})}
             version = version or work["version"]
             if ((cycle is not None or "update:assign=temporary" in work["available_actions"]) and work["version"] == version
                     and (work.get("one_shot") or {}).get("reason") == "host_cleanup_pending"
@@ -637,7 +657,7 @@ class Assistant:
                 work_flow.plan(conn, actor, work_ref=ref, change_set=[], expected_version=version,
                                final=cycle is None, once=True)
                 work_flow.require_version(work, version, ref)
-                profile, executable = self.profile(conn)
+                profile, executable = self.profile(conn, worker)
                 scope = self.one_workspace(work_flow._scopes(row))
                 workspace = self.endpoint.work_directory(ref, scope, conn=conn)
                 if not workspace or not workspace.is_dir():
@@ -766,12 +786,22 @@ class Assistant:
         for worker, _, _, _ in active:
             worker.join(timeout=5)
 
-    def run(self, run, work, scope, workspace, executable, ctx, key):
+    def run(self, run, *args):
+        levels = None
+        try:
+            while levels := self.attempt(run, levels, *args):  # The model lacks this thinking level: go again with the nearest.
+                run, levels = {**run, "effort": levels[0]}, levels[1:]
+        finally:
+            with self.lock:
+                self.running.pop(run["work_ref"], None)
+
+    def attempt(self, run, untried, work, scope, workspace, executable, ctx, key):
+        """Run the host once. Returns the thinking levels still to try if it refused this one, before any work."""
         ref = run["work_ref"]
         child = keepalive = cleanup = diagnostics = temp = None
         directory = once_hosts.scratch(self.core.home, run)
         output = directory / "output"
-        reason, report = "host_failed", None
+        reason, report, levels = "host_failed", None, []
 
         def close_child():
             nonlocal child, keepalive, reason
@@ -834,7 +864,7 @@ class Assistant:
                         return
                     identity = {"_pid": child.pid, "_birth": started, "_temp": str(temp)}
                     run = {**run, **identity}
-                    save(conn, RUN_PREFIX + ref, {**active, **identity})
+                    save(conn, RUN_PREFIX + ref, {**active, **identity, **({"effort": run["effort"]} if "effort" in run else {})})
                 child.stdin.write("start\n")
                 child.stdin.flush()
             usage = None
@@ -878,6 +908,7 @@ class Assistant:
                 reason, report = str(exc), "\n\n".join(filter(None, (exc.detail, report))) or None
             elif isinstance(exc, once_hosts.HostError):
                 reason, report = str(exc), report or exc.detail
+                levels = once_hosts.other_levels(run, exc, untried)
             elif isinstance(exc, OSError):
                 reason = "host_io_failed" if reason == "host_failed" else reason
         finally:
@@ -891,29 +922,31 @@ class Assistant:
                         report = report or stderr[-600:] or None
                         if "operation not permitted" in detail or "permission denied" in detail:
                             reason = "host_permission_denied"
+                        elif watchdog.host_error(error=detail)[1]:  # These often mention the API key as well.
+                            reason = "quota_exhausted"
                         elif any(sign in detail for sign in ("not logged in", "authenticat", "api key")):
                             reason = "host_authentication_required"
-                        elif "quota" in detail or watchdog.host_error(error=detail)[1]:
+                        elif "quota" in detail:
                             reason = "quota_exhausted"
-            try:
-                if cleanup:
-                    try:
-                        cleanup()
-                    except (OSError, RuntimeError, subprocess.TimeoutExpired):
-                        reason = "host_cleanup_pending"
-                if reason != "host_cleanup_pending":
-                    if temp:
-                        shutil.rmtree(temp, ignore_errors=True)
-                    shutil.rmtree(directory, ignore_errors=True)
-                with self.core._txn() as conn:
-                    if self.stopping and reason != "host_cleanup_pending":
-                        reason = "interrupted"
-                    self.finish(conn, {**run, "actor": ctx["actor"], "act_key": key, "_workspace": str(output)},
-                                reason, report)
-                self.rearm()
-            finally:
-                with self.lock:
-                    self.running.pop(ref, None)
+                        elif once_hosts.MODEL_REFUSED.search(detail):
+                            reason = "model_unavailable"
+            if cleanup:
+                try:
+                    cleanup()
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    reason = "host_cleanup_pending"
+            if reason != "host_cleanup_pending":
+                if temp:
+                    shutil.rmtree(temp, ignore_errors=True)
+                shutil.rmtree(directory, ignore_errors=True)
+                if levels:
+                    return levels
+            with self.core._txn() as conn:
+                if self.stopping and reason != "host_cleanup_pending":
+                    reason = "interrupted"
+                self.finish(conn, {**run, "actor": ctx["actor"], "act_key": key, "_workspace": str(output)},
+                            reason, report)
+            self.rearm()
 
     def pinned_inputs(self, run, work, ctx):
         sources = {}

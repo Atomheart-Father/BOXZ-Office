@@ -24,6 +24,7 @@ import work_runnable
 from delivery import due as delivery_due
 from lib import watchdog
 from lib.binding import BindingOperations
+from lib.fields import BOOL, fields, one_of
 from lib.handover import HandoverOperations
 from lib.mail import MailOperations
 from lib.position import PositionOperations
@@ -734,14 +735,12 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 self.storage.record_action(conn, actor, "request.create", act_key, digest, result, now_ts)
                 return result
 
+    @fields(decision=one_of("approve", "refuse", "escalate"))
     def request_decide(self, actor, *, request_ref, decision, reason="", quotes=None,
                        expected_version=None, act_key, now_ts=None):
         """按现有权限、版本和事务决定申请；不能决定自己提交的申请。"""
         with self._authority_lock():
             self._check_actor(actor)
-            if decision not in ("approve", "refuse", "escalate"):
-                raise CoreError("invalid_request", "decision 只能是 approve / refuse / escalate",
-                                en="decision must be approve / refuse / escalate", field="decision")
             params = {"request_ref": request_ref, "decision": decision, "reason": reason or "",
                       "expected_version": expected_version,
                       "quotes": list(quotes) if isinstance(quotes, (list, tuple)) else None}
@@ -951,8 +950,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         self._check_actor(actor)
         if recurrence is not None:
             # Whoever sets the schedule answers for what a temporary worker does on it.
-            temporary = assignee == work_business.TEMPORARY
-            recurrence = work_periodic.requested(recurrence, temporary)
+            temporary = work_periodic.temporary_worker(assignee) is not None
+            recurrence = work_periodic.requested(recurrence, temporary, assignee)
             if planned or _temporary:
                 raise CoreError("invalid_request", "周期 Work 直接交由定时调度", en="Recurring Work starts on its schedule")
             if temporary:
@@ -1037,7 +1036,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 work = work_flow._work_row(conn, work_ref)
                 spec = fields["recurrence"]
                 if set(spec) not in ({"paused"}, {"close_cycle"}):
-                    spec = work_periodic.requested(spec, work_periodic.by_temporary(periodic, spec, fields.get("assignee")))
+                    spec = work_periodic.requested(
+                        spec, work_periodic.by_temporary(periodic, spec, fields.get("assignee")), fields.get("assignee"), periodic)
                 state = work_periodic.configure(self, conn, actor, work, spec, at)
                 if (state["settings"]["recipient"] != periodic["settings"]["recipient"] and
                         work_periodic._recipient(self, conn, work, state, at) !=
@@ -1161,47 +1161,41 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         self._check_actor(actor)
         params = {"request_ref": request_ref}
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(
-                conn, actor, "request.withdraw", act_key, params)
-            if replay is not None:
-                return replay
-            row = self._request_row(conn, request_ref)
-            if row["applicant"] != actor:
-                raise CoreError("unauthorized_attempt",
-                                "只有申请人可以收回自己的申请",
-                                en="only the applicant may withdraw their own request",
-                                request_ref=request_ref, reason_code="not_applicant")
-            self._request_pending(row, request_ref)
-            now = self._now(now_ts)
-            conn.execute(
-                "UPDATE handover_requests SET state='withdrawn', decided_by=?, decided_at=?,"
-                " updated_at=? WHERE request_ref=? AND state='pending'",
-                (actor, now, now, request_ref))
-            out = {"ok": True, "request_ref": request_ref, "state": "withdrawn"}
-            self.storage.record_action(conn, actor, "request.withdraw", act_key, digest, out, now_ts)
-            return out
+            def act():
+                row = self._request_row(conn, request_ref)
+                if row["applicant"] != actor:
+                    raise CoreError("unauthorized_attempt",
+                                    "只有申请人可以收回自己的申请",
+                                    en="only the applicant may withdraw their own request",
+                                    request_ref=request_ref, reason_code="not_applicant")
+                self._request_pending(row, request_ref)
+                now = self._now(now_ts)
+                conn.execute(
+                    "UPDATE handover_requests SET state='withdrawn', decided_by=?, decided_at=?,"
+                    " updated_at=? WHERE request_ref=? AND state='pending'",
+                    (actor, now, now, request_ref))
+                return {"ok": True, "request_ref": request_ref, "state": "withdrawn"}
+
+            return self.storage.once(conn, actor, "request.withdraw", act_key, params, now_ts, act)
 
     def request_revoke(self, actor, *, request_ref, act_key, now_ts=None):
         """撤销已批的读信权限，保留原审批人、审批时间和获批范围。"""
         self._check_actor(actor)
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(
-                conn, actor, "request.revoke", act_key, {"request_ref": request_ref})
-            if replay is not None:
-                return replay
-            row = self._request_row(conn, request_ref)
-            if actor not in (row["decided_by"], self._request_user()):
-                raise CoreError("unauthorized_attempt", "只有原审批人或老板可以撤销读信批准",
-                                en="Only the original approver or the user may revoke mail approval",
-                                reason_code="not_approver", request_ref=request_ref)
-            if row["kind"] != "read_mail" or row["state"] != "done":
-                raise CoreError("conflict", "这条申请没有可撤销的读信批准",
-                                en="This request has no mail approval to revoke", request_ref=request_ref)
-            conn.execute("UPDATE handover_requests SET state='revoked', version=version+1, updated_at=?"
-                         " WHERE request_ref=?", (self._now(now_ts), request_ref))
-            out = {"ok": True, "request_ref": request_ref, "state": "revoked", "version": row["version"] + 1}
-            self.storage.record_action(conn, actor, "request.revoke", act_key, digest, out, now_ts)
-            return out
+            def act():
+                row = self._request_row(conn, request_ref)
+                if actor not in (row["decided_by"], self._request_user()):
+                    raise CoreError("unauthorized_attempt", "只有原审批人或老板可以撤销读信批准",
+                                    en="Only the original approver or the user may revoke mail approval",
+                                    reason_code="not_approver", request_ref=request_ref)
+                if row["kind"] != "read_mail" or row["state"] != "done":
+                    raise CoreError("conflict", "这条申请没有可撤销的读信批准",
+                                    en="This request has no mail approval to revoke", request_ref=request_ref)
+                conn.execute("UPDATE handover_requests SET state='revoked', version=version+1, updated_at=?"
+                             " WHERE request_ref=?", (self._now(now_ts), request_ref))
+                return {"ok": True, "request_ref": request_ref, "state": "revoked", "version": row["version"] + 1}
+
+            return self.storage.once(conn, actor, "request.revoke", act_key, {"request_ref": request_ref}, now_ts, act)
 
     # ---------------------------------------------------------------- 阻塞通知的回应
 
@@ -1216,8 +1210,9 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         "stale_block": ("stale", "这条通知说的是之前的等待，已经结束", "This notice is about an earlier wait that has ended"),
         "not_project_manager": ("unauthorized_attempt", "只有本项目的经理可以处理阻塞通知", "Only a manager of this project can answer a blocked-Work notice"),
         "no_delegate_target": ("invalid_request", "这件 Work 没有可委派的承办人", "This Work has no assignee to delegate to"),
-        "bad_choice": ("invalid_request", "choice 只能是 handle / delegate / wait", "choice must be handle, delegate or wait"),
-        "deadline_past": ("invalid_request", "选 wait 必须带未来的截止时间", "wait needs a deadline in the future"),
+        "bad_choice": ("invalid_request", "choice 只能是 continue / pause", "choice must be continue or pause"),
+        "deadline_past": ("invalid_request", "提醒时间要在将来", "The reminder time must be in the future"),
+        "stop_no_deadline": ("invalid_request", "暂停这类提醒时不能带提醒时间", "This kind of alert cannot be paused with a reminder time"),
     }
 
     def coord_respond(self, actor, *, item, choice, reason=None, deadline=None, act_key,
@@ -1228,19 +1223,17 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         params = {"item": item, "choice": choice, "reason": reason or "",
                   "deadline": deadline}
         with self._txn() as conn:
-            replay, digest = self.storage.action_replay(
-                conn, actor, "coord.respond", act_key, params)
-            if replay is not None:
-                return replay
-            out = coord.respond(self, conn, actor, letter_id=item, choice=choice,
-                                reason=reason, deadline=deadline, act_key=act_key, now_ts=now_ts)
-            if isinstance(out, dict) and out.get("refused"):
-                refusal = out["refused"]
-                code, zh, en = self._COORD_REFUSALS[refusal]
-                detail = {"needs": PROJECT_MANAGE} if refusal == "not_project_manager" else {}
-                raise CoreError(code, zh, en=en, reason_code=refusal, item=item, **detail)
-            self.storage.record_action(conn, actor, "coord.respond", act_key, digest, out, now_ts)
-            return out
+            def act():
+                out = coord.respond(self, conn, actor, letter_id=item, choice=choice,
+                                    reason=reason, deadline=deadline, act_key=act_key, now_ts=now_ts)
+                if isinstance(out, dict) and out.get("refused"):
+                    refusal = out["refused"]
+                    code, zh, en = self._COORD_REFUSALS[refusal]
+                    detail = {"needs": PROJECT_MANAGE} if refusal == "not_project_manager" else {}
+                    raise CoreError(code, zh, en=en, reason_code=refusal, item=item, **detail)
+                return out
+
+            return self.storage.once(conn, actor, "coord.respond", act_key, params, now_ts, act)
 
     def _answer_stop(self, conn, actor, letter_id, choice, reason, act_key, now_ts=None):
         """Whoever an alert about a session reached decides: the session carries on, or its unfinished Work is put on
@@ -1334,7 +1327,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
             kind="work." + event, fact_key=fact, work_ref=work_ref, sub_ref=result.get("sub_ref") if event == "review_requested" else None, conn=conn, now_ts=now_ts)
 
     def work_list(self, actor, *, project_ref=None, role=None, state=None, limit=None,
-                  cursor=None, top_level=False, reviewable=False, summary=False, main_only=False, periodic=None, query=None, now_ts=None):
+                  cursor=None, top_level=False, reviewable=False, summary=False, main_only=False, periodic=None, query=None, assignee=None, now_ts=None):
         """我相关的 Work（UI 的公共业务入口）：过滤、分页、逐项判权都在 `work_business.list_work`。
 
         `role=all` 仍是"这个项目里我能打开的每一件"（私密项目逐件判权），与 `work.get` 同一句话 ——
@@ -1343,7 +1336,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         self._check_actor(actor)
         with self._txn(read_only=True) as conn:
             result = work_business.list_work(conn, actor, project_ref=project_ref, role=role, state=state,
-                                 limit=20 if limit is None else limit, cursor=cursor, top_level=top_level, query=query,
+                                 limit=20 if limit is None else limit, cursor=cursor, top_level=top_level, query=query, assignee=assignee,
                                  reviewable=reviewable, summary=summary is True, main_only=main_only, periodic=periodic,
                                  person=self._request_person(conn, actor) if reviewable is True else actor,
                                  now_ts=now_ts, can_manage=partial(self._can_manage_project, conn, actor))
@@ -1423,11 +1416,10 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 elif run.get("report"):
                     receipt["report"] = run["report"] if detailed else run["report"][:1500]
             if ((result["state"] == work_runnable.WORK_PLANNED or result["state"] == work_flow.WORK_ACTIVE and not run)
-                    and "manager" in result["your_roles"] and not periodic and not result["waiting"]
+                    and "manager" in result["your_roles"] and not periodic
                     and len(result["scope"]) == 1
                     and (not run or run["status"] != "running")
                     and (work_once.read(conn, work_once.PROFILE) or {}).get("host")
-                    and not work_flow._open_dependencies(conn, [work_ref]).get(work_ref)
                     and not work_flow.assist_parent_cancelled(conn, work_ref)):
                 result["available_actions"].append("update:assign=temporary")
             if not (summary or history or result["waiting"]):
@@ -1475,7 +1467,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                         if use_for == "execute" else ())
             return [*materials, *upstream]
         hint = position_knowledge.context(conn, position, use_for, result["project_ref"], paths)
-        if hint and (use_for == "execute" or not work_runnable._open_dependencies(conn, [result["work_ref"]])):
+        if hint:
             result["position_knowledge"] = hint
 
     def work_runnable(self, actor, *, unit=None, now_ts=None):
@@ -1525,6 +1517,11 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         visible = [item["work_ref"] for item in result["unblocked"] if readable(item["work_ref"])]
         receipt = {**result, "unblocked_count": len(visible),
                    "unblocked": [{"work_ref": ref} for ref in visible[:10]]}
+        if "stopped_waiting" in receipt:
+            # Delivered or accepted before these were done: it no longer waits for them.
+            receipt["stopped_waiting"] = [ref for ref in receipt["stopped_waiting"] if readable(ref)]
+            if not receipt["stopped_waiting"]:
+                receipt.pop("stopped_waiting")
         if len(receipt.get("change_set", ())) > 10:
             files = receipt.pop("change_set")
             verified = receipt.pop("content_verified")
@@ -1570,13 +1567,12 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                 kind="work.unblocked", fact_key=fact, work_ref=work_ref,
                 sub_ref=None if why else sub_ref, conn=conn, now_ts=now)
 
+    @fields(final=BOOL)
     def work_publish(self, actor, *, work_ref, change_set=None, act_key, note="", replaces=None,
                      expected_version=None, final=False, now_ts=None, prepare=None, files=None,
                      cycle=None, issue=False, _once=False, _once_source=None):
         """Replay a recorded request or authorize and snapshot a new publication."""
         self._check_actor(actor)
-        if type(final) is not bool:
-            raise CoreError("invalid_request", "final 必须是布尔值", en="final must be a boolean", field="final")
         final = final and cycle is None  # A run's result never ends the recurring Work.
         request_digest = None
         if prepare is not None and not _once:
@@ -2956,4 +2952,4 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         for unit in units:
             # Armed, not moved: with no reader at all the deadline was cleared. Nothing waiting clears it again.
             if delivery_due.get(conn, delivery_due.due_key("batch", unit)):
-                delivery_due.arm_batch(conn, unit, at, payload={"released": True}, now_ts=at)
+                delivery_due.arm_batch(conn, unit, at, now_ts=at)
