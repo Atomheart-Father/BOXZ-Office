@@ -7,6 +7,7 @@ struct WorkPage: View {
     @State private var reviewOpen = false
     @State private var pageSize = CGSize(width: 1376, height: 836)
     @State private var plan = MapPlan()
+    @State private var search = ""
 
     private var workVisibility: ProjectDetail.WorkVisibility {
         desk.workVisibility(in: desk.currentWorkTab)
@@ -22,8 +23,11 @@ struct WorkPage: View {
                 if workVisibility == .none {
                     Text(workVisibility.note ?? "").font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
                 } else {
-                    mainToolbar(nodes).padding(.top, 16).padding(.bottom, 8)
-                    PanelBody(panel: desk.mainWork) { list in
+                    let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+                    mainToolbar(nodes, searching: !query.isEmpty).padding(.top, 16).padding(.bottom, 8)
+                    if !query.isEmpty {
+                        WorkSearch(desk: desk, project: tab, query: query).id(tab)
+                    } else { PanelBody(panel: desk.mainWork) { list in
                         if list.items.isEmpty {
                             let message = desk.workPageMode.currentOnly
                                 ? tr("没有未结束的主线 Work", "No open project Work")
@@ -32,7 +36,7 @@ struct WorkPage: View {
                         } else {
                             graph(nodes)
                         }
-                    }
+                    } }
                     if case .done = desk.mainWork, desk.mainWork.fact != nil {
                         BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadMainWork() } }
                     }
@@ -62,16 +66,16 @@ struct WorkPage: View {
         }
     }
 
-    private func mainToolbar(_ nodes: [NodeFacts]) -> some View {
+    private func mainToolbar(_ nodes: [NodeFacts], searching: Bool) -> some View {
         HStack(spacing: 12) {
-            Picker(tr("主线 Work 视图", "Project Work view"), selection: $desk.workPageMode) {
-                ForEach(WorkPageMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
-            }
-            .pickerStyle(.segmented).controlSize(.large).labelsHidden().fixedSize()
+            BoxSegments(title: tr("主线 Work 视图", "Project Work view"), selection: $desk.workPageMode,
+                        options: WorkPageMode.allCases.map { ($0, $0.title) })
+                .disabled(searching)
+            SearchField(prompt: tr("搜编号或内容", "Search by number or text"), text: $search)
             Spacer(minLength: 0)
             let names = Self.modelNames(nodes)
-            if !names.isEmpty || !desk.workModels.isEmpty { modelFilter(names) }
-            if let list = desk.mainWork.value {
+            if !searching, !names.isEmpty || !desk.workModels.isEmpty { modelFilter(names) }
+            if !searching, let list = desk.mainWork.value {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(tr("\(list.items.count) 件", "\(list.items.count) items"))
                     if let note = workVisibility.note { Text(note) }
@@ -143,6 +147,40 @@ struct WorkPage: View {
             }
             .font(Theme.Font.small).foregroundStyle(active ? Theme.ink : Theme.ink2)
         }.fixedSize()
+    }
+}
+
+// MARK: - 搜索
+
+/// 找到的 Work，大小都有，不管结束没有；小 Work 写明属于哪件大 Work。
+private struct WorkSearch: View {
+    @ObservedObject var desk: DeskModel
+    let project: String
+    let query: String
+    @State private var found: Panel<WorkList> = .loading
+    @State private var cursor: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PanelBody(panel: found) { list in
+                Text(tr("找到 \(list.total) 件", "\(list.total) found")).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.vertical, 6)
+                ForEach(list.items) { row in WorkLine(row: row, trailing: trailing(row)) { desk.openWork(row.ref) } }
+            }
+            PageButtons(cursor: cursor, next: found.value?.nextCursor) { cursor = $0 }.padding(.top, 12)
+        }
+        .onChange(of: query) { cursor = nil }
+        .task(id: [query, cursor ?? "", desk.refreshedAt?.description ?? ""]) {
+            try? await Task.sleep(for: .milliseconds(200))           // 打字时不必每个字都查
+            guard !Task.isCancelled else { return }
+            let reads = desk.reads, query = query, project = project, cursor = cursor
+            let result = await Task.detached { reads.findWork(query, projectRef: project, cursor: cursor) }.value
+            if !Task.isCancelled { found = .done(result) }
+        }
+    }
+
+    private func trailing(_ row: WorkRow) -> String {
+        let state = row.waiting ? tr("等待中", "Waiting") : row.state.displayName
+        return row.parent.map { tr("属于 \($0) · ", "Part of \($0) · ") + state } ?? state
     }
 }
 

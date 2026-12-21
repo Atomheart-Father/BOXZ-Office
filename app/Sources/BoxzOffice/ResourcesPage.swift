@@ -48,6 +48,7 @@ struct ResourcesPage: View {
     @State private var editing = false
     @State private var error: String?
     @State private var unfinished: [String: ResourceToggle] = [:]
+    @State private var query = ""
     @State private var skillsOpen = false
     @State private var mcpOpen = true
     @State private var scanning = false
@@ -102,12 +103,10 @@ struct ResourcesPage: View {
             }
             scanScope
             workspaceScope
-            Text(tr("已应用表示宿主配置已写入。",
-                    "Applied means the host configuration has been written."))
-                .font(Theme.Font.small).foregroundStyle(Theme.ink3)
-            if let reloadNotice {
-                Text(reloadNotice).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-            }
+            // 结果和出错都占这一行的位置：点完开关，下面的列表不往下跳。
+            Text(error ?? reloadNotice ?? tr("已应用表示宿主配置已写入。", "Applied means the host configuration has been written."))
+                .font(Theme.Font.small).foregroundStyle(error != nil ? Theme.bad : reloadNotice != nil ? Theme.ink2 : Theme.ink3)
+                .textSelection(.enabled)
             if project == nil {
                 Text(tr("托管 MCP 在全局启用后，项目默认可用。重新启用会保留项目单独禁用的选择。",
                         "Projects inherit enabled managed MCP servers. Re-enabling a server keeps project opt-outs."))
@@ -117,13 +116,13 @@ struct ResourcesPage: View {
                         "The project inherits the global MCP setting; switches here only affect the selected workspace."))
                     .font(Theme.Font.small).foregroundStyle(Theme.ink3)
             }
-            if let error {
-                Text(error).font(Theme.Font.small).foregroundStyle(Theme.bad).textSelection(.enabled).padding(.top, 8)
-            }
             scanFeedback
             PanelBody(panel: inventory) { result in
                 VStack(alignment: .leading, spacing: 0) {
                     let readOnly = result.sharedWorkspace || (project != nil && result.workspaceRef == nil)
+                    if !result.items.isEmpty {
+                        SearchField(prompt: tr("按名称搜索", "Search by name"), text: $query).padding(.bottom, 12)
+                    }
                     resourceList("Skills", items: result.items(ofKind: "skill"),
                                  workspace: result.workspaceRef, expanded: $skillsOpen, readOnly: readOnly)
                     resourceList("MCP", items: result.items(ofKind: "mcp"),
@@ -520,19 +519,24 @@ struct ResourcesPage: View {
 
     private func resourceList(_ title: String, items: [NativeResource], workspace: String?,
                               expanded: Binding<Bool>, readOnly: Bool) -> some View {
-        DisclosureGroup(isExpanded: expanded) {
-            if expanded.wrappedValue {
-                if items.isEmpty {
+        let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        let shown = items.filter { $0.matches(query) }
+        let open = Binding(get: { searching || expanded.wrappedValue }, set: { if !searching { expanded.wrappedValue = $0 } })
+        return DisclosureGroup(isExpanded: open) {
+            if open.wrappedValue {
+                if searching && shown.isEmpty {
+                    Text(tr("没有匹配的", "No matches")).font(Theme.Font.small).foregroundStyle(Theme.ink3).frame(maxWidth: .infinity, alignment: .leading)
+                } else if items.isEmpty {
                     Text(title == "MCP" ? emptyMCPText : tr("未发现 Skill", "No skills found"))
-                        .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        .font(Theme.Font.small).foregroundStyle(Theme.ink3).frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    resourceRows(items, workspace: workspace, readOnly: readOnly)
+                    resourceRows(shown, workspace: workspace, readOnly: readOnly)
                 }
             }
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(title).font(Theme.Font.sectionTitle)
-                Text(Set(items.map(\.groupKey)).count.formatted()).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                Text(Set(shown.map(\.groupKey)).count.formatted()).font(Theme.Font.small).foregroundStyle(Theme.ink3)
             }
             .padding(.vertical, 8)
         }
@@ -634,8 +638,12 @@ struct ResourcesPage: View {
             for (state, label) in [(true as Bool?, tr("可用", "Available")),
                                     (false as Bool?, tr("未启用", "Off")),
                                     (nil, tr("状态未知", "Unknown"))] {
-                let hosts = item.hosts.filter { $0.enabled == state }.map { hostName($0.host) }
+                let hosts = item.hosts.filter { $0.enabled == state && ($0.enabled != nil || $0.host != "dsh") }.map { hostName($0.host) }
                 if !hosts.isEmpty { parts.append("\(label) \(hosts.joined(separator: ", "))") }
+            }
+            // DeepSeek Harness 从不回报 Skill 开没开，这不是读取出错。
+            if item.hosts.contains(where: { $0.host == "dsh" && $0.enabled == nil }) {
+                parts.append(tr("\(hostName("dsh")) 不回报状态", "\(hostName("dsh")) does not report its state"))
             }
             return parts.joined(separator: " · ")
         }

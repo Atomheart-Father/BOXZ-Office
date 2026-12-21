@@ -8,10 +8,10 @@ struct DrawerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 16) {
-                Text(title).font(Theme.Font.blockTitle).tracking(Theme.Track.blockTitle).lineLimit(1)
+                Text(desk.drawer.map(title) ?? "").font(Theme.Font.blockTitle).tracking(Theme.Track.blockTitle).lineLimit(1)
                 Spacer(minLength: 0)
-                if case .work = desk.drawer, let seat = desk.workFrom {
-                    BoxButton(title: tr("返回", "Back")) { desk.drawer = .seat(seat) }.help(desk.seatName(seat))
+                if let last = desk.drawerTrail.last {
+                    BoxButton(title: tr("返回", "Back")) { desk.drawerBack() }.help(title(last.drawer))
                 }
                 BoxButton(title: tr("关闭", "Close")) { desk.drawer = nil }
             }
@@ -34,13 +34,12 @@ struct DrawerView: View {
         .background(Theme.paper)
     }
 
-    private var title: String {
-        switch desk.drawer {
+    private func title(_ drawer: Drawer) -> String {
+        switch drawer {
         case .inbox: tr("待办", "To do")
         case .project(let ref): desk.projects.value?.first { $0.ref == ref }?.displayName ?? ref
         case .work(let ref): ref
         case .seat(let addr): desk.seatName(addr)
-        case nil: ""
         }
     }
 
@@ -333,11 +332,11 @@ private struct MailboxContents: View {
     let inbox: Panel<Inbox>
     var target: String? = nil
     @State private var archived = false
-    @State private var showsWork = false
     @State private var page: Panel<Inbox> = .loading
     @State private var cursors: [String] = []
     @State private var pageRequest = 0
     private var readsPage: Bool { archived || !cursors.isEmpty }
+    private var showsWork: Bool { target != nil && desk.seatShowsWork }
 
     var body: some View {
         let key = "archive-completed:" + (inbox.value?.box ?? target ?? "")
@@ -347,18 +346,18 @@ private struct MailboxContents: View {
             Sec(title: showsWork ? "Work" : tr("信箱", "Mailbox"), count: showsWork ? nil : count)
             HStack(spacing: 8) {
                 BoxButton(title: tr("收件箱", "Inbox"), primary: !archived && !showsWork) {
-                    showsWork = false
+                    desk.seatShowsWork = false
                     if archived { archived = false; cursors = [] }
                 }
                 BoxButton(title: tr("归档", "Archive"), primary: archived && !showsWork) {
-                    showsWork = false
+                    desk.seatShowsWork = false
                     if !archived { archived = true; cursors = []; loadPage() }
                 }
-                if target != nil { BoxButton(title: "Work", primary: showsWork) { showsWork = true } }
+                if target != nil { BoxButton(title: "Work", primary: showsWork) { desk.seatShowsWork = true } }
                 Spacer(minLength: 0)
-                if !archived, !showsWork, let box = inbox.value, !box.letters.isEmpty, desk.actions[key] == nil {
+                if target == nil, !archived, let box = inbox.value, !box.letters.isEmpty, desk.actions[key] == nil {
                     BoxButton(title: tr("归档已结清", "Archive completed")) {
-                        desk.beginAction(key, .archiveCompleted(target: target))
+                        desk.beginAction(key, .archiveCompleted)
                         if desk.actions[key]?.phase == .editing { desk.confirmAction(key) }
                     }
                     .help(tr("把已结清的信移到归档", "Move completed letters to the archive"))
@@ -367,7 +366,6 @@ private struct MailboxContents: View {
             }.padding(.bottom, 8)
             if showsWork, let target { SeatWork(desk: desk, address: target) } else { letters(panel, key: key) }
         }
-        .onAppear { showsWork = target != nil && target == desk.workFrom }
         .task(id: readsPage ? pageRequest : nil) {
             guard readsPage else { return }
             let reads = desk.reads, cursor = cursors.last, archiveMode = archived
@@ -555,11 +553,9 @@ private struct WorkDetailView: View {
         Text(w.objective).font(Theme.Font.h3Small).tracking(-0.4).padding(.top, 4).padding(.bottom, 10)
             .lineLimit(6).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         if !children.isEmpty {
-            Picker(tr("Work 详情页签", "Work details tabs"), selection: $desk.workCollaborationSelected) {
-                Text(tr("详情", "Details")).tag(false)
-                Text(tr("协作（\(children.count)）", "Collaboration (\(children.count))")).tag(true)
-            }
-            .pickerStyle(.segmented).controlSize(.large).labelsHidden().padding(.bottom, 14)
+            BoxSegments(title: tr("Work 详情页签", "Work details tabs"), selection: $desk.workCollaborationSelected,
+                        options: [(false, tr("详情", "Details")), (true, tr("协作（\(children.count)）", "Collaboration (\(children.count))"))])
+                .padding(.bottom, 14)
         }
         if desk.workCollaborationSelected && !children.isEmpty {
             FlowLayout(spacing: 8) {
@@ -610,7 +606,6 @@ private struct WorkDetailView: View {
         review
         submission(tr("最终提交", "Final submission"), detail.final)
         relationsSection
-        provenance
         usageSection
     }
 
@@ -635,31 +630,51 @@ private struct WorkDetailView: View {
                     && detail.relationsComplete && detail.reversedComplete {
             Text(tr("无", "None")).font(Theme.Font.f14).foregroundStyle(Theme.ink3)
         }
-        ForEach(detail.relations ?? [], id: \.self) { r in relationRow(r.forwardLabel, r.target, note: r.note) }
-        ForEach(reversed ?? [], id: \.self) { r in
-            relationRow(r.reverseLabel, r.target)
+        ForEach(detail.relations ?? [], id: \.self) { r in
+            relationRow(r.forwardLabel, r)
+            ForEach(Array(sources(of: r).enumerated()), id: \.offset) { _, up in relationRow(up.relation.forwardLabel, up.relation, depth: up.depth) }
         }
+        ForEach(reversed ?? [], id: \.self) { r in relationRow(r.reverseLabel, r) }
         if !detail.relationsComplete || !detail.reversedComplete {
             Text(tr("关系数据不完整：部分端点无权读取", "Relation data is incomplete: some endpoints are not readable"))
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 4)
         }
     }
-    private func relationRow(_ label: String, _ target: String, note: String = "") -> some View {
-        Button { desk.openWork(target) } label: {
+    private func relationRow(_ label: String, _ r: WorkRelation, depth: Int = 0) -> some View {
+        Button { desk.openWork(r.target) } label: {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
                 Text(label).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3).frame(width: 92, alignment: .leading)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(target).font(Theme.Font.mono)
-                    if !note.isEmpty {
-                        Text(note).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(r.target).font(Theme.Font.mono).fixedSize()
+                        Text(r.objective).font(Theme.Font.f14).lineLimit(1)
+                    }
+                    if !r.note.isEmpty {
+                        Text(r.note).font(Theme.Font.small).foregroundStyle(Theme.ink3)
                             .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .padding(.leading, CGFloat(depth) * 16)
                 Spacer(minLength: 0)
             }
             .padding(.vertical, 3).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).focusRing()
+        .buttonStyle(.plain).focusRing().help(r.objective)
+    }
+    /// 来历：依据 / 修改的那件，又依据 / 修改了谁，一层层缩进列在它下面（用页上已经读到的详情往上走；没读到的就停在那一件）。
+    private func sources(of relation: WorkRelation) -> [(depth: Int, relation: WorkRelation)] {
+        var out: [(depth: Int, relation: WorkRelation)] = []
+        var seen = Set([detail.row.ref] + (detail.relations ?? []).map(\.target))
+        func walk(_ r: WorkRelation, _ depth: Int) {
+            guard WorkEdge.Kind(rawValue: r.kind) != nil else { return }
+            for up in desk.workDetails[r.target]?.value?.relations ?? []
+            where WorkEdge.Kind(rawValue: up.kind) != nil && seen.insert(up.target).inserted {
+                out.append((depth, up))
+                walk(up, depth + 1)
+            }
+        }
+        walk(relation, 1)
+        return out
     }
 
     /// 这件活的用量：work.get 的用量卡（承办 / 审核各一行，下面按模型拆）。没给卡 = 未知；covered=false = 无记录。
@@ -686,41 +701,6 @@ private struct WorkDetailView: View {
         } else if r != nil {
             Text(tr("模型未知（后端没按模型拆）", "Model unknown (not split by model)")).font(Theme.Font.sub).foregroundStyle(Theme.ink3).padding(.leading, 106)
         }
-    }
-
-    /// 来历链：这件依据 / 修改了谁，那些又依据 / 修改了谁……（用页上已经读到的详情往上走；没读到的就停在那一件）。点编号打开。
-    @ViewBuilder private var provenance: some View {
-        let rows = chain(from: detail.row.ref)
-        if !rows.isEmpty { Sec(title: tr("来历链", "Provenance"), count: "\(rows.count)") }
-        ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
-            Button { desk.openWork(r.ref) } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(r.kind == .basedOn ? tr("依据", "Based on") : tr("修改", "Modifies")).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3)
-                        .frame(width: 44, alignment: .leading)
-                    Text(r.ref).font(Theme.Font.mono)
-                    Text(r.who).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.leading, CGFloat(r.depth) * 16).padding(.vertical, 3).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).focusRing()
-        }
-    }
-    private func chain(from ref: String) -> [(depth: Int, kind: WorkEdge.Kind, ref: String, who: String)] {
-        var out: [(depth: Int, kind: WorkEdge.Kind, ref: String, who: String)] = []
-        var seen: Set<String> = [ref]
-        func walk(_ r: String, _ depth: Int) {
-            guard let d = desk.workDetails[r]?.value else { return }
-            for rel in d.relations ?? [] {
-                guard let k = WorkEdge.Kind(rawValue: rel.kind), !seen.contains(rel.target) else { continue }
-                seen.insert(rel.target)
-                let src = desk.workDetails[rel.target]?.value
-                out.append((depth, k, rel.target, src.map { $0.row.assignee } ?? ""))
-                walk(rel.target, depth + 1)
-            }
-        }
-        walk(ref, 0)
-        return out
     }
 
     /// 审核入口：只有后端对当前身份说 available_actions 含 review、Work 在待审、且有当前提交时才出现。

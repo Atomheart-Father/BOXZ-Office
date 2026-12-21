@@ -52,6 +52,7 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
   - `office_letter_read` 传完整 `letter_id` 读正文；在 AI 宿主工具中读取收件箱信件会记录已受理（`accepted`），长正文用返回的 `body_page.cursor` 续读。
   - 回信使用 `office_letter_send` 填写 `reply_to`：回复本人收件箱普通信时可省略 `to`（系统自动回复原发信人）；原发信人收到主送回信后原信自动收纳，若原事项仍未结清可设 `keep_open: true`。
 - **投递前修订与撤回**：发给单个主送对象的信在投递开始前，发信人可用 `office_letter_revise` 修改，或加 `retract: true` 撤回（需提供 `letter_id`、`to` 与该箱当前 `content_version`）。一旦投递开始或版本变化，服务端会拒绝，不应假定修改生效。
+- **自动归档**：收到过、又结清了的信，邮局每分钟自动收进归档（老板自己的收件箱除外）；按编号照样能打开。
 - **归档与状态区分**：「已投递」「已受理」「已归档」「已完成」是不同事实。`office_letter_archive` 只是整理收件箱，不代替执行或回信；若同一封信投到本会话承载的多个岗位，需传 `unit` 指明目标箱。
 
 ---
@@ -65,7 +66,7 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
 - **随时分工**。经理负责主线的设计、判断和整合。常驻助理承担需要岗位经验的支持工作，例如并行调研、提炼证据、批量核对和整理。发现可独立交付的部分时，再派一件小 Work，`parent_work_ref` 填主线那件大 Work。交付说明先写与决定有关的结论、能改变结论的例外，以及关键原始出处。经理先用结论，有疑问再点开证据。
 - **临时工**。在「设置 → 临时工」选择默认的宿主、模型和思考强度。支持 Codex、Claude Code、OpenCode、Pi、DeepSeek Harness 和 Antigravity CLI。临时工直接用这台电脑上各宿主已有的登录和配置。Pi、OpenCode 和 DeepSeek Harness 填 `provider/model`；Codex 填模型名，用其他服务商时也填 `provider/model`。项目经理用 `office_work_create(parent_work_ref: ..., assignee: "temporary")` 一次建 Work 并启动。Pi 和 Claude Code 临时工可以搜索网页（Pi 经 Exa `mcp.exa.ai` 搜索），Codex 命令行也可联网；支持使用你已装好的 Skill。已有的 Work 用 `office_work_update(action: "assign", assignee: "temporary")` 改派给临时工，马上开工。默认的宿主没额度时，`assignee` 写 `temporary codex` 就换一个，后面还可以加模型和思考强度，如 `temporary codex gpt-5.5 high`；不写模型就用那个宿主自己的。模型没有这档强度，就用最接近的。设置里选“关闭”，就都不能派。Work 里统一显示「临时工」（含宿主与模型），留存成果、输入、输出和缓存用量；Claude 临时工会等待子代理完成并按实际模型记用量。引用的已完成上游成果按固定提交提供给临时工。宿主无响应会在 Work 留下中断状态与宿主报错原文，会话随运行结束清理（Antigravity 会在自己的历史里留下对话）。如指定独立审核人，正式交付按现有流程送审。临时工在每次独立的目录里产出附件，也可以直接改这件 Work 的项目目录；电脑上其他文件受写保护。指定了 Git 版本的检查只读那个版本。经理打开父 Work 时先看到有限条协作回执。审核退回后由经理在原 Work 接手。
 - **周期 Work**。在 Work 页选「新建周期 Work」，或在 `office_work_create` 填 `recurrence`。到期唤醒常驻岗位，或者启动配置好的临时工。常驻助理用来信中的 `cycle` 交本轮，只有文字时填 `note` 就行。
-- **周期汇总**。每完成指定轮数或在指定时间唤醒经理一次，由汇总信直接给出短结果和固定证据。读信后无需回复。需经理立即处理的情况用 `issue: true`。暂停和结束的周期 Work 可在 Work 页展开。
+- **周期汇总**。每完成指定轮数或在指定时间唤醒经理一次，由汇总信直接给出短结果和固定证据。读信后无需回复。需经理立即处理的情况用 `issue: true`。暂停和结束的周期 Work 可在 Work 页展开“已暂停和已结束”查看。
 - **结果怎么接回**。一句问答直接发 `request`。需要同时保留成果和责任时派 Work。大 Work 用到另一件大 Work 的成果时写关系 `based_on`；确实不能继续才用 `action: "wait"`。详情中的可读输入关系指向已结清的固定提交，可按提交号和文件引用核查。
 - **读取与存档**。修改或交付前先用 `office_work_get` 读取完整约定、当前版本和可用动作。`office_work_publish` 的 `files` 填相对 `scope` 的路径，删除文件可用 `{"path": "旧文件.md", "op": "delete"}`；无文件交付可传 `files: []` 并把结论写在 `note`。省略 `final` 或传 `false` 保存一版文件，保持原 Work 状态，不送审、不解除等待。每版真实字节按 SHA-256 保存，历史版本可按原提交号读取。
 - **自验与正式交付**。承办人先自验，再用 `final: true` 正式交付。省略审核人或填写 `reviewer: "none"` 都会免审结清（免审结清不发验收通过信）。有明确的独立签收责任时才指定审核人，可以是人或 Agent；独立审核通过进入 `Done` 时，邮局会自动发信通知承办人（已有交付信告知经理的临时工不重复发）。主 Work 的审核安排不会传给子 Work，阅读或采用成果也不会自动产生审核。中途需要某人拍板，就直接发 `request` 说清问题；确实受阻时走下面的等待流程。审核看成果风险与必要签收，项目经理可在正式交付前决定。复审从退回点和本版变化开始，只有影响交付的问题需要退回。
@@ -155,8 +156,8 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 |---|---|---|
 | **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；空缺岗位会显示有几封信在等；会话暂停收信时标出「已暂停收信」，没额度停的标「已暂停收信（额度用完）」；打开岗位抽屉查看和编辑职责、看来信，看它承办的 Work（进行中、待审核、已计划、已结束分开列，点开一件后可以返回），或给席位发信 | `office_lookup`、`office_position_profile`、`office_position_update`、`office_letter_list`、`office_letter_send` |
 | **宿主 / Hosts** | 查看全部已登记会话、宿主类型、承载岗位、加载版本、额度阻断与投递计数；执行会话下线（`unbind`，立即撤销当前绑定并从列表移除；岗位、岗位信箱、历史与 Work 保留；同一原会话可再次 `join`，但需管理员/Boss 审批，原岗位需另行任命；额度耗尽时无需下线）；在会话菜单里**暂停收信 / 恢复收信**（暂停时信照收、不叫醒，恢复后一起送到；额度用完时显示「已暂停收信（额度用完）」，同样可点「恢复收信」马上恢复） | `office_release_status`、`office_whoami`、`office_request_create(kind="unbind" / "pause" / "resume")` |
-| **工作 / Work** | 按项目查看待审 Work 与已完成 Work 关系图（`based_on` / `modifies`）、按模型筛选、并排比较审核轮次与用量；打开抽屉读提交并执行通过/退回审核；开始计划里的 Work；新建、修改和暂停周期 Work | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_update`、`office_work_create` |
-| **资源 / Resources** | 在全局或项目工作区查看/开关本机 Skills 与托管 MCP；查看当前工作区本机路径，用「新增工作区 / 修改目录 / 移除」管理工作区；在本页点右上角「刷新」按所选范围扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office_resource_list`、`office_resource_set`、`office_request_create(kind="workspace")`、`office-cli resources list/set` |
+| **工作 / Work** | 按项目查看待审 Work 与 Work 关系图（`based_on` / `modifies`），打开时只看没结束的，可切到全部；按编号或内容搜索大小 Work；按模型筛选、并排比较审核轮次与用量；打开抽屉读提交并执行通过/退回审核；开始计划里的 Work；新建、修改和暂停周期 Work | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_update`、`office_work_create` |
+| **资源 / Resources** | 在全局或项目工作区查看/开关本机 Skills 与托管 MCP，能按名称搜索；查看当前工作区本机路径，用「新增工作区 / 修改目录 / 移除」管理工作区；在本页点右上角「刷新」按所选范围扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office_resource_list`、`office_resource_set`、`office_request_create(kind="workspace")`、`office-cli resources list/set` |
 | **用量 / Usage** | 查看按会话绑定汇总的线程 token 用量（输入、输出、缓存读取、未绑定记录，以及合并为一行的「临时工」合计） | `office_usage_read`（`group_by: "binding"` 或按 `project_ref` 查询） |
 | **设置 / Settings** | 切换管理员审批「在岗 / 停用」、调整合批窗口秒数（默认 90 秒，0 跳过等待）、选择临时工默认的宿主、模型和思考强度、切换 App 界面语言与浅/深色主题；连接、暂停或关闭 [Telegram](#手机上的-telegram)；查看当前版本与 npm 最新版、更新或卸载邮局；语言切换会同步写入后端 `panel.locale`，各宿主在下次安全点或重载后按新语言输出 | `office.locale.set`（App 写后端语言；合批窗口、安装与界面偏好仅在 App 设置） |
 | **右上角待办抽屉（给你的信 / 待批权限）** | 查看老板收件箱与未决计数，读信、写信、回信、归档；同意或拒绝待批申请（要交给上一级，由会话用工具办）；接手没送到的信；答复说会话出事的提醒（让它继续 / 暂停这些 Work） | `office_letter_list`、`office_letter_read`、`office_letter_send`、`office_letter_archive`、`office_request_list`、`office_request_decide`、`office_coord_respond` |

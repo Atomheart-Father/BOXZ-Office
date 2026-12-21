@@ -132,6 +132,11 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
 
     public var groupKey: String { groupId ?? id }
 
+    /// 名字里含有每个搜索词；“godot ui”也能找到 godot-ui。没填就都算。
+    public func matches(_ query: String) -> Bool {
+        query.split(whereSeparator: \.isWhitespace).allSatisfy { name.localizedCaseInsensitiveContains($0) }
+    }
+
     /// 已安装、但这里切换不了的宿主；其余宿主照常切换。
     public var unavailableHosts: [String] {
         hosts.filter { $0.installed == true && !$0.canToggle }.map(\.host)
@@ -289,6 +294,8 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     public internal(set) var summary: WorkSummary? = nil
     public internal(set) var recurrence: WorkRecurrence? = nil
     public internal(set) var scope: [String] = []
+    /// 搜索结果里：它属于哪件大 Work。
+    public internal(set) var parent: String? = nil
     public var id: String { ref }
 }
 
@@ -372,9 +379,10 @@ public struct WorkRelation: Sendable, Equatable, Hashable {
     public var note = ""
     /// 后端说还在等。只对没结束的 Work 给。
     public var pending = false
+    public var objective = ""
 
-    public init(target: String, kind: String, note: String = "", pending: Bool = false) {
-        (self.target, self.kind, self.note, self.pending) = (target, kind, note, pending)
+    public init(target: String, kind: String, note: String = "", pending: Bool = false, objective: String = "") {
+        (self.target, self.kind, self.note, self.pending, self.objective) = (target, kind, note, pending, objective)
     }
 
     public var forwardLabel: String {
@@ -512,12 +520,13 @@ public struct OfficeReads: Sendable {
     }
 
     /// 老板可读的全部 Work（role=all），一页 200；还有更多时 `hasMore` 为真，不装作读全了。
-    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, mainOnly: Bool = false, periodic: String? = nil, currentOnly: Bool = false, endedOnly: Bool = false, assignee: String? = nil) -> Outcome<WorkList> {
+    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, mainOnly: Bool = false, periodic: String? = nil, currentOnly: Bool = false, endedOnly: Bool = false, assignee: String? = nil, query: String? = nil) -> Outcome<WorkList> {
         var params: [String: Any] = ["role": role, "limit": limit]
         if currentOnly { params["state"] = ["Planned", "Active", "Submitted"] }
         else if endedOnly { params["state"] = ["Done", "Cancelled"] }
         else { params["state"] = state }
         params["assignee"] = assignee
+        params["query"] = query
         params["project_ref"] = projectRef
         params["cursor"] = cursor
         params["reviewable"] = reviewable
@@ -579,7 +588,14 @@ public struct OfficeReads: Sendable {
         return read
     }
 
-    /// 一个地址承办的 Work，新的在前：没做完的一次读全，已结束的一页 20 条。游标失效就从第一页重读。
+    /// 按编号或目标里的字找一个项目的 Work，大小都找，新的在前，一页 20 条。游标失效就从第一页重读。
+    public func findWork(_ query: String, projectRef: String, cursor: String? = nil) -> Outcome<WorkList> {
+        let page = workList(projectRef: projectRef, cursor: cursor, limit: 20, query: query)
+        if cursor != nil, case .refused("invalid_request", _, "cursor") = page { return findWork(query, projectRef: projectRef) }
+        return page
+    }
+
+    /// 一个地址承办的 Work：没做完的一次读全，新建的在前；已结束的一页 20 条，刚结束的在前。游标失效就从第一页重读。
     public func assignedWork(_ address: String, ended: Bool, cursor: String? = nil) -> Outcome<WorkList> {
         let page = workList(cursor: cursor, limit: ended ? 20 : 200, currentOnly: !ended, endedOnly: ended, assignee: address)
         if cursor != nil, case .refused("invalid_request", _, "cursor") = page { return assignedWork(address, ended: ended) }
@@ -633,7 +649,8 @@ public struct OfficeReads: Sendable {
         let out = rows.compactMap { r -> WorkRelation? in
             guard let t = r["work"] as? String, let k = r["relation"] as? String else { return nil }
             return WorkRelation(target: t, kind: k, note: r["note"] as? String ?? "",
-                                pending: r["dependency_pending"] as? Bool ?? false)
+                                pending: r["dependency_pending"] as? Bool ?? false,
+                                objective: r["objective"] as? String ?? "")
         }
         return out.count == rows.count ? out : nil
     }
@@ -644,7 +661,7 @@ public struct OfficeReads: Sendable {
                        state: WorkState(state), assignee: w["assignee"] as? String ?? "", temporaryWorker: w["temporary_worker"] as? Bool == true || w["one_shot"] != nil,
                        reviewer: w["reviewer"] as? String ?? "",
                        waiting: (w["waiting"] as? Bool) ?? (w["waiting"] != nil && !(w["waiting"] is NSNull)),
-                       version: w["version"] as? Int ?? 0, recurrence: WorkRecurrence(w["recurrence"]), scope: w["scope"] as? [String] ?? [])
+                       version: w["version"] as? Int ?? 0, recurrence: WorkRecurrence(w["recurrence"]), scope: w["scope"] as? [String] ?? [], parent: w["parent_work_ref"] as? String)
     }
 
     static func submission(_ raw: Any?) -> SubmissionSummary? {

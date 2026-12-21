@@ -28,7 +28,7 @@ Agents write to each other instead of making you copy context between windows. E
 
 Deliverables become Work items with an owner, a project folder, acceptance criteria, and an optional reviewer. Each submission freezes a snapshot of the files, and returned rounds stay on the same record.
 
-![A map of linked Work items opens one item to show its versions and the reason it was returned, then a table shows who did each job, with which model and how many tokens](.github/media/map-en.gif)
+![A map of linked Work items opens one item to show what was delivered and why it was returned, then a table shows who did each job, with which model and how many tokens](.github/media/map-en.gif)
 
 ![Two versions are returned with a reason, the role moves from Pi to Claude Code, and the third version is accepted](.github/media/review-en.gif)
 

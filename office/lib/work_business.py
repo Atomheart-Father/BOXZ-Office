@@ -469,6 +469,11 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         out["history"] = out_history
     elif summary:
         out["summary"] = _summary_many(conn, [work_ref])[work_ref]
+        edges = out["relations"]["relations"] + out["relations"]["reversed"]        # the App shows what each link is
+        titles = dict(conn.execute("SELECT work_ref, objective FROM work WHERE work_ref IN (SELECT value FROM json_each(?))",
+                                   (json.dumps([edge["work"] for edge in edges]),)).fetchall())
+        for edge in edges:
+            edge["objective"] = titles.get(edge["work"], "")
     if todo:
         out["todo"] = runnable_work(
             conn, actor, now_ts=now_ts, person=person, preview_limit=TODO_PREVIEW_LIMIT)
@@ -1350,7 +1355,9 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
             raise ResultRefused("invalid_request", "搜索词须为 1..200 个字符",
                                 en="query must contain 1..200 characters", field="query")
-        where.append("(lower(work_ref)=lower(?) OR instr(lower(objective),lower(?))>0)")
+        # W461 and 461 name a Work as well as prj-1/W461 does.
+        where.append("(lower(?) IN (lower(work_ref), lower(substr(work_ref,instr(work_ref,'/')+1)),"
+                     " substr(work_ref,instr(work_ref,'/')+2)) OR instr(lower(objective),lower(?))>0)")
         args.extend([query.strip()] * 2)
     if assignee is not None:
         where.append("assignee_ref=?")
@@ -1406,11 +1413,23 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
 
     # A search, or what someone has done, is for something recent more often than not.
     newest_first = main_only or query is not None or assignee is not None
+    ended = {}
+    if newest_first and states is not None and set(states) <= {WORK_DONE, WORK_CANCELLED}:
+        # Among ended Work, recent means ended last: nothing is delivered, reviewed or cancelled after that.
+        ended = dict(conn.execute(
+            "SELECT work_ref, MAX(seq) FROM work_events WHERE work_ref IN (SELECT value FROM json_each(?))"
+            " AND op IN ('work.publish','work.review','work.cancel') GROUP BY work_ref",
+            (json.dumps([row["work_ref"] for row, _ in picked] + [cursor]),)))
+
+    wanted = query.strip().lower() if query is not None else None
 
     def order_key(row):
         ref = row["work_ref"]
+        number = ref.partition("/")[2].lower()
+        # The Work a search names comes before those that only mention the number.
+        named = wanted in (ref.lower(), number, number[1:])
         # Within a project, a longer canonical Work number is newer at the same timestamp.
-        return row["created_at"], row["project_ref"] if newest_first else "", len(ref) if newest_first else 0, ref
+        return named, ended.get(ref, 0), row["created_at"], row["project_ref"] if newest_first else "", len(ref) if newest_first else 0, ref
 
     def picked_key(item):
         return order_key(item[0])

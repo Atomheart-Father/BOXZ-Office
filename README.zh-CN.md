@@ -28,7 +28,7 @@ npx boxz-office
 
 每项产出都是带承办人、项目目录、验收标准和可选审核人的 Work。每次交付都会冻结文件快照，被打回的意见和修改轮次都留在同一条记录里。
 
-![工作图上一件件活连在一起，点开一件能看到每一版和退回原因；再看每件活谁做的、用哪个模型、用了多少 token](.github/media/map-zh.gif)
+![工作图上一件件活连在一起，点开一件能看到交付的内容和退回原因；再看每件活谁做的、用哪个模型、用了多少 token](.github/media/map-zh.gif)
 
 ![两版带着原因退回，岗位从 Pi 换给 Claude Code，第三版通过](.github/media/review-zh.gif)
 

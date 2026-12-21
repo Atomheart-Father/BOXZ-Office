@@ -71,7 +71,7 @@ final class DeskModel: ObservableObject {
     @Published var workTab: String? {
         didSet { if page == .work && effectiveWorkTab(oldValue) != currentWorkTab { queueMainWork() } }
     }
-    @Published var workPageMode: WorkPageMode = .all {
+    @Published var workPageMode: WorkPageMode = .current {
         didSet { if page == .work && oldValue.currentOnly != workPageMode.currentOnly { queueMainWork() } }
     }
     /// 界面语言（设置页切换；存本机）。
@@ -85,6 +85,7 @@ final class DeskModel: ObservableObject {
     @Published var drawer: Drawer? {
         didSet {
             guard drawer != oldValue else { return }
+            if case .work = drawer {} else { drawerTrail = [] }
             if drawer == .inbox, let rs = requests.value {    // 待办抽屉每次打开都落在有事要做的那一页
                 inboxTab = rs.items.contains(where: \.bossCanApprove) ? .requests : .letters
             }
@@ -564,19 +565,24 @@ final class DeskModel: ObservableObject {
 
     // MARK: 视图用的小方法
 
-    /// 从哪个岗位的 Work 页签点进来的：抽屉里的“返回”回到那里。
-    private(set) var workFrom: String?
+    /// 点进这件 Work 之前依次打开过什么、停在哪个页签；“返回”一次退一步。
+    private(set) var drawerTrail: [(drawer: Drawer, collaboration: Bool)] = []
 
     func openWork(_ ref: String, collaboration: Bool = false) {
-        switch drawer {
-        case .seat(let address): workFrom = address
-        case .work: break
-        default: workFrom = nil
-        }
+        let target = Drawer.work(ref)
+        if drawerTrail.last?.drawer == target { drawerTrail.removeLast() }      // 点回上一件，就是返回
+        else if let drawer, drawer != target { drawerTrail.append((drawer, workCollaborationSelected)) }
         workCollaborationSelected = collaboration
-        drawer = .work(ref)
+        drawer = target
     }
-    func openSeat(_ addr: String) { workFrom = nil; drawer = .seat(addr) }
+    func drawerBack() {
+        guard let last = drawerTrail.popLast() else { return }
+        workCollaborationSelected = last.collaboration
+        drawer = last.drawer
+    }
+    /// 一个人的抽屉停在 Work 页签；从 Work 返回时还在这里，重新打开才回到收件箱。
+    @Published var seatShowsWork = false
+    func openSeat(_ addr: String) { seatShowsWork = false; drawer = .seat(addr) }
 
     /// 从组织页的"未分配"跳到宿主页对应的那张卡。
     func showOnHostPage(_ bindingID: String) {

@@ -1,9 +1,9 @@
 import SwiftUI
 import OfficeClient
 
-/// 看图的位置：缩放和平移。没动过就是整张放进窗口。
+/// 看图的位置：缩放和平移。没动过就是整张放进窗口；太大放不下时停在编号还看得清的大小，拖着看。
 @MainActor final class MapCamera: ObservableObject {
-    static let largest: CGFloat = 1.2
+    static let largest: CGFloat = 1.2, smallest: CGFloat = 0.13
     @Published private var chosen: CGFloat?
     @Published private var origin: CGPoint = .zero        // 窗口左上角对着图上的哪一点（缩放后的尺寸）
     @Published var view: CGSize = .zero
@@ -13,7 +13,7 @@ import OfficeClient
 
     var fit: CGFloat {
         guard content.width > 0, content.height > 0, view.width > 0, view.height > 0 else { return 1 }
-        return min(1, view.width / content.width, view.height / content.height)
+        return max(Self.smallest, min(1, view.width / content.width, view.height / content.height))
     }
     var scale: CGFloat { max(fit, chosen ?? fit) }
     var offset: CGPoint { clamped(origin, scale) }
@@ -174,7 +174,7 @@ struct WorkMap<Card: View>: View, Equatable {
             Spacer(minLength: 0)
             HStack(spacing: -Theme.Line.hair) {
                 MapButton(title: "−", help: tr("缩小", "Zoom out"), key: "-", disabled: camera.isWhole) { zoom(1 / 1.5) }
-                MapButton(title: tr("整张", "Whole map"), help: tr("整张放进窗口", "Fit the whole map"), key: "0", disabled: camera.isWhole) { camera.whole() }
+                MapButton(title: tr("最小", "Smallest"), help: tr("缩到最小", "Zoom all the way out"), key: "0", disabled: camera.isWhole) { camera.whole() }
                 MapButton(title: "+", help: tr("放大", "Zoom in"), key: "=", disabled: scale >= max(camera.fit, MapCamera.largest)) { zoom(1.5) }
             }
         }

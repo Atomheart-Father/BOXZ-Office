@@ -66,11 +66,11 @@ struct LaunchScript {
         desk.page = page
         guard p.count == 2 else { return }
         switch page {
-        case .work:       // work:<项目>[+current][+model=<模型>][+pick=<ref>,<ref>]
+        case .work:       // work:<项目>[+all][+model=<模型>][+pick=<ref>,<ref>]
             let parts = p[1].components(separatedBy: "+")
             desk.workTab = parts[0]
             for x in parts.dropFirst() {
-                if x == "current" { desk.workPageMode = .current }
+                if x == "all" { desk.workPageMode = .all }
                 if x.hasPrefix("model=") { desk.workModels = [String(x.dropFirst(6))] }
                 if x.hasPrefix("pick=") { desk.workPicked = x.dropFirst(5).split(separator: ",").map(String.init) }
             }

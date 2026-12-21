@@ -68,10 +68,8 @@ struct ActionBox: View {
             field(tr("主题", "Subject"), text: Binding(get: { desk.actions[key]?.subject ?? "" }, set: { desk.actions[key]?.subject = $0 }), lines: 1)
             let composing = if case .compose = a.intent { true } else { false }
             if composing {
-                Picker(tr("这封信", "This letter"), selection: Binding(get: { desk.actions[key]?.kind ?? .request }, set: { desk.actions[key]?.kind = $0 })) {
-                    ForEach(LetterKind.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented).labelsHidden()
+                BoxSegments(title: tr("这封信", "This letter"), selection: Binding(get: { desk.actions[key]?.kind ?? .request }, set: { desk.actions[key]?.kind = $0 }),
+                            options: LetterKind.allCases.map { ($0, $0.title) })
                 Text(a.kind.hint).font(Theme.Font.small).foregroundStyle(Theme.ink3)
             }
             if a.kind == .request {

@@ -975,6 +975,12 @@ class Officed:
             self._log(f"pruning host events failed, retrying: {exc}")
             return True
 
+    def _archive_settled(self):
+        try:
+            self.core.archive_settled()
+        except Exception as exc:  # Tidying mailboxes must not stop the loop that reads receipts.
+            self._log(f"filing settled letters failed, retrying: {exc}")
+
     def _rotate_logs(self):
         directory = self.home / "logs"
         if directory.is_symlink():
@@ -1034,6 +1040,7 @@ class Officed:
                 now = time.monotonic()
                 if now >= next_log_check:
                     self._rotate_logs()
+                    self._archive_settled()
                     next_log_check = now + self.LOG_CHECK_INTERVAL
                     if now >= next_expiry:
                         backlog = self._expire_host_events()

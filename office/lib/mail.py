@@ -538,8 +538,8 @@ class MailOperations:
                                   (letter_id, box)).fetchone()
                 if st is None:
                     raise self.CoreError("forbidden", "不是该信件的收件人", en="Not a recipient of this letter", letter_id=letter_id, box=box)
-                if st["state"] == "archived" and not include_archived:
-                    raise self.CoreError("not_found", "该信件在本箱已归档（默认读路径不返回）", en="This letter is archived in this box (the default read path does not return it)", letter_id=letter_id)
+                if st["state"] == "archived" and st["state_reason"] == "retracted" and not include_archived:
+                    raise self.CoreError("not_found", "这封信已被发信人撤回", en="The sender took this letter back", letter_id=letter_id)
                 facts = self._mail_facts(conn, [{**row, "state_reason": st["state_reason"]}], box=box,
                                          operator=operator)
                 c = self._letter_content(row, st)
@@ -1542,40 +1542,53 @@ class MailOperations:
 
             return self.storage.once(conn, actor, "letter.archive", act_key, params, now_ts, act)
 
-    def letter_archive_completed(self, actor, *, target=None, act_key, now_ts=None):
-        """Archive settled copies in one inbox, using the same lifecycle as the read side."""
+    def _settled_letters(self, conn, box, *, received=False):
+        """What is settled in one inbox, by the same lifecycle the read side shows, and the class of every letter."""
+        rows = conn.execute(
+            "SELECT l.letter_id, l.from_actor, l.meta_json, l.need, s.state, s.category, "
+            "s.content_override_json, s.state_reason, s.accepted_at FROM letter_states s"
+            " JOIN letters l USING(letter_id) WHERE s.box=? AND s.state='delivered'"
+            + (" AND s.accepted_at IS NOT NULL" if received else ""), (box,)).fetchall()
+        done, why, kinds, _, _ = self._terminal_report(conn, rows, box=box)
+        return done, why, kinds
+
+    def archive_settled(self, now_ts=None):
+        """Housekeeping: file what its reader has received and is settled, in every inbox but the user's own.
+
+        An alert about a session stays: it can become current again. The user's inbox stays too, because nothing
+        records which notices they have seen."""
+        with self._txn(read_only=True) as conn:
+            boxes = conn.execute("SELECT DISTINCT box FROM letter_states WHERE state='delivered'"
+                                 " AND accepted_at IS NOT NULL AND box<>?", (self._request_user(),)).fetchall()
+            settled = []
+            for (box,) in boxes:
+                done, why, _ = self._settled_letters(conn, box, received=True)
+                settled += [(box, ref) for ref in done if why[ref] != "alert_obsolete"]
+        if settled:
+            now = self._now(now_ts)
+            with self._txn() as conn:
+                conn.executemany("UPDATE letter_states SET state='archived', updated_at=?"
+                                 " WHERE box=? AND letter_id=? AND state='delivered'",
+                                 ((now, box, ref) for box, ref in settled))
+        return len(settled)
+
+    def letter_archive_completed(self, actor, *, act_key, now_ts=None):
+        """File what is settled in the caller's own inbox."""
         from delivery.selection import unresolved_refs
 
         self._check_actor(actor)
-        box = actor if target is None else target
-        if not isinstance(box, str) or not (box := box.strip().removeprefix("@")):
-            raise self.CoreError("invalid_request", "请填写收件箱地址", en="Specify a mailbox address", field="target")
-        params, op = {"target": box}, "letter.archive_completed"
         with self._txn() as conn:
-            if actor != self._request_user() and not self._may_accept_for(conn, box, actor):
-                raise self._refuse_unit_not_carried(box)
-            replay, digest = self.storage.action_replay(conn, actor, op, act_key, params)
-            if replay is not None:
-                return replay
-            rows = conn.execute(
-                "SELECT l.letter_id, l.from_actor, l.meta_json, l.need, s.state, s.category, "
-                "s.content_override_json, s.state_reason, s.accepted_at FROM letter_states s"
-                " JOIN letters l USING(letter_id) WHERE s.box=? AND s.state='delivered'", (box,)).fetchall()
-            may_read_receipt = self._assist_receipt_reader(conn, actor, now_ts)
-            rows = [row for row in rows if may_read_receipt(row)]
-            completed, _, kind_map, _, _ = self._terminal_report(conn, rows, box=box)
-            pending = unresolved_refs(conn, box)
-            # The Boss is a human operator with no AI carrier surface, so notice/receipt
-            # copies never get accepted_at. Only in the human operator's own box, archive
-            # those no-action copies too; AI boxes keep the accepted_at protection.
-            selected = list(completed)
-            if box == self._request_user():
-                selected.extend(ref for ref, klass in kind_map.items()
-                                if klass in self.NO_ACTION_CLASSES)
-            archived = [ref for ref in dict.fromkeys(selected) if ref not in pending]
-            now = self._now(now_ts)
-            conn.executemany("UPDATE letter_states SET state='archived', updated_at=? WHERE box=? AND letter_id=?",
-                             ((now, box, ref) for ref in archived))
-            result = {"ok": True, "box": box, "archived_count": len(archived)}
-            self.storage.record_action(conn, actor, op, act_key, digest, result, now_ts)
-            return result
+            def act():
+                completed, _, kinds = self._settled_letters(conn, actor)
+                pending = unresolved_refs(conn, actor)
+                # Nothing records which notices the user has seen, so this is how they put them away.
+                # In a session's inbox a notice it has not received stays.
+                if actor == self._request_user():
+                    completed += [ref for ref, klass in kinds.items() if klass in self.NO_ACTION_CLASSES]
+                archived = [ref for ref in dict.fromkeys(completed) if ref not in pending]
+                now = self._now(now_ts)
+                conn.executemany("UPDATE letter_states SET state='archived', updated_at=? WHERE box=? AND letter_id=?",
+                                 ((now, actor, ref) for ref in archived))
+                return {"ok": True, "box": actor, "archived_count": len(archived)}
+
+            return self.storage.once(conn, actor, "letter.archive_completed", act_key, {}, now_ts, act)

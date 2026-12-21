@@ -209,10 +209,8 @@ public struct OfficeWrites: Sendable {
         send("coord.respond", ["item": letterID, "choice": pause ? "pause" : "continue", "reason": reason, "act_key": actKey])
     }
 
-    public func archiveCompleted(target: String?, actKey: String) -> WriteOutcome {
-        var args: [String: Any] = ["act_key": actKey]
-        args["target"] = target
-        return send("letter.archive_completed", args)
+    public func archiveCompleted(actKey: String) -> WriteOutcome {
+        send("letter.archive_completed", ["act_key": actKey])
     }
 
     public func setPositionDuties(_ position: String, duties: [String], expected: [String], actKey: String) -> WriteOutcome {

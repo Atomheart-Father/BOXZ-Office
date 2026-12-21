@@ -30,7 +30,7 @@ public enum Intent: Equatable, Sendable, Codable {
     case assistantProfile(host: String, model: String, effort: String?)
     case reply(to: String, replyTo: String)
     case archive(letterID: String)
-    case archiveCompleted(target: String?)
+    case archiveCompleted
     /// Boss 接手一封当前有效的投递监督兜底告警；真正的受理事实仍由 Core 的 `letter.accept` 写。
     case takeover(letterID: String)
     /// 答复一封说会话出事的提醒：叫它继续，或暂停它没做完的 Work。能不能答由 Core 按这封信现在是否有效来判。

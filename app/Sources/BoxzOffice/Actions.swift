@@ -108,8 +108,8 @@ extension DeskModel {
                         return writes.takeoverDelivery(letterID: id, actKey: snapshot.actKey)
                     case .answerStop(let id, let pause):
                         return writes.answerStop(letterID: id, pause: pause, reason: snapshot.text, actKey: snapshot.actKey)
-                    case .archiveCompleted(let target):
-                        return writes.archiveCompleted(target: target, actKey: snapshot.actKey)
+                    case .archiveCompleted:
+                        return writes.archiveCompleted(actKey: snapshot.actKey)
                     case .positionDuties(let position, let expected):
                         return writes.setPositionDuties(position, duties: snapshot.text.components(separatedBy: .newlines),
                                                         expected: expected, actKey: snapshot.actKey)

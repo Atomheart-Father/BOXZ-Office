@@ -142,6 +142,53 @@ struct BoxButton: View {
     }
 }
 
+/// 几选一：连在一起的小方框，选中的填实。
+struct BoxSegments<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [(value: Value, title: String)]
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered: Value?
+
+    var body: some View {
+        HStack(spacing: -Theme.Line.hair) {
+            ForEach(options, id: \.value) { option in
+                let on = option.value == selection, hover = enabled && hovered == option.value
+                Button { selection = option.value } label: {
+                    Text(option.title).font(Theme.Font.small.weight(.bold)).lineLimit(1).padding(.horizontal, 14).frame(minHeight: 30)
+                        .foregroundStyle(on ? Theme.paper : hover ? Theme.ink : Theme.ink2)
+                        .background(on ? Theme.ink : hover ? Theme.paper2 : .clear, ignoresSafeAreaEdges: [])
+                        .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).focusRing().onHover { inside in
+                    if inside { hovered = option.value } else if hovered == option.value { hovered = nil }
+                }
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .fixedSize().opacity(enabled ? 1 : 0.45)
+        .accessibilityElement(children: .contain).accessibilityLabel(title)
+    }
+}
+
+struct SearchField: View {
+    let prompt: String
+    @Binding var text: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.ink3)
+            TextField(prompt, text: $text).textFieldStyle(.plain).font(Theme.Font.f14).onExitCommand { text = "" }
+            if !text.isEmpty {
+                Button { text = "" } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(Theme.ink2).focusRing().help(tr("清除", "Clear")).accessibilityLabel(tr("清除", "Clear"))
+            }
+        }
+        .padding(.horizontal, 10).frame(width: 250, height: 30)
+        .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
+    }
+}
+
 struct WorkRefButton: View {
     let ref: String
     let project: String
