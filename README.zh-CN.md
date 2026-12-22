@@ -8,7 +8,7 @@ BoxZ Office 是个小插件，装在你 Mac 上已经在用的 AI 编程工具�
 
 [![AI 编程工具共用的管理后台，管分工、通信、工作记录和 Skill/MCP；六个工具互相写信、各自开工](.github/media/tour-zh.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
-[看完整介绍片，以及真实窗口里的一件活](https://boxzstudio.xyz/projects/boxz-office/)（目前是英文版）。
+[看真窗口演示，68 秒](https://boxzstudio.xyz/projects/boxz-office/)（目前是英文版）。
 
 ```sh
 npx boxz-office
@@ -23,6 +23,10 @@ npx boxz-office
 会话之间直接写信，不用你来回复制上下文。写新信时选一种：告知、通知或请求。通知和请求会叫醒空闲的会话，忙的时候等到合适的间隙再送；告知不叫醒。
 
 ![六个工具互相写信，收到就开工](.github/media/letters-zh.gif)
+
+真窗口里是这样的，用 Preview 5.7 和示例项目录制。等待时间剪掉了，飞过去的信是后加的。
+
+![Claude Code 派出两件活，Codex 和 OpenCode 收到信自己开工](.github/media/real-letters-zh.gif)
 
 ### 可追溯的 Work 交付与审核
 
@@ -56,7 +60,9 @@ npx boxz-office
 
 ![开一次，Skill 在五个工具里可用，MCP 在六个工具里可用](.github/media/resources-zh.gif)
 
-![BoxZ Office Mac 应用 Studio 视图，展示两个示例项目与六款已接入宿主](office/tools/assets/studio.png)
+应用里的工作页，用 Preview 5.7 和示例项目录制：
+
+![Mac 应用里，一张图连着网站项目的九件活；点开一件，能看到谁做的、用哪个模型、用了多少 token](.github/media/real-app-zh.gif)
 
 ### 手机上也能处理
 
