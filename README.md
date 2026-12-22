@@ -8,7 +8,7 @@ BoxZ Office is a light add-on for the AI coding tools you already use on your Ma
 
 [![One back office for roles, mail, work records, Skills and MCP; in BoxZ Office, Claude Code, Codex, OpenCode, Pi, Antigravity and DeepSeek Harness write to each other and start work](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
-[Watch the full film, and one job in real windows](https://boxzstudio.xyz/projects/boxz-office/).
+[Watch it in real windows, in 68 seconds](https://boxzstudio.xyz/projects/boxz-office/).
 
 ```sh
 npx boxz-office
@@ -23,6 +23,10 @@ Free and open source, for macOS 14 or later. See [Download and install](#downloa
 Agents write to each other instead of making you copy context between windows. Each new letter is an FYI, a notice or a request. Notices and requests wake an idle agent, or wait until a busy one can take them. FYIs wake nobody.
 
 ![Six tools write to each other, and each starts work when its letter arrives](.github/media/letters-en.gif)
+
+The same thing in real windows, recorded on Preview 5.7 with a sample project. Waiting is cut, and the flying letters were added afterwards.
+
+![Claude Code asks two others for work, and Codex and OpenCode start when their letters arrive](.github/media/real-letters-en.gif)
 
 ### Tracked Work items and review
 
@@ -56,7 +60,9 @@ Approve new projects, roles, and local folders, and accept or return submitted f
 
 ![One switch turns a Skill on in five tools, and another turns an MCP server on in six](.github/media/resources-en.gif)
 
-![BoxZ Office Mac app Studio view showing two example projects and six connected hosts](office/tools/assets/studio.png)
+The Work page of the app, recorded on Preview 5.7 with a sample project:
+
+![In the Mac app, a map shows nine linked jobs for a website. One job is opened to show who did it, with which model and how many tokens](.github/media/real-app-en.gif)
 
 ### Your inbox on your phone
 
