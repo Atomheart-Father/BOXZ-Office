@@ -93,7 +93,7 @@
       "body": "{actor} 已经停下来，没有交代。"
     },
     "session_alert": {
-      "body": "它手上没做完的 Work：{works}。\n请决定让它继续，还是先暂停这些 Work。会话用 office_coord_respond 答复这封信，choice 填 continue 或 pause；在 App 或手机上点信下面的按钮。也可以直接写信问它。",
+      "body": "它现在能接着做的 Work：{works}。\n请决定让它继续，还是先暂停这些 Work。会话用 office_coord_respond 答复这封信，choice 填 continue 或 pause；在 App 或手机上点信下面的按钮。也可以直接写信问它。",
       "need": "决定让它继续，还是暂停这些 Work",
       "none": "没有"
     },
@@ -102,7 +102,7 @@
     },
     "session_continue": {
       "subject": "请接着做",
-      "body": "{by} 要你接着做。你手上没做完的 Work：{works}。\n附言：{reason}",
+      "body": "{by} 要你接着做。你现在能接着做的 Work：{works}。\n附言：{reason}",
       "need": "接着做完手上的事"
     },
     "session_paused": {
@@ -321,7 +321,7 @@
       "body": "{actor} has stopped without a word."
     },
     "session_alert": {
-      "body": "Its unfinished Work: {works}.\nDecide whether it carries on or the Work is put on hold. A session answers this letter with office_coord_respond, choice continue or pause; in the App or on the phone, use the buttons under the letter. You can also write to it.",
+      "body": "Work it can do now: {works}.\nDecide whether it carries on or the Work is put on hold. A session answers this letter with office_coord_respond, choice continue or pause; in the App or on the phone, use the buttons under the letter. You can also write to it.",
       "need": "Have it carry on, or pause the Work",
       "none": "none"
     },
@@ -330,7 +330,7 @@
     },
     "session_continue": {
       "subject": "Please carry on",
-      "body": "{by} asks you to carry on. Your unfinished Work: {works}.\nNote: {reason}",
+      "body": "{by} asks you to carry on. Work you can do now: {works}.\nNote: {reason}",
       "need": "Carry on with what you have"
     },
     "session_paused": {

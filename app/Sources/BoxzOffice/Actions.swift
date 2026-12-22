@@ -3,6 +3,8 @@ import OfficeClient
 
 enum InboxTab: Equatable { case letters, requests }
 
+extension WorkRow { var cancelKey: String { "cancel:" + ref } }
+
 extension DeskModel {
     var actions: [String: ActionState] {
         get { book.actions }
@@ -55,6 +57,10 @@ extension DeskModel {
     }
 
     func cancelAction(_ key: String) { book.cancel(key) }
+    /// 取消一件 Work：先开确认框，写明是哪一件。
+    func askCancel(_ work: WorkRow) {
+        beginAction(work.cancelKey, .cancelWork(workRef: work.ref, version: work.version), subject: work.ref + " · " + work.objective)
+    }
     func reeditAction(_ key: String) { book.reedit(key, newKey: DeskModel.newActKey) }
 
     /// 版本冲突之后：重新读取，再清掉这一笔，让这一行带着新版本重新出现——由人重新点，不自动重发。
@@ -121,6 +127,8 @@ extension DeskModel {
                                              actKey: snapshot.actKey, need: snapshot.kind == .request ? snapshot.need : nil, kind: snapshot.kind)
                     case .startWork(let work, let version):
                         return writes.startWork(work, expectedVersion: version, actKey: snapshot.actKey)
+                    case .cancelWork(let work, let version):
+                        return writes.cancelWork(work, reason: snapshot.text, expectedVersion: version, actKey: snapshot.actKey)
                     case .periodic(let operation):
                         return writes.periodic(operation, actKey: snapshot.actKey)
                     case .review(let w, let s, let d):
@@ -242,6 +250,8 @@ extension Intent {
             return paused ? tr("已暂停收信", "Mail paused") : tr("已恢复收信", "Mail resumed")
         case .startWork:
             return tr("已开始 Work", "Work started")
+        case .cancelWork:
+            return tr("已取消 Work", "Work cancelled")
         case .periodic:
             return tr("周期 Work 已保存", "Recurring Work saved") + (d.facts["work_ref"].map { " · \($0)" } ?? "")
         case .review(_, _, let dec):

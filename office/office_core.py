@@ -1000,8 +1000,8 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         periodic = work_periodic.read(conn, work_ref)
         if periodic and action == "schedule":
             manage = partial(work_periodic.manage, self, conn, actor)
-        # The retirement entry point already authorized its cancellation; the user may start any planned Work.
-        if retiring_position or action == "start" and actor == self._request_user():
+        # The retirement entry point already authorized its cancellation; the user may start or cancel any Work.
+        if retiring_position or action in ("start", "cancel") and actor == self._request_user():
             manage = lambda _project: True
         result, before = work_business.update(self.storage, conn, actor, work_ref=work_ref, action=action,
                                     reason=reason, now_ts=now_ts, can_manage=manage,
@@ -1384,9 +1384,11 @@ class Core(BindingOperations, PositionOperations, MailOperations,
                            material=material, source=source, cursor=cursor)
             if material is not None or source is not None or cursor is not None:
                 return result
-            if (result["state"] == "Planned" and actor == self._request_user()
-                    and "update:start" not in result["available_actions"]):
-                result["available_actions"].append("update:start")
+            if actor == self._request_user():
+                planned = result["state"] == work_runnable.WORK_PLANNED
+                result["available_actions"] += [action for action, offered in (
+                    ("update:start", planned), ("update:cancel", planned or result["state"] in work_runnable.WORK_OPEN))
+                    if offered and action not in result["available_actions"]]
             if periodic:
                 result["recurrence"] = work_periodic.view(conn, work_ref, periodic)
                 if result["state"] == "Active" and work_periodic.manage(self, conn, actor, result["project_ref"]):
@@ -1973,7 +1975,7 @@ class Core(BindingOperations, PositionOperations, MailOperations,
         return [name] if name else [], None, []
 
     def _session_alert(self, conn, key, kind, actor, boxes, works, fact, *, fields=(), **letter):
-        """Every alert about a session goes out here: what happened, the Work it leaves undone, and the same two
+        """Every alert about a session goes out here: what happened, the Work it could do now, and the same two
         answers for whoever reads it (`_answer_stop`)."""
         subject, body, need = self._session_alert_text(conn, key, boxes[0], actor, works, fields)
         return self.system_letter(boxes=boxes, conn=conn, subject=subject, body=body, need=need,

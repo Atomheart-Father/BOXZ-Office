@@ -37,6 +37,7 @@ public enum Intent: Equatable, Sendable, Codable {
     case answerStop(letterID: String, pause: Bool)
     case positionDuties(position: String, expected: [String])
     case startWork(workRef: String, version: Int)
+    case cancelWork(workRef: String, version: Int)
     case periodic(PeriodicMutation)
     // Retained to decode pending launches from older App builds.
     case review(workRef: String, subRef: String, decision: ReviewDecision)
@@ -58,6 +59,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .adminApproval, .batchWindow, .assistantProfile, .archive, .archiveCompleted, .takeover: false
         case .decide(_, _, let d): d == .refuse            // 拒绝可以不写原因，但给框
         case .answerStop: true                             // 附言可以不写，但给框
+        case .cancelWork: true                             // 原因可以不写，但给框
         case .reply: true
         case .review(_, _, let d): d == .return            // 退回必须写理由
         }
@@ -65,7 +67,7 @@ public enum Intent: Equatable, Sendable, Codable {
     public var textRequired: Bool {
         switch self {
         case .decide, .unbind, .pauseMail, .startWork, .periodic, .adminApproval, .batchWindow, .assistantProfile,
-             .archive, .archiveCompleted, .positionDuties, .takeover, .answerStop: false
+             .archive, .archiveCompleted, .positionDuties, .takeover, .answerStop, .cancelWork: false
         case .reply, .compose: true
         case .review(_, _, let d): d == .return
         }
@@ -86,6 +88,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .unbind: tr("下线", "Take offline")
         case .pauseMail(_, let paused): paused ? tr("暂停收信", "Pause mail") : tr("恢复收信", "Resume mail")
         case .startWork: tr("开始 Work", "Start Work")
+        case .cancelWork: tr("取消 Work", "Cancel Work")
         case .periodic: tr("保存周期 Work", "Save recurring Work")
         case .review(_, _, let d): d == .accept ? tr("通过", "Accept") : tr("退回", "Return")
         }

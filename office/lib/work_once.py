@@ -123,13 +123,13 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
     run_id = run.get("run_id")
     if not cancelled and not run_id:
         return
-    own = work_result.principals(conn, by) if by else ()
+    own = set().union(*(work_result.principals(conn, who) for who in (by, run.get("_told")) if who))
     waiters = dependency_waiters(core, conn, ref, cancelled=cancelled)
     if not waiters and not cancelled and not work_periodic.read(conn, ref):
         waiters = _sender(conn, ref)
     for relation, (parent, unit, visible, assignment, kind) in waiters.items():
         if kind in ("belongs_to", "sent_out") and unit in own:
-            continue  # Whoever did this, be it cancelling, moving or sending, already knows.
+            continue  # Whoever did this, be it cancelling, moving or sending, already knows, now or at a later look.
         fact = _dependency_fact(relation, None if cancelled else run_id, unit, visible, assignment)
         zh = core._locale_of(core._config(), unit) == "zh"
         if not visible:
@@ -415,10 +415,11 @@ def failure_notice_current(core, conn, fact, box, route_cache):
 
 def waiting_failures(conn, work_ref, *, include_waiters=False):
     return [
-        {**({"work_ref": ref, "status": "cancelled"} if state == work_business.WORK_CANCELLED else json.loads(value)),
+        {**({"work_ref": ref, "status": "cancelled", "_told": canceller} if state == work_business.WORK_CANCELLED else json.loads(value)),
          "relation_id": relation}
-        for relation, ref, state, value in conn.execute(
-            "SELECT r.id, w.work_ref, w.state, m.v FROM work_relations r"
+        for relation, ref, state, value, canceller in conn.execute(
+            "SELECT r.id, w.work_ref, w.state, m.v, (SELECT e.actor FROM work_events e WHERE e.work_ref=w.work_ref"
+            " AND e.op='work.cancel' ORDER BY e.seq DESC LIMIT 1) FROM work_relations r"
             " JOIN work w ON w.work_ref=CASE WHEN r.relation='waits_for' THEN r.target_work_ref ELSE r.work_ref END"
             " LEFT JOIN meta m ON m.k=? || w.work_ref"
             " WHERE r.removed_at IS NULL AND ("
@@ -559,8 +560,9 @@ class Assistant:
                                "reason": refusal.get("reason_code") or refusal["code"],
                                "message": refusal["message"]}
                     if not read(conn, RUN_PREFIX + ref):
-                        save(conn, RUN_PREFIX + ref, started)
-                        notify_failure(self.core, conn, started, by=actor)     # The answer tells the sender.
+                        run = {**started, "_told": actor}       # The answer tells the sender.
+                        save(conn, RUN_PREFIX + ref, run)
+                        notify_failure(self.core, conn, run)
                     self.core.storage.record_action(conn, actor, ACTION, start_key, digest, started, None)
         return {**started, "version": version}
 

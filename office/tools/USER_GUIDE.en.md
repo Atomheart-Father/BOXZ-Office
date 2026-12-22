@@ -102,7 +102,7 @@ Office follows one line everywhere: whoever assigned the Work, then the project'
 - **A turn fails or is interrupted**: one letter as well, if the session still has Work it can do. A failed turn is also reported when requests still wait for its reply or approval.
 - **A command shows no activity for about half an hour**: one letter, along the same line. Office never ends the command for you.
 - **A session has been idle for 15 minutes with Work it can still do, and has neither written to its manager nor delivered**: one letter as well. If it works again and then stops again, you get one more notice; an earlier one nobody has read is used again, with its list brought up to date.
-- **These four are one kind of letter**: it follows the same line (a manager, then the Boss), lists the session's unfinished Work, and whoever gets it decides with `office_coord_respond`: `continue` wakes it to carry on, `pause` puts that Work on hold. One answer settles it, with every copy passed on from your mailbox; a manager of another project decides for the Work there.
+- **These four are one kind of letter**: it follows the same line (a manager, then the Boss), lists the Work the session can do now (not what is waiting), and whoever gets it decides with `office_coord_respond`: `continue` wakes it to carry on, `pause` puts that Work on hold. One answer settles it, with every copy passed on from your mailbox; a manager of another project decides for the Work there.
 - **A letter has not been picked up for 20 minutes**: the next person up is told. Office's own letters that only need a look, such as an accepted delivery or an approved request, are not chased.
 
 ---

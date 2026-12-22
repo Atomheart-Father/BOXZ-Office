@@ -450,9 +450,39 @@ private struct SeatWork: View {
     private func group(_ title: String, _ count: String, _ rows: [WorkRow], trailing: @escaping (WorkRow) -> String) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) { Text(title); Text(count).monospacedDigit().foregroundStyle(Theme.ink3) }.font(Theme.Font.f14Bold).padding(.bottom, 4)
-            ForEach(rows) { row in WorkLine(row: row, trailing: trailing(row)) { desk.openWork(row.ref) } }
+            ForEach(rows) { row in SeatWorkLine(desk: desk, row: row, trailing: trailing(row)) }
         }
         .padding(.top, 14).padding(.bottom, 8)
+    }
+}
+
+/// 人的 Work 名单里的一行。没结束的，行尾有“取消”，确认框就开在这一行下面。
+private struct SeatWorkLine: View {
+    @ObservedObject var desk: DeskModel
+    let row: WorkRow
+    let trailing: String
+    @State private var hover = false
+
+    var body: some View {
+        let open = [.planned, .active, .submitted].contains(row.state) && row.version > 0
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                WorkLine(row: row, trailing: trailing) { desk.openWork(row.ref) }
+                if open {
+                    Button { desk.askCancel(row) } label: {
+                        Text(tr("取消", "Cancel")).font(Theme.Font.small.weight(.semibold)).underline(hover)
+                            .foregroundStyle(hover ? Theme.ink : Theme.ink3).padding(.leading, 14)
+                            .frame(maxHeight: .infinity).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).focusRing().onHover { hover = $0 }
+                    .disabled(desk.actions[row.cancelKey] != nil).opacity(desk.actions[row.cancelKey] == nil ? 1 : 0)
+                    .accessibilityLabel(tr("取消 \(row.ref)", "Cancel \(row.ref)"))
+                    .overlay(alignment: .bottom) { Rule() }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            if open { ActionBox(desk: desk, key: row.cancelKey).padding(.bottom, desk.actions[row.cancelKey] == nil ? 0 : 10) }
+        }
     }
 }
 
@@ -589,15 +619,27 @@ private struct WorkDetailView: View {
                 ExpandableText(text: report)
             }
         }
-        if w.state == .planned, w.version > 0,
-           detail.availableActions?.contains("update:start") == true {
-            ActionStart(desk: desk, key: startKey) {
-                BoxButton(title: tr("开始 Work", "Start Work")) {
-                    desk.beginAction(startKey, .startWork(workRef: w.ref, version: w.version))
+        let canStart = w.state == .planned && w.version > 0 && detail.availableActions?.contains("update:start") == true
+        let canCancel = w.version > 0 && detail.availableActions?.contains("update:cancel") == true
+        if canStart || canCancel {
+            HStack(spacing: 8) {
+                if canStart {
+                    ActionStart(desk: desk, key: startKey) {
+                        BoxButton(title: tr("开始 Work", "Start Work")) {
+                            desk.beginAction(startKey, .startWork(workRef: w.ref, version: w.version))
+                        }
+                    }
+                }
+                if canCancel {
+                    ActionStart(desk: desk, key: w.cancelKey) {
+                        BoxButton(title: tr("取消 Work", "Cancel Work")) { desk.askCancel(w) }
+                    }
                 }
             }
+            .padding(.top, 10)
         }
         ActionBox(desk: desk, key: startKey)
+        ActionBox(desk: desk, key: w.cancelKey)
         submission(tr("当前提交", "Current submission"), detail.current)
         if let feedback = detail.latestFeedback ?? (detail.assistantStatus == "returned" ? detail.assistantReport : nil) {
             Sec(title: tr("上次退回意见", "Previous review feedback"))
@@ -826,7 +868,7 @@ struct UsageLine: View {
             if let c = cell {
                 VStack(alignment: .leading, spacing: 2) {
                     if let caption { Text(caption).font(Theme.Font.sub.weight(.semibold)).foregroundStyle(Theme.ink2) }
-                    Text(c.inOut.map { TokenFmt.short($0) + " token" } ?? tr("未知", "Unknown")).font(Theme.Font.f14Bold).monospacedDigit()
+                    Text(c.inOut.map { TokenFmt.short($0) + tr(" token", " " + pl($0, "token")) } ?? tr("未知", "Unknown")).font(Theme.Font.f14Bold).monospacedDigit()
                     Text(tr("入 \(f(c.tokensIn)) · 出 \(f(c.tokensOut)) · 缓存 \(f(c.tokensCache))", "In \(f(c.tokensIn)) · Out \(f(c.tokensOut)) · Cache \(f(c.tokensCache))"))
                         .font(Theme.Font.sub).monospacedDigit().foregroundStyle(Theme.ink3)
                 }

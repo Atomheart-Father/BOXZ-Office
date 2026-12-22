@@ -63,6 +63,12 @@ struct ActionBox: View {
             Text(tr("归档信件：", "Archive letter: ") + id + (a.subject.isEmpty ? "" : " · " + a.subject))
                 .font(Theme.Font.f14).fixedSize(horizontal: false, vertical: true)
         }
+        let cancelsWork = if case .cancelWork = a.intent { true } else { false }
+        if cancelsWork {
+            Text(a.subject).font(Theme.Font.f14).lineLimit(6).fixedSize(horizontal: false, vertical: true)
+            Text(tr("取消后不能重开。正在做的人会收到通知。", "It cannot be reopened. Whoever is working on it is told."))
+                .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+        }
         if let to = a.intent.recipient {
             Text(tr("收件人 \(to)", "To \(to)")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
             field(tr("主题", "Subject"), text: Binding(get: { desk.actions[key]?.subject ?? "" }, set: { desk.actions[key]?.subject = $0 }), lines: 1)
@@ -82,7 +88,7 @@ struct ActionBox: View {
             let placeholder = switch a.intent {
             case .positionDuties: tr("每行一条职责", "One duty per line")
             case .review: tr("退回原因（必填）", "Why you return it (required)")
-            case .decide: tr("原因（可不写）", "Reason (optional)")
+            case .decide, .cancelWork: tr("原因（可不写）", "Reason (optional)")
             case .answerStop: tr("附言（可不写）", "Note (optional)")
             default: tr("正文（必填）", "Message (required)")
             }
@@ -93,7 +99,7 @@ struct ActionBox: View {
         HStack(spacing: 8) {
             let title = if case .positionDuties = a.intent { a.intent.title } else { tr("确认\(a.intent.title)", "Confirm: \(a.intent.title)") }
             BoxButton(title: title, primary: true, disabled: !desk.book.canSend(key)) { desk.confirmAction(key) }
-            BoxButton(title: tr("取消", "Cancel")) { desk.cancelAction(key) }
+            BoxButton(title: cancelsWork ? tr("不取消", "Keep it") : tr("取消", "Cancel")) { desk.cancelAction(key) }
         }
     }
 

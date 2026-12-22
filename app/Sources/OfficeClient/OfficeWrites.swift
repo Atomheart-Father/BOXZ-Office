@@ -244,6 +244,11 @@ public struct OfficeWrites: Sendable {
         send("work.update", ["work_ref": workRef, "action": "start", "expected_version": expectedVersion, "act_key": actKey])
     }
 
+    /// 取消一件没做完的 Work。正在做它的人会收到通知；计划中的没人在做，不打扰谁。
+    public func cancelWork(_ workRef: String, reason: String, expectedVersion: Int, actKey: String) -> WriteOutcome {
+        send("work.update", ["work_ref": workRef, "action": "cancel", "reason": reason, "expected_version": expectedVersion, "act_key": actKey])
+    }
+
     public func periodic(_ operation: PeriodicMutation, actKey: String) -> WriteOutcome {
         switch operation {
         case .create(let project, let objective, let assignee, let scope, let settings):
