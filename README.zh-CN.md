@@ -58,7 +58,7 @@ npx boxz-office
 
 在一个窗口里审批建项目、任免岗位和映射本地目录，直接验收或打回交付件。你还可以开始计划里的 Work，跨宿主管理 Skill 和 MCP，查看 token 用量。
 
-![开一次，Skill 在五个工具里可用，MCP 在六个工具里可用](.github/media/resources-zh.gif)
+![开一次，Skill 在六个工具里都能用，MCP 也一样](.github/media/resources-zh.gif)
 
 应用里的工作页，用 Preview 5.7 和示例项目录制：
 
