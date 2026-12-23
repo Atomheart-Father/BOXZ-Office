@@ -7,7 +7,7 @@ import { toolSpecs } from '../ext/office_tool_spec.mjs';
 import { renderToolResult } from '../ext/office_result.mjs';
 import { createRoundClient, releaseVersion } from '../ext/office_round.mjs';
 import { createWakeLoop, hostMonitorStore } from '../ext/office_wake_loop.mjs';
-import { hostError, httpStatus, managerGuide, receiptRef, usageEntry } from '../ext/office_host.mjs';
+import { hostError, httpStatus, managerGuide, receiptRef, reportSkill, usageEntry } from '../ext/office_host.mjs';
 import TOOL_TEXT from '../ext/office_tool_text.json' with { type: 'json' };
 
 export async function receiptPages(storage: any, prefix: string) {
@@ -151,7 +151,7 @@ async function bind(ctx: any, home: string, endpoint: any, expectedSession?: str
           act_key:`oc2:idle:${sessionID}:${idle}`}]);
       }
     }
-    const toolsInFlight = new Map<string, {revision: number; seen: Set<string>; turn: string; skill?: string; name?: string}>();
+    const toolsInFlight = new Map<string, {revision: number; seen: Set<string>; turn: string; name?: string}>();
     const toolNames = new Map<string, string>();
     const stepUsage = new Map<string, {refs: Set<string>, model?: string, started?: number, startId?: string, turn?: string, progress?: boolean}>();
     const fingerprint = (value: any): string => JSON.stringify(value, (_key, item) =>
@@ -172,9 +172,9 @@ async function bind(ctx: any, home: string, endpoint: any, expectedSession?: str
       if (kind === 'tool_start') {
         if (state) return;
         const name = toolNames.get(key);
-        const skill = name === 'skill' ? data.input?.id : undefined;
         toolNames.delete(key);
-        state = {revision: 0, seen: new Set(), turn: nativeTurn || data.assistantMessageID, skill, name};
+        state = {revision: 0, seen: new Set(), turn: nativeTurn || data.assistantMessageID, name};
+        reportSkill(client, name, data.input, event.created / 1000, {turn_id:state.turn, native_id:data.id});
         toolsInFlight.set(key, state);
       } else if (!state) return;
       if (kind === 'tool_progress') {
@@ -280,6 +280,9 @@ async function bind(ctx: any, home: string, endpoint: any, expectedSession?: str
             if (result?.ok !== false && !result?.unknown) step.progress = true;
           }
           await reportTool(event);
+          // Typing /name puts the Skill in the message itself, without a tool call.
+          if (event.type === 'session.inbox.enqueued' && event.data?.sessionID === sessionID)
+            for (const skill of event.data.item?.payload?.skills ?? []) reportSkill(client, 'skill', skill, event.created / 1000, {native_id:`${event.data.inboxID}:${skill.name}`});
           await reportUsage(event);
           if (event.data?.sessionID === sessionID && terminal(event)) { stepUsage.clear(); toolNames.clear(); }
           if (event.type === 'session.inbox.delivered' && event.data?.sessionID === sessionID

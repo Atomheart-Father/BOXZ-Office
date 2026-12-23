@@ -25,7 +25,7 @@ struct OrgPage: View {
                         projectGrid(projects, columns: 1)
                     }
                 default:
-                    PanelBody(panel: desk.projects) { _ in Text(tr("0 个项目", "0 projects")).font(Theme.Font.body).foregroundStyle(Theme.ink3) }
+                    PanelBody(panel: desk.projects) { _ in Text(tr("暂无项目", "No projects")).font(Theme.Font.body).foregroundStyle(Theme.ink3) }
                         .padding(.top, 40).padding(.leading, 30)
                 }
                 UnassignedBlock(desk: desk).padding(.top, 48).padding(.leading, 30)
@@ -97,7 +97,7 @@ struct OrgPage: View {
                 Stat(value: "\(ps.count)", label: tr("项目", "Projects"))
                 Stat(value: "\(ps.reduce(0) { $0 + $1.positions.count })", label: tr("岗位", "Positions"))
                 let limited = ps.contains { $0.workVisibility != .full }
-                Stat(value: workCount(ps, \.activeWorkCount), label: limited ? tr("可见进行", "Visible active") : tr("进行", "Active"))
+                Stat(value: workCount(ps, \.activeWorkCount), label: limited ? tr("可见进行中", "Visible active") : tr("进行中", "Active"))
                 Stat(value: workCount(ps, \.submittedWorkCount), label: limited ? tr("可见待审", "Visible in review") : tr("待审", "In review"))
             } else {
                 Stat(value: tr("未知", "Unknown"), label: tr("项目", "Projects"))
@@ -212,7 +212,7 @@ private struct SeatRow: View {
             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
             ForEach(personalMailboxes, id: \.self) { address in
                 if let pending = desk.deliveryPending(address), pending > 0 {
-                    Button { desk.openSeat(address) } label: {
+                    Button { desk.openSeat(address, mail: true) } label: {
                         Text(tr("个人信箱 · ", "Personal inbox · ") + pendingDeliveryText(pending))
                             .font(Theme.Font.small).foregroundStyle(Theme.ink3).underline()
                     }
@@ -244,15 +244,10 @@ private struct UnassignedBlock: View {
     var body: some View {
         let panel: Panel = if case .done(let hosts) = desk.hosts { .done(hosts.map(\.unassigned)) } else { .loading }
         VStack(alignment: .leading, spacing: 0) {
-            Button { desk.unassignedOpen.toggle() } label: {
-                HStack(spacing: 12) {
-                    Text(desk.unassignedOpen ? "−" : "+").font(Theme.Font.mono.weight(.bold)).frame(width: 14)
-                    Text(tr("没有岗位的会话", "Sessions without a position")).font(Theme.Font.rowTitle)
-                    Text(panel.text { "\($0.count)" }).font(Theme.Font.count).foregroundStyle(Theme.ink2)
-                }
-                .contentShape(Rectangle())
+            FoldRow(open: desk.unassignedOpen) { desk.unassignedOpen.toggle() } label: {
+                Text(tr("未任职的会话", "Sessions without a position")).font(Theme.Font.rowTitle)
+                Text(panel.text { "\($0.count)" }).font(Theme.Font.count).foregroundStyle(Theme.ink2)
             }
-            .buttonStyle(.plain).focusRing()
             if desk.unassignedOpen {
                 PanelBody(panel: panel) { list in
                     VStack(alignment: .leading, spacing: 0) {
@@ -269,7 +264,7 @@ private struct UnassignedBlock: View {
                                     if let held = mailPausedText(b) { Text(held).font(Theme.Font.small).foregroundStyle(Theme.bad) }
                                 }
                                 Spacer(minLength: 0)
-                                BoxButton(title: tr("在宿主页", "On Hosts")) { desk.showOnHostPage(b.bindingID) }
+                                BoxButton(title: tr("查看会话", "View session")) { desk.showOnHostPage(b.bindingID) }
                             }
                             .padding(.vertical, 10).frame(maxWidth: 560, alignment: .leading)
                             .contentShape(Rectangle()).onTapGesture { desk.openSeat(b.actor) }       // 和宿主页卡片同一个抽屉：看信、写信

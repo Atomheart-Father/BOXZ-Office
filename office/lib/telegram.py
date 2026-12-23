@@ -100,15 +100,15 @@ class Telegram:
         saved = {}
         if token:
             if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
-                raise error("invalid_request", "这不像机器人密钥。它的样子是一串数字、冒号、再一串字母",
-                            en="That is not a bot key. It looks like digits, a colon, then letters", field="token")
+                raise error("invalid_request", "机器人密钥格式不正确，应为：数字、冒号、字母数字",
+                            en="Invalid bot key. Expected format: digits, a colon, then letters and digits", field="token")
             try:
                 bot = call(token, "getMe", wait=6)
             except TelegramError as exc:
                 if exc.status in (401, 404):
-                    raise error("invalid_request", "Telegram 不认这个密钥，请重新复制",
-                                en="Telegram does not accept this key; copy it again", field="token") from None
-                raise error("invalid_request", f"连不上 Telegram：{exc}", en=f"Cannot reach Telegram: {exc}") from None
+                    raise error("invalid_request", "Telegram 未接受该密钥，请重新复制",
+                                en="Telegram did not accept this key. Copy it again", field="token") from None
+                raise error("invalid_request", f"无法连接 Telegram：{exc}", en=f"Cannot reach Telegram: {exc}") from None
             saved = {"token": token, "bot": bot["username"], "pair": secrets.token_urlsafe(12)}
         with self._lock:
             self.stop()
@@ -127,7 +127,7 @@ class Telegram:
                         en="telegram.pause needs paused: true or false", field="paused")
         with self._lock:
             if "chat" not in self._saved:
-                raise error("conflict", "还没连上 Telegram", en="Telegram is not connected yet")
+                raise error("conflict", "尚未连接 Telegram", en="Telegram is not connected yet")
             if paused != self._saved.get("paused", False):
                 self.stop()
                 self._saved["paused"], self._error = paused, ""

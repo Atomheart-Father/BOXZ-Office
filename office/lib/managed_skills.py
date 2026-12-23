@@ -1,4 +1,4 @@
-"""Office 托管的共享 Skill 原件：一份原件，靠宿主原生的 Skill 根目录链接供五个宿主发现。"""
+"""Office 托管的共享 Skill 原件：一份原件，靠宿主原生的 Skill 根目录链接供六个宿主发现。"""
 import hashlib
 import json
 import os
@@ -15,8 +15,8 @@ from lib import host_discovery, native_resources
 from storage import _atomic_config_write
 
 SHARED = "shared"
-HOSTS = ("codex", "claude", "pi", "opencode", "dsh")
-#: 项目页的宿主原生 Skill 根（相对映射工作区）与能看到它的宿主。opencode 两个目录都扫。
+HOSTS = ("codex", "claude", "pi", "opencode", "dsh", "agy")
+#: 项目页的宿主原生 Skill 根（相对映射工作区）与能看到它的宿主。opencode 两个目录都扫；agy 不认项目里指到外面的链接。
 ROOTS = ((".agents/skills", ("codex", "pi", "opencode", "dsh")),
          (".claude/skills", ("claude", "opencode")))
 NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
@@ -126,7 +126,7 @@ def _targets(workspace):
     """(范围键, [(原生 Skill 根目录, 能看到它的宿主)])；全局页与宿主发现共用目录解析。"""
     if workspace is None:
         agents, claude = native_resources.managed_global_dirs()
-        return "global", [(str(agents), ("codex", "pi", "opencode", "dsh")),
+        return "global", [(str(agents), ("codex", "pi", "opencode", "dsh", "agy")),
                           (str(claude), ("claude", "opencode"))]
     base = Path(workspace).resolve()
     return str(base), [(str(base / directory), hosts) for directory, hosts in ROOTS]
@@ -193,20 +193,29 @@ def _native_names(rows):
     return names
 
 
+def _reach(source, name, targets, states):
+    """Where a link lets more hosts read the user's own Skill: not where it, or the user's link to it, already is."""
+    return [(directory, hosts) for directory, hosts in targets
+            if states[directory] == "ours" or (Path(directory) / name).resolve() != source]
+
+
 def _name_conflicts(names, hosts, name, skill_id, ignore_ids=()):
     return {path for host in hosts for identity, path in names.get((host, name), ())
             if identity != skill_id and identity not in ignore_ids}
 
 
-def inventory(office_home, workspace, writable, *, installed=None, sources=(), native_rows=()):
-    """返回 (rows, controls)。只读模式下只认现状，不建目录、不注册控制。"""
+def inventory(office_home, workspace, writable, *, installed=None, sources=(), native_rows=(), own=()):
+    """返回 (rows, controls)。只读模式下只认现状，不建目录、不注册控制。
+
+    `own`：用户自己放在某个工具文件夹里的原件，只有一份；邮局给看不到它的工具补链接。
+    """
     root = _shared_root(office_home)
     scope, all_targets = _targets(workspace)
     base = None if workspace is None else Path(workspace).resolve()
     installed = host_discovery.installed() if installed is None else installed
-    active_hosts = [host for host in HOSTS if installed.get(host)]
     active_targets = [(directory, tuple(host for host in owners if installed.get(host)))
                       for directory, owners in all_targets if any(installed.get(host) for host in owners)]
+    active_hosts = [host for host in HOSTS if any(host in owners for _, owners in active_targets)]
     ownership = _owned_map(office_home)
     links = ownership.get(scope, {})
     global_targets = [(directory, hosts) for directory, hosts in _targets(None)[1]
@@ -239,6 +248,9 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
                     recovered[source] = name
             except (OSError, RuntimeError):
                 continue
+    taken = {directory.name for directory, _ in originals.values()}
+    own = {source for source in own if source in originals or source.name not in taken}
+    originals = {**{source: (source, None) for source in own}, **originals}
     rows, controls = [], {}
     for source, (directory, origin) in originals.items():
         skill_md = directory / "SKILL.md"
@@ -252,10 +264,16 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
         local_link = "ours" in states.values()
         if not available and not local_link:
             continue
-        row, target_conflicts = _row(source, name, active_targets, states, active_hosts)
+        reach, hosts = active_targets, active_hosts
+        if source in own:
+            reach = _reach(source, name, active_targets, states)
+            hosts = [host for host in active_hosts if any(host in owners for _, owners in reach)]
+            if not reach:
+                continue
+        row, target_conflicts = _row(source, name, reach, states, hosts)
         row["source_path"] = str(directory / "SKILL.md")
         conflicts = sorted(set(target_conflicts) |
-                           _name_conflicts(native_names, active_hosts, name, row["id"]))
+                           _name_conflicts(native_names, hosts, name, row["id"]))
         global_states = _link_states(source, name, global_targets, ownership.get("global", {}).get(name, {}))
         inherited = bool(global_states and all(state == "ours" for state in global_states.values()))
         if inherited:
@@ -266,12 +284,12 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
             row["skill_source_unavailable"] = True
         if origin is not None:
             row["source_workspace"] = str(origin)
-        enabled, can_toggle = _switch_state(active_targets, states, available=available,
+        enabled, can_toggle = _switch_state(reach, states, available=available,
                                             inherited=inherited, conflict=bool(conflicts))
         row["managed_control"] = {"enabled": enabled, "can_toggle": bool(writable and can_toggle)}
         if writable and (local_link or (active_hosts and available and not inherited)):
             controls[row["id"], SHARED] = (
-                enabled, ManagedControl(office_home, scope, base, name, source, active_targets,
+                enabled, ManagedControl(office_home, scope, base, name, source, reach,
                                         all_targets, conflicts=conflicts, inherited=inherited))
         rows.append(row)
     return rows, controls

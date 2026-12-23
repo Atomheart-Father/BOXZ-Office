@@ -19,13 +19,37 @@ ACTION = "usage.record"
 ISSUED_AT = "SELECT MIN(acted_at_ms)/1000.0 FROM binding_events WHERE binding_id={} AND op='registered'"
 
 
+RELEASE = Path(__file__).resolve().parents[2]
+HOST_FILES = ("ext", "opencode", "bin/office-agy", "delivery/messages.json")
+
+
+def _commit(release):
+    try:
+        return json.loads((release / "DEPLOY_SOURCE.json").read_text(encoding="utf-8")).get("commit")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 @cache
 def running_version():
     """The release this daemon runs, or None for a source checkout."""
+    return _commit(RELEASE)
+
+
+def _host_files(release):
+    office = release / "office"
+    return {path.relative_to(office): path.read_bytes() for name in HOST_FILES
+            for path in (office / name, *(office / name).rglob("*")) if path.is_file()}
+
+
+@cache
+def same_host_files(version):
+    """Does a session that loaded this release run the same host code as ours? Not if that release is gone."""
+    loaded = RELEASE.parent / version[:12]
     try:
-        return json.loads((Path(__file__).resolve().parents[2] / "DEPLOY_SOURCE.json").read_text(encoding="utf-8")).get("commit")
-    except (OSError, ValueError, AttributeError):
-        return None
+        return _commit(loaded) == version and _host_files(loaded) == _host_files(RELEASE)
+    except OSError:
+        return False
 
 
 def record_temporary_usage(conn, run, manager, usage):
@@ -277,5 +301,6 @@ class UsageOperations:
             running = alive.get(pid) == born
             windows[index]["running"] = running
             if current:
-                windows[index]["outdated"] = running and loaded[pid, born] not in (None, current)
+                version = loaded[pid, born]
+                windows[index]["outdated"] = running and version not in (None, current) and not same_host_files(version)
         return windows

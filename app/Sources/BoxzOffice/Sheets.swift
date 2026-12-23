@@ -43,8 +43,8 @@ struct OfflineConfirm: View {
     var body: some View {
         ConfirmFrame(title: draft.title) {
             if !desk.offlineStarted {
-                Text(tr("下线后，这些会话不再收信，名下的岗位变成空缺。信和没做完的 Work 都留着，等人接手。对话本身不会关。",
-                        "These sessions stop receiving mail and their positions become vacant. Letters and open Work stay for whoever takes over. The conversations stay open."))
+                Text(tr("下线后，这些会话将不再接收信件，其岗位变为空缺。信件和未完成的 Work 会保留，由接任者继续处理。对话本身不会关闭。",
+                        "These sessions will no longer receive mail, and their positions become vacant. Letters and open Work are kept for the next holder. The conversations themselves stay open."))
                     .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize(horizontal: false, vertical: true).padding(.bottom, 6)
             }
             if draft.bindings.contains(where: { $0.generation == nil }) { Text(tr("会话信息不完整，请刷新后再试", "Session details are incomplete; refresh and try again")).font(Theme.Font.small) }
@@ -93,8 +93,8 @@ struct OfflineConfirm: View {
             return open.isEmpty ? Array(all.prefix(1)) : open
         })
         let parts = [(counts.done, tr("已下线", "Offline")), (counts.pending, tr("待批准", "Pending")), (counts.accepted, tr("已受理", "Accepted")),
-                     (counts.refused, tr("被拒", "Refused")), (counts.unknown, tr("未知", "Unknown")), (counts.sending, tr("发送中", "Sending")),
-                     (counts.unsent, tr("未发", "Not sent"))]
+                     (counts.refused, tr("已拒绝", "Rejected")), (counts.unknown, tr("未知", "Unknown")), (counts.sending, tr("发送中", "Sending")),
+                     (counts.unsent, tr("未发送", "Not sent"))]
         return Text(parts.filter { $0.0 > 0 }.map { "\($0.1) \($0.0)" }.joined(separator: " · "))
             .font(Theme.Font.small.weight(.semibold)).monospacedDigit()
     }

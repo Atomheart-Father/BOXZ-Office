@@ -65,7 +65,7 @@ struct InstalledOffice: Sendable {
             process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
             process.standardInput = FileHandle.nullDevice
             FileManager.default.createFile(atPath: log.path, contents: nil)
-            guard let output = try? FileHandle(forWritingTo: log) else { return tr("写不了日志：", "Cannot write the log: ") + log.path }
+            guard let output = try? FileHandle(forWritingTo: log) else { return tr("无法写入日志：", "Cannot write to the log: ") + log.path }
             process.standardOutput = output
             process.standardError = output
             do { try process.run() } catch { return error.localizedDescription }
@@ -104,19 +104,19 @@ struct InstallSetting: View {
                         .confirmationDialog(tr("更新到 \(update)？", "Update to \(update)?"), isPresented: $confirmingUpdate) {
                             Button(tr("更新", "Update")) { install(update) }
                         } message: {
-                            Text(tr("邮局会停几秒，App 会自己重开。信件和 Work 都保留。之后请重开正开着的 AI 窗口，它们才会换成新版本。",
-                                    "Office stops for a few seconds and the App reopens itself. Letters and Work are kept. Afterwards, reopen the AI windows you have open so they load the new version."))
+                            Text(tr("更新期间邮局会短暂停止，App 将自动重新打开。信件和 Work 均会保留。更新完成后，请重新打开正在运行的 AI 工具窗口，以加载新版本。",
+                                    "Office stops briefly during the update, and the App reopens automatically. Letters and Work are kept. Afterwards, reopen any running AI tool windows to load the new version."))
                         }
                     }
                 }
             }
-            SettingRow(label: tr("卸载", "Uninstall"), sub: tr("信件、Work 和文件会留下", "Letters, Work and files stay")) {
-                BoxButton(title: working == "remove" ? tr("卸载中…", "Removing…") : tr("卸载邮局", "Uninstall Office"), disabled: !working.isEmpty) { confirmingRemoval = true }
+            SettingRow(label: tr("卸载", "Uninstall"), sub: "") {
+                BoxButton(title: working == "remove" ? tr("正在卸载…", "Uninstalling…") : tr("卸载邮局", "Uninstall Office"), disabled: !working.isEmpty) { confirmingRemoval = true }
                     .confirmationDialog(tr("卸载邮局？", "Uninstall Office?"), isPresented: $confirmingRemoval) {
                         Button(tr("卸载", "Uninstall"), role: .destructive, action: remove)
                     } message: {
-                        Text(tr("后台会停掉，各个 AI 工具恢复成没装邮局的样子，完成后 App 会关闭。信件、Work 和文件留在 \(office.home.path)。想装回来，运行 npx boxz-office。",
-                                "The background service stops, your AI tools go back to how they were without Office, and the App closes when it is done. Letters, Work and files stay in \(office.home.path). To come back, run npx boxz-office."))
+                        Text(tr("将停止后台服务，并从各 AI 工具中移除邮局。完成后 App 会关闭。信件、Work 和文件保留在 \(office.home.path)。如需重新安装，请运行 npx boxz-office。",
+                                "This stops the background service and removes Office from your AI tools. The App closes when finished. Letters, Work and files are kept in \(office.home.path). To reinstall, run npx boxz-office."))
                     }
             }
             if !problem.isEmpty {
@@ -132,9 +132,9 @@ struct InstallSetting: View {
     }
 
     private var state: String {
-        if working == "update" { return tr("更新中，大约一分钟…", "Updating, about a minute…") }
-        guard checked else { return tr("检查中…", "Checking…") }
-        guard let latest else { return tr("查不到最新版本", "Could not check for updates") }
+        if working == "update" { return tr("正在更新，约需一分钟…", "Updating. This takes about a minute…") }
+        guard checked else { return tr("正在检查…", "Checking…") }
+        guard let latest else { return tr("无法检查更新", "Could not check for updates") }
         if office.version == nil { return tr("最新发布 ", "Latest release ") + latest }
         return update == nil ? tr("已是最新", "Up to date") : tr("有新版本 ", "New version ") + latest
     }
@@ -142,7 +142,7 @@ struct InstallSetting: View {
     private func install(_ version: String) {
         working = "update"; problem = ""
         Task {
-            if let failure = await office.update(to: version) { problem = tr("没有更新成：", "The update did not finish: ") + failure; working = "" }
+            if let failure = await office.update(to: version) { problem = tr("更新失败：", "Update failed: ") + failure; working = "" }
             else { office.reopenApp() }
         }
     }

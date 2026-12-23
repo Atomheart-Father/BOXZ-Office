@@ -66,4 +66,4 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 
 安装器更新的是本机入口与后台服务；已经在运行中的宿主长连接可能仍停留在旧版。升级完成后：
 1. 按对应宿主原生方式重载（Pi 可在原会话用 `/reload`；Claude Code 须关闭窗口以新进程 `--resume` 重开，勿用 `/restart`；DSH 需完全重启；OpenCode 退出应用后还要重启它的后台服务，命令见安装结束时的提示；其余宿主按原生方式重连或重启）。
-2. 在会话中调用 `office_whoami({})` 检查 `loaded.version`，或在 App「宿主」页 / `office_release_status` 核对。还在用旧版的会标出来（`outdated=true`），进程已退出的不算（`running=false`）。未上报即视为「未知」。
+2. 在会话中调用 `office_whoami({})` 检查 `loaded.version`，或在 App「宿主」页 / `office_release_status` 核对。还在用旧版的会标出来（`outdated=true`）；只改了后台或 App、宿主加载的文件没变的升级不用重开，也不标；进程已退出的不算（`running=false`），下次打开就是新版。未上报即视为「未知」。

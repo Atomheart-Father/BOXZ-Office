@@ -44,6 +44,10 @@ enum Theme {
         static let count = f(13, 700).monospacedDigit()
         static let sub = f(11.5, 500)
         static let badge = f(12.5, 600)
+        static let letterRow = f(16, 600)              // 信：列表里的主题
+        static let docTitle = f(21, 700)               // 打开的信和 Work：大标题 / 标签、发件人和时间 / 状态
+        static let meta = f(13, 450)
+        static let status = f(13.5, 600)
         static let mark = SwiftUI.Font.system(size: 11, weight: .bold, design: .monospaced)
         static let mono = SwiftUI.Font.system(size: 12.5, design: .monospaced)
     }
@@ -66,6 +70,7 @@ enum Theme {
     static let drawerWidth: CGFloat = 440
     static let drawerPadLeading: CGFloat = 24
     static let drawerPad: CGFloat = 16
+    static let drawerContent: CGFloat = drawerWidth - drawerPadLeading * 2
     static let blockTop: CGFloat = 36
     static let blockBottom: CGFloat = 72
     static let statGap: CGFloat = 32

@@ -46,7 +46,7 @@ struct WorkPage: View {
                 }
             } else {
                 PanelBody(panel: desk.projects) { _ in
-                    Text(tr("0 个项目", "No projects")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
+                    Text(tr("暂无项目", "No projects")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
                 }
             }
             ReadAt(desk: desk, what: "Work", fact: desk.currentWorkTab == nil ? desk.projects.fact : workVisibility == .none ? nil : desk.mainWork.fact).padding(.top, 40)
@@ -71,7 +71,7 @@ struct WorkPage: View {
             BoxSegments(title: tr("主线 Work 视图", "Project Work view"), selection: $desk.workPageMode,
                         options: WorkPageMode.allCases.map { ($0, $0.title) })
                 .disabled(searching)
-            SearchField(prompt: tr("搜编号或内容", "Search by number or text"), text: $search)
+            SearchField(prompt: tr("搜索编号或内容", "Search by number or text"), text: $search)
             Spacer(minLength: 0)
             let names = Self.modelNames(nodes)
             if !searching, !names.isEmpty || !desk.workModels.isEmpty { modelFilter(names) }
@@ -179,8 +179,7 @@ private struct WorkSearch: View {
     }
 
     private func trailing(_ row: WorkRow) -> String {
-        let state = row.waiting ? tr("等待中", "Waiting") : row.state.displayName
-        return row.parent.map { tr("属于 \($0) · ", "Part of \($0) · ") + state } ?? state
+        row.parent.map { tr("属于 \($0) · ", "Part of \($0) · ") + row.stateName } ?? row.stateName
     }
 }
 
@@ -234,7 +233,7 @@ private struct GraphNode: View {
                     Text(w.ref).font(Theme.Font.mark.weight(.semibold)).foregroundStyle(Theme.ink3)
                     Text(w.objective).font(Theme.Font.f14Bold).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
-                        Text(w.waiting ? tr("等待中", "Waiting") : w.state.displayName)
+                        Text(w.stateName)
                         if w.state == .submitted, !w.reviewer.isEmpty {
                             let reviewer = desk.seatName(w.reviewer)
                             Text(tr("审核 \(reviewer)", "Review · \(reviewer)")).lineLimit(1)
@@ -258,7 +257,7 @@ private struct GraphNode: View {
             Button(action: toggle) {                                                              // 右上角：选中以便比较
                 Square(filled: picked, tone: Theme.ink).padding(7).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).help(tr("选中，和别的节点并排比较", "Pick to compare side by side"))
+            .buttonStyle(.plain).help(tr("选择以并排比较", "Select to compare side by side"))
         }
         .opacity(dim ? 0.26 : 1)
     }

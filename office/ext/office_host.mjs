@@ -25,6 +25,32 @@ export function hostError(...parts) {
 
 export const httpStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599 ? { status: value } : {};
 
+const SKILL_FILE = /([\w-]+)\/SKILL\.md\b/g;
+const READS = /(^|[\s"'(])(cat|sed|head|tail|less|more|bat|nl)\s/;
+
+/**
+ * The Skill a tool call opens: by the host's own Skill tool, or by reading its SKILL.md with a file or shell tool.
+ * "" for anything else, including a search or a change that touches Skill files. Each step of a shell command counts by itself.
+ */
+export function openedSkill(tool, input) {
+	const name = String(tool ?? "").toLowerCase();
+	if (name === "skill") return String(input?.skill ?? input?.name ?? input?.id ?? "").split(":").pop().trim();
+	const command = [input?.command ?? input?.cmd ?? input?.CommandLine].flat().join(" ");
+	const read = command ? command.split(/[;|&\n]/).filter((step) => READS.test(step) && !/\bsed\s+(-\S+\s+)*-i/.test(step)).join("\n")
+		: /read|view|open/.test(name) ? JSON.stringify(input ?? "") : "";
+	const found = new Set(Array.from(read.matchAll(SKILL_FILE), ([, skill]) => skill));
+	return found.size === 1 ? [...found][0] : "";
+}
+
+/** A Skill the person opened by typing its name. No tool runs: Pi and DeepSeek Harness put its text in the message, in a tag that names it. */
+export const typedSkill = (content) => ({ name: /^<skill(?:_content)? name="([^"]+)"/.exec([content].flat()[0]?.text ?? content)?.[1] });
+
+/** Tell Office a Skill was opened, so the App can show when each was last used. */
+export function reportSkill(client, tool, input, at, ids) {
+	const skill = openedSkill(tool, input);
+	if (skill) void Promise.resolve(client.hostEvent("skill_opened", at, { ...ids, skill })).catch(() => {});
+}
+
 const RECEIPT_FIELDS = { office_work_publish: "sub_ref", office_work_review: "review_ref" };
 
 /** The submission or review a finished tool call made, from its result as an object or as text; "" for anything else. */

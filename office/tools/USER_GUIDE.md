@@ -24,7 +24,7 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
 
 ### 权限边界
 - **项目经理**：项目创建时指定的岗位就是经理岗，谁在任谁管这个项目。经理可在本项目内建 Work、改派、换审、编辑目标/验收、取消 Work、审批本项目普通岗位与撤除本项目普通岗位。一个项目可以有多个经理岗：新建时在任职申请里写 `create: { "position": { "project_ref": "prj-2", "manager": true } }`；已有岗位用 `kind="manager"` 改成经理岗，加 `params: { "manager": false }` 改回普通岗。都由管理员或 Boss 批。
-- **管理员（`@office.admin`）与审批开关**：首次建立管理员岗位时，在目标会话发起 `kind: "holder"`、`position: "office.admin"`、`create: { "position": { "project_ref": null } }` 由 Boss 批准。Boss 可在 App「设置」页切换「在岗 / 停用」。该开关只控制**组织级申请**的审批资格与路由，不影响项目经理对自身项目的管理权。
+- **管理员（`@office.admin`）与审批开关**：首次建立管理员岗位时，在目标会话发起 `kind: "holder"`、`position: "office.admin"`、`create: { "position": { "project_ref": null } }` 由 Boss 批准。Boss 可在 App「设置」页切换「启用 / 停用」。该开关只控制**组织级申请**的审批资格与路由，不影响项目经理对自身项目的管理权。
 - **岗位职责**：用 `office_position_profile` 查看岗位当前职责及是否可编辑；Boss、当前持岗人或所属项目经理可用 `office_position_update(action="duties")` 整体更新，必须原样传回读到的 `expected_duties` 以防覆盖他人修改。
 
 ### 岗位知识（Scoped Position Knowledge）
@@ -46,7 +46,7 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
   - `notify`：叫醒对方来看，读到即完成，不欠回信。
   - `request`：叫醒，对方要办事或答复；`need` 可用一行写清要对方做什么，不填也可以。
 - 主送（`to`）的 `notify` 和 `request` 进入自动合批队列，到期后在支持自动唤醒的宿主上唤醒对应会话；`fyi` 与抄送在下次合批时随同展示，或由收件人主动查收。
-- **合批窗口**：默认 **90 秒**，由 Boss 在 App「设置」页调整；设为 `0` 会跳过合批等待立即触发投递。
+- **合并投递时间（合批窗口）**：默认 **90 秒**，由 Boss 在 App「设置」页调整；设为 `0` 会跳过合批等待立即触发投递。
 - **查信、读信与回信**：
   - `office_letter_list` 默认列个人信箱，查岗位箱需传 `target: "@岗位"`，翻页沿用同一 `target` 与 `next_cursor`；`include_archived: true` 可含历史归档信。
   - `office_letter_read` 传完整 `letter_id` 读正文；在 AI 宿主工具中读取收件箱信件会记录已受理（`accepted`），长正文用返回的 `body_page.cursor` 续读。
@@ -64,7 +64,7 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
 - **待办清单**。Work 是经理和用户共用的待办清单。用户要的一件事，经理用 `office_work_create(objective, parent_work_ref="new")` 记一件大 Work，标题用用户的话。为它测试、审核、安装、补修，记成小 Work，用 `parent_work_ref` 挂在它下面，谁做都行。
 - **留档和开工**。有项目管理权的人可以用 `office_work_create(planned: true)` 为未来事项编号、登记目标和保存材料。计划不派工，也不进进行中和空闲巡查。承办人或项目经理用 `office_work_update(action: "start")` 开工，也可从 App 的 Work 详情开始。确定立刻开工时，创建即可直接进入进行中。
 - **随时分工**。经理负责主线的设计、判断和整合。常驻助理承担需要岗位经验的支持工作，例如并行调研、提炼证据、批量核对和整理。发现可独立交付的部分时，再派一件小 Work，`parent_work_ref` 填主线那件大 Work。交付说明先写与决定有关的结论、能改变结论的例外，以及关键原始出处。经理先用结论，有疑问再点开证据。
-- **临时工**。在「设置 → 临时工」选择默认的宿主、模型和思考强度。支持 Codex、Claude Code、OpenCode、Pi、DeepSeek Harness 和 Antigravity CLI。临时工直接用这台电脑上各宿主已有的登录和配置。Pi、OpenCode 和 DeepSeek Harness 填 `provider/model`；Codex 填模型名，用其他服务商时也填 `provider/model`。项目经理用 `office_work_create(parent_work_ref: ..., assignee: "temporary")` 一次建 Work 并启动。Pi 和 Claude Code 临时工可以搜索网页（Pi 经 Exa `mcp.exa.ai` 搜索），Codex 命令行也可联网；支持使用你已装好的 Skill。已有的 Work 用 `office_work_update(action: "assign", assignee: "temporary")` 改派给临时工，马上开工。默认的宿主没额度时，`assignee` 写 `temporary codex` 就换一个，后面还可以加模型和思考强度，如 `temporary codex gpt-5.5 high`；不写模型就用那个宿主自己的。模型没有这档强度，就用最接近的。设置里选“关闭”，就都不能派。Work 里统一显示「临时工」（含宿主与模型），留存成果、输入、输出和缓存用量；Claude 临时工会等待子代理完成并按实际模型记用量。引用的已完成上游成果按固定提交提供给临时工。宿主无响应会在 Work 留下中断状态与宿主报错原文，会话随运行结束清理（Antigravity 会在自己的历史里留下对话）。如指定独立审核人，正式交付按现有流程送审。临时工在每次独立的目录里产出附件，也可以直接改这件 Work 的项目目录；电脑上其他文件受写保护。指定了 Git 版本的检查只读那个版本。经理打开父 Work 时先看到有限条协作回执。审核退回后由经理在原 Work 接手。
+- **临时工**。在「设置 → 临时工」选择默认的宿主、模型和思考强度。支持 Codex、Claude Code、OpenCode、Pi、DeepSeek Harness 和 Antigravity CLI。临时工直接用这台电脑上各宿主已有的登录和配置。Pi、OpenCode 和 DeepSeek Harness 填 `provider/model`；Codex 填模型名，用其他服务商时也填 `provider/model`。项目经理用 `office_work_create(parent_work_ref: ..., assignee: "temporary")` 一次建 Work 并启动。Pi 和 Claude Code 临时工可以搜索网页（Pi 经 Exa `mcp.exa.ai` 搜索），Codex 命令行也可联网；支持使用你已装好的 Skill。已有的 Work 用 `office_work_update(action: "assign", assignee: "temporary")` 改派给临时工，马上开工。默认的宿主没额度时，`assignee` 写 `temporary codex` 就换一个，后面还可以加模型和思考强度，如 `temporary codex gpt-5.5 high`；不写模型就用那个宿主自己的。模型没有这档强度，就用最接近的。设置里选“关闭”，就都不能派，邮局也不会向经理提起临时工。设好后，邮局会告诉经理哪些活适合临时工：写清楚就能单独做的，例如调研、独立审查、收集资料、反复运行的检查；需要当前对话、经理自己的工具或马上要等结果的，用经理自己的子代理；几分钟能做完的，自己做。Work 里统一显示「临时工」（含宿主与模型），留存成果、输入、输出和缓存用量；Claude 临时工会等待子代理完成并按实际模型记用量。引用的已完成上游成果按固定提交提供给临时工。宿主无响应会在 Work 留下中断状态与宿主报错原文，会话随运行结束清理（Antigravity 会在自己的历史里留下对话）。如指定独立审核人，正式交付按现有流程送审。临时工在每次独立的目录里产出附件，也可以直接改这件 Work 的项目目录；电脑上其他文件受写保护。指定了 Git 版本的检查只读那个版本。经理打开父 Work 时先看到有限条协作回执。审核退回后由经理在原 Work 接手。
 - **周期 Work**。在 Work 页选「新建周期 Work」，或在 `office_work_create` 填 `recurrence`。到期唤醒常驻岗位，或者启动配置好的临时工。常驻助理用来信中的 `cycle` 交本轮，只有文字时填 `note` 就行。
 - **周期汇总**。每完成指定轮数或在指定时间唤醒经理一次，由汇总信直接给出短结果和固定证据。读信后无需回复。需经理立即处理的情况用 `issue: true`。暂停和结束的周期 Work 可在 Work 页展开“已暂停和已结束”查看。
 - **结果怎么接回**。一句问答直接发 `request`。需要同时保留成果和责任时派 Work。大 Work 用到另一件大 Work 的成果时写关系 `based_on`；确实不能继续才用 `action: "wait"`。详情中的可读输入关系指向已结清的固定提交，可按提交号和文件引用核查。
@@ -125,19 +125,21 @@ App 的 **「资源 / Resources」** 页统一管理本机发现的 **Skills** �
   - **项目页**：把文件夹直接挂到这个项目。成员可以在里面交付 Work，邮局会扫描里面的 MCP 和 Skill，项目经理可以单独设置开关。平时用这个。
   - **全局页**：只给文件夹登记一个名字，供新建项目时选用，因为新项目必须选一个登记过的文件夹。没有项目使用它时，不会扫描，也不能交付 Work。要给现有项目用，到项目页再添加一次，选同一个文件夹、用同一个名字。
   - **谁能在全局登记**：Boss 提交后当场生效。管理员可以批准别人的申请；自己提的申请不能自己批，由其他管理员或 Boss 批。
-- **工作区目录（本机路径映射）**：切到某个项目后，页面顶部显示所选工作区的本机目录；还没选时显示「还没选文件夹」。点 **「修改目录 / Change folder」** 或 **「新增工作区 / Add workspace」** 会打开 macOS 原生目录选择器，选中已存在的绝对路径并确认逻辑名后，App 通过 `office_request_create(kind="workspace")` 提交映射申请，Boss 和本项目经理提交后当场生效，其他申请人提交的先由本项目经理批；目录或名称还牵涉别的项目时，由管理员或 Boss 批；无需手改 `workspace-map.json`。**新增**工作区不传 `expected_path`，逻辑名撞上其他项目的映射时由后端拒绝，不会静默覆盖；**修改**已有映射会带上当前路径作为 `params.expected_path`，若等待批准期间该映射被他人改过，批准会以 `workspace_changed` 拒绝。点 **「移除 / Remove」** 只把工作区从这个项目里拿掉，不动文件，已交付的成果照样能读；项目至少留一个工作区，还有未完成的 Work 只能在那里交付时会拒绝并列出编号。文件夹已经不在的工作区会单独列出，可以改指或移除。共享工作区或多个项目共用的工作区保持只读，修改共享目录前 App 会再次确认影响范围。
+- **工作区目录（本机路径映射）**：切到某个项目后，页面顶部显示所选工作区的本机目录；还没选时显示「尚无工作区」。点 **「修改文件夹 / Change folder」** 或 **「新增工作区 / Add workspace」** 会打开 macOS 原生目录选择器，选中已存在的绝对路径并确认逻辑名后，App 通过 `office_request_create(kind="workspace")` 提交映射申请，Boss 和本项目经理提交后当场生效，其他申请人提交的先由本项目经理批；目录或名称还牵涉别的项目时，由管理员或 Boss 批；无需手改 `workspace-map.json`。**新增**工作区不传 `expected_path`，逻辑名撞上其他项目的映射时由后端拒绝，不会静默覆盖；**修改**已有映射会带上当前路径作为 `params.expected_path`，若等待批准期间该映射被他人改过，批准会以 `workspace_changed` 拒绝。点 **「移除 / Remove」** 只把工作区从这个项目里拿掉，不动文件，已交付的成果照样能读；项目至少留一个工作区，还有未完成的 Work 只能在那里交付时会拒绝并列出编号。文件夹已经不在的工作区会单独列出，可以改指或移除。共享工作区或多个项目共用的工作区保持只读，修改共享目录前 App 会再次确认影响范围。
 - **Skills 原件、符号链接共享与目录边界**：
   - **原件来源、合并显示与版本切换**：Skill 原件来自 `<Office home>/shared-resources/skills` 或已知宿主/本机工作区（包括各项目正在用的工作区，及已知 Claude / Codex 本机项目根）。Office 启用共享 Skill 时以**符号链接**方式挂出，并在 `<Office home>/shared-resources/managed-links.json` 记录设备号与 inode 归属。同名同内容的 Skill 会合并为一行并按宿主显示各自真实状态：停用会同时移除邮局链接并关闭宿主自带副本；启用会打开未开的副本并优先直链 Codex 副本（避免 Codex 重复列出）。全局页上同名不同内容的多版本 Skill 可直接选版本切换（选中内容存入 `<Office home>/shared-resources/skill-versions`，原条目移入保管，失败自动完整放回）。
-  - **共享投影目录（Office 建链接的目标根，覆盖 5 个宿主）**：
-    - 全局：`~/.agents/skills/<name>`（Codex、Pi、OpenCode、DeepSeek Harness）与 `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/<name>`（Claude Code、OpenCode）；
-    - 项目工作区：`<workspace>/.agents/skills/<name>` 与 `<workspace>/.claude/skills/<name>`。
-  - **实际同时扫描的宿主原生目录（清单发现）**：除上述投影目录外，Office 还会扫描各宿主自身的原生 Skill 目录——Codex 用户级 `${CODEX_HOME:-~/.codex}/skills`；Pi 用户级 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills` 与项目 `<workspace>/.pi/skills`（及 `settings.json` 中配置的 `skills` 路径）；OpenCode 用户级 `${XDG_CONFIG_HOME:-~/.config}/opencode/skills` 与项目 `<workspace>/.opencode/skills`（及配置路径）；DeepSeek Harness 用户级 `${DSH_HOME:-~/.dsh}/skills` 与项目 `<workspace>/.dsh/skills`。Antigravity 暂不扫描也不投影托管 Skills。
+  - **共享投影目录（Office 建链接的目标根，覆盖 6 个宿主）**：
+    - 全局：`~/.agents/skills/<name>`（Codex、Pi、OpenCode、DeepSeek Harness、Antigravity）与 `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/<name>`（Claude Code、OpenCode）；
+    - 项目工作区：`<workspace>/.agents/skills/<name>` 与 `<workspace>/.claude/skills/<name>`。Antigravity 不认项目里指到外面的链接，用不上项目级的共享 Skill。
+  - **实际同时扫描的宿主原生目录（清单发现）**：除上述投影目录外，Office 还会扫描各宿主自身的原生 Skill 目录——Codex 用户级 `${CODEX_HOME:-~/.codex}/skills`；Pi 用户级 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills` 与项目 `<workspace>/.pi/skills`（及 `settings.json` 中配置的 `skills` 路径）；OpenCode 用户级 `${XDG_CONFIG_HOME:-~/.config}/opencode/skills` 与项目 `<workspace>/.opencode/skills`（及配置路径）；DeepSeek Harness 用户级 `${DSH_HOME:-~/.dsh}/skills` 与项目 `<workspace>/.dsh/skills`。Antigravity 用户级 `~/.agents/skills`、`~/.gemini/config/skills`、`~/.gemini/skills`、`~/.gemini/antigravity-cli/skills` 与项目 `<workspace>/.agents/skills`、`<workspace>/.agent/skills`。
+  - **单独开关一个工具**：邮局改的是各宿主自己的设置。Antigravity 用 `~/.gemini/config/skills.json`（项目里是 `<workspace>/.agents/skills.json`）的 `exclude` 名单。DeepSeek Harness 不支持单独开关：它会使用自己读到的全部 Skill，读取的文件夹是 `~/.dsh/skills`、`~/.agents/skills`，以及项目里的 `.dsh/skills`、`.agents/skills`。不想让它使用某个 Skill，请把该 Skill 的文件夹移出这些位置；`~/.agents/skills` 由多个工具共用，移走后其他工具也无法使用。邮局管理的 Skill 在「全部工具」停用后，邮局会移除自己创建的链接，DeepSeek Harness 也就不再读到。
   - 若工作区被多个项目共用，项目级开关保持只读以避免互相覆盖。
 - **托管 MCP 与顶栏刷新扫描**：
   - **无独立「扫描本机 MCP」按钮**：切到「资源 / Resources」页后，点击右上角 **「刷新 / Refresh」**（或按 `⌘R`）即按当前所选范围扫描本机 stdio 与本机 HTTP/SSE MCP 配置并刷新清单（全局扫描全局配置与各项目正在用的工作区；项目扫描所选工作区；无映射或共享工作区等只读范围仅重读现有清单）。可安全共享的定义自动纳入托管清单，项目独有定义留在项目内。
+  - **「部分」是什么意思**：MCP 是这台 Mac 上的程序，但每个宿主只认自己配置里写过的。刚扫到的 MCP 往往只写在一个宿主里，开关显示「部分」，两边都不选中：点「开」写进全部宿主，点「关」在全部宿主停用。宿主重启或重载后生效。Skill 也一样：每个宿主只看自己的 Skill 文件夹，只在一部分宿主里有就显示「部分」，点「开」由邮局给其余宿主补链接。Claude 账号同步来的 Skill 只留在能看到它的宿主里，名字后面标「工具专属」。
   - **后台轮询只读**：App 前台每 30 秒自动轮询、切换页面与切换项目均只做只读刷新，不会触发扫描。
   - **继承与覆盖**：托管 MCP 由 Boss 或在任管理员控制全局开关。全局开启时项目默认继承，项目经理可在项目工作区单独禁用；全局关闭时项目无法开启；重新开启全局时保留项目原先的禁用选择。
-  - **宿主差异与部分应用**：单个宿主存在冲突或不支持时，不再让整行托管 MCP 变为只读——其余可写宿主会正常切换，未更新的宿主会在状态与结果中单独标出。DeepSeek Harness 仅沿用全局 MCP 设置（不支持项目级覆盖）；Antigravity 全局写入 `~/.gemini/config/mcp_config.json`，项目级写入 `<workspace>/.agents/mcp_config.json`；`office-agy` 的会话覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留，AGY 项目配置无法禁用继承自全局的 MCP；覆盖层只把 `mcp_config.json` 作为受控副本，会话、登录与设置（首次运行时创建的 `antigravity-cli` 目录）仍落在真实 Gemini 根；Codex 与 Pi 的项目配置仍需各自宿主的原生工作区信任。
+  - **宿主差异与部分应用**：单个宿主存在冲突或不支持时，不再让整行托管 MCP 变为只读——其余可写宿主会正常切换，未更新的宿主会在状态与结果中单独标出。DeepSeek Harness 仅沿用全局 MCP 设置（不支持项目级覆盖）；Antigravity 全局写入 `~/.gemini/config/mcp_config.json`，项目级写入 `<workspace>/.agents/mcp_config.json`；`office-agy` 的会话覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留，AGY 项目配置无法禁用继承自全局的 MCP；覆盖层只把 `mcp_config.json` 作为受控副本，会话、登录与设置（首次运行时创建的 `antigravity-cli` 目录）仍落在真实 Gemini 根，共享 Skill（`~/.agents`）照常可用；Codex 与 Pi 的项目配置仍需各自宿主的原生工作区信任。
 - **CLI 与 MCP 管理**：有权限的经理可在已绑定会话中用 `office_resource_list` / `office_resource_set` 查看或切换资源开关；`office-cli resources list/set` 复用同一套工具定义：
   ```sh
   office-cli --json resources list --project-ref prj-1
@@ -154,13 +156,13 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 
 | App 位置 | 人类在 App 中的操作 | 对应的 Agent 工具 / CLI |
 |---|---|---|
-| **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；空缺岗位会显示有几封信在等；会话暂停收信时标出「已暂停收信」，没额度停的标「已暂停收信（额度用完）」；打开岗位抽屉查看和编辑职责、看来信，看它承办的 Work（进行中、待审核、已计划、已结束分开列，点开一件后可以返回），或给席位发信 | `office_lookup`、`office_position_profile`、`office_position_update`、`office_letter_list`、`office_letter_send` |
+| **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；空缺岗位会显示有几封信在等；会话暂停收信时标出「已暂停收信」，没额度停的标「已暂停收信（额度用完）」；打开岗位抽屉先看到它承办的 Work（进行中、待审核、已计划、已结束分开列，点开一件后可以返回），旁边是收件箱和归档，也可以查看和编辑职责、给席位发信；会话在线时，抽屉顶部名字旁边的「…」就是「宿主」页的会话菜单（个人信箱、复制会话编号、暂停 / 恢复收信、下线） | `office_lookup`、`office_position_profile`、`office_position_update`、`office_letter_list`、`office_letter_send` |
 | **宿主 / Hosts** | 查看全部已登记会话、宿主类型、承载岗位、加载版本、额度阻断与投递计数；执行会话下线（`unbind`，立即撤销当前绑定并从列表移除；岗位、岗位信箱、历史与 Work 保留；同一原会话可再次 `join`，但需管理员/Boss 审批，原岗位需另行任命；额度耗尽时无需下线）；在会话菜单里**暂停收信 / 恢复收信**（暂停时信照收、不叫醒，恢复后一起送到；额度用完时显示「已暂停收信（额度用完）」，同样可点「恢复收信」马上恢复） | `office_release_status`、`office_whoami`、`office_request_create(kind="unbind" / "pause" / "resume")` |
-| **工作 / Work** | 按项目查看待审 Work 与 Work 关系图（`based_on` / `modifies`），打开时只看没结束的，可切到全部；按编号或内容搜索大小 Work；按模型筛选、并排比较审核轮次与用量；打开抽屉读提交并执行通过/退回审核；开始计划里的 Work；新建、修改和暂停周期 Work | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_update`、`office_work_create` |
-| **资源 / Resources** | 在全局或项目工作区查看/开关本机 Skills 与托管 MCP，能按名称搜索；查看当前工作区本机路径，用「新增工作区 / 修改目录 / 移除」管理工作区；在本页点右上角「刷新」按所选范围扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office_resource_list`、`office_resource_set`、`office_request_create(kind="workspace")`、`office-cli resources list/set` |
+| **工作 / Work** | 按项目查看待审 Work 与 Work 关系图（`based_on` / `modifies`），打开时只看没结束的，可切到全部；按编号或内容搜索大小 Work；按模型筛选、并排比较审核轮次与用量；在等的 Work 标「等待中」，抽屉里写明在等什么；打开抽屉读提交并执行通过/退回审核；开始计划里的 Work；新建、修改和暂停周期 Work | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_update`、`office_work_create` |
+| **资源 / Resources** | 在全局或项目工作区查看/开关本机 Skills 与托管 MCP，能按名称或用途搜索；一行一个资源、一列一个工具（只列装着而且有内容的），点名称在右侧看用途、各工具启用状态、使用情况、版本和文件位置；列表分「已启用」和「已停用」，都能收起，只能在某几个工具里用的 Skill 名字后面标「工具专属」，没用过的 Skill 在「已启用」内单独成组（记录从升级后开始，不满 14 天时叫「暂无使用记录」，之后叫「近 14 天未使用」）；查看当前工作区本机路径，用「新增工作区 / 修改文件夹 / 移除」管理工作区；在本页点右上角「刷新」按所选范围扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office_resource_list`、`office_resource_set`、`office_request_create(kind="workspace")`、`office-cli resources list/set` |
 | **用量 / Usage** | 查看按会话绑定汇总的线程 token 用量（输入、输出、缓存读取、未绑定记录，以及合并为一行的「临时工」合计） | `office_usage_read`（`group_by: "binding"` 或按 `project_ref` 查询） |
-| **设置 / Settings** | 切换管理员审批「在岗 / 停用」、调整合批窗口秒数（默认 90 秒，0 跳过等待）、选择临时工默认的宿主、模型和思考强度、切换 App 界面语言与浅/深色主题；连接、暂停或关闭 [Telegram](#手机上的-telegram)；查看当前版本与 npm 最新版、更新或卸载邮局；语言切换会同步写入后端 `panel.locale`，各宿主在下次安全点或重载后按新语言输出 | `office.locale.set`（App 写后端语言；合批窗口、安装与界面偏好仅在 App 设置） |
-| **右上角待办抽屉（给你的信 / 待批权限）** | 查看老板收件箱与未决计数，读信、写信、回信、归档；同意或拒绝待批申请（要交给上一级，由会话用工具办）；接手没送到的信；答复说会话出事的提醒（让它继续 / 暂停这些 Work） | `office_letter_list`、`office_letter_read`、`office_letter_send`、`office_letter_archive`、`office_request_list`、`office_request_decide`、`office_coord_respond` |
+| **设置 / Settings** | 切换管理员审批「启用 / 停用」、调整合并投递时间（默认 90 秒，0 跳过等待）、选择临时工默认的宿主、模型和思考强度、切换 App 界面语言与浅/深色主题；连接、暂停或关闭 [Telegram](#手机上的-telegram)；查看当前版本与 npm 最新版、更新或卸载邮局；语言切换会同步写入后端 `panel.locale`，各宿主在下次安全点或重载后按新语言输出 | `office.locale.set`（App 写后端语言；合批窗口、安装与界面偏好仅在 App 设置） |
+| **右上角待办抽屉（信件 / 待批申请）** | 查看老板收件箱与未决计数，读信（长信打开后，「收起」一直停在底部，点标题那一行也能收）、写信、回信、归档（红方块 = 等老板处理；人员抽屉里空心方块 = 对方尚未收到，虚线方块 = 送达未确认）；批准或拒绝待批申请（要交给上一级，由会话用工具办）；接手没送到的信；答复说会话出事的提醒（继续执行 / 暂停相关 Work） | `office_letter_list`、`office_letter_read`、`office_letter_send`、`office_letter_archive`、`office_request_list`、`office_request_decide`、`office_coord_respond` |
 
 ### 手机上的 Telegram
 
@@ -168,7 +170,7 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 
 - **连接**：在 Telegram 里找 @BotFather，发 `/newbot` 建一个机器人，把它给的密钥粘贴到 App「设置」页的 Telegram，再用手机扫码点「开始」。只认扫码配对的那个账号。
 - **收信和回信**：连上以后，新写给老板的信连正文发到手机，最多晚 20 秒左右。`request` 和 `notify` 会响，`fyi` 和抄送不响。直接回复那条消息就是回信。
-- **审批**：点「同意」或「拒绝」，再点「确认」；想写原因，就回复那条确认消息。在 App 里已经处理过的，手机上再点只会告诉你结果。
+- **审批**：点「批准」或「拒绝」，再点「确认」；想写原因，就回复那条确认消息。在 App 里已经处理过的，手机上再点只会告诉你结果。
 - **写给岗位**：发 `/contacts` 打开通讯录，点一个岗位再写。也可以直接发「@岗位 内容」。
 - **暂停和关闭**：「暂停」时不收也不发，连接和密钥都留着，开启后补上；「关闭」会断开并删掉密钥。
 

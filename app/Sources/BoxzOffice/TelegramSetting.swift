@@ -13,7 +13,7 @@ struct TelegramSetting: View {
     var body: some View {
         let now = status.value
         VStack(alignment: .leading, spacing: 0) {
-            SettingRow(label: tr("手机收发", "On your phone"), sub: summary) {
+            SettingRow(label: "Telegram", sub: summary) {
                 HStack(spacing: 12) {
                     if now?.on == true, now?.paired == false {
                         BoxButton(title: tr("扫码连接", "Scan to connect")) { connecting = true }
@@ -23,9 +23,6 @@ struct TelegramSetting: View {
                               disabled: now == nil ? ["on", "paused", "off"] : now?.paired == true ? [] : ["paused"])
                 }
             }
-            Text(tr("给你的信和待批的申请会发到你的 Telegram，在那里可以回信、审批、写给某个岗位。内容会经过 Telegram 的服务器。暂停后先不收发，开启再补上；关闭会删掉密钥。",
-                    "Your letters and requests also go to your Telegram, where you can reply, decide requests and write to a position. They pass through Telegram's servers. Pausing holds everything until you turn it on again; Off deletes the key."))
-                .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize(horizontal: false, vertical: true).padding(.top, 8)
             if !problem.isEmpty {
                 Text(problem).font(Theme.Font.small).foregroundStyle(Theme.bad).textSelection(.enabled).padding(.top, 8)
             }
@@ -40,8 +37,8 @@ struct TelegramSetting: View {
         status.text { s in
             if !s.on { return "" }
             if s.paused { return tr("已暂停 @\(s.bot)", "Paused @\(s.bot)") }
-            if !s.error.isEmpty { return tr("@\(s.bot) 连不上：\(s.error)", "@\(s.bot) unreachable: \(s.error)") }
-            return s.paired ? tr("已连接 @\(s.bot)", "Connected to @\(s.bot)") : tr("等你在手机上点“开始”", "Waiting for you to press Start")
+            if !s.error.isEmpty { return tr("无法连接 @\(s.bot)：\(s.error)", "Cannot reach @\(s.bot): \(s.error)") }
+            return s.paired ? tr("已连接 @\(s.bot)", "Connected to @\(s.bot)") : tr("等待在手机上点击“开始”", "Waiting for Start to be pressed on your phone")
         }
     }
 
@@ -96,8 +93,8 @@ private struct TelegramConnect: View {
     }
 
     @ViewBuilder private var enterKey: some View {
-        Text(tr("1. 在 Telegram 里找 @BotFather，发 /newbot，照提示给机器人起名。\n2. 把它给你的密钥粘贴到这里。",
-                "1. In Telegram, open @BotFather, send /newbot and name your bot.\n2. Paste the key it gives you here."))
+        Text(tr("1. 在 Telegram 中搜索 @BotFather，发送 /newbot，并按提示为机器人命名。\n2. 将收到的密钥粘贴到下方。",
+                "1. In Telegram, open @BotFather, send /newbot and follow the prompts to name your bot.\n2. Paste the key you receive below."))
             .font(Theme.Font.f14).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
         SecureField(tr("机器人密钥", "Bot key"), text: $token)
             .textFieldStyle(.plain).font(Theme.Font.mono).padding(8)
@@ -106,16 +103,18 @@ private struct TelegramConnect: View {
         if !problem.isEmpty {
             Text(problem).font(Theme.Font.small).foregroundStyle(Theme.bad).fixedSize(horizontal: false, vertical: true)
         }
+        Text(tr("信件内容将经过 Telegram 服务器。关闭后，密钥会从此 Mac 删除。", "Letters pass through Telegram's servers. Turning this off deletes the key from this Mac."))
+            .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize(horizontal: false, vertical: true)
         HStack(spacing: 8) {
-            BoxButton(title: sending ? tr("连接中…", "Connecting…") : tr("连接", "Connect"), primary: true,
+            BoxButton(title: sending ? tr("正在连接…", "Connecting…") : tr("连接", "Connect"), primary: true,
                       disabled: sending || key.isEmpty, action: connect)
             BoxButton(title: tr("取消", "Cancel")) { dismiss() }
         }
     }
 
     @ViewBuilder private func scan(_ status: TelegramStatus) -> some View {
-        Text(tr("用手机扫码，在打开的对话里点“开始”。只有你这个账号能用它。",
-                "Scan this with your phone and press Start in the chat that opens. Only your account will be able to use it."))
+        Text(tr("请用手机扫描二维码，并在打开的对话中点击“开始”。该机器人仅限你的账号使用。",
+                "Scan this code with your phone and press Start in the chat that opens. Only your account can use the bot."))
             .font(Theme.Font.f14).fixedSize(horizontal: false, vertical: true)
         if let code = Self.qrCode(status.link) {
             // 二维码固定黑码白底：深色界面里反色后很多相机扫不出来。
@@ -123,18 +122,18 @@ private struct TelegramConnect: View {
                 .padding(12).background(.white).accessibilityLabel(tr("连接二维码", "Connection QR code"))
         }
         if !status.error.isEmpty {
-            Text(tr("连不上 Telegram：\(status.error)", "Cannot reach Telegram: \(status.error)")).font(Theme.Font.small).foregroundStyle(Theme.bad)
+            Text(tr("无法连接 Telegram：\(status.error)", "Cannot reach Telegram: \(status.error)")).font(Theme.Font.small).foregroundStyle(Theme.bad)
         }
         HStack(spacing: 8) {
             if let url = URL(string: status.link) {
-                BoxButton(title: tr("在这台电脑上打开", "Open on this Mac")) { NSWorkspace.shared.open(url) }
+                BoxButton(title: tr("在此 Mac 上打开", "Open on this Mac")) { NSWorkspace.shared.open(url) }
             }
-            BoxButton(title: tr("稍后再连", "Later")) { dismiss() }
+            BoxButton(title: tr("稍后连接", "Later")) { dismiss() }
         }
     }
 
     @ViewBuilder private func connected(_ status: TelegramStatus) -> some View {
-        Text(tr("连上了。@\(status.bot) 会把给你的信和待批的申请发到手机。", "Connected. @\(status.bot) will bring your letters and requests to your phone."))
+        Text(tr("连接成功。@\(status.bot) 将把信件和待批申请发送到你的手机。", "Connected. @\(status.bot) will send letters and pending requests to your phone."))
             .font(Theme.Font.f14).fixedSize(horizontal: false, vertical: true)
         BoxButton(title: tr("完成", "Done"), primary: true) { dismiss() }
     }

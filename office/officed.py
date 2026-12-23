@@ -218,8 +218,11 @@ class Officed:
             self._server.bind(str(self.socket_path))
             self._socket_identity = self.socket_path.lstat()
             os.chmod(self.socket_path, 0o600)
+            self._prepare()
+            # Only now: a caller let in earlier would still hold the credential of the last run.
             self._server.listen(16)
-            return self._prepare()
+            self.assistant.recover()
+            return self
         except BaseException:
             self._cleanup_listener()
             raise
@@ -303,7 +306,6 @@ class Officed:
             work_periodic.restore_schedule(conn, now)
             work_periodic.retarget_pending(self.core, conn, now)
         self._write_descriptor()
-        self.assistant.recover()
         return self
 
     def _fresh_token(self, reserved=()):
@@ -1278,143 +1280,6 @@ class Officed:
         """daemon 的诊断行：一律 stderr，不进业务库、不进信件。"""
         print("officed: %s" % message, file=sys.stderr, flush=True)
 
-    def _warn_unaccepted(self, conn, unit, ref, recipient, at, reason=None, *, fallback=False):
-        if not recipient or recipient == unit:
-            return
-        suffix, fields = {"vacant": "_vacant", "quota_blocked": "_quota"}.get(reason, ""), {"unit": unit, "ref": ref}
-        orig = conn.execute("SELECT from_actor, meta_json, subject, body, need FROM letters WHERE letter_id=?", (ref,)).fetchone()
-        if self.core._is_session_alert(orig):
-            # The reader cannot open another mailbox, and what needs doing is the matter itself.
-            suffix = "_passed"
-            fields.update(title=orig["subject"], text=self.core._alert_shown(conn, ref, unit) or orig["body"],
-                          need=orig["need"] or "")
-        fact_key = f"delivery-unconfirmed:{unit}:{ref}"
-        letter_id = self.core._delivery_alert_letter_id(unit, ref, recipient)
-        self.core.notice_letter(
-            "delivery_unconfirmed" + suffix, [recipient],
-            fields, conn=conn, letter_id=letter_id,
-            kind="delivery.unconfirmed", fact_key=fact_key, now_ts=at,
-            delivery_alert={"unit": unit, "ref": ref, "fallback": bool(fallback)},
-        )
-
-    def _warn_blocked(self, conn, unit, at, reason=None, *, plan=None, window=None, cfg=None):
-        """Escalate overdue blocked delivery to the current authorized manager without alert storms."""
-        cfg = cfg or self.core._config()
-        if window is None:
-            window, _ = self.core._selection_timing(conn, cfg)
-        operator = self.core._request_user()
-        if plan is None:
-            _, batch = self.core._selection_timing(conn, cfg)
-            plan = selection_mod.select(conn, unit, window=window, batch=batch, now=at)
-        unresolved = selection_mod.unresolved_refs(conn, unit)
-        refs = list(dict.fromkeys([*(plan.get("deliver") or ()),
-                                   *selection_mod.formal_refs(conn, unit, unresolved, now=at)]))
-        if not refs:
-            return
-        overdue = []
-        threshold = window + self.core._DELIVERY_ALERT_TIMEOUT
-        for ref in refs:
-            row = conn.execute(
-                "SELECT created_at, from_actor, meta_json FROM letters WHERE letter_id=?", (ref,)).fetchone()
-            sent = selection_mod._epoch(row["created_at"]) if row else None
-            if reason == "quota_blocked" and row and self.core._system_kind(row) == "session.continue":
-                continue                    # Whoever said "carry on" knows it is out of quota: it will when it recovers.
-            if sent is not None and at - sent >= threshold:
-                overdue.append((sent, ref, row))
-        if not overdue:
-            return
-        overdue.sort(key=lambda item: (item[0], item[1]))
-        incidents = []
-        seen_incidents = set()
-        for _sent, ref, row in overdue:
-            alert = self.core._delivery_alert_origin(row)
-            if alert is not None:
-                # Never escalate a Boss fallback alert or wrap a supervision alert inside another alert.
-                if alert.get("fallback"):
-                    continue
-                orig_unit, orig_ref = alert.get("unit"), alert.get("ref")
-                if not isinstance(orig_unit, str) or not orig_unit or not isinstance(orig_ref, str) or not orig_ref:
-                    continue
-                if (orig_unit, orig_ref) in seen_incidents:
-                    continue
-                if orig_ref not in selection_mod.formal_refs(conn, orig_unit, (orig_ref,), now=at, _seen_alerts=(ref,)):
-                    continue
-                orig_reason = ("vacant" if not self.core.due_consumers(conn, orig_unit)
-                               else self.core._unit_hold(conn, orig_unit) or "normal")
-                seen_incidents.add((orig_unit, orig_ref))
-                incidents.append((orig_unit, orig_ref, orig_reason))
-            else:
-                if (unit == operator or (unit, ref) in seen_incidents or self.core._nothing_to_chase(row, paused=reason == "paused")
-                        or self.core._skip_absent_approver(conn, unit, ref, at)):
-                    continue
-                seen_incidents.add((unit, ref))
-                incidents.append((unit, ref, reason))
-        if not incidents:
-            return
-        def own_matter(ref):
-            # An alert about a session is passed on as itself; the rest of a mailbox's waiting mail shares one letter.
-            return self.core._is_session_alert(conn.execute(
-                "SELECT from_actor, meta_json FROM letters WHERE letter_id=?", (ref,)).fetchone())
-
-        grouped = {}
-        for orig_unit, orig_ref, orig_reason in incidents:
-            route = self.core._delivery_alert_route(
-                conn, orig_unit, at, orig_ref=orig_ref, window=window, operator=operator)
-            for recipient in route["targets"]:
-                grouped.setdefault((orig_unit, recipient, route["fallback"], orig_ref if own_matter(orig_ref) else None),
-                                   []).append((orig_ref, orig_reason))
-        operator_has_host = self.core._has_host(conn, operator)
-        for (orig_unit, recipient, fallback, own), items in grouped.items():
-            target_set = {orig_ref for orig_ref, _ in items}
-            first_ref, first_reason = items[0]
-            first_project = self.core._delivery_alert_work_project(conn, first_ref)
-            existing = conn.execute(
-                "SELECT l.letter_id, s.state, s.accepted_at,"
-                " json_extract(l.meta_json,'$.delivery_alert.ref') AS orig_ref,"
-                " json_extract(l.meta_json,'$.delivery_alert.fallback') AS is_fallback"
-                " FROM letters l JOIN letter_states s ON s.letter_id=l.letter_id"
-                " WHERE l.from_actor=? AND s.box=? AND json_valid(l.meta_json)"
-                " AND json_extract(l.meta_json,'$.system')='delivery.unconfirmed'"
-                " AND json_extract(l.meta_json,'$.delivery_alert.unit')=?",
-                (core_mod.SYSTEM_MAIL_SENDER, recipient, orig_unit)).fetchall()
-            active = []
-            for row in existing:
-                if bool(row["is_fallback"]) != fallback:
-                    continue
-                ex_ref = row["orig_ref"]
-                if ex_ref in target_set:
-                    active.append(row)
-                    continue
-                if own or not isinstance(ex_ref, str) or own_matter(ex_ref):
-                    continue
-                if (isinstance(ex_ref, str) and ex_ref
-                        and self.core._delivery_alert_work_project(conn, ex_ref) == first_project
-                        and ex_ref in selection_mod.formal_refs(conn, orig_unit, (ex_ref,), now=at)):
-                    active.append(row)
-            if active:
-                if (any(row["state"] == "delivered" and row["accepted_at"] is None for row in active)
-                        and (recipient != operator or operator_has_host)):
-                    row = due_mod.get(conn, due_mod.due_key("batch", recipient))
-                    if not row or row["state"] != "armed":
-                        self.core._arm_batch_due(
-                            conn, [{"box": recipient}], touched=[recipient], now_ts=at)
-                continue
-            self._warn_unaccepted(conn, orig_unit, first_ref, recipient, at, first_reason, fallback=fallback)
-
-    def _notify_tool(self, conn, row):
-        binding = conn.execute("SELECT actor FROM bindings WHERE binding_id=? AND generation=? AND state='active' AND revoked_at IS NULL",
-                               (row['binding_id'], row['binding_gen'])).fetchone()
-        if not binding:
-            return None
-        actor = binding['actor']
-        boxes, route, works = self.core._monitor_recipients(conn, actor)
-        if not boxes:
-            return None
-        fact = 'tool:%s#%s' % (row['due_key'], row['version'])
-        return self.core._session_alert(conn, 'tool_stall', 'tool.due', actor, boxes, works, fact,
-                                        letter_id='tool-' + hashlib.sha256(fact.encode()).hexdigest()[:24],
-                                        monitor_route=route)['letter_id']
-
     def box_dir_for(self, unit):
         """Resolve the private wake directory from a validated logical mailbox."""
         name = core_mod.check_box_name(unit)
@@ -1785,15 +1650,15 @@ def main(argv=None):
         # Mail that only now can leave is offered first, however old it is; whoever is next hears of it
         # if the next look still finds it.
         if due_mod.watched_since(row) is not None:
-            daemon._warn_blocked(conn, unit, at, "normal", plan=plan, window=window, cfg=cfg)
+            daemon.core._warn_blocked(conn, unit, at, "normal", plan=plan, window=window, cfg=cfg)
         # 帧带上这一轮冻结的全部 ref（`deliver` 与 `carry`），宿主受理的就是整批。
         return {"refs": [*deliver, *(plan.get("carry") or ())],
                 "reason": plan.get("reason"), "hold_until": plan.get("hold_until"),
                 "bad_created_at": plan.get("bad_created_at"),
                 "locale": daemon.core._locale_of(cfg, unit)}
 
-    daemon.handlers = build_handlers(daemon.core, begin_round=begin_round, notify=daemon._notify_tool,
-                                     warn=daemon._warn_blocked)
+    daemon.handlers = build_handlers(daemon.core, begin_round=begin_round, notify=daemon.core._notify_tool,
+                                     warn=daemon.core._warn_blocked)
     daemon.dispatch = dispatch_mod.wake_host(box_dir_for=daemon.box_dir_for)
 
     print("officed: home=%s socket=%s bindings=%d descriptors=%s"

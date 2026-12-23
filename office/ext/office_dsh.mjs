@@ -9,7 +9,7 @@ import {createOfficeTools, validateArgs} from './office_tools.mjs';
 import {renderToolResult} from './office_result.mjs';
 import {createRoundClient, isTransient, releaseVersion} from './office_round.mjs';
 import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
-import {hostError, httpStatus, managerGuide, receiptRef, usageEntry} from './office_host.mjs';
+import {hostError, httpStatus, managerGuide, receiptRef, reportSkill, typedSkill, usageEntry} from './office_host.mjs';
 
 export const name = 'office-dsh';
 export const inject = ['agents', 'sessions', 'sessionPersistence', 'tools', 'systemPrompt'];
@@ -265,6 +265,9 @@ export async function apply(ctx, config) {
       void client.hostEvent(start ? 'tool_start' : 'tool_end', time / 1000, {turn_id:`${ref}:${data.turn}`,
         native_id:start ? data.callId : data.message?.toolCallId,
         ...(start ? {process_pid:process.pid, tool_name:data.name} : {outcome:data.message?.isError ? 'error' : 'ok'})});
+      let input;
+      if (start) try { input = JSON.parse(data.arguments); } catch { /* not an object: no Skill in it */ }
+      if (start) reportSkill(client, data.name, input, time / 1000, {turn_id:`${ref}:${data.turn}`, native_id:data.callId});
     }
     async function idle() {
       if (!completedTurn || ctx.agents.get(agent.id) !== agent ||
@@ -347,6 +350,7 @@ export async function apply(ctx, config) {
       await item.observe(event);
     });
     else if (event.type === 'tool/call' || event.type === 'tool/result') item.enqueue(() => item.tool(event));
+    else if (event.type === 'user/message') item.enqueue(() => reportSkill(item.client, 'skill', typedSkill(event.data.content), event.time / 1000, {}));
   });
   function detach(agent) {
     const ref = String(agent.id), item = active.get(ref);

@@ -13,7 +13,7 @@ import re
 from contextlib import nullcontext
 from pathlib import Path
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from lib import host_discovery, mcp_native, native_resources
 from lib.native_resources import ConfigConflict as ConflictError, ConfigWriteError as ControlError
@@ -54,15 +54,11 @@ def _string_map(raw, name, field):
     return mapped
 
 
-# Automatic sharing accepts launch metadata with a known shape, never arbitrary payloads.
-LAUNCH_WORDS = frozenset({
-    "mcp", "stdio", "serena", "start-mcp-server", "-y", "--yes", "--project-from-cwd",
-    "--context", "ide", "codex", "claude-code", "--open-web-dashboard", "true", "false",
-    "--transport", "--from", "git+https://github.com/oraios/serena",
-})
-SCRIPT_ARG = re.compile(r"(?:/|\.{1,2}/)?(?:[\w.-]+/)*[\w.-]+\.(?:[cm]?js|ts|py|sh)\Z")
-MCP_PACKAGE = re.compile(r"(?:@[a-z0-9_.-]+/)?(?:mcp[-._][a-z0-9_.-]+|[a-z0-9_.-]+[-._]mcp)(?:@[\d.]+)?\Z")
-LOG_LEVELS = {"trace", "debug", "info", "warn", "warning", "error", "critical", "fatal"}
+# "On" copies a scanned launch into the other hosts' files, so one that looks like it carries a secret stays where it is.
+SECRET_NAME = re.compile(r"key(?![a-z])|token(?!s)|secret|passw|pwd|credential|cookie|bearer|authori[sz]ation"
+                         r"|connection.?string|(?<![a-z])(?:auth|pat|dsn|pin|pass)(?![a-z])", re.I)
+SECRET_VALUE = re.compile(r"://[^/\s]*@|\?\S*=|(?<![A-Za-z0-9])(?:[prs]k[-_]|gh[opsu]_|github_pat_|glpat-|xox[a-z]-|AKIA|AIza|eyJ|hf_|npm_|Bearer\s)"
+                          r"|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-")
 # Interpreters/package launchers need a script/package argument; a bare one would open an
 # interactive REPL and never speak MCP.
 BARE_LAUNCHER = re.compile(r"node(?:js)?|python[\d.]*|bun|bash|sh|zsh|uvx|npx|bunx\Z")
@@ -72,10 +68,19 @@ def bare_launcher(command, args):
     return not args and BARE_LAUNCHER.fullmatch(Path(str(command or "")).name) is not None
 
 
+def looks_private(text, name=""):
+    """By the name of a flag, field or variable, by the shape of a known key, or by a long run of mixed letters and digits."""
+    text = unquote(text)
+    names = [name, text.partition("=")[0] if text.startswith("-") else "", *re.findall(r"([\w.-]+)[\"']?\s*[:=]", text)]
+    if any(map(SECRET_NAME.search, names)) or SECRET_VALUE.search(text):
+        return True
+    return not text.startswith(("/", "~", ".")) and any(
+        re.search(r"\d", run) and re.search(r"[A-Za-z]", run) for run in re.findall(r"[A-Za-z0-9]{16,}", text))
+
+
 def scan_is_portable(*, command="", args=(), env=None, headers=(), url=""):
-    if headers or (env and (not isinstance(env, dict) or any(
-            key != "LOG_LEVEL" or not isinstance(value, str) or value.lower() not in LOG_LEVELS
-            for key, value in env.items()))):
+    if headers or env and (not isinstance(env, dict) or any(
+            not isinstance(value, str) or looks_private(value, name) for name, value in env.items())):
         return False
     if url:
         try:
@@ -85,12 +90,7 @@ def scan_is_portable(*, command="", args=(), env=None, headers=(), url=""):
                     and addr.path.rstrip("/") in ("", "/mcp", "/sse"))
         except ValueError:
             return False
-    if bare_launcher(command, args):
-        return False
-    runner = Path(command).name
-    return all(arg in LAUNCH_WORDS or SCRIPT_ARG.fullmatch(arg)
-               or (runner in ("uvx", "npx", "bunx") and MCP_PACKAGE.fullmatch(arg))
-               for arg in args)
+    return not bare_launcher(command, args) and not any(map(looks_private, args))
 
 
 def _normalize(raw, name):

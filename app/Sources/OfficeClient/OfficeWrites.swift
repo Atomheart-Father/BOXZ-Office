@@ -309,9 +309,9 @@ public struct OfficeWrites: Sendable {
             }
             let code = f["code"] as? String ?? ""
             if ["unknown", "outcome_unknown", "internal"].contains(code) {
-                return .unknown(detail: code + ": " + (officeMessage(f) ?? tr("后端报告结果未知", "The office reports the result as unknown")))
+                return .unknown(detail: code + ": " + (officeMessage(f) ?? tr("邮局报告结果未知", "Office reports the result as unknown")))
             }
-            guard !code.isEmpty else { return .unknown(detail: tr("答复既不是成功也不是拒绝", "Reply is neither success nor refusal")) }
+            guard !code.isEmpty else { return .unknown(detail: tr("答复状态无法识别", "Unrecognised reply status")) }
             let detail = f["detail"] as? [String: Any]
             return .refused(code: code, message: officeMessage(f) ?? "",
                             reasonCode: f["reason_code"] as? String ?? detail?["reason_code"] as? String,

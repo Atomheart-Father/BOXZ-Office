@@ -15,9 +15,9 @@ public enum LetterKind: String, CaseIterable, Sendable, Codable {
     }
     public var hint: String {
         switch self {
-        case .request: tr("叫醒对方，要它办事或答复", "Wakes them to act or answer")
-        case .notify: tr("叫醒对方看一下，不用回", "Wakes them to read it; no reply needed")
-        case .fyi: tr("不叫醒，对方有空再看", "Does not wake them; they read it when free")
+        case .request: tr("唤醒对方会话，需处理或答复", "Wakes the recipient; action or a reply is required")
+        case .notify: tr("唤醒对方会话，无需回复", "Wakes the recipient; no reply is required")
+        case .fyi: tr("不唤醒，对方下次查看信箱时阅读", "Does not wake the recipient; read at the next mailbox check")
         }
     }
 }
@@ -74,17 +74,17 @@ public enum Intent: Equatable, Sendable, Codable {
     }
     public var title: String {
         switch self {
-        case .decide(_, _, let d): d == .approve ? tr("同意", "Approve") : tr("拒绝", "Refuse")
-        case .adminApproval(let enabled): enabled ? tr("开启管理员审批", "Enable admin approval") : tr("停用管理员审批", "Disable admin approval")
-        case .batchWindow(let seconds, _): tr("攒信时间 \(seconds) 秒", "Batch window: \(seconds) seconds")
+        case .decide(_, _, let d): d == .approve ? tr("批准", "Approve") : tr("拒绝", "Reject")
+        case .adminApproval(let enabled): enabled ? tr("启用管理员审批", "Enable admin approval") : tr("停用管理员审批", "Disable admin approval")
+        case .batchWindow(let seconds, _): tr("合并投递时间 \(seconds) 秒", "Batch window: \(seconds) seconds")
         case .assistantProfile: tr("保存临时工设置", "Save temporary worker settings")
         case .reply: tr("回信", "Reply")
         case .archive: tr("归档", "Archive")
         case .archiveCompleted: tr("归档已结清", "Archive completed")
         case .takeover: tr("接手", "Take over")
-        case .answerStop(_, let pause): pause ? tr("暂停这些 Work", "Pause the Work") : tr("让它继续", "Carry on")
+        case .answerStop(_, let pause): pause ? tr("暂停相关 Work", "Pause Work") : tr("继续执行", "Continue")
         case .positionDuties: tr("保存职责", "Save duties")
-        case .compose: tr("写信", "Write")
+        case .compose: tr("写信", "Compose")
         case .unbind: tr("下线", "Take offline")
         case .pauseMail(_, let paused): paused ? tr("暂停收信", "Pause mail") : tr("恢复收信", "Resume mail")
         case .startWork: tr("开始 Work", "Start Work")

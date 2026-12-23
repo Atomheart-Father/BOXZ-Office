@@ -15,7 +15,7 @@ import {
 	readlinkSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createAgyAdapter } from "../ext/office_agy.mjs";
@@ -264,8 +264,12 @@ function prepareGeminiOverlay(cfg) {
 	const mcpJson = JSON.stringify(data, null, 2) + "\n";
 
 	mkdirSync(source, { recursive: true, mode: 0o700 });
-	const overlay = mkdtempSync(join(tmpdir(), "office-agy-gemini-"));
+	const root = mkdtempSync(join(tmpdir(), "office-agy-gemini-"));
+	// AGY reads the user's shared Skills from `.agents` beside its config root, and only when that root keeps its name.
+	const overlay = join(root, basename(source));
 	try {
+		mkdirSync(overlay, { mode: 0o700 });
+		symlinkSync(join(dirname(source), ".agents"), join(root, ".agents"), "dir");
 		// AGY creates its app-data tree lazily on a fresh install. Materialize the
 		// real directory first so the overlay links to it instead of forking a new
 		// session store inside the disposable root.
@@ -301,9 +305,9 @@ function prepareGeminiOverlay(cfg) {
 			linkPersistent(join(sourceConfig, name), join(overlayConfig, name));
 		}
 		writeFileSync(join(overlayConfig, "mcp_config.json"), mcpJson, { mode: 0o600 });
-		return { dir: overlay, source, filtered };
+		return { root, dir: overlay, source, filtered };
 	} catch (err) {
-		removeOverlayDir(overlay);
+		removeOverlayDir(root);
 		throw err;
 	}
 }
@@ -356,7 +360,7 @@ async function main() {
 	const cleanupOverlay = () => {
 		if (overlayCleaned) return;
 		overlayCleaned = true;
-		removeOverlayDir(overlay.dir);
+		removeOverlayDir(overlay.root);
 	};
 	process.on("exit", cleanupOverlay);
 	if (cfg.debug) {

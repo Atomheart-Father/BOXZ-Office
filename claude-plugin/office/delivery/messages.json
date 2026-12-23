@@ -57,70 +57,70 @@
       "need": "审核当前提交"
     },
     "delivery_unconfirmed": {
-      "subject": "信还没送到：{unit}",
-      "body": "信件 {ref} 等了 20 分钟，{unit} 还没收到。看看它的会话是不是关着，或者额度用完了。信还在它的收件箱里，会话恢复后会自动送。",
-      "need": "看看它为什么收不到信"
+      "subject": "信件未送达：{unit}",
+      "body": "信件 {ref} 已等待 20 分钟，{unit} 尚未收到。请检查该会话是否已关闭或额度已用尽。信件仍保留在其收件箱中，会话恢复后将自动投递。",
+      "need": "检查该会话无法收信的原因"
     },
     "delivery_unconfirmed_vacant": {
-      "subject": "岗位空着，信没人收：{unit}",
-      "body": "信件 {ref} 等了 20 分钟，{unit} 现在没人在岗。安排人上岗，信会自动送到。",
-      "need": "安排人上岗"
+      "subject": "岗位空缺，信件未送达：{unit}",
+      "body": "信件 {ref} 已等待 20 分钟，{unit} 目前空缺。指定任职会话后，信件将自动投递。",
+      "need": "为该岗位指定任职会话"
     },
     "delivery_unconfirmed_quota": {
-      "subject": "对方没额度，信没送到：{unit}",
-      "body": "信件 {ref} 等了 20 分钟，{unit} 的额度用完了。额度恢复后信会自动送。",
-      "need": "等额度恢复，或改派急活"
+      "subject": "额度用尽，信件未送达：{unit}",
+      "body": "信件 {ref} 已等待 20 分钟，{unit} 的额度已用尽。额度恢复后，信件将自动投递。",
+      "need": "等待额度恢复，或改派紧急 Work"
     },
     "delivery_unconfirmed_passed": {
-      "subject": "转给你：{title}",
-      "body": "{unit} 20 分钟没接到下面这封提醒（{ref}），现在转给你处理。\n\n{text}",
+      "subject": "转交处理：{title}",
+      "body": "{unit} 在 20 分钟内未收到以下提醒（{ref}），现转交给你处理。\n\n{text}",
       "need": "{need}"
     },
     "quota": {
-      "subject": "额度用完：{actor}",
-      "body": "{actor} 的额度用完了，邮局暂停了它的收信，信先存着。它重新跑通一轮，或有人在 App 里恢复收信，信会自动补送。急活可以改派。"
+      "subject": "额度用尽：{actor}",
+      "body": "{actor} 的额度已用尽，邮局已暂停向其投递，信件会保留。该会话重新成功运行一轮，或在 App 中恢复收信后，信件将自动补送。紧急 Work 可以改派。"
     },
     "turn_failed": {
-      "subject": "会话出错停了：{actor}",
-      "body": "{actor} 这一轮出错停了{reason}。"
+      "subject": "会话因错误停止：{actor}",
+      "body": "{actor} 在本轮运行中出错并停止{reason}。"
     },
     "turn_interrupted": {
-      "subject": "会话中断，活没做完：{actor}",
-      "body": "{actor} 这一轮被中断了，原因不明。"
+      "subject": "会话中断，Work 未完成：{actor}",
+      "body": "{actor} 的本轮运行被中断，原因未知。"
     },
     "idle_work": {
-      "subject": "停下了，活没做完：{actor}",
-      "body": "{actor} 已经停下来，没有交代。"
+      "subject": "会话已停止，Work 未完成：{actor}",
+      "body": "{actor} 已停止运行，未说明原因。"
     },
     "session_alert": {
-      "body": "它现在能接着做的 Work：{works}。\n请决定让它继续，还是先暂停这些 Work。会话用 office_coord_respond 答复这封信，choice 填 continue 或 pause；在 App 或手机上点信下面的按钮。也可以直接写信问它。",
-      "need": "决定让它继续，还是暂停这些 Work",
-      "none": "没有"
+      "body": "该会话目前可以继续的 Work：{works}。\n请决定继续执行，或暂停这些 Work。会话用 office_coord_respond 答复此信，choice 填 continue 或 pause；在 App 或手机上，请使用信件下方的按钮。也可以直接写信询问该会话。",
+      "need": "决定继续执行，或暂停相关 Work",
+      "none": "无"
     },
     "open_work": {
       "note": "这些活还记在你名下。能接着做的先接着做。结束这一轮之前，其余的说清楚：做完的用 office_work_publish 交付（final=true）；在等的用 office_work_update 标 action=wait，on 写等谁，或 Work 编号；不要的就取消，或告诉派活的人。能做的活没说清就停下，15 分钟后邮局会发停工提醒。"
     },
     "session_continue": {
-      "subject": "请接着做",
-      "body": "{by} 要你接着做。你现在能接着做的 Work：{works}。\n附言：{reason}",
-      "need": "接着做完手上的事"
+      "subject": "请继续执行",
+      "body": "{by} 要求你继续执行。你现在可以继续的 Work：{works}。\n附言：{reason}",
+      "need": "继续完成手头的 Work"
     },
     "session_paused": {
-      "reason": "停工后由 {by} 暂停。要继续时解除等待。"
+      "reason": "会话停止后由 {by} 暂停。如需继续，请解除等待。"
     },
     "tool_stall": {
-      "subject": "可能卡住了：{actor}",
-      "body": "{actor} 有一条命令一直没结束，约半小时没有动静，它也没在做别的事。可以去它的窗口看看那条命令。"
+      "subject": "会话可能无响应：{actor}",
+      "body": "{actor} 有一条命令尚未结束，已约 30 分钟没有活动，且没有进行其他工作。请到该会话的窗口检查这条命令。"
     },
     "work_blocked": {
-      "subject": "Work 被卡住：{work_ref}",
+      "subject": "Work 受阻：{work_ref}",
       "body": "{work_ref} 被承办人 {assignee} 声明阻塞。\n目标：{objective}\n等待理由：{reason}\n等待对象：{on}\n能解开的人：{who}\n先读 office_work_get，再决定改派、催办或取消。",
       "need": "解开这件 Work 的阻塞"
     },
     "work_blocked_unmanaged": {
-      "subject": "Work 被卡住：{work_ref}",
-      "body": "{project_ref} 有受阻的 Work，现在没有经理能接手（空缺、没额度或暂停收信）。请安排一位经理。",
-      "need": "给项目安排能接手的经理"
+      "subject": "Work 受阻：{work_ref}",
+      "body": "{project_ref} 有受阻的 Work，目前没有经理可以处理（岗位空缺、额度用尽或已暂停收信）。请指定一位经理。",
+      "need": "为该项目指定可处理的经理"
     },
     "work_still_blocked": {
       "subject": "阻塞仍未解除：{work_ref}",
@@ -129,8 +129,8 @@
     },
     "work_still_blocked_unmanaged": {
       "subject": "阻塞仍未解除：{work_ref}",
-      "body": "{work_ref} 的等待已到截止时间，仍被阻塞，现在没有经理能接手。请安排一位经理。",
-      "need": "给项目安排能接手的经理"
+      "body": "{work_ref} 的等待已超过截止时间，仍处于受阻状态，且目前没有经理可以处理。请指定一位经理。",
+      "need": "为该项目指定可处理的经理"
     },
     "work_delegated": {
       "subject": "请接手一处阻塞：{work_ref}",
@@ -144,65 +144,65 @@
     },
     "request_pending": {
       "subject": "申请待批：{ref}",
-      "body": "{applicant} 提了申请 {ref}。\n{item}：{target}\n理由：{reason}",
-      "need": "批准、拒绝，或转上一级"
+      "body": "{applicant} 提交了申请 {ref}。\n{item}：{target}\n理由：{reason}",
+      "need": "批准、拒绝或转交上一级"
     },
     "request_how": "\n用 office_request_decide 处理，request_ref={ref}，expected_version={version}。",
     "telegram": {
-      "paired": "连上了。给你的信和待批的申请会发到这里。",
-      "help": "回信：直接回复那封信。\n审批：点信下面的按钮。\n写给某个岗位：发 /contacts 打开通讯录，点一下就能写。记得地址，也可以直接发“@岗位 内容”。",
+      "paired": "连接成功。信件和待批申请将发送到这里。",
+      "help": "回信：直接回复对应的信件。\n审批：使用信件下方的按钮。\n写信：发送 /contacts 打开通讯录并选择岗位；也可以直接发送“@岗位 内容”。",
       "contacts": "通讯录",
       "office": "邮局",
-      "pick": "写给谁？点一下。",
+      "pick": "请选择收件人。",
       "manager": "经理",
       "vacant": "空缺",
-      "write": "写给 {to}：直接回复这条消息。",
-      "need": "需要：",
-      "approve": "同意",
+      "write": "写给 {to}：请直接回复此消息。",
+      "need": "请求事项：",
+      "approve": "批准",
       "refuse": "拒绝",
       "cancel": "取消",
       "confirm": "确认",
-      "confirm_approve": "要同意 {ref} 吗？想写原因，就直接回复这条消息。",
-      "confirm_refuse": "要拒绝 {ref} 吗？想写原因，就直接回复这条消息。",
-      "cancelled": "没有处理 {ref}。",
-      "continue": "让它继续",
-      "pause": "暂停这些 Work",
-      "confirm_continue": "要叫它继续吗？想带句话，就直接回复这条消息。",
-      "confirm_pause": "要暂停这些 Work 吗？想写原因，就直接回复这条消息。",
-      "undecided": "先不决定。",
-      "continue_done": "已经叫它继续。",
+      "confirm_approve": "是否批准 {ref}？如需说明原因，请直接回复此消息。",
+      "confirm_refuse": "是否拒绝 {ref}？如需说明原因，请直接回复此消息。",
+      "cancelled": "已取消操作，{ref} 仍待批。",
+      "continue": "继续执行",
+      "pause": "暂停相关 Work",
+      "confirm_continue": "是否通知该会话继续执行？如需附言，请直接回复此消息。",
+      "confirm_pause": "是否暂停相关 Work？如需说明原因，请直接回复此消息。",
+      "undecided": "已取消操作，尚未作出决定。",
+      "continue_done": "已通知该会话继续。",
       "pause_done": "已暂停：{works}。",
-      "pause_left": "等它审核的不能暂停：{works}。",
-      "done": "{ref} 已同意并执行。",
+      "pause_left": "以下 Work 正在等待该会话审核，无法暂停：{works}。",
+      "done": "{ref} 已批准并执行。",
       "refused": "{ref} 已拒绝。",
-      "pending": "已记下你的同意。{ref} 还有项没批完。",
-      "use_buttons": "请先点“同意”或“拒绝”。想写原因，就回复随后那条确认消息。",
-      "sent": "已发出。",
-      "text_only": "现在只认文字。"
+      "pending": "批准已记录。{ref} 仍有其他事项待批。",
+      "use_buttons": "请先选择“批准”或“拒绝”。如需说明原因，请回复随后的确认消息。",
+      "sent": "已发送。",
+      "text_only": "目前仅支持文字消息。"
     },
     "request_done": {
       "subject": "申请已批准：{ref}",
       "body": "{ref} 已由 {by} 批准并执行。",
-      "need": "接着做之前等批的事"
+      "need": "继续处理等待此批准的事项"
     },
     "request_refused": {
       "subject": "申请被拒绝：{ref}",
       "body": "{ref} 被 {by} 拒绝。原因：{reason}",
-      "need": "看原因，再决定怎么办"
+      "need": "查看原因并决定后续处理"
     },
     "request_items": {
       "holder": "任职",
-      "retire": "撤掉岗位",
+      "retire": "撤销岗位",
       "project": "新建项目",
       "project_archive": "归档或恢复项目",
-      "manager": "经理岗（管理项目）",
+      "manager": "经理岗位（管理项目）",
       "deactivate": "归档个人信箱（不撤销绑定或岗位权限）",
-      "unbind": "撤销别人的绑定",
+      "unbind": "会话下线",
       "pause": "暂停会话收信",
       "resume": "恢复会话收信",
       "broadcast": "全员广播",
-      "read_mail": "读信箱里点名的信",
-      "join": "开个人信箱",
+      "read_mail": "读取信箱中的指定信件",
+      "join": "开通个人信箱",
       "workspace": "登记工作区目录"
     },
     "position_duties": {
@@ -218,8 +218,8 @@
       "done": "已批准",
       "refused": "已拒绝",
       "withdrawn": "已撤回",
-      "revoked": "已收回",
-      "referred": "已转办"
+      "revoked": "已撤销",
+      "referred": "已转交"
     },
     "request_settled": {
       "subject": "申请{outcome}：{ref}",
@@ -285,60 +285,60 @@
       "need": "Review the current submission"
     },
     "delivery_unconfirmed": {
-      "subject": "Mail not received: {unit}",
-      "body": "Letter {ref} has waited 20 minutes and {unit} has not received it. Its session may be closed or out of quota. The letter stays in its inbox and is delivered once the session is back.",
-      "need": "Find out why it gets no mail"
+      "subject": "Letter not delivered: {unit}",
+      "body": "Letter {ref} has been waiting for 20 minutes and {unit} has not received it. Check whether the session is closed or out of quota. The letter stays in its inbox and is delivered automatically when the session resumes.",
+      "need": "Find out why the session is not receiving mail"
     },
     "delivery_unconfirmed_vacant": {
-      "subject": "Nobody holds the position: {unit}",
-      "body": "Letter {ref} has waited 20 minutes and nobody holds {unit}. Appoint someone and the letter is delivered.",
-      "need": "Appoint someone"
+      "subject": "Position vacant, letter not delivered: {unit}",
+      "body": "Letter {ref} has been waiting for 20 minutes because {unit} is vacant. It is delivered automatically once someone is appointed.",
+      "need": "Appoint someone to the position"
     },
     "delivery_unconfirmed_quota": {
-      "subject": "Out of quota, mail waiting: {unit}",
-      "body": "Letter {ref} has waited 20 minutes because {unit} is out of quota. It is delivered once quota returns.",
-      "need": "Wait for quota, or reassign urgent work"
+      "subject": "Out of quota, letter not delivered: {unit}",
+      "body": "Letter {ref} has been waiting for 20 minutes because {unit} is out of quota. It is delivered automatically once the quota resets.",
+      "need": "Wait for the quota to reset, or reassign urgent Work"
     },
     "delivery_unconfirmed_passed": {
       "subject": "Passed on to you: {title}",
-      "body": "{unit} has not received the alert below ({ref}) in 20 minutes, so it comes to you.\n\n{text}",
+      "body": "{unit} did not receive the following alert ({ref}) within 20 minutes, so it has been passed on to you.\n\n{text}",
       "need": "{need}"
     },
     "quota": {
       "subject": "Out of quota: {actor}",
-      "body": "{actor} is out of quota, so Office has paused its mail and keeps it. It is delivered once the session runs a turn again or someone resumes its mail in the App. Urgent Work can be reassigned."
+      "body": "{actor} is out of quota. Office has paused its mail and is keeping the letters. They are delivered automatically once the session completes a turn again or its mail is resumed in the App. Urgent Work can be reassigned."
     },
     "turn_failed": {
-      "subject": "Session stopped on an error: {actor}",
+      "subject": "Session stopped by an error: {actor}",
       "body": "{actor}'s turn failed and stopped{reason}."
     },
     "turn_interrupted": {
-      "subject": "Session interrupted, work unfinished: {actor}",
-      "body": "{actor}'s turn was interrupted; the cause is unknown."
+      "subject": "Session interrupted, Work unfinished: {actor}",
+      "body": "{actor}'s turn was interrupted. The cause is unknown."
     },
     "idle_work": {
-      "subject": "Stopped with work unfinished: {actor}",
-      "body": "{actor} has stopped without a word."
+      "subject": "Session stopped, Work unfinished: {actor}",
+      "body": "{actor} has stopped without giving a reason."
     },
     "session_alert": {
-      "body": "Work it can do now: {works}.\nDecide whether it carries on or the Work is put on hold. A session answers this letter with office_coord_respond, choice continue or pause; in the App or on the phone, use the buttons under the letter. You can also write to it.",
-      "need": "Have it carry on, or pause the Work",
+      "body": "Work the session can continue now: {works}.\nDecide whether it should continue or the Work should be paused. A session answers this letter with office_coord_respond, choice continue or pause; in the App or on the phone, use the buttons below the letter. You can also write to the session.",
+      "need": "Decide whether to continue or pause the Work",
       "none": "none"
     },
     "open_work": {
       "note": "Still open in your name. If one can move on now, carry on with it. Before you end the turn, settle the rest: done, deliver it with office_work_publish final=true; waiting, office_work_update action=wait with on=the person or Work ID; no longer needed, cancel it or tell whoever assigned it. Stop with unsettled Work you could be doing and an alert goes out after 15 minutes."
     },
     "session_continue": {
-      "subject": "Please carry on",
-      "body": "{by} asks you to carry on. Work you can do now: {works}.\nNote: {reason}",
-      "need": "Carry on with what you have"
+      "subject": "Please continue",
+      "body": "{by} asks you to continue. Work you can do now: {works}.\nNote: {reason}",
+      "need": "Continue your open Work"
     },
     "session_paused": {
-      "reason": "Put on hold by {by} after a stop. Lift the wait to carry on."
+      "reason": "Paused by {by} after the session stopped. Clear the wait to continue."
     },
     "tool_stall": {
-      "subject": "May be stuck: {actor}",
-      "body": "{actor} has a command that has not finished and has shown no activity for about half an hour; it is doing nothing else. You can look at that command in its window."
+      "subject": "Session may be unresponsive: {actor}",
+      "body": "{actor} has a command that has not finished and has shown no activity for about 30 minutes. The session is doing nothing else. Check the command in its window."
     },
     "work_blocked": {
       "subject": "Work blocked: {work_ref}",
@@ -347,8 +347,8 @@
     },
     "work_blocked_unmanaged": {
       "subject": "Work blocked: {work_ref}",
-      "body": "{project_ref} has blocked Work and no manager can take it now: vacant, out of quota or paused. Arrange one.",
-      "need": "Arrange a manager who can take this project"
+      "body": "{project_ref} has blocked Work, and no manager is available to handle it (vacant, out of quota or mail paused). Appoint a manager.",
+      "need": "Appoint a manager for this project"
     },
     "work_still_blocked": {
       "subject": "Still blocked: {work_ref}",
@@ -357,8 +357,8 @@
     },
     "work_still_blocked_unmanaged": {
       "subject": "Still blocked: {work_ref}",
-      "body": "{work_ref} is still blocked past its deadline and no manager can take it now. Arrange one.",
-      "need": "Arrange a manager who can take this project"
+      "body": "{work_ref} is still blocked past its deadline, and no manager is available to handle it. Appoint a manager.",
+      "need": "Appoint a manager for this project"
     },
     "work_delegated": {
       "subject": "Please unblock: {work_ref}",
@@ -371,65 +371,65 @@
       "need": "Unblock this Work"
     },
     "request_pending": {
-      "subject": "Request to decide: {ref}",
-      "body": "{applicant} filed {ref}.\n{item}: {target}\nReason: {reason}",
-      "need": "Approve, refuse or pass up"
+      "subject": "Request pending: {ref}",
+      "body": "{applicant} submitted request {ref}.\n{item}: {target}\nReason: {reason}",
+      "need": "Approve, reject or pass to the next level"
     },
     "request_how": "\nUse office_request_decide with request_ref={ref}, expected_version={version}.",
     "telegram": {
-      "paired": "Connected. Letters and requests for you arrive here.",
-      "help": "To answer a letter, reply to it.\nTo decide a request, use its buttons.\nTo write to a position: send /contacts and tap it. If you know the address, send \"@position message\".",
+      "paired": "Connected. Letters and pending requests are sent here.",
+      "help": "Reply: answer the letter directly.\nApprove: use the buttons below the letter.\nWrite: send /contacts and choose a position, or send \"@position message\".",
       "contacts": "Contacts",
       "office": "Office",
-      "pick": "Who do you want to write to?",
+      "pick": "Choose a recipient.",
       "manager": "manager",
       "vacant": "vacant",
       "write": "To write to {to}, reply to this message.",
-      "need": "Needed: ",
+      "need": "Action: ",
       "approve": "Approve",
-      "refuse": "Refuse",
+      "refuse": "Reject",
       "cancel": "Cancel",
       "confirm": "Confirm",
       "confirm_approve": "Approve {ref}? To give a reason, reply to this message.",
-      "confirm_refuse": "Refuse {ref}? To give a reason, reply to this message.",
-      "cancelled": "{ref} was left undecided.",
-      "continue": "Carry on",
-      "pause": "Pause the Work",
-      "confirm_continue": "Have it carry on? To add a note, reply to this message.",
+      "confirm_refuse": "Reject {ref}? To give a reason, reply to this message.",
+      "cancelled": "Cancelled. {ref} is still pending.",
+      "continue": "Continue",
+      "pause": "Pause Work",
+      "confirm_continue": "Ask the session to continue? To add a note, reply to this message.",
       "confirm_pause": "Pause this Work? To give a reason, reply to this message.",
-      "undecided": "Left undecided.",
-      "continue_done": "Told to carry on.",
-      "pause_done": "On hold: {works}.",
-      "pause_left": "Waiting for its review, cannot be put on hold: {works}.",
-      "done": "{ref} approved and carried out.",
-      "refused": "{ref} refused.",
-      "pending": "Your approval is recorded; {ref} still has items to decide.",
-      "use_buttons": "Press Approve or Refuse first. To give a reason, reply to the message that follows.",
+      "undecided": "Cancelled. No decision was made.",
+      "continue_done": "The session has been asked to continue.",
+      "pause_done": "Paused: {works}.",
+      "pause_left": "Awaiting this session's review, so cannot be paused: {works}.",
+      "done": "{ref} was approved and executed.",
+      "refused": "{ref} was rejected.",
+      "pending": "Your approval is recorded. {ref} still has items pending.",
+      "use_buttons": "Choose Approve or Reject first. To give a reason, reply to the confirmation message that follows.",
       "sent": "Sent.",
-      "text_only": "Only text works for now."
+      "text_only": "Only text messages are supported."
     },
     "request_done": {
       "subject": "Request approved: {ref}",
-      "body": "{by} approved {ref} and it was carried out.",
+      "body": "{ref} was approved by {by} and executed.",
       "need": "Continue what was waiting for this approval"
     },
     "request_refused": {
-      "subject": "Request refused: {ref}",
-      "body": "{by} refused {ref}. Reason: {reason}",
-      "need": "Read the reason and decide what next"
+      "subject": "Request rejected: {ref}",
+      "body": "{ref} was rejected by {by}. Reason: {reason}",
+      "need": "Review the reason and decide on next steps"
     },
     "request_items": {
       "holder": "Appointment",
-      "retire": "Close a position",
+      "retire": "Retire a position",
       "project": "New project",
       "project_archive": "Archive or restore a project",
-      "manager": "Manager position (runs the project)",
+      "manager": "Manager position (manages the project)",
       "deactivate": "Archive a personal mailbox (bindings and positions stay)",
-      "unbind": "Revoke someone's binding",
+      "unbind": "Take a session offline",
       "pause": "Pause a session's mail",
       "resume": "Resume a session's mail",
       "broadcast": "Broadcast to everyone",
-      "read_mail": "Read the named letters in a mailbox",
+      "read_mail": "Read specified letters in a mailbox",
       "join": "Open a personal mailbox",
       "workspace": "Register a workspace folder"
     },
@@ -444,9 +444,9 @@
     },
     "request_outcomes": {
       "done": "approved",
-      "refused": "refused",
+      "refused": "rejected",
       "withdrawn": "withdrawn",
-      "revoked": "taken back",
+      "revoked": "revoked",
       "referred": "passed on"
     },
     "request_settled": {

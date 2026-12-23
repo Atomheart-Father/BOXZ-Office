@@ -82,6 +82,57 @@ func groupedByHost<T>(_ all: [T], harness: (T) -> String?) -> [HostGroup<T>] {
     return order.map { HostGroup(name: $0, items: map[$0] ?? []) }
 }
 
+/// 会话的“…”菜单：宿主页的卡片和这个人的抽屉用同一份。`shown` 是已经摆在旁边的信箱，不用再列。
+struct SessionMenu: View {
+    @ObservedObject var desk: DeskModel
+    let thread: HostThread
+    let shown: [String]
+
+    var body: some View {
+        BoxMenu(title: tr("会话操作", "Session actions"), rows: rows) { active in
+            Image(systemName: "ellipsis").frame(width: 28, height: 24)
+                .foregroundStyle(active ? Theme.paper : Theme.ink)
+                .background(active ? Theme.ink : .clear, ignoresSafeAreaEdges: [])
+        }
+        HeldMark(desk: desk, key: "unbind:" + thread.primary.bindingID)
+    }
+
+    private var rows: [MenuRow] {
+        let personal = Set(thread.bindings.filter { $0.position == nil }.map(\.mailbox)).sorted()
+        var rows = (thread.positionAddresses + personal).filter { !shown.contains($0) }.map { address in
+            MenuRow(title: personal == [address] ? tr("个人信箱", "Personal inbox") : address) { desk.openSeat(address, mail: personal.contains(address)) }
+        }
+        if !thread.sessionRef.isEmpty {
+            rows.append(MenuRow(title: tr("复制会话编号", "Copy session ID")) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(thread.sessionRef, forType: .string)
+            })
+        }
+        // Out of quota is the same stop with another reason, so it resumes the same way.
+        let held = thread.primary.paused || thread.primary.quotaBlocked
+        let pause = Intent.pauseMail(bindingID: thread.primary.bindingID, paused: !held)
+        rows.append(MenuRow(title: pause.title) { desk.submit(thread.pauseKey, pause) })
+        rows.append(MenuRow(title: tr("下线", "Take offline"), danger: true) {
+            desk.askOffline(title: tr("下线 · ", "Take offline · ") + thread.title, bindings: thread.bindings)
+        })
+        return rows
+    }
+}
+
+/// 收信停着没有，以及刚才那一下暂停 / 恢复的结果。
+struct SessionPause: View {
+    @ObservedObject var desk: DeskModel
+    let thread: HostThread
+    var body: some View {
+        if let held = mailPausedText(thread.primary) { Text(held).font(Theme.Font.small).foregroundStyle(Theme.bad) }
+        if case .done? = desk.actions[thread.pauseKey]?.phase {} else { ActionBox(desk: desk, key: thread.pauseKey) }
+    }
+}
+
+private extension HostThread {
+    var pauseKey: String { "pause:" + primary.bindingID }
+}
+
 /// 单个会话可有多个可独立收信的地址。
 private struct BindingCard: View {
     @ObservedObject var desk: DeskModel
@@ -103,22 +154,16 @@ private struct BindingCard: View {
                         mailbox(address, label: address)
                     }
                     ForEach(personal.filter { (desk.deliveryPending($0) ?? 0) > 0 }, id: \.self) { address in
-                        mailbox(address, label: tr("个人信箱", "Personal inbox"), secondary: true)
+                        mailbox(address, label: tr("个人信箱", "Personal inbox"), secondary: true, mail: true)
                     }
                 }
-                if let held = mailPausedText(binding) { Text(held).font(Theme.Font.small).foregroundStyle(Theme.bad) }
                 if binding.outdated {
                     Text(outdatedText).font(Theme.Font.small).foregroundStyle(Theme.ink2)
                 }
-                if case .done? = desk.actions[pauseKey]?.phase {} else { ActionBox(desk: desk, key: pauseKey) }
+                SessionPause(desk: desk, thread: thread)
             }
             Spacer(minLength: 0)
-            BoxMenu(title: tr("会话操作", "Session actions"), rows: actions(roles: roles, personal: personal)) { active in
-                Image(systemName: "ellipsis").frame(width: 28, height: 24)
-                    .foregroundStyle(active ? Theme.paper : Theme.ink)
-                    .background(active ? Theme.ink : .clear, ignoresSafeAreaEdges: [])
-            }
-            HeldMark(desk: desk, key: "unbind:" + binding.bindingID)
+            SessionMenu(desk: desk, thread: thread, shown: roles.isEmpty ? personal : roles)
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .overlay(Rectangle().strokeBorder(focused ? Theme.ink : Theme.wire,
@@ -126,42 +171,20 @@ private struct BindingCard: View {
         .id(thread.id)
     }
 
-    private var pauseKey: String { "pause:" + thread.primary.bindingID }
-
     private var outdatedText: String {
         switch thread.harness {
-        case "pi": tr("旧版邮局，输入 /\u{2060}reload 更新", "Old Office version, run /\u{2060}reload to update")   // keep the command on one line
-        case "opencode": tr("旧版邮局，重启 OpenCode 后台服务后更新", "Old Office version, restart the OpenCode service to update")
-        case "dsh": tr("旧版邮局，退出应用重开后更新", "Old Office version, quit and reopen the app to update")
-        default: tr("旧版邮局，重开窗口后更新", "Old Office version, reopen the window to update")
+        case "pi": tr("邮局版本过旧，请运行 /\u{2060}reload 更新", "Outdated Office version. Run /\u{2060}reload to update")   // keep the command on one line
+        case "opencode": tr("邮局版本过旧，请重启 OpenCode 后台服务", "Outdated Office version. Restart the OpenCode service to update")
+        case "dsh": tr("邮局版本过旧，请退出并重新打开应用", "Outdated Office version. Quit and reopen the app to update")
+        default: tr("邮局版本过旧，请重新打开窗口", "Outdated Office version. Reopen the window to update")
         }
     }
 
-    private func actions(roles: [String], personal: [String]) -> [MenuRow] {
-        var rows = roles.isEmpty ? [] : personal.map { address in
-            MenuRow(title: personal.count == 1 ? tr("个人信箱", "Personal inbox") : address) { desk.openSeat(address) }
-        }
-        if !thread.sessionRef.isEmpty {
-            rows.append(MenuRow(title: tr("复制会话编号", "Copy session ID")) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(thread.sessionRef, forType: .string)
-            })
-        }
-        // Out of quota is the same stop with another reason, so it resumes the same way.
-        let held = thread.primary.paused || thread.primary.quotaBlocked
-        let pause = Intent.pauseMail(bindingID: thread.primary.bindingID, paused: !held)
-        rows.append(MenuRow(title: pause.title) { desk.submit(pauseKey, pause) })
-        rows.append(MenuRow(title: tr("下线", "Take offline"), danger: true) {
-            desk.askOffline(title: tr("下线 · ", "Take offline · ") + thread.title, bindings: thread.bindings)
-        })
-        return rows
-    }
-
-    private func mailbox(_ address: String, label: String, secondary: Bool = false, sessionID: String? = nil) -> some View {
+    private func mailbox(_ address: String, label: String, secondary: Bool = false, mail: Bool = false, sessionID: String? = nil) -> some View {
         let delivery = deliveryText(desk.deliveryAutomatic(address), inFlight: desk.deliveryInFlight(address),
                                     unresolved: desk.deliveryUnresolved(address))
         let details = sessionID.map { $0 + "\n" + delivery } ?? delivery
-        return Button { desk.openSeat(address) } label: {
+        return Button { desk.openSeat(address, mail: mail) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label).font(secondary ? Theme.Font.small.weight(.semibold) : Theme.Font.rowTitle)
                     .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)

@@ -75,7 +75,6 @@ public struct ManagedResourceControl: Decodable, Sendable {
     public let canToggle: Bool
     public let blockedByGlobal: Bool?
     public let needsReconcile: Bool?
-    public var pendingGlobal: Bool? = nil
     public var pendingWorkspaces: [String]? = nil
     public var hostRelativeLaunch: Bool? = nil
 
@@ -88,26 +87,31 @@ public struct ManagedResourceControl: Decodable, Sendable {
     }
 }
 
-/// The one Office action for a managed resource. `apply` is the same-direction
-/// reconciliation of an already-registered intent; it must not turn into a
-/// Disable+Enable pair just because one native host has not received it yet.
+/// Turning a resource on or off. `expected` is what Office has on record, so asking for what is
+/// already on record writes it to the tools that do not have it yet.
 public struct NativeResourceAction: Sendable, Equatable {
-    public enum Kind: Sendable, Equatable { case apply, enable, disable }
-    public let kind: Kind
     public let enabled: Bool
     public let expected: Bool
+    public init(enabled: Bool, expected: Bool) { (self.enabled, self.expected) = (enabled, expected) }
 }
 
 public extension NativeResource {
-    var action: NativeResourceAction? {
+    /// 开或关全部工具。只在一部分工具里有时，两个方向都能点。
+    func action(on: Bool) -> NativeResourceAction? {
         guard let control = managedControl, control.canToggle else { return nil }
-        if control.needsReconcile == true {
-            return NativeResourceAction(kind: .apply, enabled: control.enabled,
-                                        expected: control.enabled)
-        }
-        let target = !control.enabled
-        return NativeResourceAction(kind: target ? .enable : .disable, enabled: target,
-                                    expected: control.enabled)
+        return NativeResourceAction(enabled: on, expected: control.enabled)
+    }
+
+    /// 只开关一个工具里的。
+    func action(on: Bool, host: String) -> NativeResourceAction? {
+        guard let row = hosts.first(where: { $0.host == host }), row.canToggle, let enabled = row.enabled, kind == "skill" else { return nil }
+        return NativeResourceAction(enabled: on, expected: enabled)
+    }
+
+    /// 全部工具现在是开、是关；只在一部分工具里有 = nil。
+    var state: Bool? {
+        if kind == "mcp" { return managedControl?.needsReconcile == true ? nil : managedControl?.enabled }
+        switch spread { case .on: return true; case .off: return false; case .partly: return nil }
     }
 }
 
@@ -129,12 +133,27 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     public var hostSpecific: Bool? = nil
     public var unknownHosts: [NativeResourceUnknownHost]? = nil
     public var capability: String? = nil
+    /// Skill 自己写的用途；旧服务不返回 = nil。
+    public var description: String? = nil
+    /// 邮局里的会话打开过它几次、最近一次什么时候；没有记录 = nil。
+    public var used: SkillUse? = nil
 
     public var groupKey: String { groupId ?? id }
 
-    /// 名字里含有每个搜索词；“godot ui”也能找到 godot-ui。没填就都算。
+    /// 名字或用途里含有每个搜索词；“godot ui”也能找到 godot-ui。没填就都算。
     public func matches(_ query: String) -> Bool {
-        query.split(whereSeparator: \.isWhitespace).allSatisfy { name.localizedCaseInsensitiveContains($0) }
+        query.split(whereSeparator: \.isWhitespace).allSatisfy {
+            name.localizedCaseInsensitiveContains($0) || description?.localizedCaseInsensitiveContains($0) == true
+        }
+    }
+
+    /// 总开关管得到的工具里开了几个：全开、开了一部分、全关。工具自己能切换的、靠邮局链接的都算；两样都没有时才看全部。
+    public enum Spread: Sendable { case on, partly, off }
+    public var spread: Spread {
+        let switchable = hosts.filter { $0.canToggle || $0.linked != nil }
+        let known = (switchable.isEmpty ? hosts : switchable).compactMap(\.enabled)
+        if !known.contains(true) { return .off }
+        return known.contains(false) ? .partly : .on
     }
 
     /// 已安装、但这里切换不了的宿主；其余宿主照常切换。
@@ -148,6 +167,12 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     }
 }
 
+public struct SkillUse: Decodable, Sendable, Equatable {
+    public let at: Double
+    public let count: Int
+    public let host: String?
+}
+
 public struct NativeResourceInventory: Decodable, Sendable {
     public let items: [NativeResource]
     public let workspaceRefs: [String]
@@ -157,6 +182,8 @@ public struct NativeResourceInventory: Decodable, Sendable {
     public var workspacePaths: [String: String]? = nil
     /// 已登记但文件夹不在了的工作区：名 → 原路径；没有就不返回。
     public var missingWorkspaces: [String: String]? = nil
+    /// 从什么时候开始有 Skill 使用记录；还没有记录 = nil。
+    public var usedSince: Double? = nil
 
     public func items(ofKind kind: String) -> [NativeResource] {
         items.filter { $0.kind == kind }
@@ -289,7 +316,7 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     public let assignee: String
     public internal(set) var temporaryWorker = false
     public let reviewer: String
-    public let waiting: Bool
+    public internal(set) var waiting: Bool
     public let version: Int
     public internal(set) var summary: WorkSummary? = nil
     public internal(set) var recurrence: WorkRecurrence? = nil
@@ -297,6 +324,8 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     /// 搜索结果里：它属于哪件大 Work。
     public internal(set) var parent: String? = nil
     public var id: String { ref }
+    /// 全 App 只用这一个说法：在等，就不写“进行中”。
+    public var stateName: String { waiting ? tr("等待中", "Waiting") : state.displayName }
 }
 
 public struct WorkSummary: Sendable, Equatable {
@@ -340,8 +369,18 @@ public struct SubmissionSummary: Sendable, Equatable {
 }
 
 
+/// 承办人写下的等待。
+public struct WorkWait: Sendable, Equatable {
+    public let on: String
+    public let reason: String
+}
+
 public struct WorkDetail: Sendable, Equatable {
     public let row: WorkRow
+    /// 承办人自己写的：在等什么，为什么。
+    public let waitsFor: WorkWait?
+    /// 在等的别的 Work。大 Work 还有：它下面的小 Work 最后卡在哪几件，`objective` 写那件在等什么。
+    public let waits: [WorkRelation]
     public let acceptance: String
     public let createdAt: String
     public let current: SubmissionSummary?
@@ -387,7 +426,7 @@ public struct WorkRelation: Sendable, Equatable, Hashable {
 
     public var forwardLabel: String {
         switch kind {
-        case "waits_for": pending ? tr("在等", "Waiting for") : tr("等过", "Waited for")
+        case "waits_for": pending ? tr("等待", "Waiting for") : tr("曾等待", "Waited for")
         case "belongs_to": tr("属于", "Belongs to")
         case "based_on": tr("依据", "Based on")
         case "modifies": tr("修改", "Modifies")
@@ -399,7 +438,7 @@ public struct WorkRelation: Sendable, Equatable, Hashable {
     public var reverseLabel: String {
         switch kind {
         case "waits_for": tr("被等待", "Awaited by")
-        case "belongs_to": tr("下属", "Has child")
+        case "belongs_to": tr("包含", "Includes")
         case "modifies": tr("被修改", "Modified by")
         case "based_on": tr("被依据", "Basis of")
         case "references": tr("被参考", "Referenced by")
@@ -429,6 +468,8 @@ public struct PositionProfile: Sendable {
 
 public struct LetterPage: Sendable {
     public let text: String
+    /// 写信的人要对方做什么；没写就是空。
+    public let need: String
     public let digest: String
     public let nextCursor: Int?
 }
@@ -438,7 +479,7 @@ public struct OfficeReads: Sendable {
     public init(socket: OfficeSocket = OfficeSocket()) { self.socket = socket }
 
     public func nativeResources(project: String?, workspace: String?) -> Outcome<NativeResourceInventory> {
-        var args: [String: Any] = [:]
+        var args: [String: Any] = ["describe": true]
         args["project_ref"] = project
         args["workspace_ref"] = workspace
         return call(.resourceInventory, args) { result in
@@ -527,6 +568,7 @@ public struct OfficeReads: Sendable {
         else { params["state"] = state }
         params["assignee"] = assignee
         params["query"] = query
+        params["with_waits"] = true
         params["project_ref"] = projectRef
         params["cursor"] = cursor
         params["reviewable"] = reviewable
@@ -615,11 +657,18 @@ public struct OfficeReads: Sendable {
     public func workDetail(_ ref: String, history: Bool = true) -> Outcome<WorkDetail> {
         let section = history ? "history" : "summary"
         return call(.workGet, ["work_ref": ref, section: true]) { r in
-            guard let row = Self.workRow(r) else { return nil }
+            guard var row = Self.workRow(r) else { return nil }
+            let wait = r["waiting"] as? [String: Any]
+            let waits = (Self.relations(r["relations"]) ?? []).filter { $0.kind == "waits_for" && $0.pending }
+                + (r["small_waits"] as? [[String: Any]] ?? []).compactMap { small in
+                    (small["work"] as? String).map { WorkRelation(target: $0, kind: "belongs_to", objective: small["on"] as? String ?? "") }
+                }
+            if row.state == .active, !waits.isEmpty { row.waiting = true }
             let history = r["history"] as? [String: Any]
             let summary = r["summary"] as? [String: Any]
             let collaboration = (r["collaboration"] as? [[String: Any]])?.compactMap(Self.workRow)
-            return WorkDetail(row: row, acceptance: r["acceptance"] as? String ?? "",
+            return WorkDetail(row: row, waitsFor: wait.map { WorkWait(on: $0["on"] as? String ?? $0["raw"] as? String ?? "", reason: $0["reason"] as? String ?? "") }, waits: waits,
+                              acceptance: r["acceptance"] as? String ?? "",
                               createdAt: r["created_at"] as? String ?? "",
                               current: Self.submission(r["current_submission"]), final: Self.submission(r["final_submission"]),
                               latestFeedback: (r["latest_feedback"] as? [String: Any])?["reason"] as? String,
@@ -731,11 +780,12 @@ public struct OfficeReads: Sendable {
         return call(.letter, params) { r in
             guard let letter = r["letter"] as? [String: Any], letter["letter_id"] as? String == id,
                   let text = letter["body"] as? String, let digest = letter["body_sha256"] as? String else { return nil }
-            guard let page = letter["body_page"] else { return LetterPage(text: text, digest: digest, nextCursor: nil) }
+            let need = letter["need"] as? String ?? ""
+            guard let page = letter["body_page"] else { return LetterPage(text: text, need: need, digest: digest, nextCursor: nil) }
             guard let paging = page as? [String: Any], let more = paging["has_more"] as? Bool else { return nil }
             let next = paging["cursor"] as? Int
             if more, !(next.map { $0 > (cursor ?? 1) } ?? false) { return nil }
-            return LetterPage(text: text, digest: digest, nextCursor: more ? next : nil)
+            return LetterPage(text: text, need: need, digest: digest, nextCursor: more ? next : nil)
         }
     }
 
@@ -761,9 +811,9 @@ public struct OfficeReads: Sendable {
             }
             let code = frame["code"] as? String ?? ""
             if ["unknown", "outcome_unknown", "internal", "busy"].contains(code) {
-                return .unknown(detail: officeMessage(frame) ?? tr("后端报告结果未知", "The office reports the result as unknown"))
+                return .unknown(detail: officeMessage(frame) ?? tr("邮局报告结果未知", "Office reports the result as unknown"))
             }
-            guard !code.isEmpty else { return .unknown(detail: tr("答复既不是成功也不是拒绝", "Reply is neither success nor refusal")) }
+            guard !code.isEmpty else { return .unknown(detail: tr("答复状态无法识别", "Unrecognised reply status")) }
             let field = (frame["detail"] as? [String: Any])?["field"] as? String
             return .refused(code: code, message: officeMessage(frame) ?? "", field: field)
         }

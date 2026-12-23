@@ -124,7 +124,7 @@ public struct OfficeSocket: Sendable {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard connected == 0 else { return .notConnected(detail: tr("连不上 officed（\(String(cString: strerror(errno)))）", "Cannot reach officed (\(String(cString: strerror(errno))))")) }
+        guard connected == 0 else { return .notConnected(detail: tr("无法连接 officed（\(String(cString: strerror(errno)))）", "Cannot reach officed (\(String(cString: strerror(errno))))")) }
 
         // 从这里起，任何失败都是"未知"：请求可能已经到了对方。
         var sent = 0
@@ -150,7 +150,7 @@ public struct OfficeSocket: Sendable {
         }
         guard let end = reply.firstIndex(of: 0x0A) else { return .unknown(detail: tr("连接在答复前关闭", "Connection closed before reply")) }
         guard let obj = (try? JSONSerialization.jsonObject(with: reply[..<end])) as? [String: Any] else {
-            return .unknown(detail: tr("答复读不懂", "Reply not understood"))
+            return .unknown(detail: tr("无法解析答复", "Reply could not be parsed"))
         }
         return .ok(obj)
     }

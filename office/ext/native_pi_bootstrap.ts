@@ -4,7 +4,7 @@ import {sessionIdentity, piEndpointIdentity} from './office_pi_session.mjs';
 import {readDescriptor, createRoundClient, releaseVersion} from './office_round.mjs';
 import officePiTools from './office_pi_tools.ts';
 import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
-import {hostError, receiptRef, usageEntry} from './office_host.mjs';
+import {hostError, receiptRef, reportSkill, typedSkill, usageEntry} from './office_host.mjs';
 import {endpointHint, officeHome, sameEndpoint, temporaryWorker} from './office_socket.mjs';
 import {TOOL_NAMES} from './office_tool_spec.mjs';
 import TOOL_TEXT from './office_tool_text.json' with { type: 'json' };
@@ -146,6 +146,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     const turnId = currentTurnId;
     toolsInFlight.set(id, {turnId, v: 0, last: '', started: observe('tool_start', {turnId, nativeId: id,
       fields:{process_pid:process.pid, ...(typeof event?.toolName === 'string' ? {tool_name:event.toolName} : {})}})});
+    if (hostClient) reportSkill(hostClient, event?.toolName, event?.args, Date.now() / 1000, {turn_id:turnId, native_id:id});
   });
   on('tool_execution_update', (event: any) => {
     const id = String(event?.toolCallId || '');
@@ -178,6 +179,8 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     if (message?.role === 'toolResult') {
       finishTool(String(message.toolCallId || ''), Boolean(message.isError));
     }
+    if (message?.role === 'user' && hostClient)
+      reportSkill(hostClient, 'skill', typedSkill(message.content), Date.now() / 1000, {turn_id:currentTurnId || undefined});
     if (message?.role !== 'assistant') return;
     finalMessage = message;
     const at = Number.isFinite(message.timestamp) ? message.timestamp / 1000 : Date.now() / 1000;

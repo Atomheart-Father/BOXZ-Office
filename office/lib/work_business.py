@@ -22,7 +22,7 @@ from work_flow import (WORK_ACTIVE, WORK_SUBMITTED, WORK_DONE, WORK_CANCELLED,
                        _require_open, _bump, _is_holder)
 from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_dependencies, principals,
                            assignee_ready, can_replace_submission, can_review_submission,
-                           runnable_work, same_submitter, same_submitter_many)
+                           runnable_work, same_submitter, same_submitter_many, small_under_way)
 
 #: 大 Work 之间的关系。归属（`belongs_to`）和等待（`waits_for`）存在同一张表里，但各有自己的入口：
 #: 归属写 `parent_work_ref`，等待用 wait / continue。
@@ -75,7 +75,7 @@ def _review_mode(conn, reviewer, is_registered):
     return "reviewer", _resolve_person(conn, reviewer, "review", is_registered)
 
 
-def _require_independent_review(conn, assignee, reviewer, pending=None):
+def _require_independent_review(conn, assignee, reviewer, pending=None, *, temporary=False):
     if not reviewer:
         return
     people = responsible_people(conn, (reviewer, assignee))
@@ -83,6 +83,11 @@ def _require_independent_review(conn, assignee, reviewer, pending=None):
     if (assignee == reviewer or (holder and people[assignee] == holder)
             or (pending is not None and holder and same_submitter(
                 conn, pending['work_ref'], pending['sub_ref'], pending['submitted_by'], holder) is not False)):
+        if temporary:
+            raise ResultRefused("conflict", "临时工的结果会直接交回给你，由你检查。去掉 reviewer 再建一次；要请别人审核时才写",
+                                en="A temporary worker's result comes back to you to check. Create it again without"
+                                   " reviewer; name one only if someone else must review it.",
+                                reason_code="self_review")
         raise ResultRefused("conflict", "请指定独立的审核人，承办人和提交人不能自审",
                             en="Choose an independent reviewer. The assignee or submitter cannot review their own work.",
                             reason_code="self_review")
@@ -133,7 +138,7 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
         raise ResultRefused("conflict", "项目已归档", en="The project is archived", reason_code="project_archived")
     who = _resolve_person(conn, assignee, "assignee", is_registered)
     mode, reviewer = _review_mode(conn, review, is_registered)
-    _require_independent_review(conn, who, reviewer)
+    _require_independent_review(conn, who, reviewer, temporary=temporary)
     scopes = _scope_list(conn, prow, scope)
     state = WORK_PLANNED if planned else WORK_ACTIVE
     parent = _parent(conn, actor, parent_work_ref, manage)
@@ -470,10 +475,16 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
     elif summary:
         out["summary"] = _summary_many(conn, [work_ref])[work_ref]
         edges = out["relations"]["relations"] + out["relations"]["reversed"]        # the App shows what each link is
+        if row["state"] == WORK_ACTIVE:
+            readable = _other_readable(conn, actor, can_manage)
+            out["small_waits"] = [wait for wait in small_waits(conn, [work_ref]).get(work_ref, ()) if readable(wait["work"])]
+        waits = out.get("small_waits", [])
         titles = dict(conn.execute("SELECT work_ref, objective FROM work WHERE work_ref IN (SELECT value FROM json_each(?))",
-                                   (json.dumps([edge["work"] for edge in edges]),)).fetchall())
+                                   (json.dumps([link["work"] for link in edges + waits]),)).fetchall())
         for edge in edges:
             edge["objective"] = titles.get(edge["work"], "")
+        for wait in waits:
+            wait["on"] = wait["on"] or titles.get(wait["work"], "")
     if todo:
         out["todo"] = runnable_work(
             conn, actor, now_ts=now_ts, person=person, preview_limit=TODO_PREVIEW_LIMIT)
@@ -610,6 +621,25 @@ def _waiting(row):
     except ValueError:
         return {"raw": raw}
     return got if isinstance(got, dict) else {"raw": raw}
+
+
+def small_waits(conn, refs):
+    """Of these Work, those whose small Work under way all wait, and for what in the end: {work_ref: [{"work", "on"}]}.
+    `on` is what a small Work itself waits for; without it, `work` is the Work that others there wait for.
+
+    For the App only, and read off each time: reminders and wakes go by `work_runnable`, and nobody has to end
+    a wait that is over once one of the small Work moves on."""
+    small, out = small_under_way(conn, refs), {}
+    blocked = _open_dependencies(conn, [row["work_ref"] for row in small])
+    for big in {row["big"] for row in small}:
+        waits = {row["work_ref"]: _waiting(row) for row in small if row["big"] == big}
+        if all(wait or ref in blocked for ref, wait in waits.items()):
+            found = out[big] = {}
+            for ref, wait in waits.items():
+                if wait:
+                    found[ref] = wait.get("on") or wait.get("reason") or wait.get("raw")
+                found.update({other: None for other in blocked.get(ref, ()) if other not in waits})
+    return {big: [{"work": ref, "on": on} for ref, on in found.items()] for big, found in out.items()}
 
 
 def _sub_brief(conn, s, *, preview=False, file_match=None):
@@ -1315,10 +1345,10 @@ def _overview_roots(conn, visible, project_ref, *, include_revisions=True):
 
 
 @fields(role=optional(one_of(*LIST_ROLES)), limit=between(1, 200), top_level=BOOL, main_only=BOOL, reviewable=BOOL,
-        assignee=optional(TEXT))
+        with_waits=BOOL, assignee=optional(TEXT))
 def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20, cursor=None, top_level=False,
-              reviewable=False, summary=False, main_only=False, periodic=None, query=None, assignee=None, person=None, now_ts=None,
-              can_manage):
+              reviewable=False, summary=False, main_only=False, periodic=None, query=None, assignee=None, with_waits=False, person=None,
+              now_ts=None, can_manage):
     """我相关的 Work（服务端过滤 + 分页）。`role` 缺省 = assigned + review + managed。"""
     states = None
     if state is not None:
@@ -1468,6 +1498,12 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
                                      if row["work_ref"] in current_of else None),
               "version": row["version"]}
              for row, roles in page]
+    if with_waits:
+        # The App shows one state per Work, whatever it is that keeps it waiting.
+        active = [item["work_ref"] for item in items if item["state"] == WORK_ACTIVE and not item["waiting"]]
+        held = {*_open_dependencies(conn, active), *small_waits(conn, active)}
+        for item in items:
+            item["waiting"] = item["waiting"] or item["work_ref"] in held
     if query is not None and page_refs:
         # Says which hits are small Work, so a new step is not put under one of them.
         readable, shown = _other_readable(conn, actor, manage), {item["work_ref"]: item for item in items}

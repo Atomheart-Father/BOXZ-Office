@@ -36,6 +36,7 @@ struct Shell: View {
         .overlay { if let d = desk.offlineDraft { OfflineConfirm(desk: desk, draft: d) } }
         .animation(.easeOut(duration: 0.16), value: desk.drawer)
         .foregroundStyle(Theme.ink)
+        .disclosureGroupStyle(OfficeDisclosure())
         .id(desk.lang)
         .ignoresSafeArea()
     }

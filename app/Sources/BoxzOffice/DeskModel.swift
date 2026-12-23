@@ -30,6 +30,7 @@ enum Drawer: Equatable {
     case project(String)      // project_ref
     case work(String)         // work_ref
     case seat(String)         // 席位地址（@岗位 / 个人身份）：看它的信箱、给它写信
+    case resource(String, name: String)   // 资源页的一行
 }
 
 /// 宿主页"全部下线 / 下线"的确认框：先列出会下线的绑定，确认后逐个发。进行到哪一步，从每个绑定的 phase 推出来。
@@ -61,12 +62,8 @@ final class DeskModel: ObservableObject {
             if page == .work { queueMainWork(includeReviews: true) } else { load(needs(page)) }
         }
     }
-    /// Resources 页当前项目页签（nil = 全局）；启动参数取证也会先放这里。
-    @Published var resourcesProject: String?
-    /// 各范围上次读到的资源清单：再打开先显示它，新的读到就换掉。
-    var resourceInventories: [[String?]: NativeResourceInventory] = [:]
-    /// 顶栏 Refresh 在 Resources 页被手动点击时加一；页面据此扫描一次当前范围。
-    @Published var resourceRefresh = 0
+    /// Resources 页和它的抽屉。
+    lazy var resources = ResourcesModel(desk: self)
     /// Work 页当前项目页签（nil = 第一个项目）。
     @Published var workTab: String? {
         didSet { if page == .work && effectiveWorkTab(oldValue) != currentWorkTab { queueMainWork() } }
@@ -246,16 +243,16 @@ final class DeskModel: ObservableObject {
     /// 首轮之后先读好 Usage 和 Resources，第一次点开就有数。
     private func prefetch() async {
         let reads = self.reads
-        async let resources = Task.detached { reads.nativeResources(project: nil, workspace: nil) }.value
+        async let inventory = Task.detached { reads.nativeResources(project: nil, workspace: nil) }.value
         await read(Needs(usage: true))
-        if case .ok(let inventory) = await resources { resourceInventories[[nil, nil]] = inventory }
+        resources.remember(await inventory)
     }
 
     /// 顶栏 Refresh 的唯一入口：Resources 只走本页的显式扫描/清单读取，不等其它面板；
     /// 其它页仍走原来的只读刷新，且不会触发扫描。后台轮询、切页和切项目只调 `refresh()`。
     func refreshFromToolbar() async {
         if page == .resources {
-            resourceRefresh += 1
+            resources.scan()
             return
         }
         await refresh()
@@ -523,7 +520,7 @@ final class DeskModel: ObservableObject {
         switch drawer {
         case .seat(let a): n.mail = [a]
         case .work(let ref): n.work = ref
-        case .inbox, .project, nil: break
+        case .inbox, .project, .resource, nil: break
         }
         return n
     }
@@ -580,9 +577,15 @@ final class DeskModel: ObservableObject {
         workCollaborationSelected = last.collaboration
         drawer = last.drawer
     }
-    /// 一个人的抽屉停在 Work 页签；从 Work 返回时还在这里，重新打开才回到收件箱。
-    @Published var seatShowsWork = false
-    func openSeat(_ addr: String) { seatShowsWork = false; drawer = .seat(addr) }
+    /// 一个人的抽屉先看 Work；写着“信箱”的入口直接到收件箱。从 Work 返回时还在原来的页签。
+    @Published var seatShowsWork = true
+    var showsLetter = ""                // 截图用：一开始就展开的那封信
+    func openSeat(_ addr: String, mail: Bool = false) { seatShowsWork = !mail; drawer = .seat(addr) }
+
+    /// 正用这个信箱收信的在线会话。
+    func session(at address: String) -> HostThread? {
+        hosts.value?.threads.first { $0.carries(address) }
+    }
 
     /// 从组织页的"未分配"跳到宿主页对应的那张卡。
     func showOnHostPage(_ bindingID: String) {

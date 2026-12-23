@@ -3,13 +3,13 @@ import {lstatSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {captureRound, createRoundClient, isOwner, isTransient, isWakeTaken, readDescriptor, wakeMarker, wakeText} from './office_round.mjs';
-import {hostError} from './office_host.mjs';
+import {hostError, openedSkill} from './office_host.mjs';
 import {sameEndpoint} from './office_socket.mjs';
 
 export const good = x => x && typeof x === 'object' && x.ok !== false && !x.refused;
 export const nonempty = x => typeof x === 'string' && x.length > 0;
 
-async function observeHostEvent(client, event, hostPid) {
+export async function observeHostEvent(client, event, hostPid) {
   const {hook_event_name: hook, tool_use_id: toolId} = event;
   const turnId = event.turn_id ?? event.prompt_id;
   const ts = Number.isFinite(event.terminal_ts) ? event.terminal_ts :
@@ -17,7 +17,13 @@ async function observeHostEvent(client, event, hostPid) {
   if (hook === 'SessionEnd') return client.hostEvent('session_end', ts, {process_pid:hostPid});
   if (!nonempty(turnId)) return;
   const report = (kind, fields) => client.hostEvent(kind, ts, {turn_id:turnId, ...fields});
-  if (hook === 'UserPromptSubmit') return report('turn_start', {process_pid:hostPid});
+  if (hook === 'UserPromptSubmit') {
+    const started = await report('turn_start', {process_pid:hostPid});
+    // Typing $name in Codex, or /name in Claude below, opens a Skill without a tool call.
+    const typed = event.turn_id && /(?:^|[\s[])\$([a-z][\w:-]*)/.exec(event.prompt)?.[1];
+    if (typed) await report('skill_opened', {skill:openedSkill('skill', {name:typed})});
+    return started;
+  }
   if (hook === 'Interrupt') return report('turn_end', {outcome:'cancelled'});
   if (hook === 'Stop') {
     const ended = await report('turn_end', {outcome:'completed'});
@@ -27,6 +33,9 @@ async function observeHostEvent(client, event, hostPid) {
   if (hook === 'StopFailure') {
     return report('turn_end', {outcome:'failed', reason:event.error, ...hostError(event.error, event.last_assistant_message)});
   }
+  const skill = hook === 'UserPromptExpansion' ? openedSkill('skill', {name:event.command_name})
+    : hook === 'PostToolUse' ? openedSkill(event.tool_name, event.tool_input) : '';
+  if (skill) await report('skill_opened', {native_id:toolId, skill});
   if (event.tool_name !== 'Bash' || !nonempty(toolId) || event.tool_input?.run_in_background) return;
   if (hook === 'PreToolUse') return report('tool_start', {native_id:toolId, process_pid:hostPid, tool_name:event.tool_name});
   if (hook === 'PostToolUse' || hook === 'PostToolUseFailure')

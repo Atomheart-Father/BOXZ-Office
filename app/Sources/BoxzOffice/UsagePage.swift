@@ -10,13 +10,10 @@ struct UsagePage: View {
             PageTitle(title: Page.usage.title) { stats }
             PanelBody(panel: desk.threads) { page in
                 VStack(alignment: .leading, spacing: 0) {
-                    if page.threads.isEmpty { Text(tr("还没有用量", "No usage yet")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40) }
+                    if page.threads.isEmpty { Text(tr("暂无用量记录", "No usage recorded")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40) }
                     else {
                         hostStrip(groupedByHost(page.threads, harness: \.harness)).padding(.top, 34)
                         ThreadTable(desk: desk, threads: Self.ranked(page.threads)).padding(.top, 30)
-                        Text(tr("输入包含已记录的缓存读取。旧记录可能缺少缓存写入等分项。",
-                                "Input includes recorded cache reads. Older records may lack components such as cache writes."))
-                            .font(Theme.Font.sub).foregroundStyle(Theme.ink3).padding(.top, 12)
                     }
                 }
             }
@@ -56,7 +53,7 @@ struct UsagePage: View {
         if items.allSatisfy(\.isTemporary) { return tr("合计", "Total") }
         let n = items.filter(\.isThread).count, u = items.count - n
         let t = tr("\(n) 个会话", "\(n) \(pl(n, "session"))")
-        return u == 0 ? t : (n == 0 ? tr("\(u) 条找不到会话", "\(u) unbound \(pl(u, "record"))") : t + tr(" · \(u) 条找不到会话", " · \(u) unbound"))
+        return u == 0 ? t : (n == 0 ? tr("\(u) 条未关联会话", "\(u) unlinked \(pl(u, "record"))") : t + tr(" · \(u) 条未关联会话", " · \(u) unlinked"))
     }
 
     @ViewBuilder private var stats: some View {
@@ -104,7 +101,7 @@ private struct ThreadTable: View {
             HStack(spacing: 0) {
                 head(tr("会话", "SESSION"), nil, .leading)
                 head(tr("宿主", "HOST"), Self.wHost, .leading)
-                head(tr("入", "IN"), Self.wNum, .trailing)
+                head(tr("入", "IN"), Self.wNum, .trailing).help(tr("包含缓存读取", "Includes cache reads"))
                 head(tr("出", "OUT"), Self.wNum, .trailing)
                 head(tr("入+出", "IN+OUT"), Self.wNum, .trailing)
                 head(tr("缓存读取", "CACHE READ"), Self.wNum, .trailing)
@@ -113,16 +110,12 @@ private struct ThreadTable: View {
             .overlay(alignment: .bottom) { Rectangle().fill(Theme.ink).frame(height: Theme.Line.hair) }
             ForEach(online) { row($0, hosts: hosts ?? []) }
             if !offline.isEmpty {
-                Button { showsOffline.toggle() } label: {
-                    line(offline.map(\.cell)) {
-                        HStack(spacing: 8) {
-                            Image(systemName: showsOffline ? "chevron.down" : "chevron.right").font(Theme.Font.small)
-                            Text(tr("已下线的会话（\(offline.count)）", "Offline sessions (\(offline.count))")).font(Theme.Font.body)
-                        }
-                    } host: { Text("") }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).focusRing()
+                line(offline.map(\.cell)) {
+                    FoldRow(open: showsOffline) { showsOffline.toggle() } label: {
+                        Text(tr("已下线的会话（\(offline.count)）", "Offline sessions (\(offline.count))")).font(Theme.Font.body)
+                    }
+                } host: { Text("") }
+                .contentShape(Rectangle()).onTapGesture { showsOffline.toggle() }
                 if showsOffline { ForEach(offline) { row($0, hosts: []) } }
             }
         }

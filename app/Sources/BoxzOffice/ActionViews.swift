@@ -20,14 +20,14 @@ struct ActionBox: View {
                         switch a.phase {
                         case .refused(let code, _):
                             if case .decide(_, _, .approve) = a.intent, code == "invalid_request" {
-                                Text(tr("请申请人更正申请内容后重新提交。", "The applicant needs to correct and resubmit this request."))
+                                Text(tr("请申请人更正申请内容后重新提交。", "The applicant must correct and resubmit this request."))
                                     .font(Theme.Font.small).foregroundStyle(Theme.ink2)
                             } else if case .archive = a.intent {
                                 EmptyView()
                             } else if case .batchWindow = a.intent {
                                 EmptyView()
                             } else if case .periodic = a.intent {
-                                if let editAgain { BoxButton(title: tr("改后重发", "Edit and resend"), action: editAgain) }
+                                if let editAgain { BoxButton(title: tr("修改并重发", "Edit and resend"), action: editAgain) }
                             } else if case .takeover = a.intent {
                                 EmptyView()
                             } else if case .pauseMail = a.intent {
@@ -37,7 +37,7 @@ struct ActionBox: View {
                             } else if case .decide = a.intent, request == nil {
                                 EmptyView()                 // 申请已经不在名单里，没有可改的
                             } else {
-                                BoxButton(title: tr("改后重发", "Edit and resend")) { desk.reeditAction(key) }
+                                BoxButton(title: tr("修改并重发", "Edit and resend")) { desk.reeditAction(key) }
                             }
                         case .versionChanged: BoxButton(title: tr("重新读取", "Reload")) { desk.reloadAfterConflict(key) }    // 重新读取后，在新版本上由你重新决定
                         case .unknown, .notConnected: BoxButton(title: tr("重试", "Retry")) { desk.confirmAction(key) }
@@ -47,6 +47,7 @@ struct ActionBox: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))
             .padding(.top, 8)
@@ -59,14 +60,10 @@ struct ActionBox: View {
         if case .decide(let ref, let version, _) = a.intent, request?.ref != ref || request?.version != version {
             Text(tr("申请版本已变化，请重新读取", "The request changed; reload it")).font(Theme.Font.small)
         }
-        if case .archive(let id) = a.intent {
-            Text(tr("归档信件：", "Archive letter: ") + id + (a.subject.isEmpty ? "" : " · " + a.subject))
-                .font(Theme.Font.f14).fixedSize(horizontal: false, vertical: true)
-        }
         let cancelsWork = if case .cancelWork = a.intent { true } else { false }
         if cancelsWork {
             Text(a.subject).font(Theme.Font.f14).lineLimit(6).fixedSize(horizontal: false, vertical: true)
-            Text(tr("取消后不能重开。正在做的人会收到通知。", "It cannot be reopened. Whoever is working on it is told."))
+            Text(tr("取消后无法恢复，承办人将收到通知。", "This cannot be undone. The assignee will be notified."))
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3)
         }
         if let to = a.intent.recipient {
@@ -74,22 +71,22 @@ struct ActionBox: View {
             field(tr("主题", "Subject"), text: Binding(get: { desk.actions[key]?.subject ?? "" }, set: { desk.actions[key]?.subject = $0 }), lines: 1)
             let composing = if case .compose = a.intent { true } else { false }
             if composing {
-                BoxSegments(title: tr("这封信", "This letter"), selection: Binding(get: { desk.actions[key]?.kind ?? .request }, set: { desk.actions[key]?.kind = $0 }),
+                BoxSegments(title: tr("信件类型", "Letter type"), selection: Binding(get: { desk.actions[key]?.kind ?? .request }, set: { desk.actions[key]?.kind = $0 }),
                             options: LetterKind.allCases.map { ($0, $0.title) })
                 Text(a.kind.hint).font(Theme.Font.small).foregroundStyle(Theme.ink3)
             }
             if a.kind == .request {
-                field(composing ? tr("需要对方做什么（必填）", "What you need from them (required)")
-                                : tr("还要对方做什么（可不写）", "Anything else you need from them (optional)"),
+                field(composing ? tr("请求事项（必填）", "Requested action (required)")
+                                : tr("其他请求事项（选填）", "Further request (optional)"),
                       text: Binding(get: { desk.actions[key]?.need ?? "" }, set: { desk.actions[key]?.need = $0 }), lines: 1)
             }
         }
         if a.intent.needsText {
             let placeholder = switch a.intent {
             case .positionDuties: tr("每行一条职责", "One duty per line")
-            case .review: tr("退回原因（必填）", "Why you return it (required)")
-            case .decide, .cancelWork: tr("原因（可不写）", "Reason (optional)")
-            case .answerStop: tr("附言（可不写）", "Note (optional)")
+            case .review: tr("退回原因（必填）", "Reason for returning (required)")
+            case .decide, .cancelWork: tr("原因（选填）", "Reason (optional)")
+            case .answerStop: tr("附言（选填）", "Note (optional)")
             default: tr("正文（必填）", "Message (required)")
             }
             field(placeholder,
@@ -99,7 +96,7 @@ struct ActionBox: View {
         HStack(spacing: 8) {
             let title = if case .positionDuties = a.intent { a.intent.title } else { tr("确认\(a.intent.title)", "Confirm: \(a.intent.title)") }
             BoxButton(title: title, primary: true, disabled: !desk.book.canSend(key)) { desk.confirmAction(key) }
-            BoxButton(title: cancelsWork ? tr("不取消", "Keep it") : tr("取消", "Cancel")) { desk.cancelAction(key) }
+            BoxButton(title: cancelsWork ? tr("保留 Work", "Keep Work") : tr("取消", "Cancel")) { desk.cancelAction(key) }
         }
     }
 
@@ -121,9 +118,9 @@ struct PhaseLine: View {
         case .done(let d): Text(intent.doneText(d)).font(Theme.Font.f14)
         case .refused(let code, let message): line(tr("被拒绝  \(code)  \(message)", "Refused  \(code)  \(message)"), tone: Theme.bad)
         case .versionChanged(let v):       // 别人先动过：这一笔没有发生。不自动重发。
-            line(tr("版本已变", "Version changed") + (v.map { tr("（当前版本 \($0)）", "(current version \($0))") } ?? "") + tr("  这一笔没有发生", "  This one did not happen"), tone: Theme.bad)
+            line(tr("版本已变", "Version changed") + (v.map { tr("（当前版本 \($0)）", "(current version \($0))") } ?? "") + tr("  操作未执行", "  The action was not performed"), tone: Theme.bad)
         case .unknown(let d): line(tr("结果未知  \(d)", "Result unknown  \(d)"))
-        case .notConnected(let d): line(tr("未连接  \(d)  没有发出", "Not connected  \(d)  Not sent"))
+        case .notConnected(let d): line(tr("未连接  \(d)  未发送", "Not connected  \(d)  Not sent"))
         }
     }
     private func line(_ s: String, tone: Color = Theme.ink2) -> some View {
@@ -136,8 +133,8 @@ struct InboxTabs: View {
     @ObservedObject var desk: DeskModel
     var body: some View {
         HStack(spacing: 8) {
-            BoxButton(title: tr("给你的信", "Letters for you"), primary: desk.inboxTab == .letters) { desk.inboxTab = .letters }
-            BoxButton(title: tr("待批权限", "Pending approvals"), primary: desk.inboxTab == .requests) { desk.inboxTab = .requests }
+            BoxButton(title: tr("信件", "Letters"), primary: desk.inboxTab == .letters) { desk.inboxTab = .letters }
+            BoxButton(title: tr("待批申请", "Pending requests"), primary: desk.inboxTab == .requests) { desk.inboxTab = .requests }
         }
     }
 }
@@ -222,7 +219,7 @@ struct HeldMark: View {
     @ObservedObject var desk: DeskModel
     let key: String
     var body: some View {
-        if desk.book.isHeld(key) { Chip(text: tr("上一笔结果未知", "Previous result unknown"), style: .dashed) }
+        if desk.book.isHeld(key) { Chip(text: tr("上次操作结果未知", "Previous result unknown"), style: .dashed) }
     }
 }
 
@@ -253,17 +250,13 @@ private struct RequestRow: View {
             if !r.reason.isEmpty { Text(r.reason).font(Theme.Font.f14).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true) }
             if !r.details.isEmpty { Text(r.details.joined(separator: " · ")).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
             requestParameters(r)
-            if let body = r.body {
-                DisclosureGroup(tr("正文", "Body")) {
-                    Text(body).font(Theme.Font.f14).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
+            if let body = r.body { FoldingText(text: body).padding(.vertical, 4) }
             if canApprove {
                 ActionStart(desk: desk, key: key) {
-                    BoxButton(title: tr("同意", "Approve")) {
+                    BoxButton(title: tr("批准", "Approve")) {
                         desk.beginAction(key, .decide(ref: r.ref, version: r.version, decision: .approve))
                     }
-                    BoxButton(title: tr("拒绝", "Refuse")) {
+                    BoxButton(title: tr("拒绝", "Reject")) {
                         desk.beginAction(key, .decide(ref: r.ref, version: r.version, decision: .refuse))
                     }
                 }

@@ -35,7 +35,7 @@ struct SettingsPage: View {
                     row(tr("现任管理员", "Current admin"), sub: nil) { Text(adminHolderText).font(Theme.Font.body).foregroundStyle(Theme.ink2) }
                     row(tr("审批开关", "Approval switch"), sub: nil) {
                         HStack(spacing: 12) {
-                            Segmented(options: [("on", tr("在岗", "On duty")), ("off", tr("停用", "Off"))],
+                            Segmented(options: [("on", tr("启用", "On")), ("off", tr("停用", "Off"))],
                                       selection: Binding(get: { desk.adminApproval.value?.switchKey ?? "" }, set: { key in
                                           guard key != desk.adminApproval.value?.switchKey else { return }
                                           desk.beginAction("admin-approval", .adminApproval(enabled: key == "on"))
@@ -46,22 +46,18 @@ struct SettingsPage: View {
                     ActionBox(desk: desk, key: "admin-approval")
                     if desk.adminApproval.value?.hasApprover == false {
                         row(tr("管理员会话", "Admin session"), sub: nil) {
-                            Text(tr("请先让一个会话担任管理员", "Assign an admin session first"))
+                            Text(tr("请先指定管理员会话", "Assign an admin session first"))
                                 .font(Theme.Font.body).foregroundStyle(Theme.ink2)
                         }
                     }
                 }
                 section(tr("投递", "Delivery")) {
-                    row(tr("攒信时间", "Batch window"), sub: nil) {
+                    row(tr("合并投递时间", "Batch window"), sub: nil) {
                         if let current = desk.batchWindowSeconds {
                             batchWindowField(current)
                         } else {
                             Text(tr("当前不可用", "Unavailable")).font(Theme.Font.body).foregroundStyle(Theme.ink3)
                         }
-                    }
-                    if desk.batchWindowSeconds != nil {
-                        Text(tr("新信先攒这么久，再一起送。填 0 就马上送。", "New letters wait this long, then arrive together. Set to 0 to send at once."))
-                            .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 8)
                     }
                     ActionBox(desk: desk, key: batchAction)
                 }
@@ -101,25 +97,25 @@ struct SettingsPage: View {
         let model = host.isEmpty ? "" : (assistantDraft ?? profile.model).trimmingCharacters(in: .whitespacesAndNewlines)
         let effort = host.isEmpty ? "" : assistantEffortDraft ?? profile.effort
         let waiting = desk.book.unresolved[assistantAction]
-        row(tr("宿主", "Host"), sub: nil) {
+        row(tr("默认宿主", "Default host"), sub: nil) {
             let missing = host.isEmpty || desk.assistantHosts.contains(host) ? [] : [host]
             BoxPicker(title: tr("宿主", "Host"), selection: Binding(get: { host }, set: { value in
                 assistantHostDraft = value
                 assistantDraft = value == profile.host ? profile.model : ""
                 assistantEffortDraft = value == profile.host ? profile.effort : ""
             }), options: [("", tr("关闭", "Off"))] + desk.assistantHosts.map { ($0, hostName($0)) }
-                + missing.map { ($0, hostName($0) + tr("（未安装）", " (uninstalled)")) })
+                + missing.map { ($0, hostName($0) + tr("（未安装）", " (not installed)")) })
             .disabled(waiting != nil)
         }
         if !host.isEmpty {
-            row(tr("模型", "Model"), sub: nil) {
+            row(tr("默认模型", "Default model"), sub: nil) {
                 TextField(["pi", "opencode", "dsh"].contains(host) ? "provider/model" : tr("模型 ID", "Model ID"), text: Binding(get: { assistantDraft ?? profile.model },
                                                          set: { assistantDraft = $0 }))
                     .textFieldStyle(.plain).font(Theme.Font.mono).padding(8).frame(width: 270)
                     .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
                     .disabled(waiting != nil)
             }
-            row(tr("思考强度", "Thinking level"), sub: nil) {
+            row(tr("默认思考强度", "Default thinking level"), sub: nil) {
                 let levels = ["low", "medium", "high", "xhigh", "max"]
                 BoxPicker(title: tr("思考强度", "Thinking level"),
                           selection: Binding(get: { effort }, set: { assistantEffortDraft = $0 }),
@@ -127,10 +123,6 @@ struct SettingsPage: View {
                               + (levels + (effort.isEmpty || levels.contains(effort) ? [] : [effort])).map { ($0, $0) })
                     .disabled(waiting != nil)
             }
-        }
-        if !host.isEmpty {
-            Text(tr("这里是默认。它没额度时，项目经理派活可以另指定一个。模型没有这档思考强度，就用最接近的。", "This is the default. If it runs out of quota, a project manager can name another one. If the model lacks this thinking level, the nearest one is used."))
-                .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 8)
         }
         HStack {
             Spacer()
@@ -157,13 +149,13 @@ struct SettingsPage: View {
                 get: { batchDraft?.text ?? String(current) },
                 set: { batchDraft = (batchDraft?.expected ?? current, $0) }
             ))
-            .accessibilityLabel(tr("攒信秒数", "Batch window in seconds"))
+            .accessibilityLabel(tr("合并投递时间（秒）", "Batch window in seconds"))
             .textFieldStyle(.plain).font(Theme.Font.mono)
             .multilineTextAlignment(.trailing)
             .padding(8).frame(width: 88)
             .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
             .disabled(waiting != nil)
-            Text(tr("秒", "sec")).font(Theme.Font.body).foregroundStyle(Theme.ink2)
+            Text(tr("秒（0 为立即投递）", "sec (0 = immediately)")).font(Theme.Font.body).foregroundStyle(Theme.ink2)
             if desk.book.isHeld(batchAction), let waiting {
                 BoxButton(title: tr("查看未决操作", "View unresolved save")) {
                     desk.beginAction(batchAction, waiting.intent)

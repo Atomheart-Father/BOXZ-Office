@@ -133,8 +133,8 @@ def _recorded_unlink(path):
     observer.observe(path, before, None)
 
 
-# Adapter capability subset for native Skills (MCP adapters live in host_discovery.HOSTS).
-HOSTS = ("codex", "claude", "pi", "opencode")
+# The hosts whose own setting can turn one Skill off (MCP adapters live in host_discovery.HOSTS).
+HOSTS = ("codex", "claude", "pi", "opencode", "agy")
 NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
 JSONC_COMMENTS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/')
 
@@ -288,6 +288,12 @@ class Control:
                 data["skills"] = [pattern for pattern in filters if pattern != entry]
             elif entry not in filters:
                 filters.append(entry)
+        elif self.family == "agy-skill":
+            names = data.setdefault("exclude", [])
+            while self.name in names:
+                names.remove(self.name)
+            if not enabled:
+                names.append(self.name)
         else:
             data.setdefault("mcpServers", {}).setdefault(self.name, {})["enabled"] = enabled
         if render:
@@ -319,7 +325,8 @@ class Control:
                 self.change(raw, deepcopy(data), enabled, render=False)
             else:
                 key = {"claude-skill": "skillOverrides",
-                       "oc-skill": "policies", "oc-mcp": "policies", "pi-skill": "skills"}.get(family, "mcpServers")
+                       "oc-skill": "policies", "oc-mcp": "policies", "pi-skill": "skills",
+                       "agy-skill": "exclude"}.get(family, "mcpServers")
                 self.change(raw, {key: deepcopy(data[key])} if key in data else {}, enabled, render=False)
             return True
         except (OSError, TypeError, AttributeError, ValueError):
@@ -362,11 +369,15 @@ def home_configs():
     claude = location("CLAUDE_CONFIG_DIR", user / ".claude")
     pi = location("PI_CODING_AGENT_DIR", user / ".pi/agent")
     oc = location("XDG_CONFIG_HOME", user / ".config") / "opencode"
+    agy = user / ".gemini/config"
     return {
         "codex": (codex, codex / "config.toml", [user / ".agents/skills", codex / "skills"]),
         "claude": (claude, (claude if os.environ.get("CLAUDE_CONFIG_DIR") else user) / ".claude.json", [claude / "skills"]),
         "pi": (pi, pi / "mcp.json", [user / ".agents/skills", pi / "skills"]),
         "opencode": (oc, _oc_config(oc), [claude / "skills", user / ".agents/skills", oc / "skills"]),
+        # Antigravity 1.6.2: a name in `exclude` here also hides a Skill found in ~/.agents/skills or in a project.
+        "agy": (agy, agy / "skills.json", [user / ".agents/skills", agy / "skills",
+                                      user / ".gemini/skills", user / ".gemini/antigravity-cli/skills"]),
     }
 
 
@@ -421,6 +432,7 @@ def _project_configs(root):
         "pi": (root / ".pi/mcp.json", [root / ".agents/skills", root / ".pi/skills"]),
         "opencode": (_oc_project_config(root), [root / ".claude/skills", root / ".agents/skills", root / ".opencode/skills"]),
         "dsh": (None, [root / ".dsh/skills", root / ".agents/skills"]),
+        "agy": (root / ".agents/skills.json", [root / ".agents/skills", root / ".agent/skills"]),
     }
 
 
@@ -471,8 +483,14 @@ def workspace_skill_sources(workspace_map, installed, read, paths):
     return sources
 
 
+def _skill_entries(data):
+    """The `skills` setting of Pi and OpenCode: a list, or OpenCode's older {"paths": [...]}, which it still reads."""
+    skills = data.get("skills")
+    return _array(skills.get("paths") if isinstance(skills, dict) else skills)
+
+
 def _configured_paths(data, root, *, strict=False):
-    for entry in _array(data.get("skills")):
+    for entry in _skill_entries(data):
         if isinstance(entry, str) and entry and not entry.startswith(("-", "!", "http:", "https:")):
             try:
                 path = Path(entry.removeprefix("+")).expanduser()
@@ -483,6 +501,15 @@ def _configured_paths(data, root, *, strict=False):
             yield path if path.is_absolute() else root / path
 
 
+def _stated(front, key):
+    """One text a SKILL.md header states: plain, quoted, or folded over several lines."""
+    found = re.search(rf"(?m)^{key}[ \t]*:[ \t]*(.*(?:\n[ \t]+.*)*)", front)
+    text = " ".join(re.sub(r"^[>|][+-]?\d*(?=\s|$)", "", found[1]).split()) if found else ""
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].replace("\\\"", '"') if text[0] == '"' else text[1:-1].replace("''", "'")
+    return text.strip() or None
+
+
 def skill_header(path):
     """The name and description a SKILL.md states, each None when missing."""
     try:
@@ -491,8 +518,7 @@ def skill_header(path):
     except (OSError, UnicodeError):
         header = ""
     front = header.split("\n---", 1)[0] if header.startswith("---\n") else ""
-    found = [re.search(rf"(?m)^{key}\s*:\s*(\S.*)$", front) for key in ("name", "description")]
-    return tuple(match and match[1].strip() for match in found)
+    return _stated(front, "name"), _stated(front, "description")
 
 
 def _oc_deny(action, name):
@@ -524,11 +550,27 @@ def _oc_skill_control(global_data, local_data, workspace, config, root, name, de
     return enabled, controller
 
 
+def _agy_excludes(entry, folder):
+    """A bare name is the folder's name; one with a slash is the end of its path."""
+    return isinstance(entry, str) and (str(folder).endswith(entry) if "/" in entry else entry == folder.name)
+
+
 def dsh_home():
     user_dsh = user_home() / ".dsh"
     root = Path(os.environ["DSH_HOME"]).expanduser() if os.environ.get("DSH_HOME") else user_dsh
     isolated = os.environ.get("OFFICE_TEST_ROOT")
     return user_dsh if isolated and not root.resolve().is_relative_to(Path(isolated).resolve()) else root
+
+
+def _dsh_reads_all(root):
+    """DSH uses every Skill in its folders. Someone may have listed exceptions in its patch file, which Office cannot weigh."""
+    patch = root / "profiles" / (os.environ.get("DSH_PROFILE") or "desktop") / "cordis.patch.yml"
+    try:
+        return "excludedSkills" not in patch.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except (OSError, UnicodeError):
+        return False
 
 
 def inventory_facts(workspace, writable, read=None, *, installed=None, paths=None, skill_name=None):
@@ -540,8 +582,10 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
     listed_skill = cache(lambda path: skill_header(path)[1])
     installed = host_discovery.installed() if installed is None else installed
     global_configs = home_configs()
+    dsh_reads_all = False
     if installed.get("dsh"):
         dsh = dsh_home()
+        dsh_reads_all = _dsh_reads_all(dsh)
         global_configs["dsh"] = (dsh, None, [dsh / "skills", user_home() / ".agents/skills"])
     project_configs = _project_configs(workspace) if workspace else {}
     global_index = global_config_index() if workspace and writable else (frozenset(), frozenset())
@@ -561,7 +605,7 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
                 _, nested_data = read(nested)
                 local_data = {**local_data, **nested_data,
                               "policies": [*_array(nested_data.get("policies")), *_array(local_data.get("policies"))],
-                              "skills": [*_array(local_data.get("skills")), *_array(nested_data.get("skills"))]}
+                              "skills": [*_skill_entries(local_data), *_skill_entries(nested_data)]}
                 oc_layers = True
         settings = config_root / "settings.json"
         local_settings = workspace / ".claude/settings.local.json" if workspace else settings
@@ -590,6 +634,8 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
                 continue
             if not listed_skill(real):
                 continue
+            if host == "agy" and path not in user_skills and not real.is_relative_to(resolve(workspace)):
+                continue  # In a project it ignores a link that leads out of it.
             enabled, control = True, None
             if host == "codex":
                 rules = _object(global_data.get("skills")).get("config", [])
@@ -615,8 +661,13 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
                 allowed = not matching or matching[-1].get("effect") != "deny"
                 enabled, control = _oc_skill_control(global_data, local_data, workspace, local, config_root, name, allowed)
             elif host == "dsh":
-                # The native roots prove discovery, but not the host's effective policy.
-                enabled = None
+                enabled = True if dsh_reads_all else None
+            elif host == "agy":
+                lists = [_array(data.get("exclude")) for data in ((global_data, local_data) if workspace else (global_data,))]
+                hits = [entry for entry in sum(lists, []) if _agy_excludes(entry, path.parent)]
+                enabled = not hits
+                if NAME.fullmatch(name) and set(hits) <= {name} and not (workspace and name in lists[0]):
+                    control = Control(local, workspace or config_root, "agy-skill", name)
             else:
                 project_skill = path not in user_skills
                 profile = pi_project if project_skill else pi_settings
@@ -634,6 +685,8 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
                 if (not workspace or project_skill) and not patterned and (enabled or set(denies) == {f"-{path}"}):
                     cfg = workspace / ".pi/settings.json" if workspace else config_root / "settings.json"
                     control = Control(cfg, workspace or config_root, "pi-skill", name, str(path))
+            if host in groups[str(real)] and path.parent.is_symlink():
+                continue  # It sees the folder itself too; a link to it is not a second copy.
             groups[str(real)][host] = (name, path, enabled, None if oc_layers else control)
 
     output, controls, facts = [], {}, {}

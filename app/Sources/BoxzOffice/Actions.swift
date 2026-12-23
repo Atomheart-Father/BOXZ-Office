@@ -205,7 +205,7 @@ extension Intent {
     func doneText(_ d: WriteDone) -> String {
         switch self {
         case .adminApproval(let enabled):
-            return enabled ? tr("管理员审批已开启", "Admin approval enabled") : tr("管理员审批已停用", "Admin approval disabled")
+            return enabled ? tr("管理员审批已启用", "Admin approval enabled") : tr("管理员审批已停用", "Admin approval disabled")
         case .batchWindow(let seconds, _):
             let saved = d.facts["batch_window_seconds"].flatMap(Int.init) ?? seconds
             return tr("已保存 · \(saved) 秒", "Saved · \(saved) seconds")
@@ -216,15 +216,15 @@ extension Intent {
             if d.facts["already_decided"] == "true" {
                 switch d.state {
                 case "done": return tr("申请已批准，无需再次处理", "Already approved") + v
-                case "refused": return tr("申请已被拒绝", "Already refused") + v
+                case "refused": return tr("申请已被拒绝", "Already rejected") + v
                 default: return tr("申请已结清", "Request already closed") + v
                 }
             }
             switch d.state {
-            case "done": return tr("已同意并执行", "Approved and executed") + v
-            case "refused": return tr("已拒绝", "Refused") + v
-            case "pending": return tr("已记下你的同意，申请仍待批（还有项没批完）", "Your approval is recorded; the request is still pending (items remain)") + v
-            default: return tr("后端已受理", "Accepted by the office") + v + (d.state.map { " · \($0)" } ?? "")
+            case "done": return tr("已批准并执行", "Approved and executed") + v
+            case "refused": return tr("已拒绝", "Rejected") + v
+            case "pending": return tr("批准已记录。该申请仍有其他事项待批", "Your approval is recorded. Other items in this request are still pending") + v
+            default: return tr("邮局已受理", "Accepted by Office") + v + (d.state.map { " · \($0)" } ?? "")
             }
         case .reply, .compose:
             return tr("已发出", "Sent") + (d.facts["letter_id"].map { " · \($0)" } ?? "")
@@ -233,8 +233,8 @@ extension Intent {
         case .takeover:
             return tr("已接手，后续由你负责", "Taken over; you are now responsible")
         case .answerStop(_, let pause):
-            return pause ? tr("已暂停它承办的 Work，这些不会再提醒", "Its own Work is on hold; no more alerts for it")
-                         : tr("已经叫它继续", "Told to carry on")
+            return pause ? tr("已暂停该会话承办的 Work，不再发送相关提醒", "The session's Work is paused. No further alerts will be sent")
+                         : tr("已通知该会话继续", "The session has been asked to continue")
         case .archiveCompleted:
             guard let count = d.facts["archived_count"].flatMap(Int.init) else { return tr("归档已完成", "Archiving completed") }
             return tr("已归档 \(count) 封", "Archived \(count) \(pl(count, "letter"))")
@@ -243,8 +243,8 @@ extension Intent {
         case .unbind:
             switch d.state {
             case "done": return tr("已下线", "Offline")
-            case "pending": return tr("已提交，等人批准", "Submitted, waiting for approval")
-            default: return tr("后端已受理", "Accepted by the office") + (d.state.map { " · \($0)" } ?? "")
+            case "pending": return tr("已提交，等待批准", "Submitted, awaiting approval")
+            default: return tr("邮局已受理", "Accepted by Office") + (d.state.map { " · \($0)" } ?? "")
             }
         case .pauseMail(_, let paused):
             return paused ? tr("已暂停收信", "Mail paused") : tr("已恢复收信", "Mail resumed")
@@ -256,8 +256,8 @@ extension Intent {
             return tr("周期 Work 已保存", "Recurring Work saved") + (d.facts["work_ref"].map { " · \($0)" } ?? "")
         case .review(_, _, let dec):
             let v = d.version.map { tr(" · 版本 \($0)", " · version \($0)") } ?? ""
-            if dec == .return { return tr("已退回，Work 回到进行中", "Returned; Work is Active again") + v }
-            return (d.state == "Done" ? tr("已通过，Work 已完成", "Accepted; Work is Done") : tr("已通过这一份，Work 回到进行中", "This submission accepted; Work is Active again")) + v
+            if dec == .return { return tr("已退回，Work 恢复为进行中", "Returned; Work is Active again") + v }
+            return (d.state == "Done" ? tr("已通过，Work 已完成", "Accepted; Work is Done") : tr("本次提交已通过，Work 恢复为进行中", "Submission accepted; Work is Active again")) + v
         }
     }
 }

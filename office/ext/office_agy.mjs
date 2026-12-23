@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { openNativeEndpoint, sameEndpoint } from "./office_socket.mjs";
 import { createRoundClient, isTransient, releaseVersion } from "./office_round.mjs";
 import { createWakeLoop, writeReceiptStore } from "./office_wake_loop.mjs";
-import { hostError, httpStatus, receiptRef, usageEntry } from "./office_host.mjs";
+import { hostError, httpStatus, receiptRef, reportSkill, usageEntry } from "./office_host.mjs";
 
 export const AGY_SESSION_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const sha256Text = (text) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -589,7 +589,7 @@ export function createAgyAdapter({
 	}
 
 	// A command's call stays open until the command ends, even one AGY moved to the background.
-	function reportTool(session, turnId, { sessionUpdate, toolCallId, status, kind, name }) {
+	function reportTool(session, turnId, { sessionUpdate, toolCallId, status, kind, name, rawInput }) {
 		const ended = status === "completed" || status === "failed";
 		if (typeof toolCallId !== "string" || !toolCallId || (!ended && sessionUpdate !== "tool_call")) return;
 		const at = eventSeconds();
@@ -597,6 +597,8 @@ export function createAgyAdapter({
 			turn_id: turnId, native_id: toolCallId,
 			...(ended ? { outcome: status === "completed" ? "ok" : "error" } : { process_pid: acpPid(), tool_name: kind || name }),
 		}));
+		if (!ended) enqueue(session, () => session.attached
+			&& reportSkill(session.attached.client, kind || name, rawInput, at, { turn_id: turnId, native_id: toolCallId }));
 	}
 
 	function handleAcpMessage(msg, pendingClientRequests) {

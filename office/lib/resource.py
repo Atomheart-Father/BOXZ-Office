@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import time
+from collections import Counter
 from functools import cache
 from pathlib import Path
 
@@ -25,6 +26,25 @@ def _save_mcp_pending(conn, key, workspaces):
                      (key, json.dumps(sorted(workspaces))))
     else:
         conn.execute("DELETE FROM meta WHERE k=?", (key,))
+
+
+#: One row per Skill name: when it was first and last opened, how often, and in which tool last.
+_SKILL_USE_PREFIX = "skill.used:"
+
+
+def record_skill_use(conn, name, *, ts, host):
+    row = conn.execute("SELECT v FROM meta WHERE k=?", (_SKILL_USE_PREFIX + name,)).fetchone()
+    use = json.loads(row[0]) if row else {"first": ts, "at": ts, "count": 0}
+    if ts >= use["at"]:
+        use.update(at=ts, **({"host": host} if host else {}))
+    use.update(first=min(ts, use["first"]), count=use["count"] + 1)
+    conn.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                 (_SKILL_USE_PREFIX + name, json.dumps(use)))
+
+
+def _skill_uses(conn):
+    return {key.removeprefix(_SKILL_USE_PREFIX): json.loads(value) for key, value in conn.execute(
+        "SELECT k,v FROM meta WHERE k GLOB ?", (_SKILL_USE_PREFIX + "*",))}
 
 
 def _same_file(left, right):
@@ -65,6 +85,19 @@ def _skill_source(row):
             path = Path(source)
             return path.parent if path.name == "SKILL.md" else path
     return None
+
+
+def _only_copies(rows, installed, linked):
+    """用户自己的 Skill 里只有一份、又不是每个工具都看得到的。Claude 账号同步来的由 Claude 增删，不往别处放。"""
+    synced = (Path(native_resources.managed_global_dirs()[1]) / "synced").resolve()
+    names = Counter(row["name"] for row in rows)
+    everyone = {host for host in managed_skills.HOSTS if installed.get(host)}
+    for row in rows:
+        source = _skill_source(row)
+        if source is None or names[row["name"]] > 1 or synced in source.resolve().parents:
+            continue
+        if row["name"] in linked or everyone - {host["host"] for host in row["hosts"]}:
+            yield source.resolve()
 
 
 def _spare(row):
@@ -483,8 +516,8 @@ class ResourceOperations:
 
     def _shared_native_control(self, row, controls, writable):
         """Give one native Skill identity a single switch over its installed hosts."""
-        # DSH publishes discovery facts only. The native switch still controls the hosts
-        # whose settings Office knows how to write. Managed links retain their own switch.
+        # DSH uses whatever is in its folders, with no switch of its own Office can rely on.
+        # Managed links retain their own switch.
         hosts = [host for host in row["hosts"] if host["host"] != "dsh"]
         # A host whose setting cannot be written stays out; the others still switch together.
         members = {host["host"]: controls[(row["id"], host["host"])][1]
@@ -509,8 +542,11 @@ class ResourceOperations:
         # Source discovery stays independent of the manifest: a real workspace
         # original remains visible to its authorized manager. Only links whose
         # ownership is proven by the manifest are recovered as managed sources.
+        scope = managed_skills._targets(workspace)[0]
+        office_links = managed_skills._owned_map(home).get(scope, {})
+        own = set(_only_copies(rows, installed, office_links)) if workspace is None else ()
         managed, skill_controls = managed_skills.inventory(
-            home, workspace, writable, installed=installed, sources=sources, native_rows=rows)
+            home, workspace, writable, installed=installed, sources=sources, native_rows=rows, own=own)
         controls.update(skill_controls)
         for row in managed:
             # 链接状态（Office 管的开关）与宿主原生有效状态（宿主规则）分开呈现；
@@ -525,9 +561,8 @@ class ResourceOperations:
                 else:
                     host["enabled"] = False if not host["linked"] else None
         # 只有规范身份相同才去重；同名不同原件保留原生行与控制。
-        owned = {row["id"] for row in managed}
-        links = {link for paths in managed_skills._owned_map(home).get(managed_skills._targets(workspace)[0], {}).values()
-                 for link in paths}
+        owned = {row["id"]: row for row in managed}
+        links = {link for paths in office_links.values() for link in paths}
         merged, natives = [], {}
         for row in rows:
             # 邮局自己建的链接由链接开关管，宿主装的那份才有原生开关。
@@ -535,8 +570,20 @@ class ResourceOperations:
                             if row["id"] not in owned or str(Path(host["source"]).parent) not in links]
             natives[row["id"]] = native = self._shared_native_control(row, controls, writable)
             if row["id"] in owned:
+                mine = row["hosts"] if own and _skill_source(owned[row["id"]]).resolve() in own else []
                 for host in native_resources.HOSTS:
-                    controls.pop((row["id"], host), None)
+                    if not any(host == seen["host"] for seen in mine):
+                        controls.pop((row["id"], host), None)
+                if mine:  # 本来就看得到的工具照用自己的开关，其余的靠邮局的链接；总开关两样一起管
+                    both = {host["host"]: host for host in (*owned[row["id"]]["hosts"], *mine)}
+                    owned[row["id"]]["hosts"] = [both[host] for host in managed_skills.HOSTS if host in both]
+                    _, control = controls.get((row["id"], "shared"), (False, None))
+                    if native and isinstance(control, managed_skills.ManagedControl):
+                        control.natives = [native]
+                else:  # 项目里的链接管不到的工具（Antigravity 只认全局），自己看得到的照实列出
+                    listed = {host["host"] for host in owned[row["id"]]["hosts"]}
+                    owned[row["id"]]["hosts"] += [{**host, "can_toggle": False} for host in row["hosts"]
+                                                  if host["host"] not in listed]
             else:
                 if native:
                     controls[row["id"], "shared"] = row["managed_control"]["enabled"], native
@@ -550,17 +597,24 @@ class ResourceOperations:
             scan_out.update(skill_scan)
         return sorted(merged, key=lambda row: (row["kind"], row["name"].lower(), row["id"])), controls
 
-    def resource_inventory(self, actor, *, project_ref=None, workspace_ref=None):
+    def resource_inventory(self, actor, *, project_ref=None, workspace_ref=None, describe=False):
+        """`describe` adds what a person needs to judge a Skill: what it says it is for and when it was last opened."""
         skill_scan = {"candidates": 0, "compared": 0, "bytes": 0, "elapsed_ms": 0, "groups": []}
         with self._txn(read_only=True) as conn:
             workspace, refs, selected, writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
             discover = self._runs_office(conn, actor)
             pending = _mcp_pending(conn)
             missing = self._missing_workspaces(conn, project_ref, refs)
+            used = _skill_uses(conn) if describe else {}
         rows = []
         if workspace is not None or project_ref is None:
             rows, _ = self._resource_catalog(workspace, writable, discover_sources=discover,
                                              scan_out=skill_scan)
+        for row in rows if describe else ():
+            if row["kind"] == "skill":
+                source = _skill_source(row)
+                row["description"] = source and native_resources.skill_header(source / "SKILL.md")[1]
+                row["used"] = used.get(row["name"])
         for row in rows:
             if row["kind"] != "mcp" or row["id"] not in pending:
                 continue
@@ -574,7 +628,8 @@ class ResourceOperations:
                 row["managed_control"]["pending_global"] = True
         return {"items": rows, "workspace_refs": list(refs), "workspace_paths": {ref: str(root) for ref, root in refs.items()},
                 "workspace_ref": selected, "shared_workspace": bool(workspace and not writable),
-                **({"missing_workspaces": missing} if missing else {}), "skill_scan": skill_scan}
+                **({"missing_workspaces": missing} if missing else {}), "skill_scan": skill_scan,
+                **({"used_since": min((use["first"] for use in used.values()), default=None)} if describe else {})}
 
     def _missing_workspaces(self, conn, project_ref, present):
         """Registered folders that are no longer there: the App can only repoint or remove them."""
@@ -793,8 +848,8 @@ class ResourceOperations:
                 failed = {host: str(value).partition(": ")[2] or str(value)
                           for host, value in (getattr(control, "warnings", None) or {"": exc}).items()}
                 detail = "; ".join(f"{host}: {text}" if host else text for host, text in failed.items())
-                raise self.CoreError("conflict", f"没有改动，原来的设置都在。原因：{detail}",
-                                     en=f"Nothing changed; the previous settings are intact. Reason: {detail}") from exc
+                raise self.CoreError("conflict", f"未作任何更改，原设置保持不变。原因：{detail}",
+                                     en=f"No changes were made; the previous settings are unchanged. Reason: {detail}") from exc
             except (self.CoreError, sqlite3.Error, OSError, TypeError, AttributeError, ValueError,
                     managed_skills.NameConflict) as exc:
                 raise unknown() from exc

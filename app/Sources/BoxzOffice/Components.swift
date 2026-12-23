@@ -100,7 +100,7 @@ func pendingDeliveryText(_ count: Int?) -> String {
 }
 
 func deliveryText(_ count: Int?, inFlight: Int?, unresolved: UnresolvedDelivery?) -> String {
-    let pending = count.map { tr("可自动待投 \($0)", "Automatic pending: \($0)") } ?? tr("可自动待投 未知", "Automatic pending: unknown")
+    let pending = count.map { tr("待自动投递 \($0)", "Queued for delivery: \($0)") } ?? tr("待自动投递 未知", "Queued for delivery: unknown")
     let handoff = inFlight.map { tr(" · 交接中 \($0)", " · In handoff: \($0)") } ?? tr(" · 交接中 未知", " · In handoff: unknown")
     guard let unresolved else { return pending + handoff + tr(" · 未决 未知", " · Unresolved: unknown") }
     guard unresolved.count > 0 else { return pending + handoff + tr(" · 未决 0", " · Unresolved: 0") }
@@ -195,9 +195,12 @@ struct WorkRefButton: View {
     let action: () -> Void
 
     var body: some View {
-        let prefix = project + "/"
-        let title = ref.hasPrefix(prefix) ? String(ref.dropFirst(prefix.count)) : ref
-        BoxButton(title: title, action: action).accessibilityLabel(ref)
+        BoxButton(title: Self.short(ref, in: project), action: action).accessibilityLabel(ref)
+    }
+
+    /// 同一个项目里只写 W12；别的项目的写全。
+    static func short(_ ref: String, in project: String) -> String {
+        ref.hasPrefix(project + "/") ? String(ref.dropFirst(project.count + 1)) : ref
     }
 }
 
@@ -263,7 +266,7 @@ struct ReadAt: View {
     var body: some View {
         HStack(spacing: 12) {
             if let fact { Text(what ?? ""); Text(fact) }
-            if let t = desk.refreshedAt { Text(tr("读取于 ", "Read at ") + t.formatted(date: .omitted, time: .standard)) }
+            if let t = desk.refreshedAt { Text(tr("更新于 ", "Updated ") + t.formatted(date: .omitted, time: .standard)) }
         }
         .font(Theme.Font.small).foregroundStyle(Theme.ink3)
     }

@@ -454,6 +454,14 @@ def save(conn, key, value):
                  (key, json.dumps(value, ensure_ascii=False)))
 
 
+def ready(conn):
+    """The model of the temporary worker the user set up, or its host's name; None when there is none to send."""
+    profile = read(conn, PROFILE) or {}
+    if profile.get("host") and host_discovery.binary(profile["host"]):
+        return profile.get("model", "").rpartition("/")[2] or profile["host"]
+    return None
+
+
 class Assistant:
     def __init__(self, core, endpoint, rearm):
         self.core, self.endpoint, self.rearm = core, endpoint, rearm
@@ -520,8 +528,9 @@ class Assistant:
             profile = once_hosts.pick(worker, profile)
         executable = host_discovery.binary(profile["host"]) if profile.get("host") else None
         if not executable:
-            raise self.error("invalid_request", "请在 App 设置中选择已安装的宿主和模型",
-                             "Choose an installed host and model in App Settings")
+            raise self.error("invalid_request", "没有能用的临时工。这件自己做，或交给你自己的子代理。用户可以在 App 设置里选一个装好的宿主和模型",
+                             "No temporary worker is set up. Do this yourself or with your own subagent. "
+                             "The user can choose an installed host and model in App Settings")
         return profile, executable
 
     def one_workspace(self, scopes):

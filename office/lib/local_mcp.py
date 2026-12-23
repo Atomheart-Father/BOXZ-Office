@@ -47,6 +47,8 @@ def _definition(name, entry):
     env = entry.get("env") or entry.get("environment") or {}
     url = entry.get("url") or entry.get("serverUrl")
     stdio = isinstance(command, str) and command and "://" not in command
+    if stdio and managed_mcp.bare_launcher(command, args):
+        return None, "invalid"
     if (entry.get("bearer_token_env_var") or entry.get("env_vars") or not managed_mcp.scan_is_portable(
             command=command if isinstance(command, str) else "", args=args, env=env, headers=headers,
             url=url if not stdio and isinstance(url, str) else "")):

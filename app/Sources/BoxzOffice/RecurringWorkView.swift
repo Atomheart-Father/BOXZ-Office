@@ -4,7 +4,6 @@ import OfficeClient
 struct RecurringWorkSection: View {
     @ObservedObject var desk: DeskModel
     let project: String
-    @State private var historyOpen = false
     @State private var form: PeriodicForm?
     private var actionKey: String { "periodic-create:" + project }
 
@@ -15,11 +14,8 @@ struct RecurringWorkSection: View {
             ForEach(desk.periodicKeys(actionKey), id: \.self) { key in
                 PeriodicAttempt(desk: desk, key: key) { form = PeriodicForm(draft: $0) }
             }
-            DisclosureGroup(tr("已暂停和已结束", "Paused and ended"), isExpanded: $historyOpen) {
-                if historyOpen {
-                    RecurringWorkList(desk: desk, project: project, showingHistory: true)
-                        .padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
-                }
+            DisclosureGroup(tr("已暂停和已结束", "Paused and ended")) {
+                RecurringWorkList(desk: desk, project: project, showingHistory: true).frame(maxWidth: .infinity, alignment: .leading)
             }.font(Theme.Font.small)
         }
         .sheet(item: $form) {
@@ -48,7 +44,7 @@ private struct RecurringWorkList: View {
         VStack(alignment: .leading, spacing: 8) {
             if !showingHistory {
                 HStack {
-                    Text(tr("定时任务", "Scheduled Work")).font(Theme.Font.bodyBold)
+                    Text(tr("周期 Work", "Recurring Work")).font(Theme.Font.bodyBold)
                     Spacer()
                     if let create, page.value?.canSchedule == true {
                         BoxButton(title: tr("新建周期 Work", "New recurring Work"), action: create)
@@ -57,8 +53,8 @@ private struct RecurringWorkList: View {
             }
             PanelBody(panel: page) { result in
                 if result.items.isEmpty {
-                    Text(showingHistory ? tr("没有已暂停或已结束的任务", "No paused or ended tasks")
-                         : tr("没有运行中的定时任务", "No active scheduled Work"))
+                    Text(showingHistory ? tr("没有已暂停或已结束的周期 Work", "No paused or ended recurring Work")
+                         : tr("没有运行中的周期 Work", "No active recurring Work"))
                         .font(Theme.Font.small).foregroundStyle(Theme.ink3)
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
@@ -85,7 +81,7 @@ private struct RecurringWorkList: View {
 private func periodicStatus(_ row: WorkRow, _ recurrence: WorkRecurrence) -> String {
     if row.state != .active { return row.state.displayName }
     if recurrence.paused { return tr("已暂停", "Paused") }
-    if row.waiting { return tr("等待中", "Waiting") }
+    if row.waiting { return row.stateName }
     if let cycle = recurrence.active {
         return recurrence.overdue ? tr("第 \(cycle) 轮逾期未交付", "Run \(cycle) overdue") : tr("第 \(cycle) 轮进行中", "Run \(cycle) in progress")
     }
@@ -130,7 +126,7 @@ struct RecurringWorkDetails: View {
         let row = detail.row
         Sec(title: tr("周期 Work", "Recurring Work"))
         Text(periodicStatus(row, recurrence)).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-        if let issue = recurrence.lastIssue { ExpandableText(text: assistantTrouble(issue) ?? issue) }
+        if let issue = recurrence.lastIssue { FoldingText(text: assistantTrouble(issue) ?? issue) }
         if let evidence = recurrence.issueSubmission {
             Text(tr("当前异常证据 \(evidence)", "Current issue evidence \(evidence)"))
                 .font(Theme.Font.small).textSelection(.enabled)
@@ -164,7 +160,7 @@ struct RecurringWorkDetails: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(tr("第 \(result.cycle) 轮", "Run \(result.cycle)") + " · " + result.id)
                             .font(Theme.Font.mono).textSelection(.enabled)
-                        if !result.note.isEmpty { ExpandableText(text: result.note) }
+                        if !result.note.isEmpty { FoldingText(text: result.note) }
                         ForEach(result.files) { file in
                             SubmissionFileView(reads: desk.reads, subRef: result.id, file: file)
                         }
@@ -247,7 +243,7 @@ private struct RecurringWorkEditor: View {
                 .font(Theme.Font.h3Small)
             Form {
                 if row == nil {
-                    TextField(tr("每轮要做什么", "What to do each run"), text: $objective, axis: .vertical)
+                    TextField(tr("每轮任务内容", "Task for each run"), text: $objective, axis: .vertical)
                         .lineLimit(2...4)
                 }
                 picker(tr("承办", "Assignee"), $temporary,
@@ -255,22 +251,22 @@ private struct RecurringWorkEditor: View {
                 if !temporary {
                     TextField(tr("岗位地址", "Position address"), text: $assignee, prompt: Text("@team.assist"))
                 } else {
-                    TextField(tr("宿主和模型（不填用默认）", "Host and model (blank for the default)"), text: $temporaryHost,
+                    TextField(tr("宿主和模型（留空则使用默认）", "Host and model (leave blank for the default)"), text: $temporaryHost,
                               prompt: Text("codex gpt-5.5 high"))
-                    TextField(tr("工作区（项目有多个时填写）", "Workspace (for projects with multiple workspaces)"), text: $scope)
+                    TextField(tr("工作区（项目有多个工作区时必填）", "Workspace (required if the project has several)"), text: $scope)
                 }
                 picker(tr("执行频率", "Run cadence"), $cadence, cadences)
                 if cadence == .interval {
-                    TextField(tr("每隔多少秒", "Seconds between runs"), text: $seconds)
+                    TextField(tr("执行间隔（秒）", "Interval (seconds)"), text: $seconds)
                 } else {
                     if cadence == .weekly { dayPicker(tr("执行日", "Run day"), selection: $runDay) }
                     TextField(tr("执行时间", "Run time"), text: $runTime, prompt: Text("09:00"))
                 }
                 picker(tr("汇报频率", "Report cadence"), $reporting,
-                       [(.count, tr("每完成若干轮", "After a number of runs")), (.clock, tr("在指定时间", "At a scheduled time")),
+                       [(.count, tr("按完成轮数", "By number of runs")), (.clock, tr("按指定时间", "At a set time")),
                         (.exceptions, tr("仅报异常", "Exceptions only"))])
                 if reporting == .count {
-                    TextField(tr("每完成多少轮", "Completed runs per digest"), text: $count)
+                    TextField(tr("汇报间隔（轮）", "Runs per report"), text: $count)
                 } else if reporting == .clock {
                     dayPicker(tr("汇报日", "Report day"), selection: $reportDay, daily: true)
                     TextField(tr("汇报时间", "Report time"), text: $reportTime, prompt: Text("16:00"))

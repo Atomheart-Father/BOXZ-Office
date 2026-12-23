@@ -18,7 +18,7 @@ export function installClaudeHooks(config, executable = process.execPath, entry 
   const hooks = {...(config.hooks || {})};
   for (const [event, modes, matcher] of [
     // A wake ends its waiter, and a turn that fails or is interrupted has no Stop. So each turn starts one too.
-    ['SessionStart', ['wait']], ['UserPromptSubmit', ['observe', 'wait']], ['Stop', ['stop']],
+    ['SessionStart', ['wait']], ['UserPromptSubmit', ['observe', 'wait']], ['UserPromptExpansion', ['observe']], ['Stop', ['stop']],
     ['PreToolUse', ['observe'], 'Bash'], ['PostToolUse', ['observe']], ['PostToolUseFailure', ['observe'], 'Bash'],
     ['PostToolBatch', ['observe']], ['MessageDisplay', ['observe']], ['StopFailure', ['observe']], ['SessionEnd', ['observe']],
   ]) {

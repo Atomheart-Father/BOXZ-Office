@@ -11,12 +11,19 @@ from pathlib import Path
 import storage
 from delivery import due
 from lib import work_flow, work_result
-from lib.fields import BOOL, fields
+from lib.fields import BOOL, fields, one_of
 
 
 class HandoverOperations:
-    """交还与岗位绑定事实（在 Core 的显式契约上）；申请/审批本体已退役。"""
+    """申请从提交、核对、审批到执行和撤回，以及岗位交还（在 Core 的显式契约上）。"""
 
+    #: Every kind of request, with what its `params` may hold. A project takes what `_project_insert` takes.
+    _REQUEST_KINDS = {
+        "holder": {"target_session_ref"}, "manager": {"manager"}, "project": None, "project_archive": {"archived"},
+        "deactivate": set(), "retire": {"cancel_work"}, "unbind": {"target_generation"}, "pause": set(), "resume": set(),
+        "broadcast": {"body"}, "read_mail": {"letter_ids"}, "join": {"session_ref"},
+        "workspace": {"path", "project_ref", "expected_path", "remove"},
+    }
     _REQUEST_TIERS = {"manager": 0, "admin": 1, "user": 2}
 
     def _session_facts(self, conn, session_ref, actor=None):
@@ -217,6 +224,318 @@ class HandoverOperations:
         item = self._request_item(conn, row["kind"], row["position"], json.loads(row["params_json"]))
         return self._item_power(conn, actor, item, authority)
 
+    def request_create(self, actor, *, kind, reason, target=None, position=None, params=None,
+                       quotes=None, create=None, act_key, now_ts=None):
+        """有权当场执行，否则待批；每项审批、版本和重试都保存在同一申请。"""
+        self._check_actor(actor)
+        if kind not in self._REQUEST_KINDS:
+            raise self.CoreError("invalid_request", "kind 只能是 %s" % " / ".join(self._REQUEST_KINDS),
+                                 en="kind must be one of %s" % list(self._REQUEST_KINDS), field="kind")
+        appoint_self = kind == "holder" and target is None
+        if target is None and kind == "deactivate":
+            target = actor
+        elif target is None and kind in ("unbind", "pause", "resume"):
+            target = (self._pending_ctx_ctx() or {}).get("binding_id")
+        target = (actor if appoint_self else
+                  ((target if isinstance(target, str) else "") or (position if kind == "retire" else "") or "").strip())
+        target = target.removeprefix("@") if kind in ("retire", "read_mail", "project", "manager", "pause", "resume") else target
+        if not target:
+            raise self.CoreError("invalid_request", "target 必填", en="target is required", field="target")
+        reason = reason.strip() if isinstance(reason, str) else ""
+        if not reason:
+            raise self.CoreError("invalid_request", "reason 必填：批准的人要知道为什么",
+                                 en="reason is required", field="reason")
+        for field, value in (("params", params), ("create", create)):
+            if value is not None and not isinstance(value, dict):
+                raise self.CoreError("invalid_request", f"{field} 必须是对象",
+                                     en=f"{field} must be an object", field=field)
+        if create and kind != "holder":
+            raise self.CoreError("invalid_request", "create 仅用于岗位申请",
+                                 en="create is only for an appointment request", field="create")
+        if create:
+            spec, project = create.get("position", {}), create.get("project")
+            if not isinstance(spec, dict) or (project is not None and not isinstance(project, dict)):
+                raise self.CoreError("invalid_request", "create.position 和 create.project 须为对象",
+                                     en="create.position and create.project must be objects", field="create")
+            for name, got, known in (("create", create, ("position", "project")),
+                                     ("create.position", spec, ("project_ref", "manager", "duties", "reports_to")),
+                                     ("create.project", project or {}, ("name", "owner_ref", "workspace_refs", "description", "visibility"))):
+                unknown = sorted(got.keys() - set(known))
+                if unknown:
+                    hint = ('经理岗写成 {position:{project_ref:"prj-2", manager:true}}。', 'For a manager position: {position:{project_ref:"prj-2", manager:true}}.')
+                    hint = hint if "manager" in unknown else ("", "")
+                    raise self.CoreError("invalid_request", "%s 里没有这些字段：%s。可填：%s。%s" % (name, "、".join(unknown), "、".join(known), hint[0]),
+                                         en=("%s has no field %s. It takes %s. %s" % (name, ", ".join(unknown), ", ".join(known), hint[1])).strip(),
+                                         field=name, unknown=unknown)
+            project_ref = spec.get("project_ref")
+            if (not project and "project_ref" not in spec) or (
+                    project_ref is not None and (not isinstance(project_ref, str) or not project_ref.strip())):
+                raise self.CoreError("invalid_request", "请用 office_lookup 查项目编号并填 project_ref；组织岗位明确填 null",
+                                     en="Use office_lookup for the project reference, or set project_ref to null for an organization position",
+                                     field="create.position.project_ref")
+        rparams = dict(params or {})
+        if kind == "project":
+            self._validate_payload(self._project_insert, rparams, skip_first=2, satisfied=("owner_ref",))
+            if "owner_ref" in rparams or "now_ts" in rparams:
+                raise self.CoreError("invalid_request", "负责人由 target 指定", en="Specify the owner as target")
+        else:
+            unknown = sorted(rparams.keys() - self._REQUEST_KINDS[kind])
+            if unknown:
+                raise self.CoreError("invalid_request", "申请参数含未知字段", en="Unknown request parameters",
+                                     unknown=unknown)
+        if "cancel_work" in rparams and type(rparams["cancel_work"]) is not bool:
+            raise self.CoreError("invalid_request", "cancel_work 必须是布尔值", en="cancel_work must be a boolean",
+                                 field="cancel_work")
+        rparams["quotes"] = [q for q in (quotes or ()) if isinstance(q, dict)]
+        if create:
+            rparams["create"] = create
+            if project and project_ref:
+                raise self.CoreError("invalid_request", "到现有项目任职和新建项目请分两份申请",
+                                     en="Joining an existing project and creating a new one need two separate requests",
+                                     field="create", reason_code="two_requests")
+        payload = {"kind": kind, "position": position, "target": target,
+                   "params": rparams, "reason": reason}
+        with self._authority_lock():
+            with self._txn() as conn:
+                if appoint_self:
+                    ctx = self._pending_ctx_ctx()
+                    binding = ctx and conn.execute(
+                        "SELECT host_session_ref FROM bindings WHERE binding_id=?", (ctx["binding_id"],)).fetchone()
+                    session = binding and binding["host_session_ref"]
+                    if not session or rparams.get("target_session_ref", session) != session:
+                        raise self.CoreError("invalid_request", "申请本人上岗须从当前会话提交；指定接任人请填 target",
+                                             en="Apply from your current session or use target to name a successor",
+                                             reason_code="self_appointment_session_required")
+                    rparams["target_session_ref"] = session
+                replay, digest = self.storage.action_replay(
+                    conn, actor, "request.create", act_key, payload)
+                if replay is not None:
+                    return replay
+                applicant_person = self._request_operator(conn, actor)
+                now = self._now(now_ts)
+                pos = ""
+                if kind in ("holder", "retire"):
+                    pos = self._check_box_name(position.strip().removeprefix("@").strip()
+                                         if isinstance(position, str) else position, "position")
+                self._request_prepare(conn, actor, kind, pos, target, rparams, now_ts)
+                personal_join = kind == "join" and not rparams.get("rejoin_actor")
+                params_json = self.canonical_json(rparams)
+                dup = conn.execute(
+                    "SELECT request_ref, state, version FROM handover_requests WHERE applicant=? AND kind=? AND position=?"
+                    " AND to_ref=? AND params_json=? AND (state='pending' OR (state='done' AND ?))",
+                    (actor, kind, pos or target, target, params_json, 1 if create or personal_join else 0)).fetchone()
+                # The native entry already validated the candidate; joining issues only a new personal mailbox.
+                completing = personal_join and dup is not None and dup["state"] == "pending"
+                if dup is not None and not completing:    # 同一个申请重复提交，只算一次
+                    result = {"ok": True, "request_ref": dup["request_ref"], "state": dup["state"],
+                              "kind": kind, "target": target, "version": dup["version"], "duplicate": True}
+                    self.storage.record_action(conn, actor, "request.create", act_key, digest, result, now_ts)
+                    return result
+                if kind == "holder":
+                    if not create:
+                        self._require_appointment_position(conn, pos)
+                    elif project:
+                        self._validate_payload(self._project_insert, project, skip_first=2)
+                        owner = project["owner_ref"]
+                        if isinstance(owner, str) and owner.strip().removeprefix("@") == pos:
+                            if project_ref is not None or pos in self._governance_positions():
+                                raise self.CoreError("invalid_request", "新项目的经理岗不能已属于其他项目或担任组织管理员",
+                                                     en="The new project manager cannot belong to another project or be an organization administrator",
+                                                     reason_code="position_project_mismatch")
+                        else:
+                            self._check_project_owner(conn, owner)
+                        self._project_fields(**{k: v for k, v in project.items() if k not in ("description", "owner_ref", "now_ts")})
+                ref = dup["request_ref"] if completing else self._next_ref(conn, "handover_requests", "HR", "request_ref")
+                version = dup["version"] + 1 if completing else 1
+                authority = self._approval_authority(conn)
+                user = authority[0]
+                pausing = kind in ("pause", "resume")
+                own = (kind == "deactivate" and target == actor) or (
+                    pausing and self._request_person(conn, target) == actor) or ((kind == "unbind" or pausing) and conn.execute(
+                    "SELECT 1 FROM bindings WHERE binding_id=? AND actor=?", (target, actor)).fetchone())
+                power = "user" if personal_join or own else self._item_power(
+                    conn, actor, self._request_item(conn, kind, pos or target, rparams), authority)
+                execution = None
+                # 管理员批管理员自己的申请不算：转用户。暂停和恢复收信除外，管理员直接开关。
+                if power in ("manager", "user") or power and pausing:
+                    execution = self._request_execute(conn, actor, kind, pos, target, rparams, now, now_ts,
+                                                      "request-execute:%s" % ref)
+                elif kind == "project":
+                    self._check_project_owner(conn, target)
+                    self._project_fields(**{k: v for k, v in rparams.items() if k not in ("quotes", "description")})
+                state = "done" if execution is not None else "pending"
+                outcome = self.canonical_json({"applicant_person": applicant_person, **({"execution": execution, "by_user": actor == user} if execution else {})})
+                if completing:
+                    conn.execute(
+                        "UPDATE handover_requests SET state=?,updated_at=?,result_json=?,"
+                        " decided_by=?,decided_at=?,version=? WHERE request_ref=?",
+                        (state, now, outcome, actor, now, version, ref))
+                else:
+                    conn.execute(
+                        "INSERT INTO handover_requests(request_ref, kind, position, to_ref, params_json,"
+                        " reason, applicant, state, created_at, updated_at, result_json, decided_by, decided_at)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (ref, kind, pos or target, target, params_json, reason,
+                         actor, state, now, now, outcome,
+                         actor if execution else None, now if execution else None))
+                if execution is None:
+                    row = self._request_row(conn, ref)
+                    self._request_notify(conn, row, self._request_route(conn, row, authority)[1], now_ts)
+                result = {"ok": True, "request_ref": ref, "state": state,
+                          "kind": kind, "target": target, "version": version}
+                if execution is not None:
+                    result["executed"] = execution
+                self.storage.record_action(conn, actor, "request.create", act_key, digest, result, now_ts)
+                return result
+
+    @fields(decision=one_of("approve", "refuse", "escalate"))
+    def request_decide(self, actor, *, request_ref, decision, reason="", quotes=None,
+                       expected_version=None, act_key, now_ts=None):
+        """按现有权限、版本和事务决定申请；不能决定自己提交的申请。"""
+        with self._authority_lock():
+            self._check_actor(actor)
+            params = {"request_ref": request_ref, "decision": decision, "reason": reason or "",
+                      "expected_version": expected_version,
+                      "quotes": list(quotes) if isinstance(quotes, (list, tuple)) else None}
+            with self._txn() as conn:
+                replay, digest = self.storage.action_replay(
+                    conn, actor, "request.decide", act_key, params)
+                if replay is not None:
+                    return replay
+                self._request_operator(conn, actor)
+                row = self._request_row(conn, request_ref)
+                person = json.loads(row["result_json"] or "{}").get("applicant_person")
+                if self._request_is_own(conn, actor, row["applicant"], person):
+                    raise self.CoreError("unauthorized_attempt",
+                                          "不能决定自己的申请", en="you cannot decide your own request",
+                                          request_ref=request_ref, reason_code="own_request")
+                rparams = json.loads(row["params_json"] or "{}")
+                result = json.loads(row["result_json"] or "{}")
+                now = self._now(now_ts)
+                authority = self._approval_authority(conn)
+                power = self._request_power(conn, actor, row, authority)
+                if row["state"] != "pending":
+                    if not power:
+                        self._request_pending(row, request_ref)
+                    out = {"ok": True, "request_ref": request_ref, "state": row["state"], "version": row["version"],
+                           "already_decided": True, "decided_by": row["decided_by"]}
+                    self.storage.record_action(conn, actor, "request.decide", act_key, digest, out, now_ts)
+                    return out
+                if not power:
+                    raise self.CoreError("unauthorized_attempt",
+                                         f"{actor!r} 批不了申请 {request_ref}：这是组织层面的事（第 3 档），找管理员；拿不准交上一级",
+                                         en=f"{actor!r} cannot decide {request_ref}: an organization-level matter (tier 3), ask the admin, who may escalate it",
+                                         reason_code="not_approver", tier=3, ask="管理员 / 用户", request_ref=request_ref)
+                tier, names = self._request_route(conn, row, authority)
+                routed = not work_result.principals(conn, actor).isdisjoint(names)
+                if not routed and self._REQUEST_TIERS[power] < result.get("tier", 0):
+                    raise self.CoreError("conflict", "这条申请已经交给上一级",
+                                         en="This request has been escalated to a higher approver",
+                                         reason_code="with_higher_approver", request_ref=request_ref)
+                version = row["version"]
+                if expected_version is not None and (type(expected_version) is not int or expected_version != version):
+                    raise self.CoreError("conflict", f"申请 {request_ref} 已更新（当前版本 {version}）",
+                                         en=f"request {request_ref} has changed (current version {version})",
+                                         reason_code="version_conflict", current_version=version)
+                version += 1
+                if decision == "escalate":
+                    higher = self._request_route(conn, row, authority, above=tier)[1] if routed else ()
+                    if not higher:
+                        raise self.CoreError("conflict", "当前没有可转办的上一级审批人",
+                                             en="No higher approver is available", reason_code="no_next_approver",
+                                             request_ref=request_ref)
+                    conn.execute("UPDATE handover_requests SET result_json=? WHERE request_ref=?",
+                                 (self.canonical_json({**result, "tier": tier + 1}), request_ref))
+                    self._reroute_pending_approvals(conn, [(row, names)], now_ts, f"\n{self._shown_as(conn, actor)}: {reason}" if reason else "")
+                    out = {"ok": True, "request_ref": request_ref, "state": "pending", "version": version,
+                           "escalated_to": higher}
+                    self.storage.record_action(conn, actor, "request.decide", act_key, digest, out, now_ts)
+                    return out
+                result.update(decision=decision, reason=reason or "", by_user=actor == authority[0])
+                state = "done" if decision == "approve" else "refused"
+                # Decided first, carried out second: an appointment re-reads who decides what is still
+                # pending, and this request must no longer be among it.
+                cur = conn.execute(
+                    "UPDATE handover_requests SET state=?, decided_by=?, decided_at=?,"
+                    " updated_at=?, version=? WHERE request_ref=? AND state='pending'",
+                    (state, actor, now, now, version, request_ref))
+                if cur.rowcount != 1:
+                    raise self.CoreError("conflict", f"申请 {request_ref} 刚被别人处理",
+                                         en="decided concurrently")
+                if state == "done":
+                    execution = self._request_execute(conn, actor, row["kind"], row["position"], row["to_ref"], rparams,
+                                                      now, now_ts, "request-decide:%s" % request_ref)
+                    result["execution"] = execution
+                conn.execute("UPDATE handover_requests SET result_json=? WHERE request_ref=?",
+                             (self.canonical_json(result), request_ref))
+                # A session coming back has its old mailbox again the moment it is approved.
+                applicant = state == "done" and rparams.get("rejoin_actor") or row["applicant"]
+                self._request_letter(conn, applicant, request_ref, "done" if state == "done" else "refused",
+                                     now_ts, by=actor, reason=reason or "-")
+                out = {"ok": True, "request_ref": request_ref, "state": state, "version": version}
+                if state == "done":
+                    out.update(executed=execution)
+                self.storage.record_action(conn, actor, "request.decide", act_key, digest, out, now_ts)
+                return out
+
+    def request_withdraw(self, actor, *, request_ref, act_key, now_ts=None):
+        """申请人收回自己的待批申请。只有 pending 可收。"""
+        self._check_actor(actor)
+        params = {"request_ref": request_ref}
+        with self._txn() as conn:
+            def act():
+                row = self._request_row(conn, request_ref)
+                if row["applicant"] != actor:
+                    raise self.CoreError("unauthorized_attempt",
+                                         "只有申请人可以收回自己的申请",
+                                         en="only the applicant may withdraw their own request",
+                                         request_ref=request_ref, reason_code="not_applicant")
+                self._request_pending(row, request_ref)
+                now = self._now(now_ts)
+                conn.execute(
+                    "UPDATE handover_requests SET state='withdrawn', decided_by=?, decided_at=?,"
+                    " updated_at=? WHERE request_ref=? AND state='pending'",
+                    (actor, now, now, request_ref))
+                return {"ok": True, "request_ref": request_ref, "state": "withdrawn"}
+
+            return self.storage.once(conn, actor, "request.withdraw", act_key, params, now_ts, act)
+
+    def request_revoke(self, actor, *, request_ref, act_key, now_ts=None):
+        """撤销已批的读信权限，保留原审批人、审批时间和获批范围。"""
+        self._check_actor(actor)
+        with self._txn() as conn:
+            def act():
+                row = self._request_row(conn, request_ref)
+                if actor not in (row["decided_by"], self._request_user()):
+                    raise self.CoreError("unauthorized_attempt", "只有原审批人或老板可以撤销读信批准",
+                                         en="Only the original approver or the user may revoke mail approval",
+                                         reason_code="not_approver", request_ref=request_ref)
+                if row["kind"] != "read_mail" or row["state"] != "done":
+                    raise self.CoreError("conflict", "这条申请没有可撤销的读信批准",
+                                         en="This request has no mail approval to revoke", request_ref=request_ref)
+                conn.execute("UPDATE handover_requests SET state='revoked', version=version+1, updated_at=?"
+                             " WHERE request_ref=?", (self._now(now_ts), request_ref))
+                return {"ok": True, "request_ref": request_ref, "state": "revoked", "version": row["version"] + 1}
+
+            return self.storage.once(conn, actor, "request.revoke", act_key, {"request_ref": request_ref}, now_ts, act)
+
+    def _request_pending(self, row, request_ref):
+        """已决定的记录是历史、不改写：两处（decide / withdraw）共用一个措辞。"""
+        if row["state"] != "pending":
+            raise self.CoreError("conflict", f"申请 {request_ref} 已经是 {row['state']}",
+                                 en=f"request {request_ref} is already {row['state']}",
+                                 state=row["state"])
+
+    def _request_row(self, conn, request_ref):
+        """取一纸申请；不存在就是 `not_found`（决定/收回共用，不各写一份措辞）。"""
+        row = conn.execute("SELECT * FROM handover_requests WHERE request_ref=?",
+                           (request_ref,)).fetchone()
+        if row is None:
+            raise self.CoreError("not_found", f"申请 {request_ref!r} 不存在",
+                                 en=f"request {request_ref!r} does not exist",
+                                 request_ref=request_ref)
+        return row
+
     def request_list(self, actor, *, state="pending", limit=20, cursor=None, now_ts=None):
         self._check_actor(actor)
         for field, valid in (
@@ -230,7 +549,6 @@ class HandoverOperations:
         requests, next_cursor = [], None
         with self._txn(read_only=True) as conn:
             authority = self._approval_authority(conn)
-            operator = authority[0]
             rows = conn.execute(
                 "SELECT rowid, * FROM handover_requests WHERE rowid<? AND (?='all' OR state=?) ORDER BY rowid DESC",
                 (cursor or 2**63 - 1, state, state))
@@ -346,9 +664,33 @@ class HandoverOperations:
             return {"op": "broadcast.send", **self._broadcast_apply(conn, target, rparams, act_key, now_ts)}
         return self._holder_execute(conn, actor, position, target, rparams, now, now_ts)
 
-    def _request_prepare(self, conn, actor, kind, target, rparams):
+    def _request_prepare(self, conn, actor, kind, position, target, rparams, now_ts):
         """提交时的核对与锁定。unbind：目标仍有效，锁定它的代次（批准时再核）。
         broadcast：正文必填（`target` 是标题）；需要具体行动的部分不放进广播，另外发给责任人。"""
+        if kind == "project":                                # 批准或转交前再核（`_project_fields`）
+            return
+        if kind == "retire":
+            if not self._position_exists(conn, position):
+                raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field="position")
+            return
+        if kind == "deactivate":
+            if self._is_position_address(conn, target) or not self._is_registered_principal(target, conn):
+                raise self.CoreError("not_found", "%r 不是已登记的个人" % target, en="%r is not a registered person" % target, field="target")
+            return
+        if kind == "manager":
+            self._check_manager_change(conn, target, rparams.get("manager", True))
+            return
+        if kind == "holder":
+            if create := rparams.get("create"):
+                spec = create.get("position", {})
+                self._position_create_fields(conn, position, spec)
+                if spec.get("manager") and (position in self._governance_positions()
+                                            or not (create.get("project") or spec.get("project_ref"))):
+                    self._refuse_manager()
+            session = self._holder_bind_target(conn, target, rparams, now_ts=now_ts)
+            rparams.update(target_session_ref=session["session_ref"], target_binding_id=session["binding_id"],
+                           target_generation=session["generation"], target_instance=session["instance"])
+            return
         if kind == "workspace":
             self._workspace_check(conn, target, rparams)
             return
@@ -758,15 +1100,6 @@ class HandoverOperations:
             if valid:
                 return tier, valid
         return None, []
-
-    @classmethod
-    def _responder_available(cls, conn, name):
-        """Whether mail to `name` wakes someone now: not vacant, not out of quota, not paused."""
-        if cls._unit_hold(conn, name):
-            return False
-        return cls._is_position_address(conn, name) or conn.execute(
-            "SELECT 1 FROM bindings WHERE actor=? AND state='active' AND revoked_at IS NULL",
-            (name,)).fetchone() is not None
 
     def _request_notify(self, conn, row, names, now_ts, note=""):
         params = json.loads(row["params_json"])

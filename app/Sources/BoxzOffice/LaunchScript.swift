@@ -5,8 +5,8 @@ import OfficeClient
 ///   BOXZ_OFFICE_HOME   指向别的 home（缺省 = 正式 ~/office11）
 ///   BOXZ_READ_LOG      每次读 op 追加一行到这个文件
 ///   BOXZ_SNAPSHOT      <路径>[@宽x高]：首轮读完摆好视图后，把窗口自己存成 PNG（默认 1440x900）
-///   BOXZ_PAGE          org | host | work | resources | usage | settings；可带参数 work:<项目> / resources:<项目> / org:unassigned / host:<绑定>
-///   BOXZ_DRAWER        inbox | requests | project:<ref> | work:<ref> | seat:<地址>
+///   BOXZ_PAGE          org | host | work | resources | usage | settings；可带参数 work:<项目> / resources:<项目或 global>[+mcp][+open][+q=<搜索词>] / org:unassigned / host:<绑定>
+///   BOXZ_DRAWER        inbox[:<信号>] | requests | project:<ref> | work:<ref> | seat:<地址>[+<信号>] | resource:<名字>
 ///   BOXZ_OPEN_ACTION   decide:<申请>:approve|refuse | reply:<信号> | archive:<信号> | compose:<地址> | stop:<信号>:continue|pause | review:<work>:accept|return | offline-host:<宿主名> | scan-mcp（仅取证：走顶栏 Refresh 同一入口）
 /// 外观 / 语言不在这里：走 UserDefaults 的命令行参数域，`--args -appearance dark -uiLanguage en`。
 struct LaunchScript {
@@ -36,6 +36,9 @@ struct LaunchScript {
             let snap = env["BOXZ_SNAPSHOT"].map(Self.splitSnapshot)
             if let size = snap?.size, let w = NSApp.windows.first(where: { $0.isVisible }) { w.setContentSize(size) }
             if let spec = env["BOXZ_PAGE"] { Self.openPage(spec, desk) }
+            if desk.page == .resources {      // 清单由这一页自己读，先等它到
+                for _ in 0..<100 where desk.resources.inventory.value == nil { try? await Task.sleep(nanoseconds: 100_000_000) }
+            }
             if let d = env["BOXZ_DRAWER"] { Self.openDrawer(d, desk) }
             await desk.settle()
             if let a = env["BOXZ_OPEN_ACTION"] {
@@ -74,7 +77,12 @@ struct LaunchScript {
                 if x.hasPrefix("model=") { desk.workModels = [String(x.dropFirst(6))] }
                 if x.hasPrefix("pick=") { desk.workPicked = x.dropFirst(5).split(separator: ",").map(String.init) }
             }
-        case .resources: desk.resourcesProject = p[1]
+        case .resources:
+            let parts = p[1].components(separatedBy: "+")
+            desk.resources.select(parts[0] == "global" ? nil : parts[0])
+            if parts.contains("mcp") { desk.resources.kind = "mcp" }
+            if parts.contains("open") { (desk.resources.unusedOpen, desk.resources.offOpen) = (true, true) }
+            if let q = parts.first(where: { $0.hasPrefix("q=") }) { desk.resources.query = String(q.dropFirst(2)) }
         case .org: desk.unassignedOpen = p[1] == "unassigned"
         case .host: desk.focusBinding = p[1]
         default: break
@@ -84,13 +92,17 @@ struct LaunchScript {
     @MainActor private static func openDrawer(_ spec: String, _ desk: DeskModel) {
         let p = spec.split(separator: ":", maxSplits: 1).map(String.init)
         switch (p[0], p.count == 2 ? p[1] : "") {
-        case ("inbox", _): desk.drawer = .inbox; desk.inboxTab = .letters
+        case ("inbox", let id): desk.drawer = .inbox; desk.inboxTab = .letters; desk.showsLetter = id
         case ("requests", _): desk.drawer = .inbox; desk.inboxTab = .requests
         case ("project", let r): desk.drawer = .project(r)
         case ("work", let r):
             let parts = r.split(separator: "+", maxSplits: 1)
             if let ref = parts.first { desk.openWork(String(ref), collaboration: parts.last == "collaboration") }
-        case ("seat", let a): desk.openSeat(a)
+        case ("seat", let a):
+            let parts = a.components(separatedBy: "+")
+            desk.showsLetter = parts.count > 1 ? parts[1] : ""
+            desk.openSeat(parts[0], mail: parts.count > 1)
+        case ("resource", let name): desk.drawer = desk.resources.entry("", name: name).map { .resource($0.id, name: name) }
         default: break
         }
     }

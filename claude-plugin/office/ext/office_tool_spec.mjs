@@ -49,15 +49,15 @@ export const OFFICE_TOOLS = [
 		}),
 
 	write("office_work_create", "work.create",
-		"在和用户共用的待办清单里记一件。用户要的新事是大 Work；为它做的每一步（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。小 Work 的 assignee 填 temporary，交给后台的临时工，适合杂活、核对和调研，回执会叫醒你。",
-		"Add to the to-do list you share with the user. A new thing they want is a big Work; each step for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A small Work with assignee=temporary goes to a temporary worker, good for chores, checks and research; its receipt wakes you.", {
+		"在和用户共用的待办清单里记一件。用户要的新事是大 Work；为它做的每一步（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。",
+		"Add to the to-do list you share with the user. A new thing they want is a big Work; each step for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done.", {
 			project_ref: S("管多个项目时填，如 prj-1。", "Needed only if you manage several projects, e.g. prj-1."),
 			parent_work_ref: S("这是为哪件大 Work 做的，填它的编号，做完的也行；不记得就先用 office_work_list(query) 找。用户要的新事和周期 Work 填 new。派给别人时，回执回到那里。",
 				"The big Work this is for, by ID, even a finished one; look it up with office_work_list(query) if unsure. new for a new thing they want or a recurring Work. If someone else does it, the receipt goes there."),
 			objective: S("用户的原话，让他一眼认出。派给助手时写要做的事。",
 				"The user's own words, so they recognise it. For a helper, the job to do."),
-			assignee: S("谁来做。不填就是自己；temporary 是临时工，用 App 里选好的宿主和模型，那个用不了再另指定：temporary codex，后面可加模型和思考强度（查某个 Git 版本时加引用 git:<完整 SHA>）；交给别人填员工或只有一人在岗的岗位。",
-				"Defaults to you. temporary launches a temporary worker on the host and model set in the App. If that one is unavailable, name another: temporary codex, then optionally a model and thinking level. To check a Git revision, add a git:<full SHA> reference. Or name a person, or a role with exactly one holder."),
+			assignee: S("谁来做。不填就是自己；temporary 是临时工，用户在 App 里设了才有；要换别的宿主就写 temporary codex，后面可加模型和思考强度（查某个 Git 版本时加引用 git:<完整 SHA>）；交给别人填员工或只有一人在岗的岗位。",
+				"Defaults to you. temporary is a temporary worker, if the user has set one up in the App; to use another host than the one set, temporary codex, then optionally a model and thinking level. To check a Git revision, add a git:<full SHA> reference. Or name a person, or a role with exactly one holder."),
 			reviewer: S("默认 none，小活不用审。成果要别人把关（如改代码）就在这里填那个人或岗位，不要另写信请审。要用户签收才填 boss。",
 				"Default none; small jobs need no review. If someone must check the result, such as a code change, name them here instead of asking by letter. boss only for the user's sign-off."),
 			planned: B("先记下，以后用 office_work_update 开工。", "Record it now and start it later with office_work_update."),
@@ -325,17 +325,26 @@ export const toolSpecs = (locale = DEFAULT_LOCALE) => OFFICE_TOOLS.map((t) => lo
 const MANAGER = ["你是邮局里的经理 %s。", "You are a manager in Office: %s. "];
 const IF_MANAGER = ["经理看这里：", "For managers: "];
 const WORKFLOW = [
-	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、再跑一轮、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。2. 再动手。查资料、读很多材料的活派给临时工，和子代理一样，不占你的上下文：小 Work 的 assignee 填 temporary。互不相干的一次派几件，派出去的不用自己再做，没别的事就结束本轮，回执会叫醒你。自己几分钟能做完的不要派：派一次要写任务、等回执、读结果，比自己做还费。3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。周期检查等人决定时可暂停。",
-	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, another run, a fix, or a change they ask for after seeing the result goes under the big Work it serves, even a finished one, so anyone can later see what each step was for. If it is not on the list, find it with office_work_list(query). Use new for a new thing they want. Use planned=true for what must wait. 2. Do the task. Research and reading-heavy chores go to a temporary worker, like a subagent, to save your context: a small Work with assignee=temporary. Send independent ones together and leave that part to them. With nothing else to do, end the turn; the receipt wakes you. Do not hand off what you can finish in a few minutes: each handoff costs you a brief, a wait and a read. 3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. A returned delivery is fixed on the same Work. Pause recurring checks while waiting for a decision.",
+	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、再跑一轮、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。2. 再动手。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。周期检查等人决定时可暂停。",
+	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, another run, a fix, or a change they ask for after seeing the result goes under the big Work it serves, even a finished one, so anyone can later see what each step was for. If it is not on the list, find it with office_work_list(query). Use new for a new thing they want. Use planned=true for what must wait. 2. Do the task. %h3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. A returned delivery is fixed on the same Work. Pause recurring checks while waiting for a decision.",
 ];
+
+// Which jobs to hand to a temporary worker. Said only when the user has set one up: %m is its model.
+const HELP = [
+	"帮手有两种。临时工（小 Work 的 assignee 填 temporary）用的是用户专门为这类活选的模型，现在是 %m，用户在 App 里也看得到进展。凡是写清楚就能单独做的活都交给它：调研、审查或独立评审、从很多文件或网页里收集事实、跑检查或反复跑。你自己的子代理花的是你自己的额度，留给要用到这段对话、要用你自己的工具（比如浏览器）、或者下一步马上要等结果的活。几分钟能做完的自己做。互不相干的一次派几件，派出去的不用自己再做，没别的事就结束本轮，结果会叫醒你。",
+	"Help comes in two kinds. A temporary worker (a small Work with assignee=temporary) runs on the model the user picked for such jobs, now %m, and the user can follow it in the App. Use it for any job you can describe on its own: research, an audit or independent review, collecting facts from many files or pages, running or repeating checks. Your own subagent spends the same quota as you. It is for a job that needs this conversation, your own tools such as the browser, or an answer before your next step. Do yourself what takes a few minutes. Send independent jobs together and leave that part to them. With nothing else to do, end the turn; the result wakes you. ",
+];
+const NAMED_IN_WHOAMI = ["office_whoami 的 temporary_worker（没有这一项就是没设临时工，不要派）", "the one office_whoami shows as temporary_worker (if it shows none, there is no temporary worker)"];
+
+const workflow = (idx, model) => WORKFLOW[idx].replace("%h", () => model ? HELP[idx].replace("%m", () => model) : "");
 
 /** The guidance for someone Office knows to be a manager, or "" for anyone else. Naming the position is what makes it followed. */
 export function managerInstructions(locale, context) {
 	const idx = index(locale);
 	const seats = context?.capabilities?.management ? context.positions.map((p) => "@" + p.role).join(", ") : "";
-	return seats && MANAGER[idx].replace("%s", seats) + WORKFLOW[idx];
+	return seats && MANAGER[idx].replace("%s", seats) + workflow(idx, context.temporary_worker);
 }
 
 /** The same for a host that tells the model once at startup, when Office may not know the session yet. */
 export const startupInstructions = (locale, context) =>
-	managerInstructions(locale, context) || IF_MANAGER[index(locale)] + WORKFLOW[index(locale)];
+	managerInstructions(locale, context) || IF_MANAGER[index(locale)] + workflow(index(locale), NAMED_IN_WHOAMI[index(locale)]);
