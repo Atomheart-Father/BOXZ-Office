@@ -165,4 +165,4 @@ For a first-time OpenCode workspace, append `--opencode-workspace /absolute/path
 
 ## License
 
-MIT.
+The code is released under the [MIT License](LICENSE). The BoxZ Office name and icon are not covered by it.
