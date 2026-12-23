@@ -165,4 +165,4 @@ python3 "$release/office/tools/install_release.py" --home "${POSTOFFICE_HOME:-$H
 
 ## 许可证
 
-MIT。
+代码按 [MIT 协议](LICENSE)开放；BoxZ Office 的名字和图标不在授权范围内。
