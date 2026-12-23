@@ -58,7 +58,7 @@ When a session fails, runs out of quota or stops with Work unfinished, or a lett
 
 Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, manage shared Skills and MCP servers across hosts, and inspect token usage.
 
-![One switch turns a Skill on in five tools, and another turns an MCP server on in six](.github/media/resources-en.gif)
+![One switch turns a Skill on in all six tools, and another does the same for an MCP server](.github/media/resources-en.gif)
 
 The Work page of the app, recorded on Preview 5.7 with a sample project:
 
