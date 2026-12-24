@@ -1243,16 +1243,16 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         if not isinstance(recurrence, dict) or not periodic:
             raise ResultRefused("invalid_request", "请输入周期 Work 设置", en="Recurring Work settings are required")
         if set(recurrence) in ({"paused"}, {"close_cycle"}) and (assignee is not None or scope is not None):
-            raise ResultRefused("invalid_request", "请在编辑周期设置时更换承办人或工作区",
-                                en="Edit the recurring settings to change the assignee or workspace")
+            raise ResultRefused("invalid_request", "请在编辑周期设置时更换承办人或项目文件夹",
+                                en="Edit the recurring settings to change the assignee or project folder")
         who = (actor if work_periodic.by_temporary(periodic, recurrence, assignee)
                else _resolve_person(conn, assignee, "assignee", is_registered) if assignee is not None else row["assignee_ref"])
         old_scope = _scopes(row)
         scopes = _scope_list(conn, prow, scope) if scope is not None else old_scope
         if who != row["assignee_ref"] or scopes != old_scope:
             if periodic.get("active") or row["state"] == WORK_SUBMITTED:
-                raise ResultRefused("busy", "本轮完成后才能换承办人或工作区",
-                                    en="Wait for this run before changing assignee or workspace")
+                raise ResultRefused("busy", "本轮完成后才能换承办人或项目文件夹",
+                                    en="Wait for this run before changing the assignee or project folder")
             _require_independent_review(conn, who, row["reviewer_ref"])
             sets = {"assignee_ref": who, "scope_ref": scopes[0],
                     "resource_scope_json": json.dumps(scopes, ensure_ascii=False)}

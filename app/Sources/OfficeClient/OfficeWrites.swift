@@ -175,7 +175,7 @@ public struct OfficeWrites: Sendable {
         send("office.locale.set", ["locale": locale, "act_key": actKey])
     }
 
-    /// 映射一个逻辑工作区到本机目录；nil 的字段不发，避免把“未给”写成空值。
+    /// 登记、改换或移除项目的一个文件夹；nil 的字段不发，避免把“未给”写成空值。
     public func setWorkspace(ref: String, path: String?, projectRef: String?, reason: String,
                              expectedPath: String? = nil, remove: Bool = false, actKey: String) -> WriteOutcome {
         var p: [String: Any] = ["kind": "workspace", "target": ref, "reason": reason, "act_key": actKey]
@@ -188,11 +188,8 @@ public struct OfficeWrites: Sendable {
         return send("request.create", p)
     }
 
-    public func scanLocalMCP(project: String?, workspace: String?, actKey: String) -> WriteOutcome {
-        var args: [String: Any] = ["act_key": actKey]
-        args["project_ref"] = project
-        args["workspace_ref"] = workspace
-        return send("resource.mcp_scan", args, timeout: resourceTimeout)
+    public func scanLocalMCP(actKey: String) -> WriteOutcome {
+        send("resource.mcp_scan", ["act_key": actKey], timeout: resourceTimeout)
     }
 
     public func archive(letterID: String, actKey: String) -> WriteOutcome {

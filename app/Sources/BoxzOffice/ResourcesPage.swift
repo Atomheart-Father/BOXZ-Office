@@ -6,10 +6,6 @@ import OfficeClient
 struct ResourcesPage: View {
     @ObservedObject var desk: DeskModel
     @ObservedObject var model: ResourcesModel
-    @State private var newFolder: String?
-    @State private var newName = ""
-    @State private var sharedChange: (ref: String, path: String, expected: String?)?
-    @State private var removal: String?
 
     init(desk: DeskModel) {
         self.desk = desk
@@ -24,14 +20,6 @@ struct ResourcesPage: View {
                     Stat(value: onCount("mcp"), label: tr("已启用 MCP", "MCP servers enabled"))
                 }
             }
-            FlowLayout(spacing: 8) {
-                BoxButton(title: tr("全局", "Global"), primary: model.project == nil) { model.select(nil) }
-                ForEach(desk.projects.value ?? []) { item in
-                    BoxButton(title: item.displayName, primary: model.project == item.ref) { model.select(item.ref) }
-                }
-            }
-            .padding(.top, 20)
-            folderLine.padding(.top, 10)
             HStack(spacing: 12) {
                 BoxSegments(title: tr("种类", "Kind"), selection: $model.kind, options: [("skill", "Skill"), ("mcp", "MCP")])
                 SearchField(prompt: tr("搜索名称或用途", "Search by name or purpose"), text: $model.query)
@@ -48,32 +36,13 @@ struct ResourcesPage: View {
                 }
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize().accessibilityHidden(true)
             }
-            .padding(.top, 16).padding(.bottom, 20)
+            .padding(.top, 20).padding(.bottom, 10)
             if model.kind == "mcp" { ScanResult(model: model) }
             PanelBody(panel: model.inventory) { list in table(list) }
         }
-        .onAppear { model.load() }
-        .alert(tr("新增工作区", "Add workspace"), isPresented: Binding(get: { newFolder != nil }, set: { if !$0 { newFolder = nil } }), presenting: newFolder) { path in
-            TextField(tr("工作区名称", "Workspace name"), text: $newName)
-            Button(tr("取消", "Cancel"), role: .cancel) {}
-            // 新名字不带 expected_path：撞名由 Core 拒绝，不会悄悄改掉别的项目的文件夹。
-            Button(tr("添加", "Add")) { model.setWorkspace(newName, path: path, expectedPath: nil) }
-        } message: { Text($0) }
-        .confirmationDialog(tr("修改共享文件夹？", "Change the shared folder?"),
-                            isPresented: Binding(get: { sharedChange != nil }, set: { if !$0 { sharedChange = nil } }), titleVisibility: .visible) {
-            Button(tr("取消", "Cancel"), role: .cancel) {}
-            Button(tr("继续修改", "Change anyway"), role: .destructive) {
-                if let change = sharedChange { model.setWorkspace(change.ref, path: change.path, expectedPath: change.expected) }
-            }
-        } message: {
-            Text(tr("此更改将影响使用该文件夹的所有项目。", "This change affects every project that uses the folder."))
-        }
-        .confirmationDialog(tr("移除工作区“\(removal ?? "")”？", "Remove workspace “\(removal ?? "")”?"),
-                            isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { ref in
-            Button(tr("取消", "Cancel"), role: .cancel) {}
-            Button(tr("移除", "Remove"), role: .destructive) { model.setWorkspace(ref, path: "", expectedPath: nil, remove: true) }
-        } message: { _ in
-            Text(tr("仅从该项目中移除，不影响文件夹及其中的文件。", "The workspace is removed from this project only. The folder and its files are not affected."))
+        .onAppear {
+            model.settle()
+            model.load()
         }
     }
 
@@ -81,64 +50,10 @@ struct ResourcesPage: View {
         model.inventory.text { list in "\(ResourceEntry.rows(list.items(ofKind: kind)).filter { $0.item.spread != .off }.count)" }
     }
 
-    // MARK: 文件夹
-
-    /// 一行说清这个范围是哪里；要改文件夹也在这一行。
-    @ViewBuilder private var folderLine: some View {
-        let list = model.inventory.value
-        HStack(spacing: 14) {
-            if let list, list.workspaceRefs.count > 1 {
-                BoxPicker(title: tr("工作区", "Workspace"), selection: Binding(get: { model.workspace ?? "" }, set: { model.choose(workspace: $0) }),
-                          options: list.workspaceRefs.map { ($0, $0) })
-            }
-            if model.project != nil { Text(folderText).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }
-            if model.project != nil, let ref = model.workspace {
-                LineButton(tr("修改文件夹", "Change folder")) { pickFolder(for: ref, expected: model.workspacePath) }
-                LineButton(tr("移除", "Remove")) { removal = ref }
-            }
-            LineButton(tr("新增工作区", "Add workspace")) { pickFolder(for: nil, expected: nil) }
-            Spacer(minLength: 0)
-        }
-        .font(Theme.Font.small).foregroundStyle(Theme.ink3).disabled(model.busy)
-        ForEach((list?.missingWorkspaces ?? [:]).sorted { $0.key < $1.key }, id: \.key) { ref, path in
-            HStack(spacing: 14) {
-                Text(tr("找不到文件夹：\(ref)", "Folder not found: \(ref)")).foregroundStyle(Theme.bad)
-                Text(path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                LineButton(tr("修改文件夹", "Change folder")) { pickFolder(for: ref, expected: path) }
-                LineButton(tr("移除", "Remove")) { removal = ref }
-                Spacer(minLength: 0)
-            }
-            .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 6).disabled(model.busy)
-        }
-    }
-
     /// 图例只解释表里真有的记号。
     private var hasUnknown: Bool {
         let rows = ResourceEntry.rows(model.inventory.value?.items(ofKind: model.kind) ?? []), tools = resourceHosts(rows)
-        return rows.contains { $0.item.shownHosts.contains { $0.enabled == nil && tools.contains($0.host) } }
-    }
-
-    private var folderText: String {
-        guard let list = model.inventory.value else { return tr("读取中", "Loading") }
-        guard list.workspaceRef != nil else { return tr("尚无工作区", "No workspace") }
-        let path = ((model.workspacePath ?? "") as NSString).abbreviatingWithTildeInPath
-        return list.sharedWorkspace ? path + tr("  共用文件夹，仅供查看", "  Shared folder, view only") : path
-    }
-
-    private func pickFolder(for ref: String?, expected: String?) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.prompt = ref == nil ? tr("新增", "Add") : tr("选择", "Choose")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        if let ref {
-            if model.inventory.value?.sharedWorkspace == true { sharedChange = (ref, url.path, expected) }
-            else { model.setWorkspace(ref, path: url.path, expectedPath: expected) }
-        } else {
-            // 工作区名字不能含空白（Core 的 check_ref 规则）；默认把文件夹名里的空白换成连字符，弹窗里还能改。
-            newName = url.lastPathComponent.split(whereSeparator: \.isWhitespace).joined(separator: "-")
-            newFolder = url.path
-        }
+        return rows.contains { $0.item.shownHosts.contains { $0.isUnknown && tools.contains($0.host) } }
     }
 
     // MARK: 列表
@@ -148,46 +63,49 @@ struct ResourcesPage: View {
         let rows = all.filter { $0.item.matches(model.query) }
         let searching = !model.query.trimmingCharacters(in: .whitespaces).isEmpty
         let tools = resourceHosts(all), used = all.contains { $0.item.used != nil }
-        let sections = ResourceSections(rows, since: list.usedSince, now: Date().timeIntervalSince1970), confined = model.confined
+        let sections = ResourceSections(rows, since: list.usedSince, now: Date().timeIntervalSince1970, held: model.held), confined = confinedSkills(list.items)
         if rows.isEmpty {
             Text(searching ? tr("无匹配结果", "No matches")
                  : model.kind == "mcp" ? tr("未发现本机 MCP", "No local MCP servers found")
                  : tr("未发现 Skill", "No Skills found"))
                 .font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 20)
         } else {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ResourceHeader(rows: all, tools: tools, used: used)
-                let enabled = sections.on.count + sections.unused.count
-                fold(tr("已启用", "Enabled"), count: enabled, sections.on, tools, used, confined, open: $model.onOpen, searching: searching)
-                if searching || model.onOpen {
-                    fold(sections.known ? tr("近 14 天未使用", "Not used in the last 14 days") : tr("暂无使用记录", "No recorded use"), nested: true,
-                         sections.unused, tools, used, confined, open: $model.unusedOpen, searching: searching)
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
+                Section {
+                    let unused = sections.count[.unused] ?? 0
+                    fold(tr("已启用", "Enabled"), .on, count: (sections.count[.on] ?? 0) + unused, sections.on, tools, used, confined, open: $model.onOpen, searching: searching)
+                    if searching || model.onOpen {
+                        fold(sections.known ? tr("近 14 天未使用", "Not used in the last 14 days") : tr("暂无使用记录", "No recorded use"), .unused, count: unused,
+                             sections.unused, tools, used, confined, open: $model.unusedOpen, searching: searching)
+                    }
+                    fold(tr("已停用", "Disabled"), .off, count: sections.count[.off] ?? 0, sections.off, tools, used, confined, open: $model.offOpen, searching: searching)
+                } header: {
+                    ResourceHeader(rows: all, tools: tools, used: used).tableHead()
                 }
-                fold(tr("已停用", "Disabled"), sections.off, tools, used, confined, open: $model.offOpen, searching: searching)
             }
         }
     }
 
-    private func row(_ entry: ResourceEntry, _ tools: [String], _ used: Bool, _ confined: Set<String>) -> some View {
-        ResourceLine(entry: entry, tools: tools, used: used, confined: entry.versions.contains { confined.contains($0.id) }, model: model) {
+    private func row(_ entry: ResourceEntry, _ part: ResourceSections.Part, _ tools: [String], _ used: Bool, _ confined: Set<String>) -> some View {
+        ResourceLine(entry: entry, part: part, tools: tools, used: used, confined: entry.versions.contains { confined.contains($0.id) }, model: model) {
+            model.settle()
             desk.drawer = .resource(entry.id, name: entry.item.name)
         }
     }
 
-    /// `nested`：属于上面那一段的一部分，不另起一段。
-    @ViewBuilder private func fold(_ title: String, count: Int? = nil, nested: Bool = false, _ rows: [ResourceEntry], _ tools: [String], _ used: Bool,
+    /// 没用过的那一段属于“已启用”，不另起一段。
+    @ViewBuilder private func fold(_ title: String, _ part: ResourceSections.Part, count: Int, _ rows: [ResourceEntry], _ tools: [String], _ used: Bool,
                                    _ confined: Set<String>, open: Binding<Bool>, searching: Bool) -> some View {
-        let count = count ?? rows.count
-        if count > 0 {
-            let shown = searching || open.wrappedValue
-            FoldRow(open: shown) { if !searching { open.wrappedValue.toggle() } } label: {
+        if count > 0 || !rows.isEmpty {
+            let shown = searching || open.wrappedValue, nested = part == .unused
+            FoldRow(open: shown) { if !searching { model.settle(); open.wrappedValue.toggle() } } label: {
                 Text(title).font(nested ? Theme.Font.f14Bold : Theme.Font.head)
                 Text("\(count)").font(Theme.Font.count).foregroundStyle(Theme.ink3)
                 Spacer(minLength: 0).frame(minHeight: 52)
             }
             .overlay(alignment: .top) { if nested { Rule() } else { Rule(color: Theme.ink) } }
             // 同一个 Skill 开关后会换段。段名编进编号里，不然懒加载的列表会接着显示它换段前的样子。
-            if shown { ForEach(rows, id: \.[section: title]) { row($0, tools, used, confined) } }
+            if shown { ForEach(rows, id: \.[section: title]) { row($0, part, tools, used, confined) } }
         }
     }
 }
@@ -203,16 +121,15 @@ private extension ResourceEntry {
 }
 
 /// 工具专属的 Skill：有的工具里没有它，邮局也补不过去（比如 Claude 账号同步来的）。
-/// 只能拿全局清单算：项目清单只列这个项目里已经有它的工具，不说邮局还能补给谁。
-func confinedSkills(_ global: [NativeResource]) -> Set<String> {
-    let rows = ResourceEntry.rows(global.filter { $0.kind == "skill" }), tools = Set(resourceHosts(rows))
+func confinedSkills(_ items: [NativeResource]) -> Set<String> {
+    let rows = ResourceEntry.rows(items.filter { $0.kind == "skill" }), tools = Set(resourceHosts(rows))
     return Set(rows.filter { row in
         let has = tools.intersection(row.item.shownHosts.map(\.host))
         return !has.isEmpty && has.count < tools.count
     }.flatMap { $0.versions.map(\.id) })
 }
 
-private let toolOrder = ["claude", "codex", "opencode", "pi", "dsh", "agy"]
+let toolOrder = ["claude", "codex", "opencode", "pi", "dsh", "agy"]
 
 extension NativeResource {
     /// 装着的工具，和列表的列一个顺序。
@@ -248,12 +165,13 @@ private struct ResourceHeader: View {
             }
             Text(tr("全部工具", "All tools")).frame(width: Column.toggle, alignment: .trailing)
         }
-        .font(Theme.Font.sub.weight(.semibold)).foregroundStyle(Theme.ink2).padding(.bottom, 8)
+        .font(Theme.Font.sub.weight(.semibold)).foregroundStyle(Theme.ink2).padding(.top, 10).padding(.bottom, 8)
     }
 }
 
 private struct ResourceLine: View {
     let entry: ResourceEntry
+    let part: ResourceSections.Part
     let tools: [String]
     let used: Bool
     let confined: Bool
@@ -262,18 +180,16 @@ private struct ResourceLine: View {
     @State private var hover = false
 
     var body: some View {
-        let item = entry.item, trouble = item.trouble
+        let item = entry.item
         HStack(spacing: 0) {
             Button(action: open) {
                 HStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text(item.name).font(Theme.Font.bodyBold).lineLimit(1)
-                            if confined { Chip(text: tr("工具专属", "Tool-specific")) }
-                            if entry.versions.count > 1 { Chip(text: tr("\(entry.versions.count) 个版本", "\(entry.versions.count) versions")) }
-                        }
-                        if let line = trouble ?? item.description {
-                            Text(line).font(Theme.Font.small).foregroundStyle(trouble == nil ? Theme.ink3 : Theme.bad).lineLimit(1)
+                    Group {
+                        if let tag = entry.projectTag(model.projectName) {
+                            // 名字那一行放不下标签时，标签整个移到说明那一行，名字不截断。
+                            ViewThatFits(in: .horizontal) { words(tag, below: false); words(tag, below: true) }
+                        } else {
+                            words(nil, below: false)
                         }
                     }
                     .padding(.trailing, 20).frame(maxWidth: .infinity, alignment: .leading)
@@ -288,11 +204,32 @@ private struct ResourceLine: View {
                 .frame(minHeight: 54).contentShape(Rectangle())
             }
             .buttonStyle(.plain).focusRing()
-            ResourceSwitch(item: item, model: model).frame(width: Column.toggle, alignment: .trailing)
+            ResourceSwitch(item: item, model: model) { model.hold(entry, part) }.frame(width: Column.toggle, alignment: .trailing)
         }
         .background(hover ? Theme.paper2 : .clear, ignoresSafeAreaEdges: [])
         .overlay(alignment: .top) { Rule() }
         .onHover { hover = $0 }
+    }
+
+    private func words(_ tag: String?, below: Bool) -> some View {
+        let trouble = entry.item.needsLook ? entry.item.trouble(model.folderName) : nil
+        let line = trouble ?? entry.item.description, count = entry.versions.count
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Text(entry.item.name).font(Theme.Font.bodyBold).lineLimit(1)
+                if confined { Chip(text: tr("工具专属", "Tool-specific")) }
+                if let tag, !below { Chip(text: tag) }
+                if count > 1 { Chip(text: tr("\(count) 个版本", "\(count) versions")) }
+            }
+            if below || line != nil {
+                HStack(spacing: 8) {
+                    if let tag, below { Chip(text: tag) }
+                    // 说明多长都不影响上面判断放不放得下。
+                    Text(line ?? "").font(Theme.Font.small).foregroundStyle(trouble == nil ? Theme.ink3 : Theme.bad).lineLimit(1)
+                        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
     }
 }
 
@@ -301,7 +238,7 @@ struct HostMark: View {
     let host: NativeResourceHost?
     var body: some View {
         if let host, host.installed != false {
-            Square(filled: host.enabled == true, dashed: host.enabled == nil, tone: host.enabled == nil ? Theme.ink3 : nil)
+            Square(filled: host.enabled == true, dashed: host.isUnknown, tone: host.isUnknown ? Theme.ink3 : nil)
                 .help(hostName(host.host) + tr("：", ": ") + hostWord(host) + (host.reason == "config_mismatch" ? tr("，与邮局登记不同", ", differs from Office") : "")).accessibilityLabel(hostName(host.host) + " " + hostWord(host))
         } else {
             Color.clear.frame(width: Theme.marker, height: Theme.marker)
@@ -313,8 +250,13 @@ func hostWord(_ host: NativeResourceHost) -> String {
     switch host.enabled {
     case true?: tr("开", "On")
     case false?: tr("关", "Off")
-    case nil: tr("状态未知", "Unknown")
+    case nil: host.isUnknown ? tr("状态未知", "Unknown") : tr("不支持", "Not supported")
     }
+}
+
+extension NativeResourceHost {
+    /// 工具不支持的就是没有，不算未知。
+    var isUnknown: Bool { enabled == nil && reason != "unsupported" }
 }
 
 /// 开 / 关两格。全部工具里都有 = 开，都没有 = 关；只有一部分时写“部分”，两格都空着，点哪格就全部变成哪格。
@@ -322,15 +264,11 @@ struct ResourceSwitch: View {
     let item: NativeResource
     @ObservedObject var model: ResourcesModel
     var host = "shared"
+    var before: () -> Void = {}
 
     var body: some View {
         if (host == "shared" ? item.action(on: true) : item.action(on: true, host: host)) != nil {
-            HStack(spacing: 8) {
-                if current == nil { Text(tr("部分", "Partial")).font(Theme.Font.small).foregroundStyle(Theme.ink2).fixedSize() }
-                BoxSegments(title: item.name, selection: Binding<Bool?>(get: { current }, set: { if let on = $0, on != current { model.set(item, on: on, host: host) } }),
-                            options: [(true, tr("开", "On")), (false, tr("关", "Off"))])
-                    .disabled(model.busy)
-            }
+            OnOff(title: item.name, on: model.clicks.wanted(item.groupKey, host: host) ?? current) { before(); model.set(item, on: $0, host: host) }.disabled(model.scanning)
         } else if host == "shared" {
             Text(reason).font(Theme.Font.small).foregroundStyle(Theme.ink3)
         }
@@ -341,9 +279,23 @@ struct ResourceSwitch: View {
     }
 
     private var reason: String {
-        if item.managedControl?.blockedByGlobal == true { return tr("全局已停用", "Disabled globally") }
         if item.hostSpecific == true || item.capability == "host_specific" { return tr("仅限原工具", "Original tool only") }
         return tr("仅供查看", "View only")
+    }
+}
+
+/// 开 / 关两格；只开了一部分时两格都不选，前面写“部分”。
+struct OnOff: View {
+    let title: String
+    let on: Bool?
+    let set: (Bool) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if on == nil { Text(tr("部分", "Partial")).font(Theme.Font.small).foregroundStyle(Theme.ink2).fixedSize() }
+            BoxSegments(title: title, selection: Binding<Bool?>(get: { on }, set: { if let new = $0, new != on { set(new) } }),
+                        options: [(true, tr("开", "On")), (false, tr("关", "Off"))])
+        }
     }
 }
 
@@ -386,7 +338,7 @@ private struct ScanResult: View {
                 }
                 if !left.isEmpty { Text(tr("未登记：", "Not registered: ") + left.joined(separator: tr("、", ", "))) }
             }
-            .font(Theme.Font.small).foregroundStyle(Theme.ink3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(.bottom, 14)
+            .font(Theme.Font.small).foregroundStyle(Theme.ink3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(.vertical, 4)
         }
     }
 

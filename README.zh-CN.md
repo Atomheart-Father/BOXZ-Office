@@ -88,7 +88,7 @@ npx boxz-office
 - **应用签名**：Mac 应用目前采用 ad-hoc 签名，未经 Apple 公证，首次打开时系统会提示确认。
 - **后来才装 Claude Code**：安装器只接好当时已有的宿主。之后再装 Claude Code 的话，重新运行一次安装器，或者在 Claude Code 里运行 `/plugin install boxz-office --marketplace Atomheart-Father/BOXZ-Office`，再重启它。
 - **后来才装 Pi 或 DeepSeek Harness**：重新运行一次安装器，或者装插件 `boxz-office-connect`（[Pi 插件页](https://pi.dev/packages/boxz-office-connect)、[npm](https://www.npmjs.com/package/boxz-office-connect)）：Pi 在终端里运行 `pi install npm:boxz-office-connect`，DeepSeek Harness 在 **Plugins → Add plugin** 里填这个名字。
-- **原地升级**：对已有 Office 目录（默认 `~/office11`）重新运行安装器会先备份修改到的宿主配置，保留你的本地数据与工作区映射，自动跳过未安装的宿主，并保留已有的 Codex 和 Antigravity MCP 设置。
+- **原地升级**：对已有 Office 目录（默认 `~/office11`）重新运行安装器会先备份修改到的宿主配置，保留你的本地数据与项目文件夹登记，自动跳过未安装的宿主，并保留已有的 Codex 和 Antigravity MCP 设置。
 
 如果需要从源码自行构建，请看文末的[从源码构建](#从源码构建)。
 

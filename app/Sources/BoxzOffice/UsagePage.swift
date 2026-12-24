@@ -97,26 +97,28 @@ private struct ThreadTable: View {
     var body: some View {
         let hosts = desk.hosts.value?.threads
         let (online, offline) = HostThread.splitUsage(threads, online: hosts)
-        LazyVStack(spacing: 0) {
-            HStack(spacing: 0) {
-                head(tr("会话", "SESSION"), nil, .leading)
-                head(tr("宿主", "HOST"), Self.wHost, .leading)
-                head(tr("入", "IN"), Self.wNum, .trailing).help(tr("包含缓存读取", "Includes cache reads"))
-                head(tr("出", "OUT"), Self.wNum, .trailing)
-                head(tr("入+出", "IN+OUT"), Self.wNum, .trailing)
-                head(tr("缓存读取", "CACHE READ"), Self.wNum, .trailing)
-            }
-            .padding(.horizontal, 10).frame(height: 34)
-            .overlay(alignment: .bottom) { Rectangle().fill(Theme.ink).frame(height: Theme.Line.hair) }
-            ForEach(online) { row($0, hosts: hosts ?? []) }
-            if !offline.isEmpty {
-                line(offline.map(\.cell)) {
-                    FoldRow(open: showsOffline) { showsOffline.toggle() } label: {
-                        Text(tr("已下线的会话（\(offline.count)）", "Offline sessions (\(offline.count))")).font(Theme.Font.body)
-                    }
-                } host: { Text("") }
-                .contentShape(Rectangle()).onTapGesture { showsOffline.toggle() }
-                if showsOffline { ForEach(offline) { row($0, hosts: []) } }
+        LazyVStack(spacing: 0, pinnedViews: .sectionHeaders) {
+            Section {
+                ForEach(online) { row($0, hosts: hosts ?? []) }
+                if !offline.isEmpty {
+                    line(offline.map(\.cell)) {
+                        FoldRow(open: showsOffline) { showsOffline.toggle() } label: {
+                            Text(tr("已下线的会话（\(offline.count)）", "Offline sessions (\(offline.count))")).font(Theme.Font.body)
+                        }
+                    } host: { Text("") }
+                    .contentShape(Rectangle()).onTapGesture { showsOffline.toggle() }
+                    if showsOffline { ForEach(offline) { row($0, hosts: []) } }
+                }
+            } header: {
+                HStack(spacing: 0) {
+                    head(tr("会话", "SESSION"), nil, .leading)
+                    head(tr("宿主", "HOST"), Self.wHost, .leading)
+                    head(tr("入", "IN"), Self.wNum, .trailing).help(tr("包含缓存读取", "Includes cache reads"))
+                    head(tr("出", "OUT"), Self.wNum, .trailing)
+                    head(tr("入+出", "IN+OUT"), Self.wNum, .trailing)
+                    head(tr("缓存读取", "CACHE READ"), Self.wNum, .trailing)
+                }
+                .padding(.horizontal, 10).frame(height: 34).tableHead()
             }
         }
     }

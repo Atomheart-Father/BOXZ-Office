@@ -10,18 +10,18 @@ struct ResourceDrawer: View {
 
     var body: some View {
         PanelBody(panel: model.inventory) { list in
-            if let entry = model.entry(id, name: name) { detail(entry, since: list.usedSince) }
+            if let entry = model.entry(id, name: name) { detail(entry, list) }
             else { Text(tr("该条目已不存在。", "This item is no longer available.")).font(Theme.Font.body).foregroundStyle(Theme.ink2) }
         }
     }
 
-    @ViewBuilder private func detail(_ entry: ResourceEntry, since: Double?) -> some View {
+    @ViewBuilder private func detail(_ entry: ResourceEntry, _ list: NativeResourceInventory) -> some View {
         let item = entry.item
-        if let trouble = item.trouble { Text(trouble).font(Theme.Font.f14).foregroundStyle(Theme.bad).padding(.bottom, 10) }
-        if let text = item.description { Text(text).font(Theme.Font.f14).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
-        if model.about == item.groupKey, let line = model.error ?? model.notice {
-            Text(line).font(Theme.Font.small).foregroundStyle(model.error != nil ? Theme.bad : Theme.ink2).padding(.top, 12)
+        if let trouble = item.trouble(model.folderName) {
+            Text(trouble).font(Theme.Font.f14).foregroundStyle(item.needsLook ? Theme.bad : Theme.ink2)
+                .fixedSize(horizontal: false, vertical: true).padding(.bottom, 10)
         }
+        if let text = item.description { Text(text).font(Theme.Font.f14).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
 
         Sec(title: tr("各工具启用状态", "Status by tool"))
         ForEach(item.shownHosts) { host in
@@ -40,10 +40,11 @@ struct ResourceDrawer: View {
             ResourceSwitch(item: item, model: model)
         }
         .frame(minHeight: 44).overlay(alignment: .top) { Rule() }.padding(.top, 4)
+        projects(entry, list)
         if item.kind == "skill" {
             Sec(title: tr("使用情况", "Usage"))
             KV(k: tr("最近使用", "Last used"), v: item.used.map { lastOpened($0.at) + ($0.host.map { " · " + hostName($0) } ?? "") } ?? tr("暂无记录", "No record"))
-            if let since {
+            if let since = list.usedSince {
                 let from = Date(timeIntervalSince1970: since).formatted(.iso8601.year().month().day()), count = item.used?.count ?? 0
                 KV(k: tr("累计使用", "Total uses"), v: tr("\(count) 次（自 \(from) 起）", "\(count) (since \(from))"))
             }
@@ -87,13 +88,50 @@ struct ResourceDrawer: View {
         }
     }
 
+    /// 每个在用的项目一个开关。只有某个项目有的，就只列那个项目；登记在项目里的 MCP 用上面的总开关。
+    @ViewBuilder private func projects(_ entry: ResourceEntry, _ list: NativeResourceInventory) -> some View {
+        let kind = entry.item.kind, only = entry.onlyIn
+        let all = list.projects?[kind] ?? [], places = all.filter { place in only.isEmpty || only.contains(where: place.isSame) }
+        if !places.isEmpty {
+            let switches = only.isEmpty || kind == "skill", fixed = list.globalOnlyHosts(ofKind: kind)
+            Sec(title: tr("项目", "Projects"), info: !switches || fixed.isEmpty ? nil : tr("不支持按项目开关：\n\(names(fixed))", "No per-project switch:\n\(names(fixed))"))
+            ForEach(places, id: \.rowID) { place in
+                let state = entry.state(in: place), name = model.projectName(place.projectRef)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        // 一个项目有几个文件夹时，写明是哪个。
+                        let several = all.filter { $0.projectRef == place.projectRef }.count > 1
+                        Text("\(Text(name))\(Text(several ? "  " + place.workspaceRef : "").foregroundStyle(Theme.ink3))")
+                            .font(Theme.Font.f14).lineLimit(1).truncationMode(.middle)
+                        let notes = (only.isEmpty ? [] : [tr("仅此项目", "This project only")])
+                            + (state.off.isEmpty ? [] : [tr("\(names(state.off)) 已停用", "Off in \(names(state.off))")])
+                        ForEach(notes, id: \.self) { Text($0).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
+                    }
+                    Spacer(minLength: 8)
+                    if switches {
+                        if place.canToggle == true {
+                            OnOff(title: name, on: model.clicks.wanted(entry.id, host: "shared", in: place) ?? state.on) { model.set(entry, on: $0, in: place) }
+                                .disabled(model.scanning || !state.canSwitch)
+                        } else {
+                            Text(tr("仅供查看", "View only")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                        }
+                    }
+                }
+                .frame(minHeight: 50)
+            }
+        }
+    }
+
+    private func names(_ hosts: [String]) -> String {
+        toolOrder.filter(hosts.contains).map(hostName).joined(separator: tr("、", ", "))
+    }
+
     /// 不能在这里开关的，原来放开关的位置写原因。
     private func note(_ host: NativeResourceHost, _ item: NativeResource) -> String? {
-        if let code = host.reason, !code.isEmpty { return reason(code) }
+        if let code = host.reason, !code.isEmpty, code != "no_switch" { return reason(code) }
         if host.enabled == nil { return hostWord(host) }
         guard item.kind == "skill", item.action(on: true, host: host.host) == nil else { return nil }
-        if item.action(on: true) == nil { return tr("工具内置", "Built in") }
-        return host.host == "dsh" && item.hosts.contains(where: \.canToggle) ? tr("不支持单独开关", "No individual switch") : nil
+        return item.action(on: true) == nil ? tr("工具内置", "Built in") : tr("不支持单独开关", "No individual switch")
     }
 
     private func reason(_ code: String) -> String {
@@ -116,4 +154,27 @@ struct ResourceDrawer: View {
             }
         return [folder, (own?.contentSha ?? item.id).prefix(8).description].compactMap { $0 }.joined(separator: "  ")
     }
+}
+
+/// 刚才那次开关的结果，盖在抽屉最下面：出现和消失都不推动上面的开关。
+struct ResourceOutcome: View {
+    @ObservedObject var model: ResourcesModel
+    let id: String
+    let name: String
+
+    var body: some View {
+        if let about = model.about, about == id || about == model.entry(id, name: name)?.id, let line = model.error ?? model.notice {
+            VStack(alignment: .leading, spacing: 0) {
+                Rule(color: Theme.ink)
+                Text(line).font(Theme.Font.small).foregroundStyle(model.error != nil ? Theme.bad : Theme.ink2)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 24).padding(.vertical, 14)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).background(Theme.paper)
+        }
+    }
+}
+
+private extension ResourcePlace {
+    var rowID: String { projectRef + "/" + workspaceRef }
 }

@@ -766,13 +766,13 @@ class HandoverOperations:
         expected = rparams.get("expected_path")
         if "remove" in rparams:
             if rparams["remove"] is not True or not project_ref or path is not None or expected is not None:
-                raise self.CoreError("invalid_request", "移除工作区只填 project_ref 和 remove:true",
-                                     en="To remove a workspace, send only project_ref and remove:true", field="params")
+                raise self.CoreError("invalid_request", "移除项目文件夹只填 project_ref 和 remove:true",
+                                     en="To remove a project folder, send only project_ref and remove:true", field="params")
             self._workspace_removal(conn, target, project_ref)
             return None, None
         if path is None and project_ref is None:
-            raise self.CoreError("invalid_request", "工作区申请至少要填 path 或 project_ref",
-                                 en="A workspace request needs path or project_ref", field="params")
+            raise self.CoreError("invalid_request", "项目文件夹申请至少要填 path 或 project_ref",
+                                 en="A project folder request needs path or project_ref", field="params")
         mapping = storage.read_workspace_map(self.home, conn)
         old_raw = mapping.get(target)
         old = str(Path(old_raw).expanduser().resolve()) if isinstance(old_raw, str) and old_raw else None
@@ -784,8 +784,8 @@ class HandoverOperations:
             expected = str(Path(expected).expanduser().resolve())
             rparams["expected_path"] = expected
             if old != expected:
-                raise self.CoreError("conflict", "工作区映射在待批期间已变化",
-                                     en="The workspace mapping changed while this request was pending",
+                raise self.CoreError("conflict", "这个项目文件夹在待批期间已变化",
+                                     en="The project folder changed while this request was pending",
                                      reason_code="workspace_changed", current_path=old_raw)
         if path is not None:
             if not isinstance(path, str) or not path.strip() or not Path(path).is_absolute():
@@ -793,30 +793,30 @@ class HandoverOperations:
                                      en="path must be an absolute directory", field="path")
             resolved = Path(path).expanduser().resolve()
             if not resolved.is_dir():
-                raise self.CoreError("invalid_request", "工作区目录不存在: %s" % resolved,
-                                     en="The workspace directory does not exist: %s" % resolved,
+                raise self.CoreError("invalid_request", "文件夹不存在: %s" % resolved,
+                                     en="The folder does not exist: %s" % resolved,
                                      field="path")
             blocked = {Path("/").resolve(), native_resources.user_home().resolve(), self.home.resolve()}
             if resolved in blocked:
-                raise self.CoreError("invalid_request", "不能用 /、用户家目录或 Office home 作为工作区",
-                                     en="The root, your home directory and the Office home cannot be workspaces",
+                raise self.CoreError("invalid_request", "不能用 /、用户家目录或 Office home 作为项目文件夹",
+                                     en="The root, your home directory and the Office home cannot be project folders",
                                      field="path")
             test_root = os.environ.get("OFFICE_TEST_ROOT")
             if test_root and not resolved.is_relative_to(Path(test_root).resolve()):
-                raise self.CoreError("invalid_request", "测试工作区必须位于 OFFICE_TEST_ROOT 内",
-                                     en="A test workspace must live under OFFICE_TEST_ROOT", field="path")
+                raise self.CoreError("invalid_request", "测试用的项目文件夹必须位于 OFFICE_TEST_ROOT 内",
+                                     en="A test project folder must live under OFFICE_TEST_ROOT", field="path")
             rparams["path"] = str(resolved)
             if old is not None and old != rparams["path"] and expected is None:
                 affected = [row[0] for row in conn.execute(
                     "SELECT project_ref FROM project_refs WHERE kind='workspace' AND ref=?"
                     " ORDER BY project_ref", (target,))]
-                raise self.CoreError("conflict", "工作区 %r 已指向 %s。新增请换个名字；要换它的文件夹，用“修改目录”" % (target, old_raw),
-                                     en="Workspace %r already points to %s. To add another, use a different name; to change its folder, use Change folder" % (target, old_raw),
+                raise self.CoreError("conflict", "名称 %r 已用于 %s。添加请换个名称；要换它的位置，请用“修改”" % (target, old_raw),
+                                     en="The name %r is already used for %s. To add another folder, use a different name; to move this one, use Change" % (target, old_raw),
                                      reason_code="workspace_exists", current_path=old_raw,
                                      affected_projects=affected)
         elif old is None:
-            raise self.CoreError("not_found", "工作区映射里没有工作区 %r" % target,
-                                 en="The workspace mapping has no workspace %r" % target, field="target")
+            raise self.CoreError("not_found", "没有登记过项目文件夹 %r" % target,
+                                 en="No project folder is registered as %r" % target, field="target")
         if project_ref is not None:
             if not isinstance(project_ref, str) or not project_ref.strip():
                 raise self.CoreError("invalid_request", "project_ref 必须是项目编号",
@@ -839,8 +839,8 @@ class HandoverOperations:
             try:
                 storage.workspace_set(conn, target, resolved)
             except sqlite3.Error as exc:
-                raise self.CoreError("busy", "工作区映射写入失败，请重试",
-                                     en="The workspace map write failed; retry") from exc
+                raise self.CoreError("busy", "项目文件夹写入失败，请重试",
+                                     en="Saving the project folder failed; retry") from exc
         return {"op": "workspace.set", "workspace_ref": target,
                 "path": resolved or old, "project_ref": project_ref}
 
@@ -865,11 +865,11 @@ class HandoverOperations:
         refs = {row[0] for row in conn.execute(
             "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'", (project_ref,))}
         if target not in refs:
-            raise self.CoreError("not_found", "项目 %s 没有工作区 %r" % (project_ref, target),
-                                 en="Project %s has no workspace %r" % (project_ref, target), field="target")
+            raise self.CoreError("not_found", "项目 %s 没有文件夹 %r" % (project_ref, target),
+                                 en="Project %s has no folder %r" % (project_ref, target), field="target")
         if len(refs) == 1:
-            raise self.CoreError("conflict", "项目至少要有一个工作区；要换文件夹请用“修改目录”",
-                                 en="A project needs at least one workspace; to use another folder, choose Change folder",
+            raise self.CoreError("conflict", "项目至少要有一个文件夹；要换位置请用“修改”",
+                                 en="A project needs at least one folder; to use another one, choose Change",
                                  reason_code="last_workspace")
 
         def here(path):
@@ -891,9 +891,9 @@ class HandoverOperations:
         if busy:
             names = busy[:5]
             more = len(busy) - len(names)
-            raise self.CoreError("conflict", "还有 Work 在用这个工作区：%s%s。先做完、取消或改派到别的工作区" % (
+            raise self.CoreError("conflict", "还有 Work 在用这个文件夹：%s%s。先做完、取消或改派到别的文件夹" % (
                                      "、".join(names), " 等 %d 件" % len(busy) if more else ""),
-                                 en="Open Work still uses this workspace: %s%s. Finish it, cancel it or assign it to another workspace first" % (
+                                 en="Open Work still uses this folder: %s%s. Finish it, cancel it or assign it to another folder first" % (
                                      ", ".join(names), " and %d more" % more if more else ""),
                                  reason_code="workspace_in_use", works=busy)
         return shared

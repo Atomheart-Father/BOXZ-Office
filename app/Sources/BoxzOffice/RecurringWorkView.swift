@@ -19,7 +19,7 @@ struct RecurringWorkSection: View {
             }.font(Theme.Font.small)
         }
         .sheet(item: $form) {
-            RecurringWorkEditor(project: project, draft: $0.draft) { operation in
+            RecurringWorkEditor(project: project, folders: desk.folders(of: project), draft: $0.draft) { operation in
                 desk.submitPeriodic(actionKey + ":" + UUID().uuidString, operation)
             }
         }
@@ -169,7 +169,7 @@ struct RecurringWorkDetails: View {
             }
         }
         VStack {}.sheet(item: $form) {
-            RecurringWorkEditor(project: row.projectRef, row: row, draft: $0.draft) { operation in
+            RecurringWorkEditor(project: row.projectRef, folders: desk.folders(of: row.projectRef), row: row, draft: $0.draft) { operation in
                 desk.submitPeriodic(key, operation)
             }
         }
@@ -180,6 +180,7 @@ private struct RecurringWorkEditor: View {
     private enum Cadence: String, CaseIterable { case daily, weekdays, weekly, interval, existing }
     private enum Reporting: String, CaseIterable { case count, clock, exceptions }
     let project: String
+    let folders: [ProjectFolder]
     let row: WorkRow?
     let save: (PeriodicMutation) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -200,8 +201,9 @@ private struct RecurringWorkEditor: View {
     @State private var recipient: String
 
     /// `draft` 是刚被拒的那一次填的内容：接着改，不用从头填。
-    init(project: String, row: WorkRow? = nil, draft: PeriodicMutation? = nil, save: @escaping (PeriodicMutation) -> Void) {
+    init(project: String, folders: [ProjectFolder], row: WorkRow? = nil, draft: PeriodicMutation? = nil, save: @escaping (PeriodicMutation) -> Void) {
         self.project = project
+        self.folders = folders
         self.row = row
         self.save = save
         var settings = row?.recurrence?.settings
@@ -253,7 +255,7 @@ private struct RecurringWorkEditor: View {
                 } else {
                     TextField(tr("宿主和模型（留空则使用默认）", "Host and model (leave blank for the default)"), text: $temporaryHost,
                               prompt: Text("codex gpt-5.5 high"))
-                    TextField(tr("工作区（项目有多个工作区时必填）", "Workspace (required if the project has several)"), text: $scope)
+                    if let places { picker(tr("项目文件夹", "Project folder"), $scope, places) }
                 }
                 picker(tr("执行频率", "Run cadence"), $cadence, cadences)
                 if cadence == .interval {
@@ -295,6 +297,14 @@ private struct RecurringWorkEditor: View {
         return all
     }
 
+    /// 只有一个文件夹时不用选。原来选的不在名单里（比如其中的子目录）也留着。
+    private var places: [(value: String, title: String)]? {
+        guard folders.count > 1 || !scope.isEmpty && !folders.contains(where: { $0.ref == scope }) else { return nil }
+        var all = folders.map { (value: $0.ref, title: ($0.path as NSString).abbreviatingWithTildeInPath) }
+        if !all.contains(where: { $0.value == scope }) { all.insert((scope, scope.isEmpty ? tr("请选择", "Choose") : scope), at: 0) }
+        return all
+    }
+
     private func dayPicker(_ label: String, selection: Binding<Int>, daily: Bool = false) -> some View {
         let names = Calendar.current.weekdaySymbols
         var options: [(value: Int, title: String)] = (0..<7).map { ($0, names[($0 + 1) % 7]) }
@@ -314,6 +324,7 @@ private struct RecurringWorkEditor: View {
     private var operation: PeriodicMutation? {
         guard !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               temporary || !assignee.trimmingCharacters(in: .whitespaces).isEmpty,
+              !temporary || folders.count < 2 || !scope.isEmpty,
               TimeZone(identifier: timezone) != nil else { return nil }
         let allDays = Array(0...6), host = temporaryHost.trimmingCharacters(in: .whitespaces)
         var settings = RecurringSettings(timezone: timezone, temporary: temporary,

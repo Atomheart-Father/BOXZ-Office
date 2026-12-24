@@ -79,7 +79,6 @@ struct LaunchScript {
             }
         case .resources:
             let parts = p[1].components(separatedBy: "+")
-            desk.resources.select(parts[0] == "global" ? nil : parts[0])
             if parts.contains("mcp") { desk.resources.kind = "mcp" }
             if parts.contains("open") { (desk.resources.unusedOpen, desk.resources.offOpen) = (true, true) }
             if let q = parts.first(where: { $0.hasPrefix("q=") }) { desk.resources.query = String(q.dropFirst(2)) }

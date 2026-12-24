@@ -124,7 +124,7 @@ public struct OfficeSocket: Sendable {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard connected == 0 else { return .notConnected(detail: tr("无法连接 officed（\(String(cString: strerror(errno)))）", "Cannot reach officed (\(String(cString: strerror(errno))))")) }
+        guard connected == 0 else { return .notConnected(detail: tr("无法连接邮局后台（\(String(cString: strerror(errno)))）", "Cannot reach the Office service (\(String(cString: strerror(errno))))")) }
 
         // 从这里起，任何失败都是"未知"：请求可能已经到了对方。
         var sent = 0

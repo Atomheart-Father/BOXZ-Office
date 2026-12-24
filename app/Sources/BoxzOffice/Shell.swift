@@ -10,6 +10,7 @@ struct Shell: View {
             Theme.paper
             VStack(spacing: 0) {
                 TopBar(desk: desk)
+                ServiceBand(desk: desk)
                 Group {
                     switch desk.page {
                     case .org: OrgPage(desk: desk)
@@ -34,6 +35,7 @@ struct Shell: View {
             }
         }
         .overlay { if let d = desk.offlineDraft { OfflineConfirm(desk: desk, draft: d) } }
+        .overlay { if let ask = desk.confirmation { ConfirmBox(desk: desk, ask: ask) } }
         .animation(.easeOut(duration: 0.16), value: desk.drawer)
         .foregroundStyle(Theme.ink)
         .disclosureGroupStyle(OfficeDisclosure())

@@ -292,8 +292,8 @@ export const OFFICE_TOOLS = [
 			workspace_ref: S("只看这个工作区。", "Only this workspace."),
 		}),
 	write("office_resource_set", "resource.visibility",
-		"开关一个本机 Skill 或 MCP。若提示归档的工作区离线，接回后再关一次。",
-		"Turn a local Skill or MCP server on or off. If told an archived workspace is offline, reconnect it and disable again.", {
+		"开关一个本机 Skill 或 MCP。项目里只能关掉，或重新跟随全局；全局没开的，项目里不能开。若提示归档项目的文件夹找不到，接回后再关一次。",
+		"Turn a local Skill or MCP server on or off. A project can only turn one off or follow the global setting again, not turn on what is off globally. If told the folder of an archived project was not found, reconnect it and turn it off again.", {
 			resource_id: S("资源编号。", "Resource ID."),
 			host: S("shared 表示全部，或单个宿主：codex、claude、pi、opencode、dsh、agy。", "shared for all, or one of codex, claude, pi, opencode, dsh, agy."),
 			enabled: B("要开还是关。", "The state you want."),

@@ -96,6 +96,8 @@ final class DeskModel: ObservableObject {
     /// 宿主页"全部下线 / 下线"的确认框。
     @Published var offlineDraft: OfflineDraft?
     @Published var offlineRunning = false
+    /// 正在问的那一句（重启、更新、卸载、项目文件夹）。
+    @Published var confirmation: Confirmation?
     /// 每个席位信箱（letter.read 带 target）。只在组织页 / 宿主页 / 席位抽屉可见时读。
     @Published var seatMail: [String: Panel<Inbox>] = [:]
     @Published var threads: Panel<ThreadUsagePage> = .loading
@@ -111,6 +113,9 @@ final class DeskModel: ObservableObject {
     @Published var workPicked: [String] = []
     @Published var unassignedOpen = false
     @Published var whoami: Panel<String> = .loading
+    /// 后台服务正在启动 / 没启动成的原因：顶上那一条和设置页共用。
+    @Published var serviceStarting = false
+    @Published var serviceProblem: String?
     @Published var projects: Panel<[ProjectDetail]> = .loading
     @Published var work: Panel<WorkList> = .loading
     @Published var workCollaborationSelected = false
@@ -240,10 +245,12 @@ final class DeskModel: ObservableObject {
         while !Task.isCancelled { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     }
 
+    func folders(of project: String) -> [ProjectFolder] { (projects.value ?? []).first { $0.ref == project }?.folders ?? [] }
+
     /// 首轮之后先读好 Usage 和 Resources，第一次点开就有数。
     private func prefetch() async {
         let reads = self.reads
-        async let inventory = Task.detached { reads.nativeResources(project: nil, workspace: nil) }.value
+        async let inventory = Task.detached { reads.nativeResources() }.value
         await read(Needs(usage: true))
         resources.remember(await inventory)
     }
@@ -300,6 +307,7 @@ final class DeskModel: ObservableObject {
             journal = nil; journalIdentity = nil; journalActor = nil
         }
         whoami = .done(who)
+        if !serviceDown && !serviceStarting { serviceProblem = nil }      // 已经好了，上次没启动成的话不再留着
         applyProjectRoster(projectPanel)
         if let workResult { work = .done(workResult) }
         if let reviewGeneration, let reviewResult, current("reviews", reviewGeneration), reviewCursor == cursor {

@@ -28,10 +28,13 @@ struct DrawerView: View {
                         if case .inbox = desk.drawer { UnresolvedActions(desk: desk) }
                         content
                     }
-                    .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 40)
+                    .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, resource == nil ? 40 : 80)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .environment(\.foldScroll, scroll)
+                .overlay(alignment: .bottom) {
+                    if let resource { ResourceOutcome(model: desk.resources, id: resource.id, name: resource.name) }
+                }
             }
             if let footer { Rule(color: Theme.ink); Text(footer).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.horizontal, 24).padding(.vertical, 14) }
         }
@@ -53,6 +56,10 @@ struct DrawerView: View {
         case .seat(let addr): desk.seatName(addr)
         case .resource(_, let name): name
         }
+    }
+
+    private var resource: (id: String, name: String)? {
+        if case .resource(let id, let name) = desk.drawer { (id, name) } else { nil }
     }
 
     private var footer: String? {
@@ -88,17 +95,46 @@ struct DrawerView: View {
 struct Sec: View {
     let title: String
     var note: String? = nil
+    /// 标题后面的 i，鼠标放上去显示。
+    var info: String? = nil
     var body: some View {
         VStack(spacing: 0) {
             Rule()
             HStack(alignment: .firstTextBaseline) {
                 Text(title).font(Theme.Font.head)
+                if let info { InfoMark(text: info) }
                 Spacer()
                 if let note { Text(note).font(Theme.Font.status).monospacedDigit().foregroundStyle(Theme.ink2) }
             }
             .padding(.top, 18)
         }
         .padding(.top, 24).padding(.bottom, 10)
+        .zIndex(info == nil ? 0 : 1)       // 说明盖在下面几行上面
+    }
+}
+
+struct InfoMark: View {
+    let text: String
+    @State private var shown = false
+    var body: some View {
+        Image(systemName: "info.circle").font(.system(size: 13)).foregroundStyle(shown ? Theme.ink : Theme.ink3)
+            .padding(4).contentShape(Rectangle()).onHover { shown = $0 }
+            .overlay(alignment: .topLeading) {
+                if shown {
+                    Text(text).font(Theme.Font.small).foregroundStyle(Theme.ink).frame(width: 240, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true).tipBox().offset(y: 26)
+                }
+            }
+            .accessibilityElement().accessibilityLabel(text)
+    }
+}
+
+extension View {
+    /// 鼠标悬停时浮出来的说明框。
+    func tipBox() -> some View {
+        padding(10).background(Theme.paper, ignoresSafeAreaEdges: [])
+            .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))
+            .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -358,6 +394,7 @@ private struct ProjectDetailView: View {
     var body: some View {
         Text(project.ref).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3)
         Text(project.name).font(Theme.Font.h3).tracking(-0.52).padding(.top, 4).padding(.bottom, 8).fixedSize(horizontal: false, vertical: true)
+        if let folders = project.folders { ProjectFolders(desk: desk, project: project.ref, folders: folders) }
         if project.workVisibility == .none {
             Sec(title: "Work", note: project.workVisibility.note)
         } else {

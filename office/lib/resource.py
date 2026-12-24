@@ -5,7 +5,8 @@ import os
 import sqlite3
 import time
 from collections import Counter
-from functools import cache
+from copy import copy
+from functools import cache, partial
 from pathlib import Path
 
 from lib import host_discovery, local_mcp, managed_mcp, managed_skills, native_resources
@@ -27,6 +28,13 @@ def _save_mcp_pending(conn, key, workspaces):
     else:
         conn.execute("DELETE FROM meta WHERE k=?", (key,))
 
+
+#: Why a tool still has a Skill after its row was turned off.
+_LEFT_ON = {"global_only": "unsupported: can only be switched off globally",
+            "no_switch": "unsupported: has no switch for one Skill"}
+
+#: These follow the global MCP setting in every project.
+_GLOBAL_MCP = ("agy", "dsh")
 
 #: One row per Skill name: when it was first and last opened, how often, and in which tool last.
 _SKILL_USE_PREFIX = "skill.used:"
@@ -73,6 +81,14 @@ def _inside(child, parent):
         probe = probe.parent
 
 
+def _present(root):
+    """Whether a registered folder is there and can be read."""
+    try:
+        return root is not None and root.is_dir()
+    except OSError:
+        return False
+
+
 def _skill_source(row):
     """The original Skill directory, never a host link or a managed target."""
     source = row.get("source_path")
@@ -85,6 +101,20 @@ def _skill_source(row):
             path = Path(source)
             return path.parent if path.name == "SKILL.md" else path
     return None
+
+
+def _from_folder(row, root):
+    """Whether this copy, or this version of it, comes from the project folder and from no tool's own."""
+    if not row.get("source_workspace"):
+        return False
+    sources = next((version["sources"] for version in row.get("versions") or () if version["id"] == row["id"]), None)
+    return any(Path(source).is_relative_to(root) for source in sources or [row["source_workspace"]])
+
+
+def _in_use(group):
+    """The row that stands for one name: the copy the tools use, or else the one Office does not keep."""
+    return next((row for row in group if any(host["enabled"] for host in row["hosts"])),
+                next((row for row in group if "source_path" not in row), group[0]))
 
 
 def _only_copies(rows, installed, linked):
@@ -154,35 +184,47 @@ class SharedNativeSkillControl:
     used for membership: `precheck` snapshots every member's config, and `write` calls
     every member's existing `Control.write`, which re-reads and CAS-checks its own file.
     A host changed after inventory is therefore applied, not skipped from stale facts.
+
+    `by_name`: a project's switches in tools that do not have this Skill yet. Off is written
+    there too, so the project stays off when the Skill reaches those tools later.
+    `linking`: (switch, on) for the tools that will read the link Office places when turning this on.
+    `withdraw`: takes back the links an older Office put in the project.
     """
 
-    def __init__(self, name, hosts, members):
+    def __init__(self, name, members, by_name=(), withdraw=None, linking=()):
         self.name = name
-        self.members = tuple((host["enabled"], members[host["host"]])
-                            for host in hosts)
-        self._snapshot = None
-        self._target = None
+        self.members = tuple(members)
+        self.by_name = tuple(by_name)
+        self.withdraw = withdraw
+        self.linking = tuple(linking)
+        self._controls = self._snapshot = self._target = None
 
     def current(self):
         return all(enabled is True for enabled, _control in self.members)
 
     def precheck(self, enabled):
-        snapshot = native_resources.ConfigSnapshot(control.path for _, control in self.members)
-        blocked = [str(control.path) for _enabled, control in self.members
-                   if not control.writable(enabled, native_resources._read(control.path))]
+        writable = lambda control, on: control.writable(on, native_resources._read(control.path))
+        wanted = [(control, enabled) for _, control in self.members] + list(self.linking if enabled else ())
+        writes = [(control, on) for control, on in wanted if control.off() is on]
+        blocked = [str(control.path) for control, on in writes if not writable(control, on)]
         if blocked:
             raise SharedNativeSkillConflict(self.name, blocked)
-        self._snapshot, self._target = snapshot, enabled
+        self._controls = writes + [(control, enabled) for control in self.by_name
+                                   if control.off() is enabled and writable(control, enabled)]
+        self._snapshot = native_resources.ConfigSnapshot(control.path for control, _ in self._controls)
+        self._target = enabled
 
     def write(self, enabled):
         if self._snapshot is None or self._target != enabled:
             self.precheck(enabled)
         try:
             with self._snapshot.writing(self.name):
-                for _, control in self.members:
-                    control.write(enabled)
+                for control, on in self._controls:
+                    control.write(on)
+            if self.withdraw and not enabled:
+                self.withdraw()
         finally:
-            self._snapshot = self._target = None
+            self._controls = self._snapshot = self._target = None
 
 
 class ResourceOperations:
@@ -200,11 +242,7 @@ class ResourceOperations:
             for project, ref, root in self._resource_workspaces(conn):
                 if root is not None and any(_inside(path, root) for path in protected):
                     continue
-                try:
-                    available = root is not None and root.is_dir()
-                except OSError:
-                    available = False
-                roots[f"{project}/{ref}"] = root if available else None
+                roots[f"{project}/{ref}"] = root if _present(root) else None
             scanned = {}
             for definition in disabled:
                 pending = {scope for scope, root in roots.items()
@@ -219,7 +257,7 @@ class ResourceOperations:
         mapping = read_workspace_map(self.home, conn)
         test_root = Path(test).resolve() if (test := os.environ.get("OFFICE_TEST_ROOT")) else None
         for project_ref, ref in conn.execute(
-                "SELECT project_ref,ref FROM project_refs WHERE kind='workspace' ORDER BY ref"):
+                "SELECT project_ref,ref FROM project_refs WHERE kind='workspace' ORDER BY length(project_ref),project_ref,ref"):
             entry = mapping.get(ref)
             try:
                 root = Path(entry).resolve() if isinstance(entry, str) and Path(entry).is_absolute() else None
@@ -229,7 +267,8 @@ class ResourceOperations:
                 root = None
             yield project_ref, ref, root
 
-    def _global_mcp_workspaces(self, conn, actor, enabled):
+    def _global_mcp_workspaces(self, conn, actor):
+        """The project folders to write, and a word on each that is not there: it waits until it is back."""
         blocked = self._resource_config_roots()
         if blocked is None:
             raise self.CoreError("conflict", "无法核实资源保护路径，未修改 MCP 配置",
@@ -237,19 +276,14 @@ class ResourceOperations:
                                  reason_code="resource_paths_unavailable")
         workspaces, warnings = [], {}
         for project, ref, root in self._resource_workspaces(conn):
-            if root is not None and root.is_dir():
+            if _present(root):
                 if not any(_inside(path, root) for path in blocked):
                     workspaces.append(root)
-            elif not enabled and conn.execute("SELECT 1 FROM meta WHERE k=?||?",
-                                              (PROJECT_ARCHIVE_PREFIX, project)).fetchone():
-                zh = self._locale_of(self._config(), actor) == "zh"
-                warnings[f"{project}/{ref}"] = (
-                    "归档工作区离线，接回后可再次同步停用。"
-                    if zh else "Archived workspace is offline. Reconnect it and reapply the disabled state.")
             else:
-                raise self.CoreError("conflict", "项目工作区映射不完整，无法修改全局 MCP",
-                                     en="Global MCP changes require a complete project workspace map",
-                                     reason_code="workspace_map_unavailable", workspace_ref=ref)
+                warnings[f"{project}/{ref}"] = "missing: " + (
+                    "找不到该项目文件夹，未写入。文件夹恢复后请再次点击；不再使用时可在项目详情中移除"
+                    if self._locale_of(self._config(), actor) == "zh" else
+                    "project folder not found, so nothing was written there. Click again once it is back, or remove it in the project details")
         return workspaces, warnings
 
     def _resource_config_roots(self):
@@ -286,40 +320,44 @@ class ResourceOperations:
             return None, {}, None, True
         if not operator and not self._can_manage_project(conn, actor, project_ref):
             raise self.CoreError("forbidden", "只能管理自己的项目资源", en="Only manage resources for your own projects")
-        refs, others = {}, []
-        archived = conn.execute("SELECT 1 FROM meta WHERE k=?||?", (PROJECT_ARCHIVE_PREFIX, project_ref)).fetchone()
-        if not archived:
-            # Archive hides the project scope but retains its workspace ownership.
-            for other, ref, root in self._resource_workspaces(conn):
-                if root is None:
-                    continue
-                if other != project_ref:
-                    others.append(root)
-                elif root.is_dir():
-                    refs[ref] = root
-        if workspace_ref is not None and workspace_ref not in refs:
-            raise self.CoreError("not_found", "找不到该项目工作区", en="Project workspace not found")
-        selected = workspace_ref or next(iter(refs), None)
-        root = refs.get(selected)
-        blocked = self._resource_config_roots()
-        # 当工作区本身是全局目录，或包含全局配置或 Skill 根时，只读。
-        writable = (root is not None and blocked is not None
-                    and not any(_inside(root, other) or _inside(other, root) for other in others)
-                    and not any(_inside(path, root) for path in blocked))
-        return root, refs, selected, writable
+        folders = {ref: (root, writable) for _, ref, root, writable in self._project_folders(conn, project_ref)}
+        if workspace_ref is not None and workspace_ref not in folders:
+            raise self.CoreError("not_found", "这个项目没有该文件夹，或文件夹已不在", en="The project has no such folder, or the folder is gone")
+        selected = workspace_ref or next(iter(folders), None)
+        root, writable = folders.get(selected, (None, False))
+        return root, {ref: folder for ref, (folder, _) in folders.items()}, selected, writable
 
-    def _merge_managed_skill_group(self, name, measured, controls, natives, *, home, workspace,
-                                   writable, installed):
+    def _project_folders(self, conn, project_ref=None):
+        """(project, name, folder, writable) for each folder of an active project that is there.
+
+        Read-only when a change in it would reach further than the project: another project uses
+        the folder, or it holds the tools' own global configuration.
+        """
+        blocked = self._resource_config_roots()
+        known = [scope for scope in self._resource_workspaces(conn) if scope[2] is not None]
+        # Archive hides the project scope but retains its workspace ownership.
+        archived = {row[0].removeprefix(PROJECT_ARCHIVE_PREFIX) for row in conn.execute(
+            "SELECT k FROM meta WHERE k GLOB ?", (PROJECT_ARCHIVE_PREFIX + "*",))}
+        for project, ref, root in known:
+            if project_ref not in (None, project) or project in archived or not root.is_dir():
+                continue
+            yield project, ref, root, blocked is not None and not (
+                self._shared_folder(project, root, known) or any(_inside(path, root) for path in blocked))
+
+    @staticmethod
+    def _shared_folder(project, root, known):
+        """Whether another project's folder is this one, holds it or lies in it."""
+        return any(other != project and (_inside(root, folder) or _inside(folder, root))
+                   for other, _, folder in known if folder is not None)
+
+    def _merge_managed_skill_group(self, name, measured, controls, natives, *, home, writable, installed):
         # Codex lists same-name copies twice unless they are one file, so link the copy it already has.
         codex = (native_resources.home_configs()["codex"][2][-1] / name).resolve()
         source = _skill_source(min(measured, key=lambda row: _skill_source(row).resolve() != codex))
-        scope, all_targets = managed_skills._targets(workspace)
-        base = None if workspace is None else Path(workspace).resolve()
-        ownership = managed_skills._owned_map(home)
-        links = ownership.get(scope, {})
+        all_targets = managed_skills._targets()
         # If Office already manages links for this content, follow the
         # manifest-owned target rather than whichever duplicate sorted first.
-        owned = links.get(name, {})
+        owned = managed_skills._owned_map(home).get(managed_skills.SCOPE, {}).get(name, {})
         for item in measured:
             candidate = _skill_source(item)
             if candidate is None:
@@ -333,7 +371,7 @@ class ResourceOperations:
         # The selected original is the only source this plan may distribute.
         # Existing links are accepted only through the manifest's ownership
         # facts; a same-looking path never upgrades itself to "ours".
-        states = managed_skills._link_states(source, name, all_targets, links.get(name, {}), base)
+        states = managed_skills._link_states(source, name, all_targets, owned)
         safe_targets = []
         for directory, owners in all_targets:
             hosts = tuple(host for host in owners if installed.get(host))
@@ -361,24 +399,25 @@ class ResourceOperations:
                             "sources": row["sources"],
                             "source_workspace": measured[0].get("source_workspace")}]
         row["version_selection_required"] = False
-        host_map = {host["host"]: host for host in row["hosts"]}
+        if all(item.get("source_workspace") for item in measured):
+            row["source_workspace"] = measured[0]["source_workspace"]
+        host_map = {host["host"]: {**host, "linked": host["enabled"]} for host in row["hosts"]}
         for old in measured:
             for host in old.get("hosts", ()):
                 # A host that already reads its own copy is on, whether or not Office links one.
                 shown = host_map.setdefault(host["host"], host)
                 if shown["enabled"] is not True and host["enabled"] is not False:
                     shown.update(enabled=host["enabled"], source=host["source"])
-        for host in host_map.values():
-            host["can_toggle"] = False
+                if host.get("reason"):
+                    shown["reason"] = host["reason"]
         row["hosts"] = list(host_map.values())
         enabled, can_toggle = managed_skills._switch_state(
-            safe_targets, states, available=True, inherited=False, conflict=False)
+            safe_targets, states, available=True, conflict=False)
         row["managed_control"] = {"enabled": enabled,
                                   "can_toggle": bool(writable and can_toggle)}
         if row["managed_control"]["can_toggle"]:
             control = managed_skills.ManagedControl(
-                home, scope, base, name, source, safe_targets,
-                cleanup_targets=all_targets, conflicts=(), inherited=False,
+                home, name, source, safe_targets, cleanup_targets=all_targets,
                 ignore_ids=[item["id"] for item in measured])
             copies = [native for item in measured if (native := natives.get(item["id"]))]
             if copies:  # 宿主自己的那几份跟着同一个开关走，关就是真关
@@ -387,12 +426,12 @@ class ResourceOperations:
             controls[(row["id"], "shared")] = (enabled, control)
         return row
 
-    def _group_skill_rows(self, rows, controls, natives, *, home, workspace, writable, installed):
+    def _group_skill_rows(self, rows, controls, natives, *, home, writable, installed):
         """Deduplicate only comparable identical same-name Skills.
 
         Different or non-comparable content stays a separate version of one group;
-        on the global page, enabling a version replaces the one in use. The merged
-        case is one managed source whose switch also covers the hosts' own copies.
+        enabling a version replaces the one in use. The merged case is one managed
+        source whose switch also covers the hosts' own copies.
         """
         started = time.monotonic()
         by_name = {}
@@ -434,8 +473,8 @@ class ResourceOperations:
             scan["groups"].append({"name": name, "versions": len(measured),
                                    "identical": identical})
             merged = (self._merge_managed_skill_group(
-                name, measured, controls, natives, home=home, workspace=workspace,
-                writable=writable, installed=installed) if identical else None)
+                name, measured, controls, natives, home=home, writable=writable,
+                installed=installed) if identical else None)
             if merged is not None:
                 merged_sources = {_skill_source(row).resolve() for row in measured
                                   if _skill_source(row) is not None}
@@ -463,11 +502,7 @@ class ResourceOperations:
             measured = [row for rows in kept.values() for row in rows]
             in_use = [row for row in measured if "source_path" not in row]
             writers = [controls.get((row["id"], "shared"), (False, None))[1] for row in in_use]
-            if workspace is not None and len(measured) > 1:
-                for row in in_use:  # 项目里的同名条目互相遮挡，单独开关哪份都说不准
-                    row["managed_control"]["can_toggle"] = False
-                    controls.pop((row["id"], "shared"), None)
-            elif workspace is None and len(in_use) > 1:
+            if len(in_use) > 1:
                 # 宿主多按名字开关，一关就是全部同名：在用的几份合成一行、一个开关。
                 first, *rest = in_use
                 for row in rest:
@@ -479,9 +514,6 @@ class ResourceOperations:
                 controls.pop((first["id"], "shared"), None)
                 first["managed_control"] = {"enabled": all(row["managed_control"]["enabled"] for row in in_use),
                                             "can_toggle": all(writers)}
-                for host in first["hosts"]:
-                    host["can_toggle"] = False
-                    controls.pop((first["id"], host["host"]), None)
                 if all(writers):
                     writers[0].members = sum((writer.members for writer in writers), ())
                     controls[first["id"], "shared"] = first["managed_control"]["enabled"], writers[0]
@@ -503,8 +535,7 @@ class ResourceOperations:
                 row["version_selection_required"] = True
                 row["sources"] = sorted({source for item in versions for source in item["sources"]})
                 _, writer = controls.get((row["id"], "shared"), (False, None))
-                if (workspace is None and isinstance(writer, managed_skills.ManagedControl)
-                        and not row.get("skill_source_unavailable")):
+                if isinstance(writer, managed_skills.ManagedControl) and not row.get("skill_source_unavailable"):
                     writer.versions, writer.conflicts, writer.ignore_ids = kept_root, (), ids
                     writer.natives = [native for native in writers if native]
                     row.pop("skill_conflict", None)
@@ -527,26 +558,97 @@ class ResourceOperations:
         hosts = [host for host in hosts if host["host"] in members] or hosts
         enabled = all(host.get("enabled") is True for host in hosts)
         row["managed_control"] = {"enabled": enabled, "can_toggle": can_toggle}
-        return SharedNativeSkillControl(row["name"], hosts, members) if can_toggle else None
+        return SharedNativeSkillControl(row["name"], [(host["enabled"], members[host["host"]]) for host in hosts]
+                                        ) if can_toggle else None
 
-    def _resource_catalog(self, workspace, writable, *, discover_sources=False, scan_out=None):
+    def _project_skills(self, workspace, rows, facts, controls, installed, writable):
+        """The global page as one project sees it, plus the Skills in the project's own folders.
+
+        Global decides what there is; a project can only turn off what it is given. One row per
+        name, because the tools a project can switch do it by name.
+        """
+        home, links = Path(self.home), managed_skills.project_links(self.home, workspace)
+        named, seen = {}, {}
+        for row in rows:
+            named.setdefault(row["name"], []).append(row)
+        for fact in facts:
+            named.setdefault(fact["name"], [fact])
+            for host in fact["hosts"]:
+                seen.setdefault(fact["name"], {}).setdefault(host["host"], []).append((fact["id"], host))
+        out, switches = [], {}
+        for name, group in named.items():
+            shown = _in_use(group)
+            row = {key: shown[key] for key in ("id", "kind", "name", "source_path", "sources", "source_workspace")
+                   if key in shown}
+            copies, listed, members = seen.get(name, {}), {}, []
+            stuck = {host["host"] for item in group for host in item["hosts"]
+                     if item not in facts and host.get("reason") == "no_switch"}  # on even when global is off
+            for host in [host for item in (shown, *group) for host in item["hosts"]] + [
+                    host for entries in copies.values() for _, host in entries]:
+                listed.setdefault(host["host"], host["source"])
+            row["hosts"] = []
+            for host in (host for host in managed_skills.HOSTS if host in listed):
+                entries = [(entry, controls.get((ref, host))) for ref, entry in copies.get(host, ())]
+                states = [entry["enabled"] for entry, _ in entries]
+                enabled = True if True in states else None if None in states else False
+                own = [found for _, found in entries if found]
+                source = next((entry["source"] for entry, _ in entries if entry["enabled"] is enabled), listed[host])
+                item = {"host": host, "enabled": enabled, "can_toggle": bool(own), "source": source}
+                if own:
+                    members += own
+                    switches[row["id"], host] = enabled, SharedNativeSkillControl(name, own)
+                elif writable and enabled is not None:
+                    item["reason"] = ("global_off" if not enabled else "global_only"
+                                      if host not in stuck and not _inside(source, workspace) else "no_switch")
+                row["hosts"].append(item)
+            row["managed_control"] = {"can_toggle": False, "enabled": any(
+                host["enabled"] and host["host"] not in stuck for host in row["hosts"])}
+            if members:
+                families = {control.family for _, control in members}
+                by_name = (native_resources.project_switches(workspace, name, installed).values()
+                           if native_resources.NAME.fullmatch(name) else ())
+                switch = SharedNativeSkillControl(
+                    name, members, [control for control in by_name if control.family not in families],
+                    partial(managed_skills.withdraw, home, workspace, name) if name in links else None)
+                row["managed_control"] = {"enabled": switch.current(), "can_toggle": True}
+                switches[row["id"], "shared"] = switch.current(), switch
+            elif not row["managed_control"]["enabled"]:
+                row["managed_control"]["blocked_by_global"] = True
+            out.append(row)
+        return out, switches
+
+    def _resource_catalog(self, workspace, writable, *, discover_sources=False, scan_out=None, installed=None):
         home = Path(self.home)
-        installed = host_discovery.installed()
-        mcp, mcp_controls = managed_mcp.inventory(home, workspace, writable, installed=installed)
+        installed = installed or host_discovery.installed()
         read, paths = cache(native_resources._read), cache(native_resources._paths)
+        rows, controls = self._global_skills(home, installed, writable and workspace is None, read, paths,
+                                             discover_sources=discover_sources, scan_out=scan_out)
+        if workspace is not None:
+            facts, native, _ = native_resources.inventory_facts(workspace, writable, read, installed=installed, paths=paths)
+            rows, controls = self._project_skills(Path(workspace), rows, facts, native, installed, writable)
+        mcp, mcp_controls = managed_mcp.inventory(home, workspace, writable, installed=installed)
+        controls.update(mcp_controls)
+        mcp.sort(key=lambda row: row["id"])
+        return sorted(rows + mcp, key=lambda row: (row["kind"], row["name"].lower())), controls
+
+    def _global_skills(self, home, installed, writable, read, paths, *, discover_sources, scan_out):
         rows, controls, facts = native_resources.inventory_facts(
-            workspace, writable, read, installed=installed, paths=paths)
+            None, writable, read, installed=installed, paths=paths)
+        seen = {}
+        for row in rows:
+            for host in row["hosts"]:
+                seen.setdefault(row["name"], {}).setdefault(host["host"], {})[row["id"]] = (
+                    host["enabled"], controls.get((row["id"], host["host"]), (None, None))[1])
         mapping = read_workspace_map(home)
         sources = (native_resources.workspace_skill_sources(mapping, installed, read, paths).items()
                    if discover_sources else ())
         # Source discovery stays independent of the manifest: a real workspace
         # original remains visible to its authorized manager. Only links whose
         # ownership is proven by the manifest are recovered as managed sources.
-        scope = managed_skills._targets(workspace)[0]
-        office_links = managed_skills._owned_map(home).get(scope, {})
-        own = set(_only_copies(rows, installed, office_links)) if workspace is None else ()
+        office_links = managed_skills._owned_map(home).get(managed_skills.SCOPE, {})
+        own = set(_only_copies(rows, installed, office_links))
         managed, skill_controls = managed_skills.inventory(
-            home, workspace, writable, installed=installed, sources=sources, native_rows=rows, own=own)
+            home, writable, installed=installed, sources=sources, native_rows=rows, own=own)
         controls.update(skill_controls)
         for row in managed:
             # 链接状态（Office 管的开关）与宿主原生有效状态（宿主规则）分开呈现；
@@ -571,45 +673,131 @@ class ResourceOperations:
             natives[row["id"]] = native = self._shared_native_control(row, controls, writable)
             if row["id"] in owned:
                 mine = row["hosts"] if own and _skill_source(owned[row["id"]]).resolve() in own else []
-                for host in native_resources.HOSTS:
-                    if not any(host == seen["host"] for seen in mine):
-                        controls.pop((row["id"], host), None)
                 if mine:  # 本来就看得到的工具照用自己的开关，其余的靠邮局的链接；总开关两样一起管
                     both = {host["host"]: host for host in (*owned[row["id"]]["hosts"], *mine)}
                     owned[row["id"]]["hosts"] = [both[host] for host in managed_skills.HOSTS if host in both]
                     _, control = controls.get((row["id"], "shared"), (False, None))
                     if native and isinstance(control, managed_skills.ManagedControl):
                         control.natives = [native]
-                else:  # 项目里的链接管不到的工具（Antigravity 只认全局），自己看得到的照实列出
+                else:  # 链接管不到、自己看得到的工具照实列出
                     listed = {host["host"] for host in owned[row["id"]]["hosts"]}
-                    owned[row["id"]]["hosts"] += [{**host, "can_toggle": False} for host in row["hosts"]
-                                                  if host["host"] not in listed]
+                    owned[row["id"]]["hosts"] += [host for host in row["hosts"] if host["host"] not in listed]
             else:
                 if native:
                     controls[row["id"], "shared"] = row["managed_control"]["enabled"], native
                 merged.append(row)
         merged.extend(managed)
-        merged.extend(mcp)
-        controls.update(mcp_controls)
         merged, skill_scan = self._group_skill_rows(
-            merged, controls, natives, home=home, workspace=workspace, writable=writable, installed=installed)
+            merged, controls, natives, home=home, writable=writable, installed=installed)
         if scan_out is not None:
             scan_out.update(skill_scan)
-        return sorted(merged, key=lambda row: (row["kind"], row["name"].lower(), row["id"])), controls
+        # Of several versions with none in use, the first stands for the name: the tools' own, or else the one used last.
+        merged.sort(key=lambda row: ("source_path" in row, -managed_skills.kept_at(home, row) if len(row.get("versions") or ()) > 1 else 0, row["id"]))
+        self._tool_switches(merged, seen, controls, writable)
+        return merged, controls
+
+    @staticmethod
+    def _tool_switches(rows, seen, controls, writable):
+        """One switch per tool on the row that stands for a name.
+
+        A tool that sees the Skill is switched in its own settings, every copy at once. One that
+        does not gets Office's link, and the tools reading the same folder stay as they were.
+        """
+        named = {}
+        for row in rows:
+            named.setdefault(row["name"], []).append(row)
+        for name, group in named.items():
+            copies = seen.get(name, {})
+            on = {tool for tool, found in copies.items() if any(enabled is not False for enabled, _ in found.values())}
+            standing = [_in_use(group)] if copies else group
+            for row in group:
+                _, everyone = controls.get((row["id"], "shared"), (False, None))
+                links = writable and isinstance(everyone, managed_skills.ManagedControl) and not everyone.conflicts
+                # The folder fewer tools read comes first: DeepSeek Harness uses all it finds in the other.
+                places = [(place, native_resources.link_switches(Path(place[0]) / name / "SKILL.md", place[1]))
+                          for place in reversed(everyone.targets)] if links else []
+                original = links and native_resources.skill_id(everyone.source / "SKILL.md")
+                for host in row["hosts"] if any(row is one for one in standing) else ():
+                    tool, switch = host["host"], None
+                    if found := list(copies.get(tool, {}).values()):
+                        if not row.get("skill_source_unavailable"):
+                            states = [enabled for enabled, _ in found]
+                            host["enabled"] = True if True in states else None if None in states else False
+                        if all(control for _, control in found):
+                            switch = found[0][1] if len(found) == 1 else SharedNativeSkillControl(name, found)
+                    elif place := next((place for place in places if tool in place[1]), None):
+                        switch = copy(everyone)
+                        switch.targets = [place[0]]
+                        # A tool that has this very file off is off for the link too; a second rule would outlive the first.
+                        switch.natives = [SharedNativeSkillControl(name, (), linking=[
+                            (control, other == tool) for other, control in place[1].items()
+                            if other == tool or other not in on and original not in copies.get(other, ())])]
+                    host["can_toggle"] = bool(switch)
+                    controls.pop((row["id"], tool), None)
+                    if switch:
+                        controls[row["id"], tool] = host["enabled"], switch
+                if links:
+                    left = [host["host"] for host in row["hosts"] if host["can_toggle"] and host["enabled"]]
+                    if len(left) == 1:      # The last tool to go takes Office's links with it, or DeepSeek Harness would keep them.
+                        controls[row["id"], left[0]] = True, everyone
+                    everyone.natives = [*everyone.natives, SharedNativeSkillControl(name, (), linking=[
+                        (control, True) for _, rules in places for control in rules.values()])]
+
+    def _by_project(self, rows, folders, installed):
+        """Say on the global rows what each project does differently: where it is off, and what only one project has."""
+        skills, servers = {}, [row for row in rows if row["kind"] == "mcp"]
+        for row in rows:
+            if row["kind"] == "skill":
+                skills.setdefault(row["name"], []).append(row)
+        for project, ref, root, writable in folders:
+            place = {"project_ref": project, "workspace_ref": ref}
+            off_servers, off_skills = managed_mcp.project_offs(self.home, root), native_resources.project_offs(root, installed)
+            offs = [(row, [host["host"] for host in row["hosts"] if host["enabled"] and host["host"] not in _GLOBAL_MCP])
+                    for row in servers if row["name"] in off_servers]
+            there = None
+            for name, group in skills.items():
+                on = {host["host"] for row in group for host in row["hosts"] if host["enabled"]}
+                own = [row for row in group if not any(host["enabled"] for host in row["hosts"]) and _from_folder(row, root)]
+                if own:
+                    if there is None:
+                        there = native_resources.project_readers(root, installed)
+                    on |= there.get(name, set())
+                for row in own:
+                    row.setdefault("only_in", []).append({**place, "hosts": sorted(there.get(name, ()))})
+                # A project switches by name, through the row that stands for the name.
+                offs.append((_in_use(group), [host for host in off_skills.get(name, ()) if host in on]))
+            for row, off in offs:
+                if off:
+                    row.setdefault("off_in", []).append({**place, "hosts": off, "can_toggle": writable})
+            rows += [{**row, "only_in": [place]} for row in managed_mcp.project_only(self.home, root, writable, installed=installed)]
+
+    @staticmethod
+    def _switchable(folders, hosts, installed):
+        """By kind: each project folder, and the tools that can turn something off for it alone."""
+        able = {"skill": lambda root: list(native_resources.project_switches(root, "", installed)),
+                "mcp": lambda root: [host for host in hosts if host not in _GLOBAL_MCP]}
+        return {kind: [{"project_ref": project, "workspace_ref": ref, "hosts": tools(root), "can_toggle": writable}
+                       for project, ref, root, writable in folders] for kind, tools in able.items()}
 
     def resource_inventory(self, actor, *, project_ref=None, workspace_ref=None, describe=False):
-        """`describe` adds what a person needs to judge a Skill: what it says it is for and when it was last opened."""
+        """`describe` adds what a person needs: what a Skill says it is for, when it was last opened, and
+        which projects can be switched on their own."""
         skill_scan = {"candidates": 0, "compared": 0, "bytes": 0, "elapsed_ms": 0, "groups": []}
         with self._txn(read_only=True) as conn:
             workspace, refs, selected, writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
             discover = self._runs_office(conn, actor)
             pending = _mcp_pending(conn)
+            present = {f"{project}/{ref}": root for project, ref, root in self._resource_workspaces(conn)
+                       if pending and _present(root)}
             missing = self._missing_workspaces(conn, project_ref, refs)
+            folders = () if project_ref else list(self._project_folders(conn))
             used = _skill_uses(conn) if describe else {}
-        rows = []
+        rows, controls, scanned, installed = [], {}, {}, host_discovery.installed()
+        hosts = [host for host in managed_skills.HOSTS if installed.get(host)]
         if workspace is not None or project_ref is None:
-            rows, _ = self._resource_catalog(workspace, writable, discover_sources=discover,
-                                             scan_out=skill_scan)
+            rows, controls = self._resource_catalog(workspace, writable, discover_sources=discover,
+                                                    scan_out=skill_scan, installed=installed)
+            self._by_project(rows, folders, installed)
         for row in rows if describe else ():
             if row["kind"] == "skill":
                 source = _skill_source(row)
@@ -622,14 +810,21 @@ class ResourceOperations:
             workspaces = scopes - {"global"}
             if project_ref is not None:
                 workspaces &= {f"{project_ref}/{selected}"}
-            if workspaces or (project_ref is None and "global" in scopes):
-                row["managed_control"].update(needs_reconcile=True, pending_workspaces=sorted(workspaces))
-            if "global" in scopes:
+            _, control = controls.get((row["id"], "shared"), (None, managed_mcp._Control(self.home, None, row["name"])))
+            # A folder or a tool that is back may already say what it should; a tool that is not installed does not count.
+            workspaces = {scope for scope in workspaces if scope not in present or control.pending(present[scope], scanned, installed)}
+            everywhere = "global" in scopes and control.pending(None, scanned, installed)
+            if workspaces or (project_ref is None and everywhere):
+                row["managed_control"]["pending_workspaces"] = sorted(workspaces)
+            if workspaces & present.keys() or (project_ref is None and everywhere):  # Switching again would settle it.
+                row["managed_control"]["needs_reconcile"] = True
+            if everywhere:
                 row["managed_control"]["pending_global"] = True
         return {"items": rows, "workspace_refs": list(refs), "workspace_paths": {ref: str(root) for ref, root in refs.items()},
                 "workspace_ref": selected, "shared_workspace": bool(workspace and not writable),
                 **({"missing_workspaces": missing} if missing else {}), "skill_scan": skill_scan,
-                **({"used_since": min((use["first"] for use in used.values()), default=None)} if describe else {})}
+                **({"used_since": min((use["first"] for use in used.values()), default=None),
+                    "installed_hosts": hosts, "projects": self._switchable(folders, hosts, installed)} if describe else {})}
 
     def _missing_workspaces(self, conn, project_ref, present):
         """Registered folders that are no longer there: the App can only repoint or remove them."""
@@ -656,8 +851,8 @@ class ResourceOperations:
                                  if scope == "global" or scope in roots} for rid, scopes in _mcp_pending(conn).items()}
                 if project_ref is not None:
                     if workspace is None:
-                        raise self.CoreError("conflict", "项目没有已映射的本机工作区",
-                                             en="The project has no mapped local workspace")
+                        raise self.CoreError("conflict", "项目还没有可用的文件夹",
+                                             en="The project has no folder that can be used")
                     if not writable:
                         raise self._shared_workspace()
                     workspaces = []
@@ -680,8 +875,8 @@ class ResourceOperations:
                 "workspace_ref": selected}
 
     def _shared_workspace(self):
-        return self.CoreError("conflict", "需要该项目独有的工作区",
-                              en="This change requires a workspace exclusive to the project")
+        return self.CoreError("conflict", "几个项目共用这个文件夹，或里面有工具的全局配置，不能只为一个项目修改",
+                              en="Several projects share this folder, or it holds a tool's global configuration, so it cannot be changed for one project")
 
     def resource_visibility(self, actor, *, resource_id, host, enabled, expected_enabled, act_key,
                             project_ref=None, workspace_ref=None):
@@ -708,7 +903,8 @@ class ResourceOperations:
                 raise self._shared_workspace()
             discover = self._runs_office(conn, actor)
         rows, controls = self._resource_catalog(workspace, writable, discover_sources=discover)
-        is_mcp = any(row["id"] == resource_id and row["kind"] == "mcp" for row in rows)
+        target = next((row for row in rows if row["id"] == resource_id), None)
+        is_mcp = bool(target and target["kind"] == "mcp")
         found = controls.get((resource_id, host))
         recoverable_skill = found and isinstance(found[1], managed_skills.ManagedControl)
 
@@ -732,6 +928,9 @@ class ResourceOperations:
                 _, controls = self._resource_catalog(workspace, writable, discover_sources=discover)
                 found = controls.get((resource_id, host))
             if not found:
+                if enabled and target and target["managed_control"].get("blocked_by_global"):
+                    raise self.CoreError("conflict", "全局没有启用，项目里不能打开；请先在全局启用",
+                                         en="It is off globally, so a project cannot turn it on. Turn it on globally first")
                 if is_mcp and (resource_id, "shared") in controls:
                     raise self.CoreError("capability_missing", "MCP 只能全部宿主一起开关，请用 host=shared",
                                          en="An MCP server is switched for all hosts at once; use host=shared")
@@ -780,7 +979,7 @@ class ResourceOperations:
                     prior = conn.execute("SELECT v FROM meta WHERE k=?", (pending_key,)).fetchone()
                     prior_pending = set(json.loads(prior["v"])) if prior else set()
                     if project_ref is None:
-                        workspaces, workspace_warnings = self._global_mcp_workspaces(conn, actor, enabled)
+                        workspaces, workspace_warnings = self._global_mcp_workspaces(conn, actor)
                         verify_roots = {"global": None, **{
                             f"{project}/{ref}": root for project, ref, root in self._resource_workspaces(conn)
                             if root in workspaces or f"{project}/{ref}" in prior_pending}}
@@ -807,15 +1006,17 @@ class ResourceOperations:
                 else:
                     control.write(enabled)
                 if managed:
-                    scanned = {}
+                    scanned, installed = {}, host_discovery.installed()
                     zh = self._locale_of(self._config(), actor) == "zh"
                     for scope, root in verify_roots.items():
                         if scope in workspace_warnings:
                             continue
                         if ((scope != "global" and workspaces is not None and root not in workspaces)
-                                or control.pending(root, scanned)):
+                                or control.pending(root, scanned, installed)):
                             workspace_warnings[scope] = ("尚未核实 MCP 同步结果。" if zh
                                                          else "MCP synchronization has not been verified.")
+                        elif control.pending(root, scanned):    # A removed tool still has it the other way: look again once it is back.
+                            carried_pending.add(scope)
                 host_results = getattr(control, "results", None)
                 if host_results:
                     result["hosts"] = host_results
@@ -824,7 +1025,10 @@ class ResourceOperations:
                 targets = getattr(control, "targets", None)
                 if targets:
                     result["targets"] = [str(directory) for directory, _ in targets]
-                warnings = {**(getattr(control, "warnings", None) or {}), **workspace_warnings}
+                left_on = {tool["host"]: _LEFT_ON[tool["reason"]] for tool in target["hosts"]
+                           if tool.get("enabled") and tool.get("reason") in _LEFT_ON
+                           } if host == "shared" and not enabled and not is_mcp else {}
+                warnings = {**left_on, **(getattr(control, "warnings", None) or {}), **workspace_warnings}
                 if warnings:
                     result["warnings"] = warnings
                     result["partial"] = True

@@ -374,12 +374,12 @@ def _inherited_enabled(host, state, default):
     return None
 
 
-def sync_pending(definition, workspace, cache, *, inherited=False):
-    """Verify the effective intent against owned native entries, even offline."""
+def sync_pending(definition, workspace, cache, *, inherited=False, installed=None):
+    """Verify the effective intent against owned native entries: of the `installed` tools, or of every tool that ever had one."""
     if definition is None:
         return True
     for host in HOSTS:
-        if host == "dsh" and workspace is not None:
+        if host == "dsh" and workspace is not None or installed is not None and not installed.get(host):
             continue  # DSH has no project configuration.
         try:
             state = mcp_native.read(host, definition, workspace, cache=cache, inspect_config=True)
@@ -494,6 +494,27 @@ def inventory(office_home, workspace, writable, *, cache=None, installed=None):
     return sorted(rows, key=lambda row: (row["kind"], row["name"].lower(), row["id"])), controls
 
 
+def project_offs(office_home, workspace):
+    """The shared MCP servers this project has turned off."""
+    names = set()
+    for name in _load(office_home):
+        try:
+            if _load_scope(office_home, workspace, name) is False:
+                names.add(name)
+        except ConflictError:
+            continue
+    return names
+
+
+def project_only(office_home, workspace, writable, *, installed):
+    """Rows for the servers registered in this project alone."""
+    if not _load(office_home, workspace):
+        return []
+    shared = {_shared_id(name) for name in _load(office_home)}
+    rows, _ = inventory(office_home, workspace, writable, installed=installed)
+    return [row for row in rows if row["id"] not in shared]
+
+
 class _Control:
     """A reversible switch for a global definition, project exception or local definition."""
 
@@ -518,7 +539,7 @@ class _Control:
             raise DefinitionError(f"shared MCP not registered: {self.name}")
         return _effective(self.office_home, definition, self.workspace)["enabled"]
 
-    def pending(self, workspace, cache):
+    def pending(self, workspace, cache, installed=None):
         try:
             definition = (self._local_definition() if self.scoped
                           else _load_existing(self.office_home, self.name))
@@ -527,7 +548,7 @@ class _Control:
             inherited = bool(workspace is not None and not self.scoped and definition and definition["enabled"])
             if definition is not None and not self.scoped:
                 definition = _effective(self.office_home, definition, workspace)
-            return sync_pending(definition, workspace, cache, inherited=inherited)
+            return sync_pending(definition, workspace, cache, inherited=inherited, installed=installed)
         except (ConflictError, DefinitionError):
             return True
 

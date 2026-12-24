@@ -69,7 +69,7 @@
 | `office_usage_read` | 看自己或项目的模型用量。 | `project_ref`, `group_by`, `limit`, `cursor` |
 | `office_release_status` | 看各窗口加载的邮局版本、额度和投递情况。outdated=true 的还在用旧版，要重开；running=false 的进程已退出，不用管。 | `project_ref` |
 | `office_resource_list` | 列本机 Skills 和 MCP。 | `project_ref`, `workspace_ref` |
-| `office_resource_set` | 开关一个本机 Skill 或 MCP。若提示归档的工作区离线，接回后再关一次。 | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
+| `office_resource_set` | 开关一个本机 Skill 或 MCP。项目里只能关掉，或重新跟随全局；全局没开的，项目里不能开。若提示归档项目的文件夹找不到，接回后再关一次。 | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
 
 ## 例子
 

@@ -115,6 +115,21 @@ public extension NativeResource {
     }
 }
 
+/// 一个项目的文件夹，和里面有哪些工具：停用了某个资源的，或者能单独停用的。
+public struct ResourcePlace: Decodable, Sendable, Equatable {
+    public let projectRef: String
+    public let workspaceRef: String
+    public var hosts: [String]? = nil
+    /// 能不能在这里开关：几个项目共用的文件夹只能看。
+    public var canToggle: Bool? = nil
+
+    public init(projectRef: String, workspaceRef: String, hosts: [String]? = nil, canToggle: Bool? = nil) {
+        (self.projectRef, self.workspaceRef, self.hosts, self.canToggle) = (projectRef, workspaceRef, hosts, canToggle)
+    }
+
+    public func isSame(_ other: ResourcePlace) -> Bool { projectRef == other.projectRef && workspaceRef == other.workspaceRef }
+}
+
 public struct NativeResource: Decodable, Identifiable, Sendable {
     public let id: String
     public let name: String
@@ -123,7 +138,6 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     public let managedControl: ManagedResourceControl?
     public var sourceWorkspace: String? = nil
     public var skillConflict: Bool? = nil
-    public var skillInherited: Bool? = nil
     public var skillSourceUnavailable: Bool? = nil
     public var groupId: String? = nil
     public var versions: [NativeResourceVersion]? = nil
@@ -137,6 +151,10 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     public var description: String? = nil
     /// 邮局里的会话打开过它几次、最近一次什么时候；没有记录 = nil。
     public var used: SkillUse? = nil
+    /// 全局开着，但在这些项目里停用了。
+    public var offIn: [ResourcePlace]? = nil
+    /// 只有这些项目有。
+    public var onlyIn: [ResourcePlace]? = nil
 
     public var groupKey: String { groupId ?? id }
 
@@ -148,9 +166,10 @@ public struct NativeResource: Decodable, Identifiable, Sendable {
     }
 
     /// 总开关管得到的工具里开了几个：全开、开了一部分、全关。工具自己能切换的、靠邮局链接的都算；两样都没有时才看全部。
+    /// 没有开关的工具（no_switch）只在用着邮局的链接时算：总开关撤得掉。
     public enum Spread: Sendable { case on, partly, off }
     public var spread: Spread {
-        let switchable = hosts.filter { $0.canToggle || $0.linked != nil }
+        let switchable = hosts.filter { $0.canToggle || $0.linked == true || $0.linked == false && $0.reason != "no_switch" }
         let known = (switchable.isEmpty ? hosts : switchable).compactMap(\.enabled)
         if !known.contains(true) { return .off }
         return known.contains(false) ? .partly : .on
@@ -175,15 +194,17 @@ public struct SkillUse: Decodable, Sendable, Equatable {
 
 public struct NativeResourceInventory: Decodable, Sendable {
     public let items: [NativeResource]
-    public let workspaceRefs: [String]
-    public let workspaceRef: String?
-    public let sharedWorkspace: Bool
-    /// 逻辑工作区名 → 本机绝对路径；旧服务不返回 = nil。
-    public var workspacePaths: [String: String]? = nil
-    /// 已登记但文件夹不在了的工作区：名 → 原路径；没有就不返回。
-    public var missingWorkspaces: [String: String]? = nil
     /// 从什么时候开始有 Skill 使用记录；还没有记录 = nil。
     public var usedSince: Double? = nil
+    /// 按资源种类：在用的项目，和能为它单独停用的工具。
+    public var projects: [String: [ResourcePlace]]? = nil
+    public var installedHosts: [String]? = nil
+
+    /// 装着、但在哪个项目里都不能单独停用的工具。
+    public func globalOnlyHosts(ofKind kind: String) -> [String] {
+        let able = Set((projects?[kind] ?? []).flatMap { $0.hosts ?? [] })
+        return (installedHosts ?? []).filter { !able.contains($0) }
+    }
 
     public func items(ofKind kind: String) -> [NativeResource] {
         items.filter { $0.kind == kind }
@@ -257,6 +278,21 @@ public struct Party: Sendable, Equatable, Identifiable {
     public var id: String { to + "/" + roles.joined(separator: ",") }
 }
 
+/// 项目登记的一个文件夹。`ref` 是邮局里的名字。
+public struct ProjectFolder: Sendable, Equatable, Identifiable {
+    public let ref: String
+    public let path: String
+    /// 文件夹已经不在了。
+    public let missing: Bool
+    /// 别的项目也在用。
+    public let shared: Bool
+    public var id: String { ref }
+
+    public init(ref: String, path: String, missing: Bool = false, shared: Bool = false) {
+        (self.ref, self.path, self.missing, self.shared) = (ref, path, missing, shared)
+    }
+}
+
 public struct ProjectDetail: Sendable, Equatable, Identifiable {
     public let ref: String
     public let name: String
@@ -267,6 +303,8 @@ public struct ProjectDetail: Sendable, Equatable, Identifiable {
     public internal(set) var submittedWorkCount: Int? = nil
     public internal(set) var isPrivate = false
     public internal(set) var workVisibility: WorkVisibility = .full
+    /// 只有老板读得到；没返回 = nil。
+    public internal(set) var folders: [ProjectFolder]? = nil
     public var id: String { ref }
 
     public enum WorkVisibility: String, Sendable {
@@ -478,11 +516,9 @@ public struct OfficeReads: Sendable {
     let socket: OfficeSocket
     public init(socket: OfficeSocket = OfficeSocket()) { self.socket = socket }
 
-    public func nativeResources(project: String?, workspace: String?) -> Outcome<NativeResourceInventory> {
-        var args: [String: Any] = ["describe": true]
-        args["project_ref"] = project
-        args["workspace_ref"] = workspace
-        return call(.resourceInventory, args) { result in
+    /// 全机清单；哪个项目有不同，写在那一行上。
+    public func nativeResources() -> Outcome<NativeResourceInventory> {
+        call(.resourceInventory, ["describe": true]) { result in
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             guard let data = try? JSONSerialization.data(withJSONObject: result) else { return nil }
@@ -543,7 +579,12 @@ public struct OfficeReads: Sendable {
                                      participants: Self.parties(p["work_participants"]),
                                      activeWorkCount: p["active_work_count"] as? Int,
                                      submittedWorkCount: p["submitted_work_count"] as? Int,
-                                     isPrivate: isPrivate, workVisibility: visibility ?? (isPrivate ? .limited : .full))
+                                     isPrivate: isPrivate, workVisibility: visibility ?? (isPrivate ? .limited : .full),
+                                     folders: (p["workspaces"] as? [[String: Any]])?.compactMap { row in
+                                         guard let ref = row["ref"] as? String, let path = row["path"] as? String else { return nil }
+                                         return ProjectFolder(ref: ref, path: path, missing: row["missing"] as? Bool ?? false,
+                                                              shared: row["shared"] as? Bool ?? false)
+                                     })
             }
             return projects.count == rows.count ? projects : nil
         }

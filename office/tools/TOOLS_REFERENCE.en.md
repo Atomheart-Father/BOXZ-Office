@@ -69,7 +69,7 @@ All six hosts offer the same 26 public tools, defined in [office_tool_spec.mjs](
 | `office_usage_read` | Model usage, yours or a project's. | `project_ref`, `group_by`, `limit`, `cursor` |
 | `office_release_status` | Which Office version each window loaded, with quota and delivery state. outdated=true still runs an old version and needs reopening; running=false has exited and can be ignored. | `project_ref` |
 | `office_resource_list` | List local Skills and MCP servers. | `project_ref`, `workspace_ref` |
-| `office_resource_set` | Turn a local Skill or MCP server on or off. If told an archived workspace is offline, reconnect it and disable again. | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
+| `office_resource_set` | Turn a local Skill or MCP server on or off. A project can only turn one off or follow the global setting again, not turn on what is off globally. If told the folder of an archived project was not found, reconnect it and turn it off again. | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
 
 ## Examples
 

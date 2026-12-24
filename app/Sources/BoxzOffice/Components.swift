@@ -118,7 +118,7 @@ struct PanelBody<T: Sendable, Content: View>: View {
         case .done(.ok(let v)): content(v)
         case .done(.refused(let code, let message, _)): Text("\(code)  \(message)").font(Theme.Font.body).foregroundStyle(Theme.bad)
         case .done(.unknown(let d)): Text(tr("未知  \(d)", "Unknown  \(d)")).font(Theme.Font.body).foregroundStyle(Theme.ink2)
-        case .done(.notConnected(let d)): Text(tr("未连接  \(d)", "Not connected  \(d)")).font(Theme.Font.body).foregroundStyle(Theme.ink2)
+        case .done(.notConnected(let d)): Text(tr("未连接", "Not connected")).font(Theme.Font.body).foregroundStyle(Theme.ink2).help(d)
         }
     }
 }
@@ -242,6 +242,14 @@ struct PageScaffold<Content: View>: View {
                 .frame(maxWidth: maxWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
         }
+    }
+}
+
+extension View {
+    /// 列表的表头：往下滑时留在顶栏下面，不透出后面的行。线压在第一行的上沿，不叠成两条。
+    func tableHead() -> some View {
+        background(Theme.paper, ignoresSafeAreaEdges: [])
+            .overlay(alignment: .bottom) { Rule(color: Theme.ink).offset(y: Theme.Line.hair) }
     }
 }
 

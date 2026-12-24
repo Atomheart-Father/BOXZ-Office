@@ -301,6 +301,8 @@ class Officed:
             self._by_digest[_digest(token)] = b
         with self.core._txn() as conn:
             self.core._upgrade_mcp_pending(conn)
+            # Older releases left the count out when DeepSeek Harness had cached nothing.
+            conn.execute("UPDATE usage SET tokens_cache=0 WHERE harness='dsh' AND tokens_cache IS NULL AND tokens_in IS NOT NULL")
             attribute_usage(conn)
             now = time.time()
             work_periodic.restore_schedule(conn, now)

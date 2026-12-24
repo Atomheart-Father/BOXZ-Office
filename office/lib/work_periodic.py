@@ -184,8 +184,8 @@ def valid_executor(core, conn, work, owner, at=None):
 
 def require_executor(core, conn, work, state, at):
     if state["settings"]["temporary"] and not valid_executor(core, conn, work, state["owner"], at):
-        raise ResultRefused("conflict", "临时工须由有权限的承办人运行，且只使用一个工作区。请编辑周期设置接手后再继续。",
-                            en="A temporary run needs an authorized assignee and one workspace. Edit the recurring settings to take over before resuming.")
+        raise ResultRefused("conflict", "临时工须由有权限的承办人运行，且只使用一个项目文件夹。请编辑周期设置接手后再继续。",
+                            en="A temporary run needs an authorized assignee and one project folder. Edit the recurring settings to take over before resuming.")
 
 
 def configure(core, conn, actor, work, spec, at):

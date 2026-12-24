@@ -7,7 +7,7 @@ import work_runnable
 from delivery import coord
 from delivery.selection import delivery_projection
 from lib.fields import FILLED, INTEGER, fields, optional
-from storage import PROJECT_ARCHIVE_PREFIX
+from storage import PROJECT_ARCHIVE_PREFIX, read_workspace_map
 
 
 def archived_recipients(conn, boxes):
@@ -359,10 +359,12 @@ class PositionOperations:
                 (json.dumps(matching_positions),))} if matching_positions else set()
             managed = self._managed_project_refs(conn, actor)
             projects, matches = [], []
+            folders = list(self._resource_workspaces(conn)) if roster and actor == operator else ()
+            mapping = read_workspace_map(self.home, conn) if folders else {}
             for project in conn.execute(
                     "SELECT project_ref, name, visibility,"
                     " EXISTS (SELECT 1 FROM meta WHERE k=?||projects.project_ref) AS archived"
-                    " FROM projects WHERE (? IS NULL OR project_ref=?) ORDER BY project_ref",
+                    " FROM projects WHERE (? IS NULL OR project_ref=?) ORDER BY length(project_ref), project_ref",
                     (PROJECT_ARCHIVE_PREFIX, project_ref, project_ref)):
                 ref = project["project_ref"]
                 project_matches = not query or query == ref.casefold() or project["name"].casefold().startswith(query)
@@ -407,6 +409,12 @@ class PositionOperations:
                             " ORDER BY ref", (ref,))]
 
                     if roster:
+                        if actor == operator:
+                            summary["workspaces"] = [
+                                {"ref": name, "path": str(root or mapping.get(name) or ""),
+                                 "missing": root is None or not root.is_dir(),
+                                 "shared": root is not None and self._shared_folder(ref, root, folders)}
+                                for owner, name, root in folders if owner == ref]
                         people, counts = {}, {}
                         totals = dict.fromkeys(work_runnable.WORK_OPEN, 0)
                         for work in works:

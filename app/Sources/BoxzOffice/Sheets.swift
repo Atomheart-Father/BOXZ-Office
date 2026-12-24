@@ -35,6 +35,35 @@ struct ConfirmFrame<Content: View, Footer: View>: View {
     }
 }
 
+/// 做之前问一句。`field` 不是 nil 就再带一个输入框。
+struct Confirmation {
+    let title: String, message: String, button: String
+    var field: (label: String, text: String)?
+    let action: @MainActor (String) -> Void
+}
+
+struct ConfirmBox: View {
+    @ObservedObject var desk: DeskModel
+    let ask: Confirmation
+    @State private var text: String
+    init(desk: DeskModel, ask: Confirmation) {
+        self.desk = desk; self.ask = ask
+        _text = State(initialValue: ask.field?.text ?? "")
+    }
+    var body: some View {
+        ConfirmFrame(title: ask.title) {
+            Text(ask.message).font(Theme.Font.body).foregroundStyle(Theme.ink2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if let field = ask.field {
+                TextField(field.label, text: $text).textFieldStyle(.plain).font(Theme.Font.body).padding(10)
+                    .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair)).padding(.top, 12)
+            }
+        } footer: {
+            BoxButton(title: ask.button, primary: true) { desk.confirmation = nil; ask.action(text) }.keyboardShortcut(.defaultAction)
+            BoxButton(title: tr("取消", "Cancel")) { desk.confirmation = nil }.keyboardShortcut(.cancelAction)
+        }
+    }
+}
+
 /// 宿主页"全部下线 / 下线"：先列出会下线的绑定；确认后逐个发 request.create(kind=unbind)，每一项按回执逐条显示。
 struct OfflineConfirm: View {
     @ObservedObject var desk: DeskModel

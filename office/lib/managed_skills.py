@@ -1,5 +1,4 @@
 """Office 托管的共享 Skill 原件：一份原件，靠宿主原生的 Skill 根目录链接供六个宿主发现。"""
-import hashlib
 import json
 import os
 import re
@@ -16,9 +15,8 @@ from storage import _atomic_config_write
 
 SHARED = "shared"
 HOSTS = ("codex", "claude", "pi", "opencode", "dsh", "agy")
-#: 项目页的宿主原生 Skill 根（相对映射工作区）与能看到它的宿主。opencode 两个目录都扫；agy 不认项目里指到外面的链接。
-ROOTS = ((".agents/skills", ("codex", "pi", "opencode", "dsh")),
-         (".claude/skills", ("claude", "opencode")))
+#: 链接只放在用户级目录：全局决定有没有，项目只能再关掉。清单里别的范围是旧版在项目里放过的链接。
+SCOPE = "global"
 NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
 MANIFEST = "managed-links.json"
 
@@ -47,6 +45,13 @@ def _shared_root(office_home):
 def versions_root(office_home):
     """换版本时由邮局保管的各份内容：<随机目录>/<Skill 名>。"""
     return Path(office_home) / "shared-resources" / "skill-versions"
+
+
+def kept_at(office_home, row):
+    """这一版什么时候用到停用为止；不是邮局保管的 = 0。"""
+    slot = Path(row.get("source_path") or "/").resolve().parents
+    root = versions_root(office_home).resolve()
+    return slot[1].stat().st_mtime if len(slot) > 2 and slot[2] == root else 0
 
 
 def _skill_name(original):
@@ -103,10 +108,8 @@ def _identity(link):
     return (info.st_dev, info.st_ino) if stat.S_ISLNK(info.st_mode) else None
 
 
-def _link_state(source, link, owned, base):
+def _link_state(source, link, owned):
     """ours / absent / conflict。清单记过、是符号链接、文件身份没换、目标指向本原件，缺一不可。"""
-    if base is not None and _escapes(link.parent, base):
-        return "conflict"
     if not os.path.lexists(link):
         return "absent"
     expected = owned.get(str(link))
@@ -122,24 +125,20 @@ def _link_state(source, link, owned, base):
     return "ours"
 
 
-def _targets(workspace):
-    """(范围键, [(原生 Skill 根目录, 能看到它的宿主)])；全局页与宿主发现共用目录解析。"""
-    if workspace is None:
-        agents, claude = native_resources.managed_global_dirs()
-        return "global", [(str(agents), ("codex", "pi", "opencode", "dsh", "agy")),
-                          (str(claude), ("claude", "opencode"))]
-    base = Path(workspace).resolve()
-    return str(base), [(str(base / directory), hosts) for directory, hosts in ROOTS]
+def _targets():
+    """[(原生 Skill 根目录, 能看到它的宿主)]；与宿主发现共用目录解析。"""
+    agents, claude = native_resources.managed_global_dirs()
+    return [(str(agents), ("codex", "pi", "opencode", "dsh", "agy")),
+            (str(claude), ("claude", "opencode"))]
 
 
-def _link_states(source, name, targets, owned, base=None):
-    return {directory: _link_state(source, Path(directory) / name, owned, base)
-            for directory, _ in targets}
+def _link_states(source, name, targets, owned):
+    return {directory: _link_state(source, Path(directory) / name, owned) for directory, _ in targets}
 
 
-def _switch_state(targets, states, *, available, inherited, conflict):
+def _switch_state(targets, states, *, available, conflict):
     active = [states[directory] for directory, _ in targets]
-    can_enable = bool(active and available and not inherited and not conflict and "conflict" not in active)
+    can_enable = bool(active and available and not conflict and "conflict" not in active)
     can_cleanup = "ours" in states.values()
     enabled = all(state == "ours" for state in active) if can_enable else can_cleanup
     return enabled, can_enable or can_cleanup
@@ -159,7 +158,7 @@ def _row(source, name, targets, states, hosts):
         rows.append({"host": host, "enabled": enabled, "can_toggle": False,
                      "source": str(linked or conflicting or source / "SKILL.md")})
     return {
-        "id": hashlib.sha256(("skill\0%s" % (source / "SKILL.md").resolve()).encode("utf-8")).hexdigest(),
+        "id": native_resources.skill_id((source / "SKILL.md").resolve()),
         "kind": "skill",
         "name": name,
         "hosts": rows,
@@ -174,14 +173,29 @@ def _parent_writable(folder):
     return probe.is_dir() and os.access(probe, os.W_OK | os.X_OK)
 
 
-def _escapes(folder, base):
-    """项目页的父路径必须留在工作区：任一层已存在的符号链接都算逃逸。"""
-    probe = folder
-    while probe != base:
-        if os.path.islink(probe):
-            return True
-        probe = probe.parent
-    return False
+def project_links(office_home, workspace):
+    """旧版在这个项目里放过链接的 Skill。"""
+    return _owned_map(office_home).get(str(Path(workspace).resolve()), {})
+
+
+def withdraw(office_home, workspace, name):
+    """收回旧版在这个项目里放的链接；换过的、父目录被改到别处的不动。"""
+    base = Path(workspace).resolve()
+    links = _owned_map(office_home)
+    names, kept = links.get(str(base), {}), {}
+    for path, identity in names.pop(name, {}).items():
+        link = Path(path)
+        if not os.path.lexists(link) or _identity(link) != identity:
+            continue
+        if link.parent.resolve() == link.parent:
+            link.unlink()
+        else:
+            kept[path] = identity
+    if kept:
+        names[name] = kept
+    if not names:
+        links.pop(str(base), None)
+    _write_owned(office_home, links)
 
 
 def _native_names(rows):
@@ -204,22 +218,18 @@ def _name_conflicts(names, hosts, name, skill_id, ignore_ids=()):
             if identity != skill_id and identity not in ignore_ids}
 
 
-def inventory(office_home, workspace, writable, *, installed=None, sources=(), native_rows=(), own=()):
+def inventory(office_home, writable, *, installed=None, sources=(), native_rows=(), own=()):
     """返回 (rows, controls)。只读模式下只认现状，不建目录、不注册控制。
 
     `own`：用户自己放在某个工具文件夹里的原件，只有一份；邮局给看不到它的工具补链接。
     """
     root = _shared_root(office_home)
-    scope, all_targets = _targets(workspace)
-    base = None if workspace is None else Path(workspace).resolve()
+    all_targets = _targets()
     installed = host_discovery.installed() if installed is None else installed
     active_targets = [(directory, tuple(host for host in owners if installed.get(host)))
                       for directory, owners in all_targets if any(installed.get(host) for host in owners)]
     active_hosts = [host for host in HOSTS if any(host in owners for _, owners in active_targets)]
-    ownership = _owned_map(office_home)
-    links = ownership.get(scope, {})
-    global_targets = [(directory, hosts) for directory, hosts in _targets(None)[1]
-                      if any(installed.get(host) for host in hosts)] if base is not None else []
+    links = _owned_map(office_home).get(SCOPE, {})
     native_names = _native_names(native_rows)
     host_roots = [Path(path) for path in native_resources.managed_global_dirs()]
     def _host_link(directory):
@@ -233,8 +243,7 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
     originals.update({directory.resolve(): (directory, None)
                       for directory in versions_root(office_home).glob("*/*") if directory.is_dir()})
     for directory, origin in sources:
-        if origin != base:
-            originals.setdefault(directory, (directory, origin))
+        originals.setdefault(directory, (directory, origin))
     # A linked Skill stays manageable even if its source workspace falls out of discovery.
     recovered = {}
     for name, entries in links.items():
@@ -242,7 +251,7 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
             try:
                 link = Path(path)
                 if (NAME.fullmatch(name) and any(link == Path(directory) / name for directory, _ in all_targets)
-                        and (base is None or not _escapes(link.parent, base)) and _identity(link) == identity):
+                        and _identity(link) == identity):
                     source = link.resolve()
                     originals.setdefault(source, (source, None))
                     recovered[source] = name
@@ -260,9 +269,9 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
             continue
         available = name == original_name
         owned = links.get(name, {})
-        states = _link_states(source, name, all_targets, owned, base)
-        local_link = "ours" in states.values()
-        if not available and not local_link:
+        states = _link_states(source, name, all_targets, owned)
+        linked = "ours" in states.values()
+        if not available and not linked:
             continue
         reach, hosts = active_targets, active_hosts
         if source in own:
@@ -274,53 +283,43 @@ def inventory(office_home, workspace, writable, *, installed=None, sources=(), n
         row["source_path"] = str(directory / "SKILL.md")
         conflicts = sorted(set(target_conflicts) |
                            _name_conflicts(native_names, hosts, name, row["id"]))
-        global_states = _link_states(source, name, global_targets, ownership.get("global", {}).get(name, {}))
-        inherited = bool(global_states and all(state == "ours" for state in global_states.values()))
-        if inherited:
-            row["skill_inherited"] = True
         if conflicts:
             row["skill_conflict"] = True
         if not available:
             row["skill_source_unavailable"] = True
         if origin is not None:
             row["source_workspace"] = str(origin)
-        enabled, can_toggle = _switch_state(reach, states, available=available,
-                                            inherited=inherited, conflict=bool(conflicts))
+        enabled, can_toggle = _switch_state(reach, states, available=available, conflict=bool(conflicts))
         row["managed_control"] = {"enabled": enabled, "can_toggle": bool(writable and can_toggle)}
-        if writable and (local_link or (active_hosts and available and not inherited)):
+        if writable and (linked or (active_hosts and available)):
             controls[row["id"], SHARED] = (
-                enabled, ManagedControl(office_home, scope, base, name, source, reach,
-                                        all_targets, conflicts=conflicts, inherited=inherited))
+                enabled, ManagedControl(office_home, name, source, reach, all_targets, conflicts=conflicts))
         rows.append(row)
     return rows, controls
 
 
 class ManagedControl:
-    """一个共享原件在某个范围（项目工作区或全局用户根）的链接开关；重复执行幂等。"""
+    """一个共享原件在用户级目录里的链接开关；重复执行幂等。"""
 
-    def __init__(self, office_home, scope, base, name, source, targets, cleanup_targets=None,
-                 *, conflicts=(), inherited=False, ignore_ids=()):
+    def __init__(self, office_home, name, source, targets, cleanup_targets=None, *, conflicts=(), ignore_ids=()):
         self.office_home = Path(office_home)
-        self.scope = scope
-        self.base = base
         self.name = name
         self.source = source.resolve()
         self.ignore_ids = frozenset(ignore_ids)
         self.targets = targets                    # applicable (installed hosts) dirs
         self.cleanup_targets = tuple(cleanup_targets or targets)
         self.conflicts = tuple(conflicts)
-        self.inherited = inherited
-        self.natives = ()  # 宿主自己那份的开关，跟着一起开关
+        self.natives = ()  # 各工具自己的设置，跟着一起开关
         self.versions = None  # 设了它，启用就是换成这个版本：别的同名条目先由邮局保管起来
 
     def _owned(self, links):
-        return dict(links.get(self.scope, {}).get(self.name, {}))
+        return dict(links.get(SCOPE, {}).get(self.name, {}))
 
     def current(self):
         owned = self._owned(_owned_map(self.office_home))
-        states = _link_states(self.source, self.name, self.cleanup_targets, owned, self.base)
+        states = _link_states(self.source, self.name, self.cleanup_targets, owned)
         return _switch_state(self.targets, states, available=_skill_name(self.source / "SKILL.md") == self.name,
-                             inherited=self.inherited, conflict=bool(self.conflicts))[0]
+                             conflict=bool(self.conflicts))[0]
 
     def _target(self, directory):
         return Path(directory) / self.name
@@ -340,14 +339,13 @@ class ManagedControl:
 
     def _switching(self, enabled):
         # 换版本时宿主那份是另一个版本：只帮着打开，不跟着关
-        return [native for native in self.natives
-                if (not native.current() if enabled else self.versions is None)]
+        return self.natives if enabled or self.versions is None else ()
 
     def precheck(self, enabled):
         for native in self._switching(enabled):
             native.precheck(enabled)
         owned = self._owned(_owned_map(self.office_home))
-        states = _link_states(self.source, self.name, self.cleanup_targets, owned, self.base)
+        states = _link_states(self.source, self.name, self.cleanup_targets, owned)
         if not enabled:
             if "ours" not in states.values():
                 conflicts = [self._target(directory) for directory, _ in self.targets
@@ -355,7 +353,7 @@ class ManagedControl:
                 if conflicts:
                     raise NameConflict(self.name, conflicts)
             return
-        if self.inherited or _skill_name(self.source / "SKILL.md") != self.name:
+        if _skill_name(self.source / "SKILL.md") != self.name:
             raise NameConflict(self.name, [self.source])
         conflicts = set(self.conflicts)
         if self.versions is not None:
@@ -376,7 +374,7 @@ class ManagedControl:
         owned = self._owned(_owned_map(self.office_home))
         entries = {root.resolve(): root / self.name for root in roots}.values()
         return [entry for entry in entries
-                if os.path.lexists(entry) and _link_state(self.source, entry, owned, self.base) != "ours"]
+                if os.path.lexists(entry) and _link_state(self.source, entry, owned) != "ours"]
 
     @contextmanager
     def _replacing(self):
@@ -418,23 +416,25 @@ class ManagedControl:
         for native in self._switching(enabled):
             native.write(enabled)
         links = _owned_map(self.office_home)
-        before = links.get(self.scope, {}).get(self.name, {})
+        before = links.get(SCOPE, {}).get(self.name, {})
         owned = dict(before)
 
         def save(entries):
-            names = links.setdefault(self.scope, {})
+            names = links.setdefault(SCOPE, {})
             if entries:
                 names[self.name] = entries
             else:
                 names.pop(self.name, None)
             if not names:
-                links.pop(self.scope)
+                links.pop(SCOPE)
             _write_owned(self.office_home, links)
 
         if not enabled:
+            if self.versions is not None and self.versions.resolve() in self.source.parents:
+                os.utime(self.source.parent)  # 停用后仍以它为准，见 kept_at
             for directory, _ in self.cleanup_targets:
                 target = self._target(directory)
-                state = _link_state(self.source, target, owned, self.base)
+                state = _link_state(self.source, target, owned)
                 if state == "ours":
                     target.unlink()
                 if state != "conflict":
@@ -444,13 +444,13 @@ class ManagedControl:
             return
 
         with ExitStack() as stack:
-            states = _link_states(self.source, self.name, self.targets, owned, self.base)
+            states = _link_states(self.source, self.name, self.targets, owned)
             if self.versions is not None and set(states.values()) != {"ours"}:
                 stack.enter_context(self._replacing())
             pending, published = [], []
             for directory, _ in self.targets:
                 target = self._target(directory)
-                state = _link_state(self.source, target, owned, self.base)
+                state = _link_state(self.source, target, owned)
                 if state == "ours":
                     continue
                 if state == "conflict":
@@ -468,14 +468,12 @@ class ManagedControl:
             save(owned)
             try:
                 for staged, target in pending:
-                    if self.base is not None and _escapes(target.parent, self.base):
-                        raise NameConflict(self.name, [target])
                     os.link(staged, target, follow_symlinks=False)
                     published.append(target)
             except BaseException:
                 remaining = dict(before)
                 for target in published:
-                    state = _link_state(self.source, target, owned, self.base)
+                    state = _link_state(self.source, target, owned)
                     if state == "ours":
                         target.unlink()
                     elif state == "conflict":

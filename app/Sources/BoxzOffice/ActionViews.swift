@@ -169,7 +169,7 @@ enum Labels {
         case "retire": tr("撤销岗位", "Retire position")
         case "project": tr("项目", "Project")
         case "project_archive": tr("项目归档或恢复", "Archive or restore project")
-        case "workspace": tr("工作区文件夹", "Workspace folder")
+        case "workspace": tr("项目文件夹", "Project folder")
         case "join": tr("恢复上线 / 会话加入", "Rejoin / Session join")
         case "unbind": tr("会话下线", "Take session offline")
         case "pause": tr("暂停收信", "Pause mail")

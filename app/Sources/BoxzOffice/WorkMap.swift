@@ -305,9 +305,7 @@ private struct MapTip: View {
             Text(facts.row.ref + " · " + facts.row.state.displayName).font(Theme.Font.mark).foregroundStyle(Theme.ink3)
             Text(facts.row.objective).font(Theme.Font.f14Bold).lineLimit(3).frame(width: 260, alignment: .leading).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(10).background(Theme.paper, ignoresSafeAreaEdges: [])
-        .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))
-        .allowsHitTesting(false).accessibilityHidden(true)
+        .tipBox()
     }
 }
 

@@ -34,7 +34,7 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
             ? [params["manager"] as? Bool == false ? tr("不再管理项目", "Stops managing its project") : tr("管理项目", "Manages its project")]
             : []
         let workspaceFields = kind == "workspace"
-            ? [params["remove"] as? Bool == true ? tr("移除工作区", "Remove workspace") : nil,
+            ? [params["remove"] as? Bool == true ? tr("移除项目文件夹", "Remove project folder") : nil,
                params["path"] as? String, params["project_ref"] as? String].compactMap { $0 }
             : []
         let projectAction = kind == "project_archive"

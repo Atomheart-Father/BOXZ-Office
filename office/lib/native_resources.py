@@ -160,29 +160,98 @@ def _jsonc_mask(raw):
     return re.sub(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])', trailing, masked)
 
 
-def _jsonc_set(raw, keys, value):
-    """Edit a field without rewriting comments or unrelated settings."""
-    masked = _jsonc_mask(raw)
-    decoder = json.JSONDecoder()
-    field = re.compile(r'\s*("(?:\\.|[^"\\])*")\s*:\s*')
-    start = len(masked) - len(masked.lstrip())
-    obj = json.loads(masked)
-    for index, key in enumerate(keys):
-        if not isinstance(obj, dict):
-            raise ValueError("expected a configuration object")
-        if key not in obj:
-            for parent in reversed(keys[index:]):
-                value = {parent: value}
-            fields = json.dumps(value, indent=2)[1:-1].rstrip()
-            return raw[:start + 1] + fields + ("," if obj else "") + "\n" + raw[start + 1:]
-        field_start = start + 1
-        while match := field.match(masked, field_start):
-            _, end = decoder.raw_decode(masked, match.end())
-            if json.loads(match[1]) == key:
-                start, value_end = match.end(), end
-            field_start = re.match(r"\s*,?", masked[end:]).end() + end
-        obj = obj[key]
-    return raw if obj is value else raw[:start] + json.dumps(value, ensure_ascii=False, indent=2) + raw[value_end:]
+def _jsonc_edit(raw, new):
+    """`raw` made to say `new`, touching only what differs: comments, order and layout stay."""
+    while (old := json.loads(_jsonc_mask(raw)) if raw.strip() else None) != new:
+        changed = _jsonc_step(raw, old, new) if isinstance(old, dict) else json.dumps(new, ensure_ascii=False, indent=2) + "\n"
+        if changed == raw:
+            raise ValueError("unsupported JSON layout")
+        raw = changed
+    return raw
+
+
+def _jsonc_step(raw, old, new):
+    """The first difference between `old`, which is what `raw` says, and `new`, settled."""
+    masked, plain = _jsonc_mask(raw), _jsonc_comment_mask(raw)
+    unit = (re.search(r"\n([ \t]+)\S", plain) or ("", "  "))[1]
+
+    def skip(at, extra=""):
+        while masked[at].isspace() or masked[at] in extra:
+            at += 1
+        return at
+
+    def parts(start):
+        """(key, start, value start, end) of everything directly in the object or array at `start`, then its closing bracket."""
+        found, at = [], skip(start + 1)
+        while masked[at] not in "}]":
+            begin = value = at
+            if masked[start] == "{":
+                key, at = json.JSONDecoder().raw_decode(masked, at)
+                value = skip(at, ":")
+            else:
+                key = len(found)
+            _, end = json.JSONDecoder().raw_decode(masked, value)
+            found.append((key, begin, value, end))
+            at = skip(end, ",")
+        return found, at
+
+    def indent(at):
+        return re.match(r"[ \t]*", raw[raw.rfind("\n", 0, at) + 1:])[0]
+
+    def remove(found, index):
+        _, begin, _, end = found[index]
+        if comma := re.match(r"\s*,", plain[end:]):
+            end += comma.end()
+        before, after = raw[:begin], raw[end:]
+        if not comma and index:
+            at = plain.index(",", found[index - 1][3])
+            before = before[:at] + before[at + 1:]
+        if before.rstrip(" \t").endswith("\n") and after.lstrip(" \t").startswith("\n"):  # It had its lines to itself.
+            return before.rstrip(" \t")[:-1] + after.lstrip(" \t")
+        return before.rstrip(" \t") + after if index == len(found) - 1 else before + after.lstrip(" \t")
+
+    def add(start, found, closing, key, value):
+        last = found[-1] if found else None
+        head = raw[:last[3] if last else start + 1]
+        rest = raw[len(head):closing]
+        kept = rest.rstrip()
+        space = rest[len(kept):]
+        own_line = last and not raw[raw.rfind("\n", 0, last[1]) + 1:last[1]].strip()
+        inline = last and not own_line and "\n" not in rest
+        pad = indent(last[1]) if own_line else indent(start) + unit
+        text = json.dumps(value, ensure_ascii=False, indent=None if inline else unit).replace("\n", "\n" + pad)
+        if masked[start] == "{":
+            text = json.dumps(key, ensure_ascii=False) + ": " + text
+        if last and "," in plain[len(head):closing]:
+            text += ","  # The file ends its lists with a comma.
+        elif last:
+            head += ","
+        elif "\n" not in space:
+            space = "\n" + indent(start)
+        return head + kept + (" " if inline else "\n" + pad) + text + space + raw[closing:]
+
+    start = skip(0)
+    while True:
+        found, closing = parts(start)
+        if isinstance(old, dict):
+            for index, (key, *_) in enumerate(found):
+                if key not in new:
+                    return remove(found, index)
+            for key in new:
+                if key not in old:
+                    return add(start, found, closing, key, new[key])
+            at = {key: (value, end) for key, _, value, end in found}  # Of a key written twice, the last one counts.
+            key = next(key for key in old if old[key] != new[key])
+            old, new, (start, end) = old[key], new[key], at[key]
+        else:
+            same = next((index for index, pair in enumerate(zip(old, new)) if pair[0] != pair[1]), min(len(old), len(new)))
+            return remove(found, same) if same < len(old) else add(start, found, closing, None, new[same])
+        if type(old) is not type(new) or not isinstance(old, (dict, list)):
+            return raw[:start] + json.dumps(new, ensure_ascii=False, indent=unit).replace("\n", "\n" + indent(start)) + raw[end:]
+
+
+# OpenCode and Antigravity read comments and trailing commas. Claude and Pi drop a whole file that has any.
+COMMENTED = ("opencode.json", "opencode.jsonc", "skills.json", "mcp_config.json")
 
 
 def read_document(path):
@@ -194,7 +263,8 @@ def read_document(path):
         try:
             data = json.loads(raw)
         except ValueError:
-            raw, data = None, json.loads(_jsonc_mask(raw))
+            data = json.loads(_jsonc_mask(raw))
+            raw = raw if path.name in COMMENTED else None
         return (raw, data) if isinstance(data, dict) else (None, None)
     except FileNotFoundError:
         return (None, None) if path.is_symlink() else ("", {})
@@ -203,8 +273,9 @@ def read_document(path):
 
 
 def _read(path):
+    """What the tool itself makes of its file: one it cannot read counts as empty, and is not written."""
     raw, data = read_document(path)
-    return raw, {} if data is None else data
+    return raw, {} if raw is None else data
 
 
 def _oc_config(root):
@@ -297,7 +368,7 @@ class Control:
         else:
             data.setdefault("mcpServers", {}).setdefault(self.name, {})["enabled"] = enabled
         if render:
-            return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+            return _jsonc_edit(raw, data)
 
     def prepared(self, enabled):
         if not _in_scope(self.path, self.root):
@@ -331,6 +402,24 @@ class Control:
             return True
         except (OSError, TypeError, AttributeError, ValueError):
             return False
+
+    def denied(self):
+        """The Skills this file turns off, listed or not: names, or paths in the tools that go by path."""
+        _, data = _read(self.path)
+        if self.family == "codex-skill":
+            return [rule.get("path") for rule in _array(_object(data.get("skills")).get("config"))
+                    if isinstance(rule, dict) and rule.get("enabled") is False]
+        if self.family == "pi-skill":
+            return [rule[1:] for rule in _array(data.get("skills")) if isinstance(rule, str) and rule.startswith("-")]
+        if self.family == "claude-skill":
+            return [name for name, state in _object(data.get("skillOverrides")).items() if state == "off"]
+        if self.family == "oc-skill":
+            return [rule["resource"] for rule in _array(data.get("policies"))
+                    if isinstance(rule, dict) and rule == _oc_deny("skill.use", rule.get("resource"))]
+        return [name for name in _array(data.get("exclude")) if isinstance(name, str)]
+
+    def off(self):
+        return (self.identity or self.name) in self.denied()
 
     def write(self, enabled):
         original, updated = self.prepared(enabled)
@@ -434,6 +523,48 @@ def _project_configs(root):
         "dsh": (None, [root / ".dsh/skills", root / ".agents/skills"]),
         "agy": (root / ".agents/skills.json", [root / ".agents/skills", root / ".agent/skills"]),
     }
+
+
+def project_switches(root, name, installed):
+    """{tool: Control} for the tools that can turn a Skill off for one project, by name, whether or not they have it yet.
+
+    Codex, Pi and DeepSeek Harness follow the user-level setting in every project.
+    """
+    config = _project_configs(root)
+    nested = _oc_config(root / ".opencode")
+    switches = {"claude": Control(root / ".claude/settings.local.json", root, "claude-skill", name),
+                "agy": Control(config["agy"][0], root, "agy-skill", name)}
+    if config["opencode"][0] == nested or not nested.exists():  # two layers: either could overrule the other
+        switches["opencode"] = Control(config["opencode"][0], root, "oc-skill", name)
+    return {host: control for host, control in switches.items() if installed.get(host)
+            and _in_scope(control.path, root) and not is_global_config(control.path)}
+
+
+def link_switches(path, hosts):
+    """{tool: Control} for a Skill at `path` in a user-level folder those tools read, whether or not it is there yet."""
+    configs, name = home_configs(), path.parent.name
+    settings = {"codex": (None, "codex-skill", str(path)), "claude": ("settings.json", "claude-skill", None),
+                "pi": ("settings.json", "pi-skill", str(path)), "opencode": (None, "oc-skill", None),
+                "agy": (None, "agy-skill", None)}
+    return {host: Control(root / file if file else config, root, family, name, identity)
+            for host, (file, family, identity) in settings.items() if host in hosts for root, config, _ in [configs[host]]}
+
+
+def project_offs(root, installed):
+    """{Skill name: the tools that have it off in this project}."""
+    offs = defaultdict(list)
+    for host, control in project_switches(root, "", installed).items():
+        for name in control.denied():
+            offs[name].append(host)
+    return offs
+
+
+def project_readers(root, installed):
+    """{Skill name: the tools that find it in this project, turned off there or not}."""
+    readers = defaultdict(set)
+    for fact in inventory_facts(root, True, installed=installed)[0]:
+        readers[fact["name"]].update(host["host"] for host in fact["hosts"] if host["enabled"] is not False or host["can_toggle"])
+    return readers
 
 
 def _paths(folder):
@@ -573,6 +704,11 @@ def _dsh_reads_all(root):
         return False
 
 
+def skill_id(original):
+    """The row of one Skill: its original SKILL.md, links resolved."""
+    return hashlib.sha256(f"skill\0{original}".encode()).hexdigest()
+
+
 def inventory_facts(workspace, writable, read=None, *, installed=None, paths=None, skill_name=None):
     """Group discovered Skills by original file with their actual host membership."""
     # One read per input for this request. Toggle writes still re-read live configuration.
@@ -672,26 +808,25 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
                 project_skill = path not in user_skills
                 profile = pi_project if project_skill else pi_settings
                 filters = _array(profile.get("skills"))
-                if project_skill:
-                    base = workspace / (".agents" if path.is_relative_to(workspace / ".agents") else ".pi")
-                else:
-                    agents = skill_dirs[0].parent
-                    base = agents if path.is_relative_to(agents) else config_root
+                agents = workspace / ".agents" if project_skill else skill_dirs[0].parent
+                shared = path.is_relative_to(agents)
+                base = agents if shared else workspace / ".pi" if project_skill else config_root
+                # Pi compares the path as written; a rule for the folder behind a link does not reach the link.
                 denies = [rule for rule in filters if isinstance(rule, str) and rule.startswith("-")
-                          and resolve(base / rule[1:]) in (real, resolve(path.parent))]
+                          and Path(os.path.normpath(base / os.path.expanduser(rule[1:]))) in (path, path.parent)]
                 patterned = any(isinstance(rule, str) and rule.startswith("!") for rule in filters)
                 enabled = False if denies else None if patterned else True
                 # Pi applies project filters to project-discovered skills only.
                 if (not workspace or project_skill) and not patterned and (enabled or set(denies) == {f"-{path}"}):
                     cfg = workspace / ".pi/settings.json" if workspace else config_root / "settings.json"
                     control = Control(cfg, workspace or config_root, "pi-skill", name, str(path))
-            if host in groups[str(real)] and path.parent.is_symlink():
-                continue  # It sees the folder itself too; a link to it is not a second copy.
+            if host in groups[str(real)] and path.parent.is_symlink() and (host != "pi" or shared):
+                continue  # It sees the folder itself too; a link to it is not a second copy. Pi goes by its own folder first.
             groups[str(real)][host] = (name, path, enabled, None if oc_layers else control)
 
     output, controls, facts = [], {}, {}
     for identity, hosts in groups.items():
-        item_id = hashlib.sha256(f"skill\0{identity}".encode()).hexdigest()
+        item_id = skill_id(identity)
         facts[item_id] = {host: hosts[host][2] for host in hosts}
         rows = []
         for host, (name, source, enabled, control) in hosts.items():
@@ -700,8 +835,10 @@ def inventory_facts(workspace, writable, read=None, *, installed=None, paths=Non
                              and control.writable(not enabled, read(control.path)))
             if available:
                 controls[item_id, host] = (enabled, control)
-            rows.append({"host": host, "enabled": enabled, "can_toggle": available,
-                         "source": str(source)})
+            entry = {"host": host, "enabled": enabled, "can_toggle": available, "source": str(source)}
+            if control is None and enabled:
+                entry["reason"] = "no_switch"  # the switch on this page leaves it on in this tool
+            rows.append(entry)
         output.append({"id": item_id, "kind": "skill", "name": next(iter(hosts.values()))[0], "hosts": rows})
     return sorted(output, key=lambda row: (row["name"].lower(), row["id"])), controls, facts
 

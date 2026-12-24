@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import cache as cached
 from pathlib import Path
 
-from lib.native_resources import _jsonc_mask, _jsonc_set, _object, _recorded_write as _atomic_config_write
+from lib.native_resources import _jsonc_edit, _jsonc_mask, _object, _recorded_write as _atomic_config_write
 from lib import host_discovery, native_resources
 
 
@@ -450,8 +450,7 @@ def _opencode_state(definition, workspace, cache=None):
     own = native_resources._oc_policy(local_data, "mcp.use", name)
     policy = upper or own
     denied = bool(policy and policy.get("effect") == "deny")
-    strict_policy = own_source is not None and _cached_native(own_source, cache)[0] is not None
-    reversible_deny = denied and workspace is not None and not upper and own == native_resources._oc_deny("mcp.use", name) and strict_policy
+    reversible_deny = denied and workspace is not None and not upper and own == native_resources._oc_deny("mcp.use", name)
     enabled = None if malformed or ambiguous else default_enabled and not denied
     can_toggle = not (malformed or ambiguous or ancestor_owned or not policy_owned
                       or (workspace is not None and upper is not None)
@@ -612,14 +611,16 @@ def _codex_patch(definition, workspace=None):
 
 def _json_patch_entry(target, name, updates):
     target = Path(target)
-    data = _read_json_object(target)
+    raw, data = _cached_native(target, None)
     servers = data.setdefault("mcpServers", {})
     entry = servers.setdefault(name, {}) if isinstance(servers, dict) else None
     if not isinstance(entry, dict):
         raise HostError(f"invalid MCP entry: {target}")
     entry.update(updates)
+    if raw is None:
+        raise HostError(f"unsupported configuration format: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_config_write(target, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
+    _atomic_config_write(target, _jsonc_edit(raw, data).encode())
 
 
 def _opencode_data(target, cache=None):
@@ -629,20 +630,16 @@ def _opencode_data(target, cache=None):
 def _jsonc_replace_server(target, name, entry):
     """Replace one exact Office-owned OpenCode server object, not the file."""
     target = Path(target)
-    raw = target.read_text(encoding="utf-8")
-    original = json.loads(_jsonc_mask(raw))
-    present, _, malformed = _opencode_entry(original, name)
+    raw, data = _cached_native(target, None)
+    present, _, malformed = _opencode_entry(data, name)
     if not present or malformed:
         raise HostError(f"cannot uniquely locate OpenCode server {name}")
-    keys, rendered = ["mcp", "servers", name], entry
-    if name in original["mcp"]:
-        keys = ["mcp", name]
-        rendered = {**{key: value for key, value in entry.items() if key != "disabled"},
-                    "enabled": not entry.get("disabled", False)}
-    updated = _jsonc_set(raw, keys, rendered)
-    if _opencode_entry(json.loads(_jsonc_mask(updated)), name) != (True, entry, False):
-        raise HostError("OpenCode server replacement did not validate")
-    _atomic_config_write(target, updated.encode())
+    if name in data["mcp"]:
+        data["mcp"][name] = {**{key: value for key, value in entry.items() if key != "disabled"},
+                             "enabled": not entry.get("disabled", False)}
+    else:
+        data["mcp"]["servers"][name] = entry
+    _atomic_config_write(target, _jsonc_edit(raw, data).encode())
 
 
 def _dsh_strip(text):
@@ -882,7 +879,7 @@ def set_enabled(host, definition, enabled, workspace=None, *, force=False):
             raise HostError(state.conflict or "opencode server is not safely toggleable")
         source = Path(state.source)
         validate_path(source, workspace)
-        if force or workspace is None or native_resources._read(source)[0] is None:
+        if force or workspace is None:
             _jsonc_replace_server(source, definition["name"], projection("opencode", definition, enabled))
         else:
             entry = _opencode_entry(_opencode_data(source), definition["name"])[1] or {}

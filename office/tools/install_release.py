@@ -390,8 +390,9 @@ def _opencode_config(workspace):
 def _opencode_keep_awake(target, source):
     raw = source.read_text(encoding="utf-8") if source.exists() else ""
     try:
-        updated = mcp_native._jsonc_set(raw or "{}\n", ("experimental", "location_idle_timeout"), False)
-    except ValueError as exc:
+        data = json.loads(mcp_native._jsonc_mask(raw or "{}"))
+        updated = mcp_native._jsonc_edit(raw, {**data, "experimental": {**data.get("experimental", {}), "location_idle_timeout": False}})
+    except (AttributeError, TypeError, ValueError) as exc:
         raise RuntimeError(f"Invalid OpenCode project configuration: {target}") from exc
     if updated != raw:
         source.parent.mkdir(parents=True, exist_ok=True)
