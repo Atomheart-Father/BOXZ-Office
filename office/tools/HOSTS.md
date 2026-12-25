@@ -40,8 +40,10 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 - **配置与升级**：安装器检测 `pi` 后在 `$PI_CODING_AGENT_DIR`（默认 `~/.pi/agent`）安装 `extensions/office-tools.ts`。升级后可在**原会话直接执行 `/reload`** 加载新版扩展，再用 `office_whoami` 确认 `loaded.version`。
 
 ### OpenCode
-- **配置与升级**：全局插件位于 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`。
-- **防空闲回收**：首次安装建议在目标工作区加上 `--opencode-workspace /absolute/path/to/workspace`，安装器会在该工作区的 OpenCode 原生配置中关闭空闲回收，后续升级自动沿用；其他工作区保持各自默认设置。
+- **版本要求**：OpenCode 2。邮局插件用的是 OpenCode 2 的插件接口，OpenCode 1 没有这个接口。
+- **配置与升级**：运行 `npx boxz-office`。检测到 `opencode` 后，安装器会写入全局插件 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`。然后退出并重开 OpenCode，再运行 `opencode service restart`：它的后台服务在应用退出后还会继续运行。安装结束时会给出完整命令。升级时步骤相同。
+- **加入邮局**：在项目目录里打开一个会话，让它加入 BoxZ Office，见[开始用](../../README.zh-CN.md#开始用)。加入后就有收发信件和 Work 的工具。空闲时来信会开始新的一轮；正在干活时，信会在两次工具调用之间送到。
+- **防空闲回收**：OpenCode 会卸载闲置一段时间的工作区，发给那里的信要等你再打开它才会处理。首次安装建议在目标工作区加上 `--opencode-workspace /absolute/path/to/workspace`，安装器会在该工作区的 OpenCode 原生配置中关闭空闲回收，后续升级自动沿用；其他工作区保持各自默认设置。
 
 ### DeepSeek Harness (DSH)
 - **自动接入**：安装器检测到 DeepSeek Harness 后，会在 `~/.dsh/profiles/desktop/cordis.patch.yml` 写入唯一一条带 `# office:managed-plugin` 标记的 `office-dsh` 插件（保留文件中的其他插件），并把当前 Office home 写入插件配置；升级会原位更新该条目，不会重复追加。安装或升级后完全退出并重新打开 DeepSeek Harness，在会话内调用 `office_request_create({ "kind": "join", "reason": "..." })` 即可使用。
