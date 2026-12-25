@@ -22,7 +22,7 @@ import work_release
 import work_result
 import work_runnable
 from delivery import due as delivery_due
-from lib import managed_skills, watchdog
+from lib import backups, managed_skills, watchdog
 from lib.alerts import AlertOperations
 from lib.binding import BindingOperations
 from lib.fields import BOOL, fields
@@ -90,7 +90,7 @@ _CONTROL_KEYS = ("now_ts",)
 
 PROJECT_MANAGE = "project.manage"
 
-from lib.mail import SYSTEM_MAIL_SENDER, letter_read_accepts
+from lib.mail import SYSTEM_MAIL_SENDER, letter_meta, letter_read_accepts
 
 WORK_ACTIVE = "Active"
 WORK_DONE = "Done"
@@ -109,6 +109,8 @@ _HANDLE_READ_OPS = frozenset({"office.context", "office.lookup", "letter.read", 
 _OPEN_WORK_OPS = frozenset({"letter.send", "request.create", "coord.respond", "work.publish", "work.review"})
 #: The same Work is named at most this often (seconds): one that can move on, and one left waiting for this long.
 OPEN_WORK_EVERY, OPEN_WAIT_EVERY = 3600, 86400
+#: The answers that let someone start on a job. What their position learned for it comes along.
+_KNOWLEDGE_OPS = frozenset({"work.create", "work.update", "work.get", "work.list", "letter.read"})
 
 def read_only_request(request, ctx):
     """The read contract has one exception: opening an inbox letter may accept it."""
@@ -459,13 +461,19 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             actor = self._verify_trusted_ctx(conn, tc)
         result = self._with_pending(tc, lambda: getattr(self, method)(actor, **payload))
         ends_step = op in _OPEN_WORK_OPS and (op != "work.publish" or payload.get("final"))
-        if not (ends_step or op == "work.create" and not temporary_work) or actor == self._request_user():
+        beside = [partial(self._with_knowledge, tc, actor, op, payload)] if op in _KNOWLEDGE_OPS else []
+        if ends_step or op == "work.create":
+            beside.append(partial(self._open_work, tc, actor, listing=not ends_step))
+        if op == "work.publish" and ends_step:
+            beside.append(partial(self._with_knowledge_note, actor))
+        if temporary_work or not beside or actor == self._request_user():
             return result
-        try:
-            return self._open_work(tc, actor, result, listing=not ends_step)
-        except Exception:                       # noqa: BLE001  The operation itself has already committed.
-            traceback.print_exc()
-            return result
+        for add in beside:
+            try:
+                result = add(result)
+            except Exception:                   # noqa: BLE001  The operation itself has already committed.
+                traceback.print_exc()
+        return result
 
     def office_locale_set(self, actor, *, locale, act_key):
         """Boss-only backend locale truth: atomically persist `panel.locale`. Idempotent per act_key."""
@@ -628,6 +636,92 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             project_ref = projects.pop()
         positions = [p for p, ref in seats.items() if ref == project_ref]
         return project_ref, positions.pop() if len(positions) == 1 else None
+
+    def _with_knowledge(self, tc, actor, op, payload, result):
+        """Beside the answer, what the position learned for the job this answer lets its reader start on."""
+        now, session = time.time(), "%s:%s" % (tc["binding_id"], tc["generation"])
+        with self._txn(read_only=True) as conn:
+            moment = self._knowledge_moment(conn, actor, op, payload, result)
+            hint = moment and position_knowledge.pick(conn, *moment, session=session, now=now)
+        if not hint:
+            return result
+        with self._txn() as conn:
+            position_knowledge.mark_given(conn, hint, session=session, now=now)
+        work = result["letter"].get("work") if op == "letter.read" else None
+        if work:                                                # The letter says it comes with the Work.
+            return {**result, "letter": {**result["letter"], "work": {**work, "position_knowledge": hint}}}
+        return {**result, "position_knowledge": hint}
+
+    def _knowledge_moment(self, conn, actor, op, payload, result):
+        """(position, uses, project) of the job this answer opens, or None when it opens none.
+
+        Handing out, doing and reviewing Work each have entries of their own; the general ones go with all three."""
+        mine = work_result.principals(conn, actor)
+
+        def manages(project):
+            seats = self._project_managers(conn, project).keys() & mine
+            return next(iter(seats)) if len(seats) == 1 else None
+
+        if any(payload.get(key) for key in ("cursor", "summary", "history", "material", "source", "reviewable")):
+            return None                                         # Looking something up, not starting.
+        if op == "work.list":
+            project = payload.get("project_ref")
+            position = manages(project) if project and payload.get("role") == "managed" else None
+            return position and (position, ("general", "plan"), project)
+        ref = result.get("work_ref")
+        if op == "letter.read":
+            letter = result.get("letter") if payload.get("accept_on_read") and result["box"] in mine else None
+            if not letter:
+                return None
+            if not letter["system"]:
+                # A helper often gets its jobs by letter, with no Work. What a manager is asked by letter is mostly questions.
+                position = work_flow.knowledge_position(conn, result["box"])
+                if not position or letter.get("letter_class") != "request" or letter["terminal"]:
+                    return None
+                seat = conn.execute("SELECT project_ref, manager FROM position_holders WHERE position=?", (position,)).fetchone()
+                return None if seat["manager"] else (position, ("general", "execute"), seat["project_ref"])
+            ref = letter_meta(conn.execute("SELECT meta_json FROM letters WHERE letter_id=?",
+                                           (letter["letter_id"],)).fetchone()[0]).get("work_ref")
+        elif op == "work.update" and payload["action"] not in ("start", "assign"):
+            return None
+        work = conn.execute("SELECT * FROM work WHERE work_ref=?", (ref,)).fetchone()
+        opened = op in ("work.get", "letter.read")
+        if work is None or opened and work["waiting_json"]:
+            return None
+        state, manager = work["state"], manages(work["project_ref"])
+        if opened and state == work_flow.WORK_SUBMITTED and work["reviewer_ref"] in mine:
+            whose, uses = work["reviewer_ref"], ("review",)
+        elif (state == work_flow.WORK_ACTIVE and work["assignee_ref"] in mine
+                and work_once.read(conn, work_once.RUN_PREFIX + ref) is None):
+            # How to split a big Work is decided when its manager starts on it.
+            whose, uses = work["assignee_ref"], ("plan", "execute") if work_business.big_of(conn, ref) == ref else ("execute",)
+        elif manager and state == (work_runnable.WORK_PLANNED if opened else work_flow.WORK_ACTIVE):
+            whose, uses = manager, ("plan",)
+        else:
+            return None
+        position = work_flow.knowledge_position(conn, whose)
+        return position and (position, ("general", *uses), work["project_ref"])
+
+    def _with_knowledge_note(self, actor, result):
+        """A word at a natural end that what was learned can be kept. Nothing waits for it, and it comes twice a day at most."""
+        now, ref = time.time(), result["work_ref"]
+        with self._txn() as conn:
+            position = work_flow.knowledge_position(conn, work_flow._work_row(conn, ref)["assignee_ref"])
+            if position is None:
+                return result
+            big = work_flow._work_row(conn, work_business.big_of(conn, ref))
+            owns_big = work_flow.knowledge_position(conn, big["assignee_ref"]) == position
+            corrected = (conn.execute("SELECT 1 FROM reviews WHERE work_ref=? AND decision='return'", (ref,)).fetchone() is not None
+                         or owns_big and work_business.added_after_delivery(conn, ref, big["work_ref"]))
+            steps = [row[0] for row in conn.execute(
+                "SELECT w.state FROM work_relations r JOIN work w ON w.work_ref=r.work_ref WHERE r.target_work_ref=?"
+                " AND r.relation='belongs_to' AND r.removed_at IS NULL", (big["work_ref"],))]
+            closes_big = (owns_big and len(steps) > 1
+                          and not {work_runnable.WORK_PLANNED, work_flow.WORK_ACTIVE}.intersection([big["state"], *steps]))
+            if not position_knowledge.worth_noting(conn, position, corrected=corrected, closes_big=closes_big, now=now):
+                return result
+            note = position_knowledge.note(conn, position, self._locale_of(self._config(), actor), now, corrected=corrected)
+        return {**result, "knowledge_note": note}
 
     def _open_work(self, tc, actor, result, *, listing=False):
         """Beside the answer, the Work this person still holds: they say what it waits for while still in the turn,
@@ -975,10 +1069,6 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             if periodic:
                 result["can_schedule"] = bool(project_ref and work_periodic.manage(self, conn, actor, project_ref))
                 work_periodic.list_view(conn, result["items"])
-            if project_ref and role == "managed" and cursor is None and not summary and not reviewable:
-                hint = self._work_planning_knowledge(conn, actor, project_ref)
-                if hint:
-                    result["position_knowledge"] = hint
             return result
 
     @staticmethod
@@ -991,12 +1081,6 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         for item, ref in zip(items, refs):
             if ref in temporary:
                 item["temporary_worker"] = True
-
-    def _work_planning_knowledge(self, conn, actor, project_ref):
-        principals = work_result.principals(conn, actor)
-        managers = self._project_managers(conn, project_ref).keys() & principals
-        if len(managers) == 1:
-            return position_knowledge.context(conn, next(iter(managers)), "plan", project_ref)
 
     def work_get(self, actor, *, work_ref, now_ts=None, history=False, summary=False, todo=False, loc=None, compact=True, material=None, source=None, cursor=None):
         """单件 Work 的读面。`history`、`summary`、`todo` 都是可选段。
@@ -1055,53 +1139,20 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                     and work_once.ready(conn)
                     and not work_flow.assist_parent_cancelled(conn, work_ref)):
                 result["available_actions"].append("update:assign=temporary")
-            if not (summary or history or result["waiting"]):
-                if result["state"] == work_runnable.WORK_PLANNED and "manager" in result["your_roles"]:
-                    hint = self._work_planning_knowledge(conn, actor, result["project_ref"])
-                    if hint:
-                        result["position_knowledge"] = hint
-                else:
-                    self._work_knowledge(conn, result)
             if compact and not detailed:
                 work_business.compact_materials(result)
             return result
 
     def _work_notice_brief(self, conn, actor, work_ref, *, version_only=False):
-        """读派工信时带上开工要用的验收和岗位经验：与开 Work 同一份事实，按读信人此刻的权限取。
+        """读派工信时带上开工要用的验收：与开 Work 同一份事实，按读信人此刻的权限取。
         周期异常信只带当前版本：经理下一步多半是暂停或改排期。"""
         try:
             work = work_business.get(conn, actor, work_ref=work_ref, person=self._request_person(conn, actor),
                                      can_manage=partial(self._can_manage_project, conn, actor))
         except (CoreError, work_flow.ResultRefused):
             return {}
-        if version_only:
-            return {"work": {"work_ref": work_ref, "work_version": work["version"]}}
-        if not work["waiting"]:
-            self._work_knowledge(conn, work)
-        brief = {key: work[key] for key in ("acceptance", "position_knowledge") if work.get(key)}
-        return {"work": {"work_ref": work_ref, "work_version": work["version"], **brief}} if brief else {}
-
-    def _work_knowledge(self, conn, result):
-        actions = result["available_actions"]
-        if "review" in actions:
-            position, use_for = result["reviewer"], "review"
-        elif result["state"] == "Active" and "publish" in actions:
-            position, use_for = result["assignee"], "execute"
-        else:
-            return
-        # available_actions checks who may act. Personal assignments only imply an unambiguous position.
-        position = work_flow.knowledge_position(conn, position)
-        if not position:
-            return
-        materials = [ref["resource"] for ref in result["references"]]
-        materials.extend(file["ref"] for file in (result["current_submission"] or {}).get("files", ()))
-        def paths():
-            upstream = (work_business.input_file_refs(conn, result["relations"]["relations"])
-                        if use_for == "execute" else ())
-            return [*materials, *upstream]
-        hint = position_knowledge.context(conn, position, use_for, result["project_ref"], paths)
-        if hint:
-            result["position_knowledge"] = hint
+        brief = {"acceptance": work["acceptance"]} if work["acceptance"] and not version_only else {}
+        return {"work": {"work_ref": work_ref, "work_version": work["version"], **brief}}
 
     def work_runnable(self, actor, *, unit=None, now_ts=None):
         """这个人此刻还能动手的 Work（与 `work.todo`/看门狗**同一谓词**）。
@@ -1450,6 +1501,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 if actor == self._request_user():
                     ctx["locale"] = self._locale_of(cfg, actor)
                     ctx["workspaces"] = storage.read_workspace_map(self.home, conn)
+                    ctx["backup"] = backups.state(self, conn, ctx["locale"])
                     ctx["assistant_profile"] = work_once.read(conn, work_once.PROFILE) or {"host": "", "model": ""}
                     from lib.host_discovery import installed
                     ctx["assistant_hosts"] = [host for host, binary in installed().items() if binary]

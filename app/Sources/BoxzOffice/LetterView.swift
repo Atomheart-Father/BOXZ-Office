@@ -54,6 +54,9 @@ struct LetterLine: View {
                 LetterBody(reads: desk.reads, letterID: letter.id, holders: letter.system ? holders : nil, target: target, archived: archived)
                     .id(letter.contentVersion).padding(.top, 18)
             }
+            if let work = letter.work, expanded || canReply && letter.awaitsReview {
+                BoxButton(title: tr("打开 Work", "Open Work")) { desk.openWork(work) }.padding(.top, expanded ? 22 : 10)
+            }
             if canReply { answers }
             if expanded { CloseBar(top: top, paper: Theme.paper2) { expanded = false }.padding(.top, 10) }
         }
@@ -77,6 +80,7 @@ struct LetterLine: View {
         if letter.deliveryUnresolved == true { return (tr("送达未确认", "Delivery unconfirmed"), Square(filled: false, dashed: true, tone: Theme.ink2)) }
         let asks = letter.system ? tr("待处理", "Needs action") : tr("待回复", "Needs reply")
         if canReply {
+            if letter.awaitsReview { return (tr("待审核", "Awaiting review"), Square(tone: Theme.red)) }
             guard letter.needsReply else { return (nil, nil) }
             // Your own box: you are reading it. Only a trouble letter you took over needs saying.
             return (letter.accepted == true ? tr("已接手", "Taken over") : asks, Square(tone: Theme.red))

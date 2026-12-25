@@ -14,28 +14,32 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
 |---|---|---|
 | **Boss（本机用户）** | 在 macOS App 中以受控老板身份连接本机服务，地址通常为 `boss`。 | 处理必须由用户拍板的申请、管理全局设置与本机资源、可直接审阅 Work 或接手兜底投递告警。 |
 | **个人信箱** | 会话通过 `office_request_create({ "kind": "join", "reason": "..." })` 自助开通后获得的个人地址。 | 无需先建项目或审批；不同会话各自独立。归档个人信箱会停收新信，但不会自动撤会话绑定或岗位。 |
-| **岗位（`@role`）** | 组织或项目内的稳定责任主体，地址以 `@` 标识（如 `@promo.lead`、`@office.admin`）。 | 信件、Work 承办/审核责任、项目管理权与岗位知识都跟随**岗位**；换任时历史留存，新任在同岗位上接着办。 |
+| **岗位（`@role`）** | 组织或项目内的稳定责任主体，地址以 `@` 标识（如 `@promo.lead`、`@office.admin`）。 | 信件、Work 承办/审核责任、项目管理权与岗位经验都跟随**岗位**；换任时历史留存，新任在同岗位上接着办。 |
 | **受控会话（Binding）** | 宿主会话与邮局之间的一条绑定关系。 | 身份永远由受控端点注入，任何工具或 CLI 参数都不能自报或冒充 `actor`。 |
 | **项目与项目文件夹** | 项目登记了名称、经理岗位、可见性（`shared` 默认全员可读 / `private` 仅相关与授权人可读）以及 `workspace_refs`。 | 本机真实目录在 App「组织 / Studio」页的项目详情里登记（保存在邮局 SQLite 数据库中，旧版 `workspace-map.json` 升级时自动导入一次，无需手改）；项目与 Work 只引用逻辑名（如 `promo`），不写本机绝对路径。 |
 
 ---
 
-## 2. 职责、权限与岗位知识
+## 2. 职责、权限与岗位经验
 
 ### 权限边界
 - **项目经理**：项目创建时指定的岗位就是经理岗，谁在任谁管这个项目。经理可在本项目内建 Work、改派、换审、编辑目标/验收、取消 Work、审批本项目普通岗位与撤除本项目普通岗位。一个项目可以有多个经理岗：新建时在任职申请里写 `create: { "position": { "project_ref": "prj-2", "manager": true } }`；已有岗位用 `kind="manager"` 改成经理岗，加 `params: { "manager": false }` 改回普通岗。都由管理员或 Boss 批。
 - **管理员（`@office.admin`）与审批开关**：首次建立管理员岗位时，在目标会话发起 `kind: "holder"`、`position: "office.admin"`、`create: { "position": { "project_ref": null } }` 由 Boss 批准。Boss 可在 App「设置」页切换「启用 / 停用」。该开关只控制**组织级申请**的审批资格与路由，不影响项目经理对自身项目的管理权。
 - **岗位职责**：用 `office_position_profile` 查看岗位当前职责及是否可编辑；Boss、当前持岗人或所属项目经理可用 `office_position_update(action="duties")` 整体更新，必须原样传回读到的 `expected_duties` 以防覆盖他人修改。
 
-### 岗位知识（Scoped Position Knowledge）
-岗位知识按岗位保存，供历任持岗人沉淀复用经验：
-- `office_position_knowledge_read` 读取当前条目、作用域与版本；传入 `version` 可查看历史快照。
+### 岗位经验（Position Knowledge）
+岗位经验按岗位保存，供历任持岗人沿用：
+- `office_position_knowledge_read` 读取当前条目、版本、每类已用字数，以及每条上次带出的时间；传入 `version` 可查看历史快照。
 - `office_position_knowledge_update`（持岗人或汇报线上级可用）支持 `add` / `replace` / `remove` / `restore`。修改或删除需传条目级 `expected_version`，恢复需传当前岗位版本与 `to_version`。
-- 写入时可指定 `use_for` 与 `when`（项目编号如 `prj-1` 或路径前缀如 `office/lib`）：
-  - `general`：通用上下文（不填 `when`），随岗位上下文提供。
-  - `plan`：派工统筹经验（`when` 仅按项目匹配），随该项目的 `office_work_list(role="managed")` 首页带出，经理打开一件已计划的 Work 也能看到。
-  - `execute` / `review`：执行与审阅经验（可按项目或材料路径匹配），随当前责任人打开单件 `office_work_get` 自动匹配带出；直接派到个人名下时，仅在此人只担任单一岗位时自动匹配。执行经验也可匹配详情里看得到的已交付输入；只用文件路径匹配，正文按需打开。
-- 每次自动注入最多带出 2 条、正文合计不超过 800 字；完整条目随时可用 `office_position_knowledge_read` 查阅。岗位经验由这些读取入口带出，不另发经验提醒。
+- 写入时用 `use_for` 选一类，到了时机自动带出：
+  - `general`：上岗信、`office_whoami`，以及下面三种时机。不填 `when`。
+  - `execute`：开工时，即建给自己的 Work、打开在做的 Work、读到派活或退回的信；普通岗读到请它做事的信时也带。
+  - `plan`：经理派 Work、看 `office_work_list(role="managed")` 首页、打开计划中的 Work、着手自己的大活时。普通岗不派活，写成 `plan` 的按 `execute` 带出。
+  - `review`：读到审核信、打开等自己审核的 Work 时。
+- `when` 填项目编号（如 `prj-1`）时，只在这些项目里带出；填路径（如 `office/lib`）是给读者的说明，不影响带不带。
+- 每条最多 400 字，每类最多 2000 字，写得进去的到时机全部带出。写满会拒绝，并列出这一类现有的条目。同一会话 10 分钟内不重复带。
+- 直接派到个人名下的 Work，仅在此人只担任一个岗位时带出。
+- 交付照意见改过的 Work（审核退回过，或大活交付以后才加的小活）、收尾一整件大活，或又交付了 10 件时，回执里会提一句可以记经验。一天最多两次，可以不理。
 
 ---
 
@@ -143,7 +147,7 @@ App 的 **「资源 / Resources」** 页是一张全机清单，统一管理本�
   - **项目文件夹找不到时**：MCP 照常开关，结果和详情里写明哪个文件夹没有写入。文件夹恢复后，如果里面的设置和现在不一致，会显示「尚未写入」，再点一次即可；不再使用的，在项目详情里移除。已卸载的工具同理：它留下的设置不改动，也不影响开关；重新安装后不一致才提醒。
   - **后台轮询只读**：App 前台每 30 秒自动轮询与切换页面均只做只读刷新，不会触发扫描。
   - **谁能开关**：全局开关由 Boss 或在任管理员控制，项目里的停用由项目经理控制。
-  - **宿主差异与部分应用**：单个宿主存在冲突或不支持时，不再让整行托管 MCP 变为只读——其余可写宿主会正常切换，未更新的宿主会在状态与结果中单独标出。DeepSeek Harness 仅沿用全局 MCP 设置（不支持项目级覆盖）；Antigravity 全局写入 `~/.gemini/config/mcp_config.json`，项目级写入 `<workspace>/.agents/mcp_config.json`；`office-agy` 的会话覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留，AGY 项目配置无法禁用继承自全局的 MCP；覆盖层只把 `mcp_config.json` 作为受控副本，会话、登录与设置（首次运行时创建的 `antigravity-cli` 目录）仍落在真实 Gemini 根，共享 Skill（`~/.agents`）照常可用；Codex 与 Pi 的项目配置仍需各自宿主的原生工作区信任。
+  - **宿主差异与部分应用**：单个宿主存在冲突或不支持时，不再让整行托管 MCP 变为只读——其余可写宿主会正常切换，未更新的宿主会在状态与结果中单独标出。DeepSeek Harness 仅沿用全局 MCP 设置（不支持项目级覆盖），邮局写在它设置页用的同一处（`~/.dsh/profiles/desktop/cordis.patch.yml`），你在它设置页里加的 MCP 也能扫描和开关；Antigravity 全局写入 `~/.gemini/config/mcp_config.json`，项目级写入 `<workspace>/.agents/mcp_config.json`；`office-agy` 的会话覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留，AGY 项目配置无法禁用继承自全局的 MCP；覆盖层只把 `mcp_config.json` 作为受控副本，会话、登录与设置（首次运行时创建的 `antigravity-cli` 目录）仍落在真实 Gemini 根，共享 Skill（`~/.agents`）照常可用；Codex 与 Pi 的项目配置仍需各自宿主的原生工作区信任。
 - **CLI 与 MCP 管理**：有权限的经理可在已绑定会话中用 `office_resource_list` / `office_resource_set` 查看或切换资源开关；`office-cli resources list/set` 复用同一套工具定义：
   ```sh
   office-cli --json resources list --project-ref prj-1
@@ -161,13 +165,13 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 
 | App 位置 | 人类在 App 中的操作 | 对应的 Agent 工具 / CLI |
 |---|---|---|
-| **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；点开项目可以看到项目文件夹，并修改、移除和添加；空缺岗位会显示有几封信在等；会话暂停收信时标出「已暂停收信」，没额度停的标「已暂停收信（额度用完）」；打开岗位抽屉先看到它承办的 Work（进行中、待审核、已计划、已结束分开列，点开一件后可以返回），旁边是收件箱和归档，也可以查看和编辑职责、给席位发信；会话在线时，抽屉顶部名字旁边的「…」就是「宿主」页的会话菜单（个人信箱、复制会话编号、暂停 / 恢复收信、下线） | `office_lookup`、`office_position_profile`、`office_position_update`、`office_letter_list`、`office_letter_send`、`office_request_create(kind="workspace")` |
+| **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；点开项目可以看到项目文件夹，并修改、移除和添加；空缺岗位会显示有几封信在等；会话暂停收信时标出「已暂停收信」，没额度停的标「已暂停收信（额度用完）」；打开岗位抽屉先看到它承办的 Work（进行中、待审核、已计划、已结束分开列，点开一件后可以返回），旁边是收件箱和归档，也可以查看和编辑职责、查看岗位经验、给席位发信；会话在线时，抽屉顶部名字旁边的「…」就是「宿主」页的会话菜单（个人信箱、复制会话编号、暂停 / 恢复收信、下线） | `office_lookup`、`office_position_profile`、`office_position_update`、`office_position_knowledge_read`、`office_letter_list`、`office_letter_send`、`office_request_create(kind="workspace")` |
 | **宿主 / Hosts** | 查看全部已登记会话、宿主类型、承载岗位、加载版本、额度阻断与投递计数；执行会话下线（`unbind`，立即撤销当前绑定并从列表移除；岗位、岗位信箱、历史与 Work 保留；同一原会话可再次 `join`，但需管理员/Boss 审批，原岗位需另行任命；额度耗尽时无需下线）；在会话菜单里**暂停收信 / 恢复收信**（暂停时信照收、不叫醒，恢复后一起送到；额度用完时显示「已暂停收信（额度用完）」，同样可点「恢复收信」马上恢复） | `office_release_status`、`office_whoami`、`office_request_create(kind="unbind" / "pause" / "resume")` |
 | **工作 / Work** | 按项目查看待审 Work 与 Work 关系图（`based_on` / `modifies`），打开时只看没结束的，可切到全部；按编号或内容搜索大小 Work；按模型筛选、并排比较审核轮次与用量；在等的 Work 标「等待中」，抽屉里写明在等什么；打开抽屉读提交并执行通过/退回审核；开始计划里的 Work；新建、修改和暂停周期 Work | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_update`、`office_work_create` |
 | **资源 / Resources** | 查看/开关本机 Skills 与托管 MCP，能按名称或用途搜索；一行一个资源、一列一个工具（只列装着而且有内容的），点名称在右侧看用途、各工具启用状态、使用情况、版本和文件位置；列表分「已启用」和「已停用」，都能收起，只能在某几个工具里用的 Skill 名字后面标「工具专属」，没用过的 Skill 在「已启用」内单独成组（记录从升级后开始，不满 14 天时叫「暂无使用记录」，之后叫「近 14 天未使用」）；在某个项目停用的标「在 某项目 停用」，点开可以给每个项目单独开关；只属于一个项目的标「仅 某项目」；在本页点右上角「刷新」扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office_resource_list`、`office_resource_set`、`office-cli resources list/set` |
 | **用量 / Usage** | 查看按会话绑定汇总的线程 token 用量（输入、输出、缓存读取、未绑定记录，以及合并为一行的「临时工」合计） | `office_usage_read`（`group_by: "binding"` 或按 `project_ref` 查询） |
 | **设置 / Settings** | 切换管理员审批「启用 / 停用」、调整合并投递时间（默认 90 秒，0 跳过等待）、选择临时工默认的宿主、模型和思考强度、切换 App 界面语言与浅/深色主题；连接、暂停或关闭 [Telegram](#手机上的-telegram)；查看当前版本与 npm 最新版、更新或卸载邮局；语言切换会同步写入后端 `panel.locale`，各宿主在下次安全点或重载后按新语言输出 | `office.locale.set`（App 写后端语言；合批窗口、安装与界面偏好仅在 App 设置） |
-| **右上角待办抽屉（信件 / 待批申请）** | 查看老板收件箱与未决计数，读信（长信打开后，「收起」一直停在底部，点标题那一行也能收）、写信、回信、归档（红方块 = 等老板处理；人员抽屉里空心方块 = 对方尚未收到，虚线方块 = 送达未确认）；批准或拒绝待批申请（要交给上一级，由会话用工具办）；接手没送到的信；答复说会话出事的提醒（继续执行 / 暂停相关 Work） | `office_letter_list`、`office_letter_read`、`office_letter_send`、`office_letter_archive`、`office_request_list`、`office_request_decide`、`office_coord_respond` |
+| **右上角待办抽屉（信件 / 待批申请）** | 查看老板收件箱与未决计数，读信（长信打开后，「收起」一直停在底部，点标题那一行也能收）、写信、回信、归档（红方块 = 等老板回复、处理或审核；人员抽屉里空心方块 = 对方尚未收到，虚线方块 = 送达未确认）；批准或拒绝待批申请（要交给上一级，由会话用工具办）；接手没送到的信；答复说会话出事的提醒（继续执行 / 暂停相关 Work）；从邮局的信直接打开它说的 Work | `office_letter_list`、`office_letter_read`、`office_letter_send`、`office_letter_archive`、`office_request_list`、`office_request_decide`、`office_coord_respond` |
 
 ### 手机上的 Telegram
 
@@ -202,13 +206,14 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 
 ### 备份与停用 / 移除接入
 - **安装回滚备份**：每次安装自动在 `<Office home>/backups/install-*` 保留最近 3 份入口备份（含 `paths.json`）；如需长期保留某份，可在该目录放一个 `.keep` 文件。
-- **业务快照**：备份数据库与邮局成果库（目标目录须为空或尚未创建，父目录已存在）：
+- **自动备份**：邮局每天备份一次数据库与成果库，安装新版之前也会备份一次，保留最近三天，每天留最后一份，放在 `<Office home>/backups/routine`；要长期保留某份，在该目录放一个 `.keep` 文件。上次备份的时间和没有成功的原因在「设置 → 安装」。连续两天没有成功会给老板写信。备份与数据在同一块磁盘上，磁盘损坏或电脑丢失时没有用，请另用 Time Machine 或下面的命令备到别处。
+- **手动备份**（目标目录须为空或尚未创建，父目录已存在）：
   ```sh
   office_home="${POSTOFFICE_HOME:-$HOME/office11}"
   python3 "$office_home/runtime/office/officed.py" --home "$office_home" --routine-backup
   python3 "$office_home/runtime/office/officed.py" --home "$office_home" --backup "$HOME/office-manual-backup"
   ```
-  `--routine-backup` 在 `backups/routine` 保留最近 3 份。业务快照包含数据库、成果库和项目文件夹登记。要恢复原 Agent 会话，先停止原服务并保存同一时点的 `config.json`、`bindings.json` 和本机业务目录，再按 [运行环境恢复流程](README_deploy_release.md) 还原。
+  `--routine-backup` 立即做一次当天的自动备份，`--backup` 备到你指定的目录。备份包含数据库、成果库和项目文件夹登记。要恢复原 Agent 会话，先停止原服务并保存同一时点的 `config.json`、`bindings.json` 和本机业务目录，再按 [运行环境恢复流程](README_deploy_release.md) 还原。
 - **后台服务**：登录这台 Mac 后自动启动，意外退出后自动恢复，与 App 是否打开无关。状态和「重启」在「设置 → 安装」。重启约需几秒，正在运行的临时工会中断。
 - **停止服务**：运行 `launchctl bootout "gui/$(id -u)/com.agent-postoffice.officed"`（不删除业务数据），需要时在 App 里点「启动」；若需禁止下次登录自启，另行移除 `~/Library/LaunchAgents/com.agent-postoffice.officed.plist`。
 - **更新**：App「设置 → 安装」显示当前版本和 npm 上的最新版。打开设置页时会向 npm 查一次版本号，不发送任何本机信息。点「更新」就替你运行 `npx boxz-office`，完成后 App 自己重开。之后请重开正开着的 AI 窗口。

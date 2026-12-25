@@ -172,7 +172,11 @@ class MailOperations:
         """Send the catalogue letter `key`. People are named by their position, so a reader can tell who it is."""
         fields = {**fields, **{part: self._shown_as(conn, fields[part]) for part in
                                ("actor", "applicant", "assignee", "by", "unit") if part in fields}}
-        text = {part: value.format(**fields) for part, value in self.notice_text(boxes[0], key).items()}
+        text = self.notice_text(boxes[0], key)
+        if boxes == [self._request_user()]:             # They have the App, not the tools a session is told to use.
+            lines = [line for line in text["body"].split("\n") if "office_" not in line or "App" in line]
+            text = {**text, "body": "\n".join(lines) or text["body"]}
+        text = {part: value.format(**fields) for part, value in text.items()}
         return self.system_letter(boxes=boxes, conn=conn, **text, **letter)
 
     def system_letter(self, *, letter_id, boxes, subject, body, need="", kind, now_ts=None,
@@ -405,7 +409,15 @@ class MailOperations:
                      and self._may_accept_for(conn, box, actor)), default_box)
 
     def _inbox_waiting_count(self, conn, box):
-        return sum(1 for _ in self._pending_reply_letters(conn, box))
+        """Letters that still want something of this box: an answer, or a delivery accepted or returned."""
+        reviews = conn.execute(
+            "SELECT l.letter_id,l.from_actor,l.meta_json,l.need,s.* FROM letter_states s JOIN letters l USING(letter_id)"
+            " WHERE s.box=? AND s.state IN ('delivered','read') AND l.from_actor=? AND CASE WHEN json_valid(l.meta_json)"
+            " THEN json_extract(l.meta_json,'$.system') END='work.review_requested'",
+            (box, self.SYSTEM_MAIL_SENDER)).fetchall()
+        facts = self._mail_facts(conn, reviews, box=box)
+        return (sum(1 for _ in self._pending_reply_letters(conn, box))
+                + sum(not self._letter_lifecycle(row, row, facts=facts, box=box)["terminal"] for row in reviews))
 
     def _pending_reply_letters(self, conn, box, *, include_approvals=False):
         """Yield outstanding replies without reading bodies or requiring unaccepted delivery."""
@@ -649,7 +661,10 @@ class MailOperations:
                             "accepted_channel": (r["accepted_channel"]
                                                  if "accepted_channel" in r.keys() else None),
                             "system": r["from_actor"] == self.SYSTEM_MAIL_SENDER,
-                            "system_kind": self._system_kind(r)})
+                            "system_kind": self._system_kind(r),
+                            # The App opens the Work from the letter. A session reads the ID in the subject.
+                            **({"work_ref": self._notice_work_ref(r["meta_json"])}
+                               if actor == operator and self._system_kind(r) else {})})
             result = {"ok": True, "box": box, "count": count if paged else len(rows), "letters": out}
             if with_waiting_count and not archived_only:
                 result["waiting_count"] = self._inbox_waiting_count(conn, box)

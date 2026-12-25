@@ -41,7 +41,8 @@ class QuotaDecision:
 #: A plain rate limit (429, "try again in a moment") is not here: it passes without anyone's help.
 _SPENT_CODE = re.compile(r"\b(?:insufficient_quota|ACCOUNT_QUOTA|QUOTA_EXHAUSTED|QUOTA|PAYMENT_REQUIRED|usageLimitExceeded|provider\.go-limit)\b")
 _SPENT_TEXT = re.compile(
-    r"credit balance is too low|insufficient[ _](?:\w+ )?(?:balance|credits?|funds?)\b|\bquota (?:reached|exhausted)\b|\breached your (?:(?!per(?![a-z])|[rt]pm\b)[\w.-]+ ){0,4}quota limit\b"
+    r"credit balance is too low|insufficient[ _](?:\w+ )?(?:balance|credits?|funds?)\b|\bbalance is insufficient\b"
+    r"|\bquota (?:reached|exhausted)\b|\b(?:reached|exhausted) your (?:(?!per(?![a-z])|[rt]pm\b)[\w-]+(?:\.[\w-]+)* ){0,4}quota\b"
     r"|\b(?:hit|reached|exceeded) (?:your |the )?(?:(?:weekly|monthly|5-hour) (?:usage )?|usage )limit\b|\busage limit (?:hit|reached|exceeded)\b|使用上限", re.IGNORECASE)
 _STATUS = re.compile(r"^\s*(?:Upstream status )?([1-5]\d\d)\s*:|\b(?:Error|status|HTTP)\s+([1-5]\d\d)\b", re.IGNORECASE)
 

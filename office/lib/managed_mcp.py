@@ -22,7 +22,6 @@ from lib.native_resources import ConfigConflict as ConflictError, ConfigWriteErr
 HOSTS = mcp_native.HOSTS
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}\Z")  # a leading dash would read as a host option
 ROOT = Path("shared-resources") / "mcp"
-DSH_MARKER = mcp_native.DSH_MARKER
 
 
 class DefinitionError(ValueError):
@@ -314,14 +313,13 @@ def _sync_scopes(office_home, workspace, names, workspaces=()):
     results = sync(office_home, workspace=workspace, names=names)
     if workspace is not None:
         return results
-    # A global DSH foreign-manager conflict is not a reason to skip the
-    # project scopes: both the other native hosts and project overrides must
-    # be reconciled and read back independently.
+    # A conflict in one host is no reason to skip the project scopes: the other
+    # hosts and project overrides must be reconciled and read back independently.
     for project in workspaces:
         scoped = sync(office_home, workspace=project, names=names, existing_only=True)
         for name, hosts in scoped.items():
             for host, result in hosts.items():
-                if host == "dsh" or not _failed(result):
+                if not _failed(result):
                     continue
                 kind, _, detail = result.partition(":")
                 results.setdefault(name, {})[host] = f"{kind}: project {project}: {detail.strip()}"
@@ -674,14 +672,6 @@ def sync(office_home, *, workspace=None, names=None, existing_only=False, scoped
     action = native_resources._resource_write.get()
     if action is not None:
         action.remaining()
-    dsh_result = None
-    if ws is None and selected:
-        try:
-            dsh_result = mcp_native.sync_dsh(list(definitions.values()), names=selected)
-        except (OSError, mcp_native.HostError) as exc:
-            dsh_result = _host_error(exc)
-        # A DSH external-manager conflict is a per-host readback fact, not a reason
-        # to skip native hosts that are independently writable.
     for name in selected:
         definition = _effective(office_home, definitions[name], ws)
         keep_inherited = existing_only and _load_scope(office_home, ws, name) is not False
@@ -689,9 +679,6 @@ def sync(office_home, *, workspace=None, names=None, existing_only=False, scoped
         for host in HOSTS:
             if action is not None:
                 action.remaining()
-            if host == "dsh":
-                result[host] = "unsupported" if ws is not None else dsh_result
-                continue
             try:
                 result[host] = (_sync_host(host, definition, ws, keep_inherited, definitions[name]["enabled"], scoped=scoped)
                                 if existing_only else _sync_host(host, definition, ws, scoped=scoped))

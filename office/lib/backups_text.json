@@ -1,0 +1,8 @@
+{
+  "_comment": "自动备份的对外文字：没有成功的原因，连续两天没有成功时写给老板的信。",
+  "no_space": {"zh": "磁盘空间不足：需要 {need} GB 可用空间，现有 {free} GB", "en": "Not enough disk space: {need} GB must be free, {free} GB is"},
+  "never": {"zh": "还没有", "en": "none yet"},
+  "subject": {"zh": "自动备份已连续两天没有成功", "en": "No automatic backup for two days"},
+  "need": {"zh": "按原因处理，例如清理磁盘空间", "en": "Fix the cause, for example by freeing disk space"},
+  "body": {"zh": "上次成功：{at}\n最近一次没有成功的原因：{why}\n\n邮局每小时会再试一次。备份成功后，这封信自动归档。", "en": "Last backup: {at}\nWhy the latest attempt failed: {why}\n\nOffice tries again every hour and files this letter once a backup succeeds."}
+}

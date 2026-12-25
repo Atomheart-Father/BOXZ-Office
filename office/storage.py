@@ -4,6 +4,7 @@ Storage owns current-schema initialization, SQLite transactions, stable action-r
 shared explicit-home config commit/CAS persistence. It does not decide business authorization.
 """
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -678,6 +679,24 @@ def _schema_definitions_match(conn):
                    for name, (kind, table, _) in found.items())
 
 
+try:
+    _copyfile = ctypes.CDLL(None, use_errno=True).copyfile      # Only macOS has it.
+    _copyfile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32)
+except AttributeError:
+    _copyfile = None
+_COPYFILE_CLONE = 1 << 24                                       # Copies in full where it cannot share.
+
+
+def _copy_shared(source, target):
+    """Copy a file so that both share their blocks where the disk can (APFS): a backup of artifacts then takes no room."""
+    if _copyfile is None:
+        return shutil.copy2(source, target)
+    if _copyfile(os.fsencode(source), os.fsencode(target), None, _COPYFILE_CLONE):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(source))
+    return target
+
+
 @contextlib.contextmanager
 def directory_lock(directory, *, exclusive):
     """Coordinate filesystem maintenance across processes without taking the business write lock."""
@@ -897,7 +916,7 @@ class Storage:
                 if entries is not None:
                     def ignore_new(directory, names):
                         return set(names) - entries if Path(directory) == self.artifacts else ()
-                    shutil.copytree(self.artifacts, staging / "artifacts", ignore=ignore_new)
+                    shutil.copytree(self.artifacts, staging / "artifacts", ignore=ignore_new, copy_function=_copy_shared)
             facts = snapshot_facts(staging, refs)
             projected = workspace_map_bytes(staging / self.db_path.name)
             if projected is not None:
@@ -930,7 +949,7 @@ class Storage:
                         contextlib.closing(sqlite3.connect(str(staging / self.db_path.name))) as target:
                     source.backup(target)
                 if (snap / 'artifacts').is_dir():
-                    shutil.copytree(snap / 'artifacts', staging / 'artifacts')
+                    shutil.copytree(snap / 'artifacts', staging / 'artifacts', copy_function=_copy_shared)
                 facts = snapshot_facts(staging, refs)
                 if not _schema_is_current_readonly(staging / self.db_path.name, verify_definitions=True):
                     raise StorageError("schema_version_mismatch", "备份库不是完整的当前 schema",

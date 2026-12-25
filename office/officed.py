@@ -29,11 +29,11 @@ for _p in (str(_HERE), str(_HERE / "lib")):
 
 import office_core as core_mod
 from delivery import dispatch as dispatch_mod, due as due_mod, selection as selection_mod, worker as worker_mod
-from lib import host_discovery, telegram, work_once, work_periodic
+from lib import backups, host_discovery, telegram, work_once, work_periodic
 from lib.watchdog import shell_tool
 from lib.work_history import attribute_usage
 from r import endpoint as endpoint_mod
-from storage import StorageError, config_commit_lock, directory_lock, prune_backups
+from storage import StorageError, config_commit_lock
 
 
 # --------------------------------------------------------------------------- supply file
@@ -971,6 +971,16 @@ class Officed:
     LOG_SEGMENT_BYTES = 1024 * 1024
     LOG_BACKUPS = 3
     EXPIRY_INTERVAL = 3600
+    BACKUP_FIRST_LOOK = 600         # Not while Office is still starting.
+    BACKUP_LOOK_INTERVAL = 3600
+
+    def _back_up(self):
+        """Runs beside the daemon's own work: it reads and checks every file."""
+        try:
+            if backups.due(self.home):
+                backups.take(self.core)
+        except Exception as exc:
+            self._log(f"backup failed, retrying: {exc}")
 
     def _expire_host_events(self):
         try:
@@ -1039,6 +1049,8 @@ class Officed:
         next_scan = next_log_check + self.CODEX_POLL_INTERVAL
         next_stale_scan = next_scan
         next_expiry = next_log_check + (0 if event_backlog else self.EXPIRY_INTERVAL)
+        next_backup = next_log_check + self.BACKUP_FIRST_LOOK
+        backup = None
         try:
             while not self._stop.is_set():
                 now = time.monotonic()
@@ -1049,6 +1061,10 @@ class Officed:
                     if now >= next_expiry:
                         backlog = self._expire_host_events()
                         next_expiry = now + (self.LOG_CHECK_INTERVAL if backlog else self.EXPIRY_INTERVAL)
+                    if now >= next_backup and not (backup and backup.is_alive()):
+                        backup = threading.Thread(target=self._back_up, daemon=True)
+                        backup.start()
+                        next_backup = now + self.BACKUP_LOOK_INTERVAL
                 for ref, (child, deadline) in list(active.items()):
                     if child.poll() is not None or now >= deadline:
                         if child.returncode is None:
@@ -1552,18 +1568,6 @@ def _peer_pid(conn):
         return None
 
 
-def _routine_backup(core, home):
-    backups = home / "backups"
-    directory = backups / "routine"
-    if backups.is_symlink() or directory.is_symlink():
-        raise ValueError("Office backup directories must not be symbolic links")
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with directory_lock(directory, exclusive=True):
-        dest = directory / f"snapshot-{time.time_ns()}-{uuid.uuid4().hex[:8]}"
-        result = core.store_snapshot(dest)
-        return {**result, **prune_backups(dest, pattern=r"snapshot-\d+-[0-9a-f]{8}", marker="office_core.db")}
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="officed")
     ap.add_argument("--home", required=True, help="explicit Office home directory")
@@ -1573,7 +1577,7 @@ def main(argv=None):
     ap.add_argument("--version", action="store_true")
     maintenance = ap.add_mutually_exclusive_group()
     maintenance.add_argument("--backup", metavar="DEST", help="keep a snapshot of <home> in an empty DEST")
-    maintenance.add_argument("--routine-backup", action="store_true", help="take a snapshot and keep the latest three routine snapshots")
+    maintenance.add_argument("--routine-backup", action="store_true", help="take the daily snapshot now; the latest of each of the last three days stays")
     maintenance.add_argument("--restore", metavar="SNAP", help="restore SNAP into an empty --home, then exit")
     maintenance.add_argument("--gc", action="store_true", help="delete artifact objects no submission references")
     args = ap.parse_args(argv)
@@ -1597,7 +1601,7 @@ def main(argv=None):
         try:
             if args.backup and Path(args.backup).expanduser().resolve().is_relative_to((home / "backups/routine").resolve()):
                 raise ValueError("Choose a manual backup directory outside backups/routine")
-            done = (_routine_backup(daemon_core, home) if args.routine_backup
+            done = (backups.take(daemon_core) if args.routine_backup
                     else daemon_core.store_snapshot(args.backup) if args.backup
                     else daemon_core.store_restore(args.restore) if args.restore
                     else daemon_core.store_gc())

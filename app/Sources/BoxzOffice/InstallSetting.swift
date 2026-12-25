@@ -215,6 +215,20 @@ struct InstallSetting: View {
                     }
                 }
             }
+            if let backup = desk.backup {
+                SettingRow(label: tr("上次备份", "Last backup"), sub: backup.at.map(moment) ?? tr("尚未备份", "None yet")) {
+                    if let folder = backup.folder {
+                        BoxButton(title: tr("在访达中显示", "Show in Finder")) {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: folder)])
+                        }
+                    }
+                }
+                .help(tr("每天自动备份一次，更新前也会备份，保留最近三天。", "Taken once a day and before each update. The last three days are kept."))
+                if let problem = backup.problem {
+                    Text(tr("最近一次备份没有成功：", "The latest backup failed: ") + problem)
+                        .font(Theme.Font.small).foregroundStyle(Theme.bad).textSelection(.enabled).padding(.vertical, 8)
+                }
+            }
             SettingRow(label: tr("卸载", "Uninstall"), sub: "") {
                 BoxButton(title: working == "remove" ? tr("正在卸载…", "Uninstalling…") : tr("卸载邮局", "Uninstall Office"), disabled: !working.isEmpty) {
                     desk.confirmation = Confirmation(title: tr("卸载邮局？", "Uninstall Office?"),

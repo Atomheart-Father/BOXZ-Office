@@ -17,13 +17,14 @@ struct ResourceDrawer: View {
 
     @ViewBuilder private func detail(_ entry: ResourceEntry, _ list: NativeResourceInventory) -> some View {
         let item = entry.item
-        if let trouble = item.trouble(model.folderName) {
+        let trouble = item.trouble(model.folderName)
+        if let trouble {
             Text(trouble).font(Theme.Font.f14).foregroundStyle(item.needsLook ? Theme.bad : Theme.ink2)
                 .fixedSize(horizontal: false, vertical: true).padding(.bottom, 10)
         }
         if let text = item.description { Text(text).font(Theme.Font.f14).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
 
-        Sec(title: tr("各工具启用状态", "Status by tool"))
+        Sec(title: tr("各工具启用状态", "Status by tool"), leads: trouble == nil && item.description == nil)
         ForEach(item.shownHosts) { host in
             HStack(spacing: 10) {
                 HostMark(host: host)

@@ -89,7 +89,7 @@ npx boxz-office
 - **OpenCode**：需要 OpenCode 2。装好后重开 OpenCode，再用安装结束时给出的命令重启它的后台服务。见 [OpenCode 设置](office/tools/HOSTS.md#opencode)。
 - **后来才装 Claude Code**：安装器只接好当时已有的宿主。之后再装 Claude Code 的话，重新运行一次安装器，或者在 Claude Code 里运行 `/plugin install boxz-office --marketplace Atomheart-Father/BOXZ-Office`，再重启它。
 - **后来才装 Pi 或 DeepSeek Harness**：重新运行一次安装器，或者装插件 `boxz-office-connect`（[Pi 插件页](https://pi.dev/packages/boxz-office-connect)、[npm](https://www.npmjs.com/package/boxz-office-connect)）：Pi 在终端里运行 `pi install npm:boxz-office-connect`，DeepSeek Harness 在 **Plugins → Add plugin** 里填这个名字。
-- **原地升级**：对已有 Office 目录（默认 `~/office11`）重新运行安装器会先备份修改到的宿主配置，保留你的本地数据与项目文件夹登记，自动跳过未安装的宿主，并保留已有的 Codex 和 Antigravity MCP 设置。
+- **原地升级**：对已有 Office 目录（默认 `~/office11`）重新运行安装器会先备份邮局数据和修改到的宿主配置，保留你的本地数据与项目文件夹登记，自动跳过未安装的宿主，并保留已有的 Codex 和 Antigravity MCP 设置。
 
 如果需要从源码自行构建，请看文末的[从源码构建](#从源码构建)。
 
@@ -159,7 +159,7 @@ python3 "$release/office/tools/install_release.py" --home "${POSTOFFICE_HOME:-$H
 
 - Mac 应用为 ad-hoc 签名，未经 Apple 公证。
 - Antigravity 需要通过安装好的 `~/.local/bin/office-agy` 启动才支持自动唤醒；普通 `agy` 终端需手动收信。
-- DeepSeek Harness 仅沿用全局 MCP 设置，不支持按项目覆盖。
+- DeepSeek Harness 仅沿用全局 MCP 设置。全局启用的 MCP，它和 Antigravity 都不能只在一个项目停用。
 - 升级后，Claude Code 需要新开进程并用 `claude --resume` 恢复，不能只用进程内 `/restart`。
 - 在 Codex 里按 Esc 打断后，新来的信要等你再发一句话才会送到。
 - 六个宿主的自动唤醒和恢复仍在持续测试中。

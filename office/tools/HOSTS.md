@@ -17,7 +17,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 | **Pi** | 安装器自动安装原生扩展 `extensions/office-tools.ts` 并更新 `settings.json` | 支持 | 扩展在工具返回后的下一个安全边界并入当前执行 | 保留 Pi 原生信任；项目 MCP 依赖工作区信任 | 扩展原生暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills`、`<ws>/.pi/skills` 及配置路径；托管 MCP：全局 + 项目 |
 | **OpenCode** | 安装器自动写入全局插件 `plugins/office-postoffice/index.ts`；首次可配 `--opencode-workspace` 关闭该工作区空闲回收 | 支持 | 插件在工具边界通过原生 `steer` 并入当前执行 | 保留 OpenCode 原生权限 | 插件原生暴露工具；Skills 共享链接投影：`.agents/skills` 与 `.claude/skills`，原生同时扫描 `${XDG_CONFIG_HOME:-~/.config}/opencode/skills`、`<ws>/.opencode/skills` 及配置路径；托管 MCP：全局 + 项目 |
 | **DeepSeek Harness (DSH)** | 安装器自动在 `~/.dsh/profiles/desktop/cordis.patch.yml` 写入带标记的 `office-dsh` 插件（保留其他插件，升级自动更新） | 支持（空闲时 `agent.followup`） | 回合运行中通过 `agent.steer` 注入 | 保留 DSH 原生权限 | 插件原生暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${DSH_HOME:-~/.dsh}/skills` 与 `<ws>/.dsh/skills`；托管 MCP：**仅全局**（不支持项目级覆盖） |
-| **Antigravity (AGY)** | 安装器自动登记 `~/.gemini/config/mcp_config.json`（`--agy-native`），并安装 `~/.local/bin/office-agy` | **`office-agy` 支持**；普通 `agy` 终端**不支持** | `office-agy` 忙时自动排队，待当前回合结束后自动续办 | `office-agy` 可记住它自己接入的 Office MCP，其他工具沿用 AGY 原生审批；其会话配置覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留 | MCP 暴露工具；托管 MCP：全局（`~/.gemini/config/mcp_config.json`）+ 项目（`.agents/mcp_config.json`）；托管 Skills 暂不扫描也不投影到 AGY |
+| **Antigravity (AGY)** | 安装器自动登记 `~/.gemini/config/mcp_config.json`（`--agy-native`），并安装 `~/.local/bin/office-agy` | **`office-agy` 支持**；普通 `agy` 终端**不支持** | `office-agy` 忙时自动排队，待当前回合结束后自动续办 | `office-agy` 可记住它自己接入的 Office MCP，其他工具沿用 AGY 原生审批；其会话配置覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留 | MCP 暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `~/.gemini/config/skills`、`~/.gemini/skills`、`~/.gemini/antigravity-cli/skills` 与 `<ws>/.agent/skills`；托管 MCP：全局（`~/.gemini/config/mcp_config.json`）+ 项目（`.agents/mcp_config.json`），全局启用的不能只在一个项目停用 |
 
 ---
 
@@ -60,7 +60,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 - **已知限制**：
   - 持久授权适用于 `office-agy` 为会话配置的 Office MCP。通过普通 `agy` 或外部 ACP 客户端调用时，沿用该客户端的授权流程。同名的其他 MCP 服务不会继承授权。
   - 若投递仅留有排队证据但在核实原生受理前进程异常退出，该信件会保持待核（`delivery_unresolved`），Office 不会自动重发。
-  - `agy` 1.5.19 会将部分提供方错误（包括 HTTP 402）作为普通文本输出并返回 `end_turn`；对话记录里模型没有作答时，Office 会看这段文本是不是额度用完，是就通知经理；其余此类错误只在 AGY 原窗口可见。
+  - `agy` 会将部分提供方错误（包括额度用完）作为普通文本输出并返回 `end_turn`（1.5.19 和 1.6.4 实测如此）；对话记录里模型没有作答时，Office 按这一轮出错处理，并看这段文本是不是额度用完，两种都会通知经理。
 
 ---
 

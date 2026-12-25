@@ -97,18 +97,20 @@ struct Sec: View {
     var note: String? = nil
     /// 标题后面的 i，鼠标放上去显示。
     var info: String? = nil
+    /// 抽屉里的第一段：上面没有东西要隔开。
+    var leads = false
     var body: some View {
         VStack(spacing: 0) {
-            Rule()
+            if !leads { Rule() }
             HStack(alignment: .firstTextBaseline) {
                 Text(title).font(Theme.Font.head)
                 if let info { InfoMark(text: info) }
                 Spacer()
                 if let note { Text(note).font(Theme.Font.status).monospacedDigit().foregroundStyle(Theme.ink2) }
             }
-            .padding(.top, 18)
+            .padding(.top, leads ? 0 : 18)
         }
-        .padding(.top, 24).padding(.bottom, 10)
+        .padding(.top, leads ? 0 : 24).padding(.bottom, 10)
         .zIndex(info == nil ? 0 : 1)       // 说明盖在下面几行上面
     }
 }
@@ -183,6 +185,7 @@ private struct SeatDrawer: View {
         ActionBox(desk: desk, key: key)
         if addr.hasPrefix("@") || desk.hosts.value?.bindings.contains(where: { $0.position == addr }) == true {
             PositionDuties(desk: desk, address: addr)
+            PositionExperience(desk: desk, address: addr)
         }
         MailboxContents(desk: desk, inbox: desk.seatMail[addr] ?? .loading, target: addr)
     }
@@ -225,6 +228,83 @@ private struct PositionDuties: View {
             default: break
             }
         }
+    }
+}
+
+/// 这个岗位记下的经验，按什么时候给出来分开放。没有记过就不出现。
+private struct PositionExperience: View {
+    @ObservedObject var desk: DeskModel
+    let address: String
+    @State private var entries: [KnowledgeEntry] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !entries.isEmpty {
+                Sec(title: tr("岗位经验", "Position knowledge"))
+                ForEach(KnowledgeEntry.Use.allCases, id: \.self) { use in
+                    let rows = entries.filter { $0.use == use }
+                    if !rows.isEmpty { ExperienceGroup(title: use.title, entries: rows, projects: desk.projects.value ?? []) }
+                }
+            }
+        }
+        .task(id: desk.refreshedAt) {
+            let reads = desk.reads
+            let result = await Task.detached { reads.positionKnowledge(address) }.value
+            if !Task.isCancelled, case .ok(let read) = result { entries = read }
+        }
+    }
+}
+
+extension KnowledgeEntry.Use {
+    var title: String {
+        switch self {
+        case .general: tr("通用", "General")
+        case .plan: tr("派活", "Planning")
+        case .execute: tr("做事", "Execution")
+        case .review: tr("审核", "Review")
+        }
+    }
+}
+
+private struct ExperienceGroup: View {
+    let title: String
+    let entries: [KnowledgeEntry]
+    let projects: [ProjectDetail]
+    @State private var open = false
+    @State private var top = UUID()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            FoldRow(open: open) { open.toggle() } label: {
+                Text(title).font(Theme.Font.f14Bold)
+                Text("\(entries.count)").font(Theme.Font.count).foregroundStyle(Theme.ink3)
+                Spacer(minLength: 0).frame(minHeight: 40)
+            }
+            if open {
+                ForEach(entries) { entry in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(verbatim: entry.text).font(Theme.Font.f14).lineSpacing(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        if !entry.when.isEmpty { Text(verbatim: entry.when.map(name).joined(separator: "   ")).font(Theme.Font.meta).foregroundStyle(Theme.ink3) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10).padding(.leading, FoldRow<EmptyView>.indent)
+                    .contentShape(Rectangle()).help(entry.history)
+                    .overlay(alignment: .top) { Rule().padding(.leading, FoldRow<EmptyView>.indent) }
+                }
+                CloseBar(top: top) { open = false }
+            }
+        }
+        .overlay(alignment: .bottom) { Rule() }
+        .opened(as: top)
+    }
+
+    private func name(_ scope: String) -> String { projects.first { $0.ref == scope }?.name ?? scope }
+}
+
+extension KnowledgeEntry {
+    /// 鼠标放上去看：什么时候改的，上次什么时候给出来过。
+    var history: String {
+        tr("更新于 \(shortTime(updatedAt))", "Updated \(shortTime(updatedAt))") + "\n"
+            + (givenAt.map { tr("上次带出 \(shortTime($0))", "Last given \(shortTime($0))") } ?? tr("还没有带出过", "Not given yet"))
     }
 }
 

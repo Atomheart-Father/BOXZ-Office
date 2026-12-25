@@ -487,7 +487,7 @@ def print_result(child, prompt, stream=None, *, host):
 
 def agy(child, prompt, stream=None, *, model, workspace):
     events = records(child.stdout) if stream is None else stream
-    chunks = []
+    chunks, last = [], {}
 
     def call(i, method, params):
         send(child, {"jsonrpc": "2.0", "id": i, "method": method, "params": params})
@@ -501,6 +501,11 @@ def agy(child, prompt, stream=None, *, model, workspace):
                 content = update.get("content", {})
                 if update.get("sessionUpdate") == "agent_message_chunk" and content.get("type") == "text":
                     chunks.append(content.get("text", ""))
+                    if last.get("step") != update.get("messageId"):
+                        last.clear()
+                    last.update(step=update.get("messageId"), text=last.get("text", "") + chunks[-1])
+                if update.get("sessionUpdate") == "usage_update":
+                    last.clear()                # A count follows what the model said, and only that.
             if event.get("method") == "session/request_permission":
                 options = event.get("params", {}).get("options", ())
                 option = next((x for x in options if x.get("kind") == "allow_once"), None)
@@ -516,6 +521,8 @@ def agy(child, prompt, stream=None, *, model, workspace):
         call(3, "session/set_model", {**ident, "modelId": model})
     result = call(4, "session/prompt", {**ident, "prompt": [{"type": "text", "text": prompt}]})
     usage = normalized("agy", result.get("usage"))
-    if result.get("stopReason") != "end_turn":
-        raise HostError("model_failed", usage)
+    # A failed call ends the turn like any other. What went wrong is then its last words, in AGY's own name.
+    notice = last.get("text", "").strip()
+    if result.get("stopReason") != "end_turn" or notice.startswith("⚠"):
+        raise HostError("model_failed", usage, notice)
     return "".join(chunks), usage

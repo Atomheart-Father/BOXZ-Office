@@ -200,6 +200,14 @@ def big_of(conn, work_ref):
     return work_ref
 
 
+def added_after_delivery(conn, step, big):
+    """Whether this step was asked for once the big Work had been delivered: whoever wanted it had seen the result."""
+    return conn.execute(
+        "SELECT 1 FROM work_events delivered WHERE delivered.work_ref=? AND delivered.op='work.publish'"
+        " AND json_extract(delivered.payload_json,'$.final') AND delivered.seq<"
+        "(SELECT seq FROM work_events WHERE work_ref=? AND op='work.create')", (big, step)).fetchone() is not None
+
+
 def _readable_big(conn, actor, ref, may_read, field):
     """给了小 Work 的编号，就算它那件大 Work。不可读与不存在给同一个回答，不泄露存在性。"""
     row = conn.execute("SELECT * FROM work WHERE work_ref=?", (ref,)).fetchone() if isinstance(ref, str) else None
@@ -699,13 +707,6 @@ def _add_handoffs(conn, relations):
         if delivery := _sub_brief(conn, final_submission(conn, work), preview=True):
             edges[work["work_ref"]]["final_submission"] = delivery
     return max(0, len(completed) - HANDOFF_PREVIEW_LIMIT)
-
-
-def input_file_refs(conn, relations):
-    for work in _completed_inputs(conn, _input_edges(relations)):
-        if submission := final_submission(conn, work):
-            yield from (file["ref"] for file in change_set_of(submission["change_set_json"])
-                        if isinstance(file, dict) and file.get("ref"))
 
 
 def _references(conn, work_ref):

@@ -1,10 +1,12 @@
-"""岗位知识条目、可恢复的版本快照、通用摘要与 Work 匹配。"""
+"""岗位经验：条目、可恢复的版本快照，以及开工、派活、审核时各给出哪几条。"""
 import base64
 import json
 import posixpath
 from pathlib import Path
 
-LIMIT = 6000                 # 每岗正文字数上限（渲染后的整版）
+from work_result import now_text
+
+USE_LIMIT = 2000             # 每一类的字数上限。写和看用同一个数：写得进去的，到时机就全部给出
 ENTRY_LIMIT = 400            # 每条上限
 WHEN_MAX = 8                 # 每条最多几个 when
 WHEN_ITEM_MAX = 120
@@ -12,8 +14,12 @@ DEFAULT_SECTION = "Practice"
 OPS = ("add", "replace", "remove", "restore")
 HISTORY_SHOWN = 50           # 读口最多列几条快照索引
 USE_FOR = ("general", "plan", "execute", "review")
-CONTEXT_LIMIT = 800          # 每次按用途自动展示的正文字数
+GIVEN_EVERY = 600            # 同一个会话多少秒内不重复给同一条
+NOTE_EVERY = 86400           # 同一个岗位多久最多提醒一次；这段时间里改过经验的也不提
+NOTE_AFTER = 10              # 离上次改经验或提醒，又交付了这么多件
 _USE_MARKER = "OFFICE_KNOWLEDGE_USE:"
+#: 每个岗位一行：各条上次在哪个会话、什么时候给出，以及上次提醒的时间。
+_USED_PREFIX = "knowledge.used:"
 
 TEXT = json.loads((Path(__file__).with_name("position_knowledge_text.json")).read_text(encoding="utf-8"))
 
@@ -23,8 +29,8 @@ class Refused(Exception):
 
     def __init__(self, code, key, **fields):
         t = TEXT["refusal"][key]
-        say = lambda lang: t[lang].format(**{**fields, **({"what": TEXT["what"][fields["what"]][lang]}
-                                                         if "what" in fields else {})})
+        say = lambda lang: t[lang].format(**{**fields, **{name: TEXT[name][fields[name]][lang]
+                                                         for name in ("what", "use_for") if name in fields}})
         super().__init__(say("zh"))
         self.code, self.reason_code, self.fields = code, key, fields
         self.zh, self.en = say("zh"), say("en")
@@ -85,47 +91,86 @@ def normalize_when(when):
     return out
 
 
-def _match_rank(when, project_ref, paths):
-    if not when:
-        return 1
-    ref = (project_ref or "").strip().lower()
-    segs = [s for s in (_path_segments(p) for p in (paths or ())) if s]
-    rank = 0
-    for w in when:
-        if _is_path(w):
-            ws = _path_segments(w)
-            if ws and any(s[:len(ws)] == ws for s in segs):
-                return 3
-        elif ref and w == ref:
-            rank = 2
-    return rank
+def _applies(entry, project_ref):
+    """写了项目的条目只在那些项目里给。路径是给读的人看的说明，不拿来筛。"""
+    projects = [item for item in entry["when"] if not _is_path(item)]
+    return not projects or (project_ref or "").strip().lower() in projects
 
 
-def _context_entries(entries, use_for, project_ref=None, paths=()):
-    ranks = []
-    for entry in entries:
-        classified = entry.get("use_for") == use_for
-        legacy = use_for in ("execute", "review") and "use_for" not in entry and entry["when"]
-        if classified or legacy:
-            if callable(paths) and any(map(_is_path, entry["when"])):
-                paths = paths()
-            rank = _match_rank(entry["when"], project_ref, () if callable(paths) else paths)
-            ranks.append((classified, rank, entry))
-    shown, remaining = [], CONTEXT_LIMIT
-    for _, rank, entry in sorted(ranks, key=lambda item: item[:2], reverse=True):
-        if rank and len(entry["text"]) <= remaining:
-            shown.append(entry)
-            remaining -= len(entry["text"])
-            if len(shown) == 2:
-                break
-    return shown
+def _fitting(entries):
+    """一类里给得出的条目，和放不下的条数。只有旧数据会超出上限，那时先给最近改过的。"""
+    kept, left = set(), USE_LIMIT
+    for entry in sorted(entries, key=lambda e: e["updated_at"], reverse=True):
+        if len(entry["text"]) <= left:
+            kept.add(entry["id"])
+            left -= len(entry["text"])
+    return [entry for entry in entries if entry["id"] in kept], len(entries) - len(kept)
 
 
-def context(conn, position, use_for, project_ref=None, paths=()):
-    shown = _context_entries(_live(conn, position), use_for, project_ref, paths)
-    if shown:
-        return {"position": position, "use_for": use_for,
-                "entries": [{k: e[k] for k in ("id", "version", "text")} for e in shown]}
+def _brief(entry):
+    paths = [item for item in entry["when"] if _is_path(item)]
+    return {"id": entry["id"], "version": entry["version"], "text": entry["text"], **({"when": paths} if paths else {})}
+
+
+def pick(conn, position, uses, project_ref, *, session, now):
+    """这个时机要给的条目，按类分好；这个会话十分钟内看过的不再给。没有可给的就是 None。"""
+    entries, given = _live(conn, position), _used(conn, position).get("given", {})
+    out, omitted = {"position": position}, 0
+    for use in uses:
+        fitting, left_out = _fitting([e for e in entries if e["use_for"] == use and _applies(e, project_ref)])
+        fresh = []
+        for entry in fitting:
+            version, at, seen_by = given.get(entry["id"], (None, 0, None))
+            if (version, seen_by) != (entry["version"], session) or now - at >= GIVEN_EVERY:
+                fresh.append(_brief(entry))
+        if fresh:
+            out[use] = fresh
+            omitted += left_out
+    if len(out) == 1:
+        return None
+    return {**out, "omitted": omitted} if omitted else out
+
+
+def mark_given(conn, hint, *, session, now):
+    """记下刚给出去的这几条。"""
+    position = hint["position"]
+    live = {entry["id"] for entry in _live(conn, position)}
+    used = _used(conn, position)
+    used["given"] = {**{ref: seen for ref, seen in used.get("given", {}).items() if ref in live},
+                     **{entry["id"]: [entry["version"], now, session] for use in USE_FOR for entry in hint.get(use, ())}}
+    _save_used(conn, position, used)
+
+
+def _used(conn, position):
+    row = conn.execute("SELECT v FROM meta WHERE k=?", (_USED_PREFIX + position,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def _save_used(conn, position, used):
+    conn.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                 (_USED_PREFIX + position, json.dumps(used)))
+
+
+# ------------------------------------------------------------------ 提醒：交付时顺带一句，不要求做什么
+def worth_noting(conn, position, *, corrected, closes_big, now):
+    """刚交付的这件值不值得提一句：照别人的意见改过，收尾了一整件大活，或攒了不少件。一天最多一次。
+    照意见改过的多半带着新规矩，所以当天因为后两种提过也照提。当天改过经验的都不提。"""
+    changed = conn.execute("SELECT max(max(updated_at, coalesce(removed_at, ''))) FROM knowledge WHERE position=?",
+                           (position,)).fetchone()[0] or ""
+    noted, day = _used(conn, position).get("noted", {}), now_text(now - NOTE_EVERY)
+    last = max([changed, *(now_text(at) for why, at in noted.items() if why == "corrected" or not corrected)])
+    if last > day:
+        return False
+    return corrected or closes_big or conn.execute(
+        "SELECT count(DISTINCT s.work_ref) FROM subs s JOIN work w ON w.work_ref=s.work_ref WHERE s.final=1"
+        " AND s.created_at>? AND (w.assignee_ref=? OR w.assignee_ref=(SELECT holder FROM position_holders WHERE position=?))",
+        (last, position, position)).fetchone()[0] >= NOTE_AFTER
+
+
+def note(conn, position, locale, now, *, corrected):
+    used = _used(conn, position)
+    _save_used(conn, position, {**used, "noted": {**used.get("noted", {}), "corrected" if corrected else "other": now}})
+    return TEXT["note"]["zh" if locale == "zh" else "en"].format(position=position)
 
 
 def _stored_when(when, use_for=None):
@@ -140,22 +185,33 @@ def _stored_when(when, use_for=None):
 
 
 # ------------------------------------------------------------------ 读
-def _entry(r):
+def _entry(r, manages):
     when = json.loads(r["when_json"])
-    use_for = None
+    use_for = "execute" if when else "general"          # 早先的条目没写用途
     if len(when) == 1 and when[0].startswith(_USE_MARKER) and "/" not in when[0]:
         use_for, when = json.loads(base64.urlsafe_b64decode(when[0][len(_USE_MARKER):]))
-    entry = {"id": r["entry_id"], "section": r["section"], "text": r["text"], "why": r["why"],
-             "when": when, "version": r["version"],
-             "updated_by": r["updated_by"], "updated_at": r["updated_at"]}
-    if use_for:
-        entry["use_for"] = use_for
-    return entry
+    if use_for == "plan" and not manages:
+        use_for = "execute"                             # 只有经理岗派活。别的岗位写成派活的，开工时给
+    return {"id": r["entry_id"], "use_for": use_for, "section": r["section"], "text": r["text"], "why": r["why"],
+            "when": when, "version": r["version"], "updated_by": r["updated_by"], "updated_at": r["updated_at"]}
 
 
 def _live(conn, position):
     rows = conn.execute("SELECT * FROM knowledge WHERE position=? AND removed_at IS NULL", (position,)).fetchall()
-    return sorted((_entry(r) for r in rows), key=lambda e: int(e["id"][1:]))
+    manages = conn.execute("SELECT 1 FROM position_holders WHERE position=? AND manager AND project_ref IS NOT NULL",
+                           (position,)).fetchone() is not None
+    return sorted((_entry(r, manages) for r in rows), key=lambda e: int(e["id"][1:]))
+
+
+def _chars(entries):
+    """各类已用的字数。"""
+    return {use: sum(len(e["text"]) for e in entries if e["use_for"] == use) for use in USE_FOR}
+
+
+def _with_given(conn, position, entries):
+    """每条加上上次给出的时间；没有这一项就是还没给过。"""
+    given = _used(conn, position).get("given", {})
+    return [{**e, **({"given_at": now_text(given[e["id"]][1])} if e["id"] in given else {})} for e in entries]
 
 
 def _version(conn, position):
@@ -164,12 +220,13 @@ def _version(conn, position):
 
 
 def read(conn, position):
-    """现行状态：条目 + 岗位版本 + 字数 + 最近的快照索引（正文要读用 `snapshot_text`）。"""
+    """现行状态：条目 + 岗位版本 + 各类字数 + 最近的快照索引（正文要读用 `snapshot_text`）。"""
     entries = _live(conn, position)
     snaps = conn.execute("SELECT ver FROM knowledge_snapshot WHERE position=? ORDER BY ver DESC LIMIT ?",
                          (position, HISTORY_SHOWN)).fetchall()
-    return {"position": position, "version": _version(conn, position), "entries": entries,
-            "chars": len(render(position, entries)), "limit": LIMIT, "entry_limit": ENTRY_LIMIT,
+    return {"position": position, "version": _version(conn, position),
+            "entries": _with_given(conn, position, entries),
+            "chars": _chars(entries), "use_limit": USE_LIMIT, "entry_limit": ENTRY_LIMIT,
             "snapshots": [s["ver"] for s in snaps]}
 
 
@@ -206,6 +263,15 @@ def _text(value, op):
     return value.strip()
 
 
+def _known_projects(conn, when):
+    """项目写错的条目永远等不到那个项目，所以当场拒绝。"""
+    known = {row[0].lower() for row in conn.execute("SELECT project_ref FROM projects")}
+    for item in when:
+        if not _is_path(item) and item not in known:
+            raise Refused("not_found", "project_not_found", ref=item)
+    return when
+
+
 def _need_version(expected, op):
     if expected is None:
         raise Refused("invalid_request", "version_required", op=op)
@@ -238,8 +304,9 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
     for name, v in (("id", id), ("section", section), ("why", why)):
         if v is not None and not isinstance(v, str):
             raise Refused("invalid_request", "field_type", field=name)
+    selectors = None if when is None else _known_projects(conn, normalize_when(when))
     entries = _live(conn, position)
-    before = len(render(position, entries))
+    before = _chars(entries)
     pos_ver = _version(conn, position)
     now_ver = pos_ver + 1
     changed = None
@@ -267,7 +334,7 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
         changed = "K%d" % _next_id(conn, position)
         conn.execute("INSERT INTO knowledge VALUES(?,?,?,?,?,?,?,?,?,NULL)",
                      (position, changed, (section or "").strip() or DEFAULT_SECTION, body,
-                      (why or "").strip(), json.dumps(_stored_when(normalize_when(when), use_for), ensure_ascii=False),
+                      (why or "").strip(), json.dumps(_stored_when(selectors or [], use_for), ensure_ascii=False),
                       1, actor, now))
         after_entries = _live(conn, position)
     else:
@@ -288,8 +355,8 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
             if len(body) > ENTRY_LIMIT and len(body) > len(cur["text"]):
                 raise Refused("invalid_request", "entry_too_long", limit=ENTRY_LIMIT, chars=len(body),
                               before=len(cur["text"]))
-            use_for = use_for if use_for is not None else cur.get("use_for")
-            selectors = normalize_when(when) if when is not None else cur["when"]
+            use_for = use_for or cur["use_for"]
+            selectors = cur["when"] if selectors is None else selectors
             conn.execute(
                 "UPDATE knowledge SET text=?, why=?, when_json=?, section=?, version=version+1, updated_by=?, "
                 "updated_at=? WHERE position=? AND entry_id=?",
@@ -297,41 +364,32 @@ def _apply(conn, position, actor, now, *, op, id=None, text=None, section=None, 
                  json.dumps(_stored_when(selectors, use_for), ensure_ascii=False),
                  (section or "").strip() or cur["section"], actor, now, position, id))
         after_entries = _live(conn, position)
-    body_after = render(position, after_entries)
-    after = len(body_after)
-    if op != "restore" and after > LIMIT and after > before:        # 事务内：拒绝由调用方回滚
-        oldest = sorted(after_entries, key=lambda e: (e["updated_at"], e["id"]))[:5]
-        raise Refused("invalid_request", "over_limit", limit=LIMIT, before=before, chars=after,
-                      oldest=[{"id": e["id"], "chars": len(e["text"]), "updated_at": e["updated_at"]} for e in oldest])
+    after = _chars(after_entries)
+    for use in USE_FOR if op != "restore" else ():                  # 事务内：拒绝由调用方回滚
+        if after[use] > USE_LIMIT and after[use] > before[use]:
+            raise Refused("invalid_request", "use_full", use_for=use, limit=USE_LIMIT, before=before[use], chars=after[use],
+                          entries=[{"id": e["id"], "chars": len(e["text"]),
+                                    **{key: e[key] for key in ("updated_at", "given_at") if key in e}}
+                                   for e in _with_given(conn, position, entries) if e["use_for"] == use])
     metadata = [dict(section=e["section"], text=e["text"], why=e["why"],
-                     when=_stored_when(e["when"], e.get("use_for"))) for e in after_entries]
-    snapshot = body_after + "# office-knowledge-metadata-v1 " + json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
+                     when=_stored_when(e["when"], e["use_for"])) for e in after_entries]
+    snapshot = render(position, after_entries) + "# office-knowledge-metadata-v1 " + json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
     conn.execute("INSERT INTO knowledge_snapshot VALUES(?,?,?)", (position, now_ver, snapshot))
+    entry = next((e for e in after_entries if e["id"] == changed), None)
     return {"ok": True, "position": position, "op": op, "id": changed, "version": now_ver,
-            "entry_version": next((e["version"] for e in after_entries if e["id"] == changed), None),
-            "chars": after, "limit": LIMIT, "entries": len(after_entries), "updated_by": actor, "updated_at": now}
+            **({"entry_version": entry["version"], "use_for": entry["use_for"]} if entry else {}),
+            "chars": after, "use_limit": USE_LIMIT, "entries": len(after_entries), "updated_by": actor, "updated_at": now}
 
 
-# ------------------------------------------------------------------ 上下文合同
-def summary(conn, position, spec, *, include_classified=True):
-    """送进 `office.context` 的**本岗**摘要：职责 + 通用条目，总字数不超过 `LIMIT`。
+# ------------------------------------------------------------------ 上岗与查询自己时的摘要
+def general(conn, position):
+    return _fitting([e for e in _live(conn, position) if e["use_for"] == "general"])
 
-    沿用旧通用条目的顺序。显式归到通用分区的经验追加至多两条。完整知识可单独读取。
-    """
-    duties = [d.strip() for d in ((spec or {}).get("duties") or []) if isinstance(d, str) and d.strip()]
-    entries = _live(conn, position)
-    legacy = [e for e in entries if "use_for" not in e and not e["when"]]
-    general = [e for e in entries if e.get("use_for") == "general"] if include_classified else []
-    picked = legacy + _context_entries(general, "general")
-    shown, used = [], 0
-    for e in picked:
-        n = len(e["text"])
-        if used + n > LIMIT:
-            break
-        fields = ("id", "version", "text") if "use_for" in e else ("id", "section", "text")
-        shown.append({k: e[k] for k in fields})
-        used += n
-    return {"duties": duties,
-            "knowledge": {"entries": shown, "chars": used, "limit": LIMIT,
-                          "omitted": len(legacy) + len(general) - len(shown),
-                          "scoped": len(entries) - len(legacy) - len(general)}}
+
+def summary(conn, position, spec):
+    """送进 `office.context` 的**本岗**摘要：职责、通用经验，和到别的时机才给的还有几条。"""
+    entries, omitted = general(conn, position)
+    counts = {use: sum(e["use_for"] == use for e in _live(conn, position)) for use in USE_FOR[1:]}
+    return {"duties": [d.strip() for d in ((spec or {}).get("duties") or []) if isinstance(d, str) and d.strip()],
+            "knowledge": {"general": [_brief(e) for e in entries], "omitted": omitted,
+                          "others": {use: count for use, count in counts.items() if count}}}

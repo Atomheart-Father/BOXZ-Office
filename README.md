@@ -89,7 +89,7 @@ To install without npm, download the universal ZIP (Apple silicon and Intel) fro
 - **OpenCode**: Office needs OpenCode 2. After installing, reopen OpenCode and restart its background service with the command the installer prints. See [OpenCode setup](office/tools/HOSTS.en.md#opencode).
 - **Claude Code installed later**: The installer connects the hosts it finds. If you add Claude Code afterwards, run the installer again, or run `/plugin install boxz-office --marketplace Atomheart-Father/BOXZ-Office` inside Claude Code and restart it.
 - **Pi or DeepSeek Harness installed later**: Run the installer again, or add the `boxz-office-connect` plugin ([Pi packages](https://pi.dev/packages/boxz-office-connect), [npm](https://www.npmjs.com/package/boxz-office-connect)): `pi install npm:boxz-office-connect` in Terminal, or **Plugins → Add plugin** in DeepSeek Harness.
-- **Upgrades**: Running the installer against your existing Office home (default `~/office11`) backs up modified host configs first, keeps your local data and registered project folders, skips hosts that are not installed, and preserves your existing Codex and Antigravity MCP settings.
+- **Upgrades**: Running the installer against your existing Office home (default `~/office11`) backs up Office data and modified host configs first, keeps your local data and registered project folders, skips hosts that are not installed, and preserves your existing Codex and Antigravity MCP settings.
 
 To build from source instead, see [Build from source](#build-from-source) below.
 
@@ -159,7 +159,7 @@ For a first-time OpenCode workspace, append `--opencode-workspace /absolute/path
 
 - The Mac app is ad-hoc signed and not notarized by Apple.
 - Antigravity requires the installed `~/.local/bin/office-agy` launcher for automatic wake; plain `agy` terminals check mail manually.
-- DeepSeek Harness follows global MCP settings only and does not support per-project MCP overrides.
+- DeepSeek Harness follows global MCP settings only. Neither it nor Antigravity can turn a globally enabled MCP server off for just one project.
 - After an upgrade, Claude Code needs a fresh resumed process (`claude --resume`) rather than an in-process `/restart`.
 - After you press Esc in Codex, new mail waits until you send Codex another message.
 - Automatic wake-up and recovery are still being tested across all six hosts.

@@ -20,8 +20,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from storage import _atomic_config_write, prune_backups
+from storage import StorageError, _atomic_config_write, prune_backups
 from lib import mcp_native
+from lib.backups import before_upgrade
 from tools import uninstall_release
 
 
@@ -481,6 +482,11 @@ def _install(package, home, journal, opencode_workspace=None):
     if backups.is_symlink():
         raise RuntimeError("Office backup directory must not be a symbolic link")
     backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        before_upgrade(home, run)
+    except (OSError, ValueError, StorageError, subprocess.SubprocessError) as exc:
+        why = (getattr(exc, "stderr", None) or b"").decode(errors="replace").strip() or getattr(exc, "message_en", None) or exc
+        print(f"Office could not back up its data before the upgrade, which goes ahead: {why}", file=sys.stderr)
     backup = Path(tempfile.mkdtemp(prefix="install-", dir=backups))
     stage = backup / "staged"
     def staged(path):

@@ -8,6 +8,7 @@ enum ReadOp: String {
     case whoami = "office.context"
     case lookup = "office.lookup"
     case position = "position.profile"
+    case knowledge = "knowledge.read"   // office_position_knowledge_read
     case letter = "letter.read"
     case workList = "work.list"       // office_work_list
     case workGet = "work.get"
@@ -239,27 +240,31 @@ public struct LetterRow: Sendable, Equatable, Identifiable {
     public let deliveryTakeover: Bool?
     /// Core 现算的“这封说会话出事的提醒还有效”：出事的会话和它没做完的 Work。只有它不为 nil 才出现“让它继续 / 暂停”。
     public let stopped: StopAlert?
+    /// 邮局这封信说的是哪件 Work。
+    public let work: String?
     /// 这一箱看到的正文版本；修订会递增。展开正文用它做身份，刷新不改则不重读。
     public let contentVersion: Int
 
     public init(id: String, from: String, subject: String, createdAt: String, state: String,
                 letterClass: String, needsReply: Bool, accepted: Bool?, terminal: Bool?,
                 system: Bool, systemKind: String?, deliveryUnresolved: Bool? = nil,
-                deliveryTakeover: Bool? = nil, stopped: StopAlert? = nil, contentVersion: Int = 1) {
+                deliveryTakeover: Bool? = nil, stopped: StopAlert? = nil, work: String? = nil, contentVersion: Int = 1) {
         self.id = id; self.from = from; self.subject = subject; self.createdAt = createdAt
         self.state = state; self.letterClass = letterClass; self.needsReply = needsReply
         self.accepted = accepted; self.terminal = terminal; self.system = system
         self.systemKind = systemKind; self.deliveryUnresolved = deliveryUnresolved
-        self.deliveryTakeover = deliveryTakeover; self.stopped = stopped; self.contentVersion = contentVersion
+        self.deliveryTakeover = deliveryTakeover; self.stopped = stopped; self.work = work; self.contentVersion = contentVersion
     }
 
     /// 申请类的系统信只在"待批权限"里处理，信件列表不重复显示。批准 / 拒绝的回执照常留在信件页。
     public var isRequestNotice: Bool { ["request.pending", "request.to_user"].contains(systemKind) }
+    /// 交付还等着这一箱的人通过或退回。
+    public var awaitsReview: Bool { systemKind == "work.review_requested" && terminal == false }
 }
 
 extension Inbox {
     /// 在等老板的信：不含独立列在审批页的组织申请。
-    public var waiting: Int { waitingCount ?? letters.filter { $0.needsReply && !$0.isRequestNotice }.count }
+    public var waiting: Int { waitingCount ?? letters.filter { $0.needsReply && !$0.isRequestNotice || $0.awaitsReview }.count }
     public var waitingIsExact: Bool { waitingCount != nil || complete }
 
 }
@@ -504,6 +509,27 @@ public struct PositionProfile: Sendable {
     public let canEdit: Bool
 }
 
+/// 岗位经验里的一条。`use` 是它在什么时候给出来。
+public struct KnowledgeEntry: Sendable, Identifiable, Equatable {
+    public enum Use: String, CaseIterable, Sendable { case general, plan, execute, review }
+    public let id: String
+    public let use: Use
+    public let text: String
+    /// 只在这些项目里给；路径说明它管哪里。
+    public let when: [String]
+    public let updatedAt: String
+    /// 上次给出来的时间；没有就是还没给过。
+    public let givenAt: String?
+
+    public init?(_ row: [String: Any]) {
+        guard let id = row["id"] as? String, let use = (row["use_for"] as? String).flatMap(Use.init), let text = row["text"] as? String else { return nil }
+        (self.id, self.use, self.text) = (id, use, text)
+        when = row["when"] as? [String] ?? []
+        updatedAt = row["updated_at"] as? String ?? ""
+        givenAt = row["given_at"] as? String
+    }
+}
+
 public struct LetterPage: Sendable {
     public let text: String
     /// 写信的人要对方做什么；没写就是空。
@@ -551,7 +577,7 @@ public struct OfficeReads: Sendable {
                                  batchWindowSeconds: r["batch_window_seconds"] as? Int,
                                  assistantProfile: AssistantProfile.parse(r["assistant_profile"]),
                                  assistantHosts: r["assistant_hosts"] as? [String] ?? [],
-                                 locale: r["locale"] as? String, workspaces: workspaces)
+                                 locale: r["locale"] as? String, workspaces: workspaces, backup: OfficeBackup.parse(r["backup"]))
         }
     }
 
@@ -801,6 +827,7 @@ public struct OfficeReads: Sendable {
                                  stopped: (l["stopped"] as? [String: Any]).flatMap { s in
                                      (s["session"] as? String).map { StopAlert(session: $0, works: s["works"] as? [String] ?? [], reviews: s["reviews"] as? [String] ?? []) }
                                  },
+                                 work: l["work_ref"] as? String,
                                  contentVersion: l["content_version"] as? Int ?? 1)
             }
             // 有一封读不懂就是整页读不懂：宁可"未知"，也不把少了的行当成零。
@@ -834,6 +861,14 @@ public struct OfficeReads: Sendable {
         call(.position, ["position": position]) { r in
             guard let duties = r["duties"] as? [String], let editable = r["can_edit"] as? Bool else { return nil }
             return PositionProfile(duties: duties, reportsTo: r["reports_to"] as? String, canEdit: editable)
+        }
+    }
+
+    public func positionKnowledge(_ position: String) -> Outcome<[KnowledgeEntry]> {
+        call(.knowledge, ["position": position]) { r in
+            guard let rows = r["entries"] as? [[String: Any]] else { return nil }
+            let entries = rows.compactMap(KnowledgeEntry.init)
+            return entries.count == rows.count ? entries : nil
         }
     }
 

@@ -73,12 +73,16 @@ struct ResourcesPage: View {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
                 Section {
                     let unused = sections.count[.unused] ?? 0
-                    fold(tr("已启用", "Enabled"), .on, count: (sections.count[.on] ?? 0) + unused, sections.on, tools, used, confined, open: $model.onOpen, searching: searching)
-                    if searching || model.onOpen {
+                    if sections.shows(.on) {
+                        fold(tr("已启用", "Enabled"), .on, count: (sections.count[.on] ?? 0) + unused, sections.on, tools, used, confined, open: $model.onOpen, searching: searching)
+                    }
+                    if sections.shows(.unused), searching || model.onOpen {
                         fold(sections.known ? tr("近 14 天未使用", "Not used in the last 14 days") : tr("暂无使用记录", "No recorded use"), .unused, count: unused,
                              sections.unused, tools, used, confined, open: $model.unusedOpen, searching: searching)
                     }
-                    fold(tr("已停用", "Disabled"), .off, count: sections.count[.off] ?? 0, sections.off, tools, used, confined, open: $model.offOpen, searching: searching)
+                    if sections.shows(.off) {
+                        fold(tr("已停用", "Disabled"), .off, count: sections.count[.off] ?? 0, sections.off, tools, used, confined, open: $model.offOpen, searching: searching)
+                    }
                 } header: {
                     ResourceHeader(rows: all, tools: tools, used: used).tableHead()
                 }
@@ -88,7 +92,10 @@ struct ResourcesPage: View {
 
     private func row(_ entry: ResourceEntry, _ part: ResourceSections.Part, _ tools: [String], _ used: Bool, _ confined: Set<String>) -> some View {
         ResourceLine(entry: entry, part: part, tools: tools, used: used, confined: entry.versions.contains { confined.contains($0.id) }, model: model) {
+            // 在列表里点过的归位；没点过的留住，在抽屉里开关后关上抽屉，它还在原处。
+            let clicked = model.held[entry.id] != nil
             model.settle()
+            if !clicked { model.hold(entry, part) }
             desk.drawer = .resource(entry.id, name: entry.item.name)
         }
     }
@@ -96,17 +103,15 @@ struct ResourcesPage: View {
     /// 没用过的那一段属于“已启用”，不另起一段。
     @ViewBuilder private func fold(_ title: String, _ part: ResourceSections.Part, count: Int, _ rows: [ResourceEntry], _ tools: [String], _ used: Bool,
                                    _ confined: Set<String>, open: Binding<Bool>, searching: Bool) -> some View {
-        if count > 0 || !rows.isEmpty {
-            let shown = searching || open.wrappedValue, nested = part == .unused
-            FoldRow(open: shown) { if !searching { model.settle(); open.wrappedValue.toggle() } } label: {
-                Text(title).font(nested ? Theme.Font.f14Bold : Theme.Font.head)
-                Text("\(count)").font(Theme.Font.count).foregroundStyle(Theme.ink3)
-                Spacer(minLength: 0).frame(minHeight: 52)
-            }
-            .overlay(alignment: .top) { if nested { Rule() } else { Rule(color: Theme.ink) } }
-            // 同一个 Skill 开关后会换段。段名编进编号里，不然懒加载的列表会接着显示它换段前的样子。
-            if shown { ForEach(rows, id: \.[section: title]) { row($0, part, tools, used, confined) } }
+        let shown = searching || open.wrappedValue, nested = part == .unused
+        FoldRow(open: shown) { if !searching { model.settle(); open.wrappedValue.toggle() } } label: {
+            Text(title).font(nested ? Theme.Font.f14Bold : Theme.Font.head)
+            Text("\(count)").font(Theme.Font.count).foregroundStyle(Theme.ink3)
+            Spacer(minLength: 0).frame(minHeight: 52)
         }
+        .overlay(alignment: .top) { if nested { Rule() } else { Rule(color: Theme.ink) } }
+        // 同一个 Skill 开关后会换段。段名编进编号里，不然懒加载的列表会接着显示它换段前的样子。
+        if shown { ForEach(rows, id: \.[section: title]) { row($0, part, tools, used, confined) } }
     }
 }
 
@@ -319,6 +324,12 @@ func lastOpened(_ at: Double, now: Date = Date()) -> String {
     case 1: return tr("昨天", "Yesterday")
     default: return tr("\(days) 天前", "\(days) days ago")
     }
+}
+
+/// “今天 09:12”。
+func moment(_ at: Double) -> String {
+    let time = Calendar.current.dateComponents([.hour, .minute], from: Date(timeIntervalSince1970: at))
+    return lastOpened(at) + String(format: " %02d:%02d", time.hour ?? 0, time.minute ?? 0)
 }
 
 // MARK: - 扫描结果

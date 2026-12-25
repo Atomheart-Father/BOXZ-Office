@@ -195,6 +195,19 @@ public struct OfficeContext: Sendable {
     public let locale: String?
     /// 后端可见的工作区逻辑名；旧服务不返回 = nil。
     public let workspaces: [String]?
+    /// 旧服务不返回 = nil。
+    public let backup: OfficeBackup?
+}
+
+/// 邮局自己的备份：上次是什么时候、放在哪，最近一次没成的原因。
+public struct OfficeBackup: Equatable, Sendable {
+    public let at: Double?
+    public let folder: String?
+    public let problem: String?
+
+    static func parse(_ raw: Any?) -> Self? {
+        (raw as? [String: Any]).map { Self(at: $0["at"] as? Double, folder: $0["folder"] as? String, problem: $0["problem"] as? String) }
+    }
 }
 
 public struct AssistantProfile: Equatable, Sendable {

@@ -70,6 +70,8 @@ struct ResourceClicks {
 
     mutating func finishFirst() { waiting.removeFirst() }
 
+    func pending(_ group: String) -> Bool { waiting.contains { $0.group == group } }
+
     /// 这个开关要变成什么；没有点过 = nil。“全部工具”管着每个工具；它自己之后又单独点了某个工具，就等结果。
     func wanted(_ group: String, host: String, in place: ResourcePlace? = nil) -> Bool? {
         guard let last = waiting.last(where: { $0.group == group && $0.place == place
@@ -170,6 +172,15 @@ struct ResourceSections {
         }
         on = on.filter(\.item.needsLook) + on.filter { !$0.item.needsLook }
     }
+
+    /// 标题跟着留在这一段里的行走，不看数：不然点开第一个，会多出一段标题，把鼠标底下的行推走。
+    func shows(_ part: Part) -> Bool {
+        switch part {
+        case .on: !on.isEmpty || !unused.isEmpty        // 没用过的画在“已启用”里面
+        case .unused: !unused.isEmpty
+        case .off: !off.isEmpty
+        }
+    }
 }
 
 /// 资源页和右侧抽屉共用：读到的清单、正在写哪一个。
@@ -238,7 +249,11 @@ struct ResourceSections {
 
     /// 先留在这一段，直到列表换了样子。
     func hold(_ entry: ResourceEntry, _ part: ResourceSections.Part) { held[entry.id] = held[entry.id] ?? part }
-    func settle() { if !held.isEmpty { held = [:] } }
+    /// 列表要换样子了，行可以归位。还没写完的不动：写完那一刻才挪，会挪在下一次点击前面。
+    func settle() {
+        let pending = held.filter { clicks.pending($0.key) }
+        if pending.count != held.count { held = pending }
+    }
 
     // MARK: 写
 

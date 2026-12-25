@@ -94,8 +94,7 @@ struct ActionBox: View {
                   lines: 3)
         }
         HStack(spacing: 8) {
-            let title = if case .positionDuties = a.intent { a.intent.title } else { tr("确认\(a.intent.title)", "Confirm: \(a.intent.title)") }
-            BoxButton(title: title, primary: true, disabled: !desk.book.canSend(key)) { desk.confirmAction(key) }
+            BoxButton(title: a.intent.confirmTitle, primary: true, disabled: !desk.book.canSend(key)) { desk.confirmAction(key) }
             BoxButton(title: cancelsWork ? tr("保留 Work", "Keep Work") : tr("取消", "Cancel")) { desk.cancelAction(key) }
         }
     }

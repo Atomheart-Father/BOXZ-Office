@@ -93,6 +93,15 @@ public enum Intent: Equatable, Sendable, Codable {
         case .review(_, _, let d): d == .accept ? tr("通过", "Accept") : tr("退回", "Return")
         }
     }
+
+    /// 填好以后真正执行的那个按钮。
+    public var confirmTitle: String {
+        switch self {
+        case .compose, .reply: tr("发送", "Send")
+        case .positionDuties: title
+        default: tr("确认\(title)", "Confirm: \(title)")
+        }
+    }
 }
 
 public enum ActionPhase: Equatable, Sendable {

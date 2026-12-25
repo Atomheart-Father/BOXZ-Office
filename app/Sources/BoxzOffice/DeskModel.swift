@@ -105,6 +105,7 @@ final class DeskModel: ObservableObject {
     @Published var batchWindowSeconds: Int?
     @Published var assistantProfile: AssistantProfile?
     @Published var assistantHosts: [String] = []
+    @Published var backup: OfficeBackup?
     @Published var adminHolder: Panel<String?> = .loading
     /// 宿主页要高亮 / 滚到的绑定（从组织页的"未分配"点过来）。
     @Published var focusBinding: String?
@@ -324,12 +325,14 @@ final class DeskModel: ObservableObject {
             batchWindowSeconds = office.batchWindowSeconds
             assistantProfile = office.assistantProfile
             assistantHosts = office.assistantHosts
+            backup = office.backup
             contextWorkspaces = office.workspaces ?? []
             if let raw = office.locale, let remote = Lang(rawValue: raw), remote != lang { lang = remote }
         } else {
             batchWindowSeconds = nil
             assistantProfile = nil
             assistantHosts = []
+            backup = nil
             contextWorkspaces = []
         }
         refreshedAt = Date()

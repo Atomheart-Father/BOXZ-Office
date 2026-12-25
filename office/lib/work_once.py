@@ -1220,8 +1220,6 @@ def decode_report(raw):
     start = re.sub(r"(?i)^(?:\*\*)?issue[ \t]*=[ \t]*true(?:\*\*)?[ \t]*[:：—–-]*[ \t]*", "Blocked: ", start)
     start = re.sub(rf"^\*\*({states})([:：]?)\*\*", r"\1\2", start, flags=re.IGNORECASE)
     handoff = re.match(rf"(?is)^({states})(?:[ \t]*[:：][ \t]*|[ \t]*\r?\n)(.+)$", start)
-    if not handoff and re.search(r"\b(?:quota reached|quota exhausted|quota exceeded)\b", text, re.IGNORECASE):
-        raise RunError("quota_exhausted")
     # A reply without a status is still the answer; its manager reads it and judges.
     status = "blocked" if handoff and handoff[1].lower() in ("blocked", "受阻", "阻塞") else "done"
     report = (handoff[2] if handoff else text).strip()

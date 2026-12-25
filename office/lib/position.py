@@ -485,7 +485,7 @@ class PositionOperations:
             contact.update(project_ref=row["project_ref"], holder=row["holder"])
         return contact
 
-    # ------------------------------------------------------------ 岗位知识（lib/position_knowledge.py）
+    # ------------------------------------------------------------ 岗位经验（lib/position_knowledge.py）
     def _knowledge_refusal(self, e):
         return self.CoreError(e.code, e.zh, en=e.en, reason_code=e.reason_code, **e.fields)
 
@@ -495,7 +495,7 @@ class PositionOperations:
             raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position,
                                  field="position")
         if not self._position_edit_access(conn, actor, position)[0]:
-            raise self.CoreError("forbidden", "无权读写 %r 的岗位知识" % position,
+            raise self.CoreError("forbidden", "无权读写 %r 的岗位经验" % position,
                                  en="You cannot read or edit the knowledge of %r" % position,
                                  reason_code="position_knowledge_role_required", actor=actor, position=position)
         return position
@@ -541,8 +541,8 @@ class PositionOperations:
                 for role in self._positions_of(conn, actor)]
 
     def _position_welcome(self, conn, position, recipient, change, now_ts):
-        summary = position_knowledge.summary(conn, position, self._position_spec(conn, position), include_classified=False)
-        knowledge, duties = summary["knowledge"]["entries"], summary["duties"]
+        knowledge, _ = position_knowledge.general(conn, position)
+        duties = [duty for duty in self._position_spec(conn, position)["duties"] if duty.strip()]
         if not (knowledge or duties):
             return
         fact = "position-welcome:%s:%s" % (position, change)
