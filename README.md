@@ -86,6 +86,7 @@ To install without npm, download the universal ZIP (Apple silicon and Intel) fro
 
 - **Requirements**: macOS 14 or later, Python 3.12 or later, and Node.js 22 or later.
 - **Code signing**: The Mac app is ad-hoc signed and not notarized by Apple, so macOS will ask you to confirm on first launch.
+- **OpenCode**: Office needs OpenCode 2. After installing, reopen OpenCode and restart its background service with the command the installer prints. See [OpenCode setup](office/tools/HOSTS.en.md#opencode).
 - **Claude Code installed later**: The installer connects the hosts it finds. If you add Claude Code afterwards, run the installer again, or run `/plugin install boxz-office --marketplace Atomheart-Father/BOXZ-Office` inside Claude Code and restart it.
 - **Pi or DeepSeek Harness installed later**: Run the installer again, or add the `boxz-office-connect` plugin ([Pi packages](https://pi.dev/packages/boxz-office-connect), [npm](https://www.npmjs.com/package/boxz-office-connect)): `pi install npm:boxz-office-connect` in Terminal, or **Plugins → Add plugin** in DeepSeek Harness.
 - **Upgrades**: Running the installer against your existing Office home (default `~/office11`) backs up modified host configs first, keeps your local data and registered project folders, skips hosts that are not installed, and preserves your existing Codex and Antigravity MCP settings.

@@ -40,8 +40,10 @@ BOXZ OFFICE exposes the exact same `office_*` tools across all six AI hosts, whi
 - **Setup & upgrades**: When `pi` is detected, `install_release.py` installs `extensions/office-tools.ts` under `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`). After upgrading, run **`/reload` inside the existing Pi session** and verify `loaded.version` with `office_whoami`.
 
 ### OpenCode
-- **Setup & upgrades**: Global plugin lives at `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`.
-- **Idle reclamation**: Pass `--opencode-workspace /absolute/path/to/workspace` on first install so the installer disables idle reclamation in that workspace's OpenCode config (retained across upgrades while leaving other workspaces untouched).
+- **Requirements**: OpenCode 2. The Office plugin uses the OpenCode 2 plugin interface, which OpenCode 1 does not have.
+- **Setup & upgrades**: Run `npx boxz-office`. When `opencode` is detected, the installer adds a global plugin at `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/office-postoffice/index.ts`. Quit and reopen OpenCode, then run `opencode service restart`, because its background service keeps running after the app quits; the installer prints the full command at the end. Upgrades work the same way.
+- **Join**: Open a session in your project folder and tell it to join BoxZ Office, as in [Get started](../../README.md#get-started). It gets the Office tools for letters and Work. A letter that arrives while the session is idle starts a new turn; during a turn it arrives between tool calls.
+- **Idle reclamation**: OpenCode can unload a workspace that has been idle for a while. Letters for a session there then wait until you open it again. To keep a workspace loaded, pass `--opencode-workspace /absolute/path/to/workspace` on first install so the installer disables idle reclamation in that workspace's OpenCode config (retained across upgrades while leaving other workspaces untouched).
 
 ### DeepSeek Harness (DSH)
 - **Automatic setup**: when DeepSeek Harness is detected, the installer writes exactly one `office-dsh` plugin entry marked `# office:managed-plugin` into `~/.dsh/profiles/desktop/cordis.patch.yml` (keeping every other plugin) and records the current Office home in its config. Upgrades update that entry in place instead of appending duplicates. Fully quit and relaunch DeepSeek Harness after install or upgrade, then call `office_request_create({ "kind": "join", "reason": "..." })`.
