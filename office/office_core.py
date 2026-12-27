@@ -101,7 +101,7 @@ SUB_EFFECTIVE = "effective"
 
 #: 读 op：act_key 被 pop（读不写动作账本）。
 _HANDLE_READ_OPS = frozenset({"office.context", "office.lookup", "letter.read", "work.runnable", "work.read",
-                              "work.list", "work.get", "knowledge.read",
+                              "work.list", "work.get", "knowledge.read", "letter.pending",
                               "resource.inventory", "usage.read", "release.status", "request.list",
                               "round.owner.show", "round.payload", "position.profile"})
 
@@ -152,6 +152,7 @@ _HANDLE_OPS = {
     "resource.visibility": "resource_visibility",
     "letter.send": "letter_send",
     "letter.read": "letter_read",
+    "letter.pending": "letter_pending",
     "letter.archive": "letter_archive",
     "letter.archive_completed": "letter_archive_completed",
     "letter.revise": "letter_revise",
@@ -240,6 +241,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         self._gov_static = set(governance_actors or ())
         #: 受控入口在本线程挂上的 pending trusted_ctx；`_txn` 每个事务开头按当前事实重读它。
         self._pending_ctx = threading.local()
+        #: actor -> {letter_id: when `letter.pending` first named it}. Lost on a restart, which only names a letter twice.
+        self._told = {}
 
     @classmethod
     def _active_txn_core(cls):

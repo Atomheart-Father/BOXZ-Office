@@ -54,7 +54,7 @@ class BindingOperations:
             back = (f"office-cli join {ctx['binding_id']}" if host_discovery.checks_own_mail(row["host_session_ref"])
                     else "office_request_create(kind=join, reason=…)")
             raise self.CoreError("forbidden", f"这个会话已经下线。用 {back} 申请回来，批准后再试", en=f"This session is offline. Ask to come back with {back}, then retry once approved",
-                                 binding_id=ctx["binding_id"])
+                                 reason_code="offline", binding_id=ctx["binding_id"])
         if row["actor"] != ctx["actor"]:
             raise self.CoreError("unauthorized_attempt",
                                  "这台 binding 当前属于别的 Actor（换绑/ABA 后旧 ctx 失效）", en="This binding now belongs to another Actor (the old ctx is void after a rebind)",

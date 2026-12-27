@@ -73,7 +73,7 @@ struct ActionBox: View {
             if composing {
                 BoxSegments(title: tr("信件类型", "Letter type"), selection: Binding(get: { desk.actions[key]?.kind ?? .request }, set: { desk.actions[key]?.kind = $0 }),
                             options: LetterKind.allCases.map { ($0, $0.title) })
-                Text(a.kind.hint).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                Text(a.kind.hint(ownMail: desk.session(at: to)?.primary.checksOwnMail ?? false)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
             }
             if a.kind == .request {
                 field(composing ? tr("请求事项（必填）", "Requested action (required)")
@@ -246,7 +246,7 @@ private struct RequestRow: View {
             // Whoever holds the position it asks about already goes by its name, so it is said once.
             let names = ([r.applicant, target].compactMap { $0 }.map(desk.seatName) + (position.map { ["@" + $0] } ?? []))
                 .reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } }
-            Text(r.kind == "join" ? hostName(r.applicant.components(separatedBy: "-").first) + " · " + r.applicant.suffix(6)
+            Text(r.kind == "join" ? hostName(HostThread.harness(of: r.applicant)) + " · " + r.applicant.suffix(6)
                  : names.joined(separator: " → "))
                 .font(Theme.Font.bodyBold).lineLimit(2)
             if !r.reason.isEmpty { Text(r.reason).font(Theme.Font.f14).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true) }

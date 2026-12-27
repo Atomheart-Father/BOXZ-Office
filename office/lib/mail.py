@@ -328,8 +328,8 @@ class MailOperations:
                 out.append(b)
         return out
 
-    def _letter_recipient_state(self, conn, actor, letter_id, unit, now_ts):
-        """Select the recipient row this session may update."""
+    def _letter_recipient_state(self, conn, actor, letter_id, unit, now_ts, *, field="unit"):
+        """Select the recipient row this session may update. `field` is what the caller calls the mailbox."""
         row = conn.execute("SELECT from_actor,meta_json FROM letters WHERE letter_id=?", (letter_id,)).fetchone()
         if row is None or not self._assist_receipt_reader(conn, actor, now_ts)(row):
             raise self._letter_not_found(letter_id)
@@ -340,11 +340,11 @@ class MailOperations:
             boxes = self._holder_boxes_for_letter(conn, letter_id, actor)
             if len(boxes) > 1:
                 raise self.CoreError("invalid_request",
-                                     "这封信同时投进多个由本会话承载的箱（%s）；请用 unit 指明本次实际投递单元"
-                                     % "、".join(boxes),
+                                     "这封信同时投进多个由本会话承载的箱（%s）；请用 %s 指明是哪一个"
+                                     % ("、".join(boxes), field),
                                      en="This letter landed in several boxes carried by this session (%s); "
-                                        "pass unit to name the delivery unit" % ", ".join(boxes),
-                                     letter_id=letter_id, field="unit")
+                                        "pass %s to say which" % (", ".join(boxes), field),
+                                     letter_id=letter_id, field=field)
             if boxes:
                 box = boxes[0]
                 st = conn.execute(sql, (letter_id, box)).fetchone()
@@ -678,6 +678,28 @@ class MailOperations:
         row = conn.execute("SELECT host_session_ref FROM bindings WHERE binding_id=?",
                            ((self._pending_ctx_ctx() or {}).get("binding_id"),)).fetchone()
         return row is not None and host_discovery.checks_own_mail(row[0])
+
+    def letter_pending(self, actor, *, now_ts=None):
+        """What `office-cli wait` ends on: the letters that would have woken this session if Office could reach it.
+
+        `told` marks one that an earlier answer already named and that is still unread. Some agents run `wait`
+        in a loop, and without it that loop would spin until they read the letter."""
+        self._check_actor(actor)
+        now = time.time() if now_ts is None else float(now_ts)
+        from delivery.selection import waking
+        with self._txn(read_only=True) as conn:
+            if not self._checks_own_mail(conn):
+                raise self.CoreError("invalid_request", "来信时邮局会叫醒你，不用等。没别的事就结束这一轮。",
+                                     en="Office wakes you when a letter comes, so there is nothing to wait for. "
+                                        "With nothing else to do, end the turn.", reason_code="woken_by_office")
+            held = [row[0] for row in conn.execute(
+                "SELECT position FROM position_holders WHERE holder=? ORDER BY position", (actor,))]
+            letters = [{"letter_id": item["ref"], "subject": item["subject"], **({"target": "@" + box} if box != actor else {})}
+                       for box in (actor, *held) for item in waking(conn, box)]
+        before = self._told.get(actor, {})
+        told = {ref: at for ref, at in before.items() if now - at < self._DELIVERY_ALERT_TIMEOUT}
+        self._told[actor] = {item["letter_id"]: told.get(item["letter_id"], now) for item in letters}
+        return {"ok": True, "letters": [{**item, "told": item["letter_id"] in told} for item in letters]}
 
     def _other_unread(self, conn, actor):
         """Letters waiting at the positions of whoever checks their own mail; anyone else is woken with the letter's ID."""
@@ -1129,17 +1151,17 @@ class MailOperations:
                             (letter_id,))], "acted_at": now}
 
             return self.storage.once(conn, actor, "letter.retract", act_key, params, now_ts, act)
-    def letter_archive(self, actor, *, letter_id, act_key, unit=None, now_ts=None):
+    def letter_archive(self, actor, *, letter_id, act_key, target=None, now_ts=None):
         """归档 = 该箱的状态迁移（不删行、不删正文）；重放幂等。"""
         self._check_actor(actor)
         params = {"letter_id": letter_id}
-        if unit is not None:
-            if not isinstance(unit, str) or not (unit := unit.strip().removeprefix("@")):
-                raise self.CoreError("invalid_request", "unit 要填收件信箱", en="unit must name a recipient mailbox", field="unit")
-            params["unit"] = unit
+        if target is not None:
+            if not isinstance(target, str) or not (target := target.strip().removeprefix("@")):
+                raise self.CoreError("invalid_request", "target 要填收件信箱", en="target must name a recipient mailbox", field="target")
+            params["target"] = target
         with self._txn() as conn:
             def act():
-                box, st = self._letter_recipient_state(conn, actor, letter_id, unit, now_ts)
+                box, st = self._letter_recipient_state(conn, actor, letter_id, target, now_ts, field="target")
                 now = self._now(now_ts)
                 already = (st["state"] == "archived")
                 if not already:

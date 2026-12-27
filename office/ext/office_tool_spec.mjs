@@ -198,7 +198,7 @@ export const OFFICE_TOOLS = [
 		"归档来信，不通知任何人。请求信回信或归档就算办完，回信时会自动归档；通知和告知送到就算办完，不用归档。",
 		"File a letter; nobody is told. A request is done once answered or filed, and answering files it; a notice or FYI is done once delivered.", {
 			letter_id: LETTER,
-			unit: S("收到它的信箱或 @岗位，不止一处时填。", "The mailbox or @position that received it, if several did."),
+			target: S("收到它的信箱或 @岗位，不止一处时填。", "The mailbox or @position that received it, if several did."),
 		}, ["letter_id"]),
 
 	write("office_request_create", "request.create",
@@ -365,7 +365,7 @@ const HELP = [
 
 const RESULT = ["没别的事就结束本轮，结果会叫醒你。", "With nothing else to do, end the turn; the result wakes you. "];
 // One that joined with `office-cli join` is never woken.
-const OWN_MAIL = ["邮局叫不醒你，结果要自己收信看。", "Office cannot wake you: check your letters for the result. "];
+const OWN_MAIL = ["邮局叫不醒你：没别的事就把 office-cli wait 放到后台，再结束本轮，结果来了它就结束。", "Office cannot wake you: with nothing else to do, run office-cli wait in the background and end the turn; it ends when the result comes. "];
 
 const workflow = (idx, model, ownMail) => WORKFLOW[idx].replace("%h", () => model
 	? HELP[idx].replace("%m", () => model).replace("%r", () => (ownMail ? OWN_MAIL : RESULT)[idx]) : "");

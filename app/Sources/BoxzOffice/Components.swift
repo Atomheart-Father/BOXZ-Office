@@ -95,7 +95,7 @@ struct MailNote: View {
     var body: some View {
         if binding.checksOwnMail {
             Text(tr("自己收信", "Checks its own mail")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                .help(tr("邮局叫不醒它。要它看信时，跟它说一声。", "Office cannot wake it. Ask it to check its mail when you need it to."))
+                .help(tr("邮局叫不醒它，它自己等信。信一直没收，就跟它说一声。", "Office cannot wake it, so it waits for its own mail. If a letter stays unread, ask it to check."))
         } else if binding.paused || binding.quotaBlocked {
             Text(binding.paused ? tr("已暂停收信", "Mail paused") : tr("已暂停收信（额度用完）", "Mail paused (out of quota)"))
                 .font(Theme.Font.small).foregroundStyle(Theme.bad)

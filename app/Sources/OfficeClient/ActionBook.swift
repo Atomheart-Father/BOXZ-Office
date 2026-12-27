@@ -13,8 +13,11 @@ public enum LetterKind: String, CaseIterable, Sendable, Codable {
         case .fyi: tr("告知", "FYI")
         }
     }
-    public var hint: String {
+    /// `ownMail`: Office cannot wake the recipient, which looks for its own mail.
+    public func hint(ownMail: Bool) -> String {
         switch self {
+        case .request where ownMail: tr("对方自己收信，需处理或答复", "The recipient checks its own mail; action or a reply is required")
+        case .notify where ownMail: tr("对方自己收信，无需回复", "The recipient checks its own mail; no reply is required")
         case .request: tr("唤醒对方会话，需处理或答复", "Wakes the recipient; action or a reply is required")
         case .notify: tr("唤醒对方会话，无需回复", "Wakes the recipient; no reply is required")
         case .fyi: tr("不唤醒，对方下次查看信箱时阅读", "Does not wake the recipient; read at the next mailbox check")

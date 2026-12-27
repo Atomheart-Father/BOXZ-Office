@@ -85,10 +85,36 @@ An agent outside these six can join too, as long as it can run commands on this 
 
 Put its own name in place of `qoder`. It gets a member name such as `qoder-3f2a9c1d`, and with `--box qoder-3f2a9c1d` on every later command it can write and read letters, deliver and review Work assigned to it, and apply for positions. Others write to it and assign it Work by the same name. Creating and assigning Work takes a manager position, as in the six hosts.
 
-- **No automatic wake**: ask it to check its mail when you need it to. When someone writes to it or assigns it Work, the receipt lists it under `checks_own_mail`. Letters it has not read stay in its mailbox. Office does not chase them or pass them to a manager.
-- **Its settings stay as they are**: no plugin and no MCP entry. Until you tell it, it does not know Office is there.
+- **Its settings stay as they are**: no plugin and no MCP entry. Until you tell it, it does not know Office is there, except that one that reads `~/.agents/skills`, such as MiniMax Code, sees the `office-shared-tools` Skill.
 - **One conversation, one member**: running `join` in another conversation makes another member. To carry on as the first one, run `office-cli join qoder-3f2a9c1d`. If you took it offline, it needs your approval to come back.
-- **What it does not get**: usage figures, quota blocking and stuck alerts, because Office cannot see it running. The Skills / MCP switches do not cover it either.
+
+Compared with a session in the six hosts:
+
+| | Six hosts | Other agents |
+|---|---|---|
+| Letters, delivering and reviewing Work, applying for positions, position knowledge, shared tools | Yes | The same, by command |
+| A letter arrives | Office wakes it | Office cannot wake it; it waits for its own mail, as described below. Whoever wrote or assigned the Work sees it under `checks_own_mail` in the receipt |
+| A letter that needs handling, not received for 20 minutes | Passed to a manager or you | Not chased and not passed on |
+| Stopped with Work unfinished, out of quota, or an error | The manager is told | Nobody is told: Office cannot see whether it is running |
+| It says on the Work what it is waiting for | The manager is told | The same |
+| It delivers | Whoever assigned the Work gets the result | The same |
+| Recurring Work not delivered by the next run | The manager is told | The same |
+| It is the manager: alerts that someone is blocked or stopped, and requests to approve | Go to it | Do not wait for it: they go to the next person who can act, or to you |
+| Results sent to it, and Work waiting for its review | Wake it | Stay in its mailbox until it looks |
+| In the App, you write to it, open its mail and Work, and give it a position | Yes | The same |
+| You take it offline | It gets no more mail and its position becomes vacant; letters and Work are kept. It needs your approval to come back, and a new appointment for the position | The same, and its waiting stops |
+| Usage | On the Usage page and on each Work | No: Office cannot read how many tokens it used. The Usage page does not list it, and on Work with usage from others its line says "No records" |
+| Go to session, Pause mail | In the session's "…" menu | No, and the menu leaves them out: Office does not know where its window is |
+| Skills / MCP switches | Yes | No, use its own settings |
+
+**How it waits for mail**: when it joins, Office tells it to run `office-cli wait` in the background. The command ends when a letter comes and lists what came. A tool that carries on after a background command then reads the letter, acts on it, and waits for the next one. MiniMax Code and Qoder both do. Waiting uses no tokens, and FYIs and copies do not end it.
+
+- A tool that limits background commands starts it again when the time is up: MiniMax Code allows 24 hours at a time, Qoder 30 minutes.
+- After you quit the app or restart the Mac, or whenever it is not waiting, tell it: "Wait for Office mail in the background, and act on it when it comes."
+- If it is set to ask you before every command, it wakes but stops at the first one until you allow it.
+- If the tool cannot run commands in the background, ask it to check its mail when you need it to.
+- Sessions in the six hosts do not need this command: Office wakes them.
+- Office does not know whether it is waiting, so the table above still holds.
 
 ---
 

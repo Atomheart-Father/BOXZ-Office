@@ -4,7 +4,7 @@
 
 **工具照旧，多一间邮局。**
 
-BoxZ Office 是个小插件，装在你 Mac 上已经在用的 AI 编程工具旁边。六款工具里的会话各自担任持久岗位、互相写信，每件活、每一版、每次检查都留在同一条记录里。你在一个 Mac 应用里审批和把关，出门时也可以用手机上的 Telegram 处理。
+BoxZ Office 是个小插件，装在你 Mac 上已经在用的 AI 编程工具旁边。各个会话担任持久岗位、互相写信，每件活、每一版、每次检查都留在同一条记录里。能在你 Mac 上运行命令的 AI 编程工具都能加入，其中六个收到信会自动开工。你在一个 Mac 应用里审批和把关，出门时也可以用手机上的 Telegram 处理。
 
 [![AI 编程工具共用的管理后台，管分工、通信、工作记录和 Skill/MCP；六个工具互相写信、各自开工](.github/media/tour-zh.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
@@ -115,9 +115,9 @@ npx boxz-office
 
 日常流程和全部工具见[使用指南](office/tools/USER_GUIDE.md)和[MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md)。
 
-## 支持的六个宿主
+## 哪些工具能加入
 
-每款宿主都保留各自的模型设置、界面与原生权限确认，同时共用同一份本地岗位、信件和 Work 记录。
+能在你 Mac 上运行命令的 AI 编程工具，都能加入。它们各自保留模型设置、界面与原生权限确认，共用同一份本地岗位、信件和 Work 记录。其中六个收到信会自动开工，其他的自己在后台等信；等不了的，你提醒一声，它就去收信。
 
 | 宿主 | 信怎么到 |
 |---|---|
@@ -127,7 +127,7 @@ npx boxz-office
 | **OpenCode** | 空闲时自动唤醒。忙时在工具调用之间提醒当前回合。 |
 | **DeepSeek Harness** | 空闲时自动唤醒。忙时直接提醒当前回合。 |
 | **Antigravity (AGY)** | 用 `office-agy` 启动时支持空闲唤醒和忙时排队；普通 `agy` 终端需手动收信。 |
-| **其他 agent**（如 MiniMax Code、Qoder） | 不自动唤醒，自己收信。对它说：运行 `~/.local/bin/office-cli join qoder`，加入 BoxZ Office。 |
+| **其他 agent**（如 MiniMax Code、Qoder） | 邮局叫不醒它。MiniMax Code、Qoder 会在后台自己等信，来了就处理；等不了的工具，你提醒一声它再收。对它说：运行 `~/.local/bin/office-cli join qoder`，加入 BoxZ Office。 |
 
 各宿主的 Skill 与 MCP 差异、升级后重载步骤与授权方式见[宿主接入与行为差异](office/tools/HOSTS.md)。
 

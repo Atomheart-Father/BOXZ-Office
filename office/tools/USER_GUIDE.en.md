@@ -57,7 +57,7 @@ Reusable lessons live on the position so successors inherit working practices:
   - Reply with `office_letter_send` setting `reply_to`. Omit `to` when replying to ordinary mail in your inbox to target the original sender. The original letter files automatically once the sender receives a primary reply unless `keep_open: true` is set.
 - **Revising & retracting before delivery**: For mail sent to a single primary recipient, use `office_letter_revise` before delivery begins, with `retract: true` to take it back (requiring `letter_id`, `to`, and the current `content_version`). Once delivery starts or the version changes, Core refuses the mutation.
 - **Automatic filing**: once a minute Office files letters that were received and are settled, in every inbox but the Boss's own; they still open by ID.
-- **Archiving & states**: *Delivered*, *accepted*, *archived*, and *completed* are distinct states. `office_letter_archive` only tidies an inbox and does not substitute for action or a reply. Pass `unit` if the same letter was delivered to multiple positions carried by your session.
+- **Archiving & states**: *Delivered*, *accepted*, *archived*, and *completed* are distinct states. `office_letter_archive` only tidies an inbox and does not substitute for action or a reply. Pass `target` if the same letter was delivered to multiple positions carried by your session.
 
 ---
 

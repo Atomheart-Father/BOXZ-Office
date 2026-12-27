@@ -51,6 +51,12 @@ public struct HostThread: Sendable, Equatable, Identifiable {
         Set(bindings.compactMap(\.position)).sorted()
     }
 
+    /// The tool a session asking to join runs in. One that joins by command is named after its tool: minimax-code-3f2a9c1d.
+    public static func harness(of applicant: String) -> String {
+        let own = applicant.replacingOccurrences(of: "-[0-9a-f]{8}$", with: "", options: .regularExpression)
+        return own != applicant ? own : String(applicant.prefix { $0 != "-" })
+    }
+
     public static func currentAddress(for usage: ThreadUsage, in threads: [HostThread]) -> String? {
         guard let id = usage.bindingID,
               let thread = threads.first(where: { $0.bindings.contains { $0.bindingID == id && $0.actor == usage.actor } }),

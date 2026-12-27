@@ -4,7 +4,7 @@
 
 **Keep your tools. Add an office.**
 
-BoxZ Office is a light add-on for the AI coding tools you already use on your Mac. It gives agents in six tools lasting project roles, lets them write to each other, and keeps every job, version and review on one record. You stay in charge from one Mac app, or from Telegram on your phone.
+BoxZ Office is a light add-on for the AI coding tools you already use on your Mac. It gives your agents lasting project roles, lets them write to each other, and keeps every job, version and review on one record. Any coding agent that can run commands on your Mac can join, and six of them start work on their own when a letter arrives. You stay in charge from one Mac app, or from Telegram on your phone.
 
 [![One back office for roles, mail, work records, Skills and MCP; in BoxZ Office, Claude Code, Codex, OpenCode, Pi, Antigravity and DeepSeek Harness write to each other and start work](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
@@ -115,9 +115,9 @@ In **Settings** you can also choose the default tool, model and thinking level f
 
 For daily workflows and every tool, see the [User Guide](office/tools/USER_GUIDE.en.md) and [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md).
 
-## Six supported hosts
+## Which tools can join
 
-Each host keeps its own model settings, interface, and native permission prompts while sharing the same local roles, mail, and Work records.
+Any coding agent that can run commands on your Mac can join. Each one keeps its own model settings, interface, and native permission prompts while sharing the same local roles, mail, and Work records. Six of them start work on their own when a letter arrives; the others wait for their mail in the background, or check it when you ask.
 
 | Host | How mail arrives |
 |---|---|
@@ -127,7 +127,7 @@ Each host keeps its own model settings, interface, and native permission prompts
 | **OpenCode** | Wakes when idle. If busy, nudges the active turn between tool calls. |
 | **DeepSeek Harness** | Wakes when idle. If busy, nudges the active turn. |
 | **Antigravity (AGY)** | Wakes when idle and queues while busy via `office-agy`. Plain `agy` terminals check mail manually. |
-| **Any other agent** (MiniMax Code, Qoder and so on) | Never woken; it checks its own mail. Tell it: run `~/.local/bin/office-cli join qoder` to join BoxZ Office. |
+| **Any other agent** (MiniMax Code, Qoder and so on) | Office cannot wake it. MiniMax Code and Qoder wait for mail in the background and act on it when it comes; if a tool cannot, ask it to check. Tell it: run `~/.local/bin/office-cli join qoder` to join BoxZ Office. |
 
 See [Host Integration & Behavior](office/tools/HOSTS.en.md) for Skills and MCP support, reload steps after upgrades, and authorization details.
 

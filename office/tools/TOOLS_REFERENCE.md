@@ -30,7 +30,7 @@
 | `office_letter_read` | 读一封信。 | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_send` | 写信。只说“收到”的不用发；Work 做完不用写信汇报，交付时邮局会通知。回执里的 wakes 是这封信叫醒了谁。 | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | 投递开始前，改或撤回自己发的信。 | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
-| `office_letter_archive` | 归档来信，不通知任何人。请求信回信或归档就算办完，回信时会自动归档；通知和告知送到就算办完，不用归档。 | `letter_id*`, `unit` |
+| `office_letter_archive` | 归档来信，不通知任何人。请求信回信或归档就算办完，回信时会自动归档；通知和告知送到就算办完，不用归档。 | `letter_id*`, `target` |
 
 ### Work
 
@@ -132,6 +132,7 @@ office_shared_tool_call({ name: "say", args: { text: "Your report is ready." } }
 ```sh
 office-cli join qoder                      # 六个宿主之外的 agent 加入，见 HOSTS.md 的「其他 agent」
 office-cli --box qoder-3f2a9c1d list       # 加入后每条命令带上拿到的名字
+office-cli --box qoder-3f2a9c1d wait       # 放到后台等信，来信就结束；六个宿主里的会话不用它
 office-cli whoami --include-todo
 office-cli send @qa.seat --subject "发布清单" --intent request --need "核对并回复" --body-file note.md
 office-cli --json work get prj-1/W1

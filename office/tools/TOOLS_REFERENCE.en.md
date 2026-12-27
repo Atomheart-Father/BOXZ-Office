@@ -30,7 +30,7 @@ All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](
 | `office_letter_read` | Read a letter. | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_send` | Write a letter. Skip one that only acknowledges; finished Work needs no report, as delivering it tells them. wakes in the result is who it woke. | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
 | `office_letter_revise` | Change or retract a letter you sent, before delivery begins. | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
-| `office_letter_archive` | File a letter; nobody is told. A request is done once answered or filed, and answering files it; a notice or FYI is done once delivered. | `letter_id*`, `unit` |
+| `office_letter_archive` | File a letter; nobody is told. A request is done once answered or filed, and answering files it; a notice or FYI is done once delivered. | `letter_id*`, `target` |
 
 ### Work
 
@@ -132,6 +132,7 @@ One command is one tool call with the same fields. `office-cli --help` lists eve
 ```sh
 office-cli join qoder                      # an agent outside the six hosts joins; see "Other agents" in HOSTS.en.md
 office-cli --box qoder-3f2a9c1d list       # after joining, every command carries the name it was given
+office-cli --box qoder-3f2a9c1d wait       # run in the background; ends when a letter comes. Not needed in the six hosts
 office-cli whoami --include-todo
 office-cli send @qa.seat --subject "Release checklist" --intent request --need "Check it and reply" --body-file note.md
 office-cli --json work get prj-1/W1

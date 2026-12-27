@@ -112,14 +112,19 @@ def _formal_and_passive(conn, box, items):
     return primary + peer, passive
 
 
+def waking(conn, box):
+    """The letters in this mailbox that wake its session, oldest first."""
+    formal, _ = _formal_and_passive(conn, box, candidates(conn, box, formal_only=True))
+    return formal
+
+
 def automatic_pending_count(conn, box):
     """Current formal mail that can still be selected by the normal scheduler."""
     from delivery import due
     batch = due.get(conn, due.due_key("batch", box))
     if not batch or batch["state"] != "armed":
         return 0
-    formal, _ = _formal_and_passive(conn, box, candidates(conn, box, formal_only=True))
-    return sum(item["created_at"] is not None for item in formal)
+    return sum(item["created_at"] is not None for item in waking(conn, box))
 
 
 def pending_delivery_count(conn, box):

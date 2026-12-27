@@ -5,11 +5,12 @@
 // Exit codes: 0 ok, 2 refused, 3 not connected (nothing was sent), 4 unknown (do not retry blindly).
 
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import { managerInstructions, OFFICE_TOOLS, toolSpecs } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
 import { outcomeOf, exitCodeOf, renderToolResult, OUTCOMES } from "../ext/office_result.mjs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { openSession, requestJoin, resolveLocale, splitFlags } from "../ext/office_socket.mjs";
 import { installPiHome } from "../ext/office_pi_install.mjs";
 import { installOpenCode } from "../ext/office_opencode_install.mjs";
@@ -34,6 +35,10 @@ const VERBS = {
 	"usage read": { tool: "office_usage_read", positional: [] },
 	"release status": { tool: "office_release_status", positional: [] },
 	send: { tool: "office_letter_send", positional: ["to"] },
+	// Not a tool: the six hosts' sessions are woken, so their models never see it.
+	wait: { name: "wait", op: "letter.pending", positional: [], parameters: { properties: {}, additionalProperties: false }, about: [
+		"等来信，有信就结束，并列出是哪几封。放到后台运行，不要干等：命令结束时，能接着干活的工具就会去看信。抄送和仅告知的信不算。邮局会自动叫醒的会话不用它。",
+		"Wait for a letter, then end and list what came. Run it in the background and do not sit and wait: when it ends, a tool that carries on after a background command goes and reads the letter. Copies and FYIs do not end it. A session that Office wakes has no use for it."] },
 	list: { tool: "office_letter_list", positional: [] },
 	read: { tool: "office_letter_read", positional: ["letter_id"] },
 	archive: { tool: "office_letter_archive", positional: ["letter_id"] },
@@ -101,7 +106,8 @@ const WORK_VERSION = {
 
 /** One command in full, in the words of the tool it calls. */
 function explain(verb, locale) {
-	const { tool, positional, fixed = {} } = VERBS[verb];
+	const { tool, positional, fixed = {}, about: said } = VERBS[verb];
+	if (said) return `office-cli ${verb}\n${said[locale === "en" ? 1 : 0]}`;
 	const spec = toolSpecs(locale).find(({ name }) => name === tool);
 	if (!spec) return usage();
 	const { properties = {}, required = [] } = spec.parameters;
@@ -125,7 +131,10 @@ const JOINED = {
   office-cli --box ${box} send <收件人> …           写信，用 lookup 查收件人
   office-cli --box ${box} work get <编号>           看派给你的 Work，做完用 work publish 交付
 只有项目的经理能建 Work、派活。用户让你管项目时，用 request create 申请经理岗位，批准后再看一次 whoami。
-邮局叫不醒你：用户让你看信时，或者开始、做完一件事时，自己收一次。
+邮局叫不醒你。现在就把下面这条命令放到后台，不要干等，照常做事或结束这一轮：
+  office-cli --box ${box} wait                     来信时它会结束，并列出是哪几封；办完再放一次
+后台命令要是有时限，就设到最长；到时限被停掉了，就再放一次，不用问用户。
+你的工具没有后台命令，就在用户让你看信时，或者开始、做完一件事时，自己 list 一次。
 全部命令：office-cli help。一条命令怎么填：office-cli help work publish`,
 	en: (box) => `You have joined Office as ${box}. Do not run join again: that makes another member. Add --box ${box} to every command from now on:
   office-cli --box ${box} whoami --include-todo    your positions and what waits for you
@@ -133,7 +142,10 @@ const JOINED = {
   office-cli --box ${box} send <to> ...            write a letter; lookup finds the address
   office-cli --box ${box} work get <ID>            open Work assigned to you; deliver it with work publish
 Only a project's manager creates and assigns Work. If the user wants you to manage one, ask for a manager position with request create, and run whoami again once it is approved.
-Office cannot wake you: check your letters when the user asks, and when you start or finish a task.
+Office cannot wake you. Run this command in the background now. Do not sit and wait for it: carry on, or end your turn.
+  office-cli --box ${box} wait                     ends when a letter comes and lists it; run it again once you are done
+If background commands have a time limit, set the longest. When the limit stops it, run it again without asking the user.
+If your tool has no background commands, list your letters when the user asks, and when you start or finish a task.
 Every command: office-cli help. How to fill one in: office-cli help work publish`,
 };
 
@@ -141,6 +153,52 @@ const WAITING = {
 	zh: (box) => `${box} 之前被下线了。已经申请回来，要用户在邮局 App 右上角批准，请告诉用户。批准后照旧带 --box ${box} 用。`,
 	en: (box) => `${box} was taken offline. Your request to come back waits for the user's approval, top right in the Office App; tell them. Once approved, carry on with --box ${box}.`,
 };
+
+const ARRIVED = {
+	zh: (box) => `来信了。用 read <letter_id> 看，照信里说的办。办完后，要是没有在等下一封，就再把 office-cli --box ${box} wait 放到后台。`,
+	en: (box) => `You have mail. Open it with read <letter_id> and act on it. When you are done and nothing is waiting for the next one, run office-cli --box ${box} wait in the background again.`,
+};
+const STOPPED = {
+	zh: (box) => `没等到来信就被停了。要是到了后台命令的时限，现在就把 office-cli --box ${box} wait 再放到后台，不用问用户。`,
+	en: (box) => `Stopped before a letter came. If the background time limit ran out, run office-cli --box ${box} wait in the background again now, without asking the user.`,
+};
+// The user just did this, and the ended command wakes the agent: it should not come straight back asking.
+const OFFLINE = {
+	zh: (box) => `${box} 被下线了。不用再等信，也别自己申请回来。用户叫你回来时，再运行 office-cli join ${box}。`,
+	en: (box) => `${box} was taken offline. Stop waiting, and do not ask to come back on your own. When the user wants you back, run office-cli join ${box}.`,
+};
+const ASK_EVERY_MS = 5000;
+
+/**
+ * Ask until a letter comes. Office restarting or busy is not an answer, and an update can hand out a new connection, so each question opens its own.
+ * An unread letter that an earlier wait already named does not end this one.
+ */
+async function wait(opts) {
+	let named, session;
+	const say = (text) => writeSync(1, asTyped(text[session.locale === "en" ? "en" : "zh"](session.endpoint.bindingId)) + "\n");
+	// What an agent reads when its tool stops the command at a time limit.
+	process.once("SIGTERM", () => {
+		if (!opts.json && session?.ok) say(STOPPED);
+		process.exit(143);
+	});
+	for (;;) {
+		session = openSession(opts);
+		const res = session.ok ? await session.core.handle({ op: VERBS.wait.op }) : session.problem;
+		await session.core?.close();
+		const code = exitCodeOf(res);
+		const told = code ? [] : res.letters.filter((l) => l.told).map((l) => l.letter_id);
+		if (!code) named ??= new Set(told);
+		const came = code ? [] : res.letters.filter((l) => !(told.includes(l.letter_id) && named.has(l.letter_id)));
+		if (code ? !session.ok || (code === 2 && (res.error ?? res.code) !== "busy") : came.length) {
+			const offline = res.reason_code === "offline" && !opts.json;
+			if (!offline) report(code ? res : { ...res, letters: came.map(({ told, ...letter }) => letter) }, session.locale, opts.json);
+			if (offline || (!code && !opts.json)) say(offline ? OFFLINE : ARRIVED);
+			process.exitCode = code;
+			return;
+		}
+		await sleep(ASK_EVERY_MS);
+	}
+}
 
 /** Join under the agent's own name. Given the full name it had before, it is the same member again. */
 async function join(opts, [name = "", ...rest]) {
@@ -346,6 +404,7 @@ function main(argv) {
 		process.exitCode = 3;
 		return;
 	}
+	if (verb === "wait") return wait(opts);
 
 	const office = createOfficeTools({ endpoint: session.endpoint, core: session.core,
 		locale: () => locale });
