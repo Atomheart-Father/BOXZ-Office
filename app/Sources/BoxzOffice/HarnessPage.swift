@@ -71,7 +71,7 @@ func hostName(_ harness: String?) -> String {
     case "dsh": "DeepSeek Harness"
     case "agy": "Antigravity CLI"
     case "temporary": tr("临时工", "Temporary workers")
-    case .some(let h) where !h.isEmpty: h
+    case .some(let h) where !h.isEmpty: h.replacingOccurrences(of: "-", with: " ").capitalized
     default: tr("来源未知", "Unknown source")
     }
 }
@@ -82,24 +82,28 @@ func groupedByHost<T>(_ all: [T], harness: (T) -> String?) -> [HostGroup<T>] {
     return order.map { HostGroup(name: $0, items: map[$0] ?? []) }
 }
 
-/// 会话的“…”菜单：宿主页的卡片和这个人的抽屉用同一份。`shown` 是已经摆在旁边的信箱，不用再列。
+/// 会话的“…”菜单：宿主页的卡片和这个人的抽屉用同一份。没有在线的会话就置灰。`shown` 是已经摆在旁边的信箱，不用再列。
 struct SessionMenu: View {
     @ObservedObject var desk: DeskModel
-    let thread: HostThread
+    let thread: HostThread?
     let shown: [String]
 
     var body: some View {
-        BoxMenu(title: tr("会话操作", "Session actions"), rows: rows) { active in
+        BoxMenu(title: tr("会话操作", "Session actions"), rows: { thread.map(rows) ?? [] }) { active in
             Image(systemName: "ellipsis").frame(width: 28, height: 24)
                 .foregroundStyle(active ? Theme.paper : Theme.ink)
                 .background(active ? Theme.ink : .clear, ignoresSafeAreaEdges: [])
         }
-        HeldMark(desk: desk, key: "unbind:" + thread.primary.bindingID)
+        .disabled(thread == nil).help(thread == nil ? tr("没有在线的会话", "No session online") : "")
+        if let thread { HeldMark(desk: desk, key: "unbind:" + thread.primary.bindingID) }
     }
 
-    private var rows: [MenuRow] {
+    private func rows(_ thread: HostThread) -> [MenuRow] {
         let personal = Set(thread.bindings.filter { $0.position == nil }.map(\.mailbox)).sorted()
-        var rows = (thread.positionAddresses + personal).filter { !shown.contains($0) }.map { address in
+        let place = SessionPlace.find(thread)
+        var rows = [MenuRow(title: place?.title ?? SessionPlace.exact, disabled: place == nil,
+                            help: place != nil ? "" : SessionPlace.hidden(thread) ? SessionPlace.noWindow : tr("没有找到它的窗口", "Its window was not found")) { Task { await desk.goToSession(thread) } }]
+        rows += (thread.positionAddresses + personal).filter { !shown.contains($0) }.map { address in
             MenuRow(title: personal == [address] ? tr("个人信箱", "Personal inbox") : address) { desk.openSeat(address, mail: personal.contains(address)) }
         }
         if !thread.sessionRef.isEmpty {
@@ -108,10 +112,12 @@ struct SessionMenu: View {
                 NSPasteboard.general.setString(thread.sessionRef, forType: .string)
             })
         }
-        // Out of quota is the same stop with another reason, so it resumes the same way.
-        let held = thread.primary.paused || thread.primary.quotaBlocked
-        let pause = Intent.pauseMail(bindingID: thread.primary.bindingID, paused: !held)
-        rows.append(MenuRow(title: pause.title) { desk.submit(thread.pauseKey, pause) })
+        if !thread.primary.checksOwnMail {
+            // Out of quota is the same stop with another reason, so it resumes the same way.
+            let held = thread.primary.paused || thread.primary.quotaBlocked
+            let pause = Intent.pauseMail(bindingID: thread.primary.bindingID, paused: !held)
+            rows.append(MenuRow(title: pause.title) { desk.submit(thread.pauseKey, pause) })
+        }
         rows.append(MenuRow(title: tr("下线", "Take offline"), danger: true) {
             desk.askOffline(title: tr("下线 · ", "Take offline · ") + thread.title, bindings: thread.bindings)
         })
@@ -124,7 +130,7 @@ struct SessionPause: View {
     @ObservedObject var desk: DeskModel
     let thread: HostThread
     var body: some View {
-        if let held = mailPausedText(thread.primary) { Text(held).font(Theme.Font.small).foregroundStyle(Theme.bad) }
+        MailNote(binding: thread.primary)
         if case .done? = desk.actions[thread.pauseKey]?.phase {} else { ActionBox(desk: desk, key: thread.pauseKey) }
     }
 }
@@ -159,6 +165,9 @@ private struct BindingCard: View {
                 }
                 if binding.outdated {
                     Text(outdatedText).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                }
+                if SessionPlace.hidden(thread) {
+                    Text(SessionPlace.noWindow).font(Theme.Font.small).foregroundStyle(Theme.ink2)
                 }
                 SessionPause(desk: desk, thread: thread)
             }

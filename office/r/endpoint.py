@@ -7,7 +7,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
-from storage import StorageError, read_workspace_map
+from storage import StorageError, read_workspace_map, workspace_folder
 
 
 def _load_sibling_module(path, name):
@@ -209,22 +209,6 @@ class Endpoints:
             out["reported_instance"] = instance
         return out
 
-    def _workspace_root(self, scope, mapping):
-        """一个交付范围 → 本机上那个工作目录（`None` = 没映射）。
-
-        范围可以带子目录（`repo/app`）而映射只登记到仓库根（`repo`）：那就取**最长的已映射祖先**
-        再把剩余段接上去。登记根**就是** `workspace-map` 里那个范围自己（它可以是仓库的子目录，
-        也可以是另一个仓库）—— 所以这里不拼仓库根。
-        """
-        name = str(scope or "").strip("/")
-        while name:
-            hit = mapping.get(name)
-            if isinstance(hit, str) and hit.strip():
-                return str(Path(hit) / "" if name == str(scope or "").strip("/")
-                           else Path(hit) / str(scope).strip("/")[len(name) + 1:])
-            name = name.rsplit("/", 1)[0] if "/" in name else ""
-        return None
-
     def work_directory(self, work_ref, scope, *, conn):
         descriptor = self._groups_for(work_ref, [scope + "/.office-assistant"], conn=conn)[0]
         return self._work_directory(descriptor, scope)
@@ -272,7 +256,7 @@ class Endpoints:
             buckets.setdefault((scope, root_key), []).append(_bare_one(scope, item))
         groups = []
         for (scope, root_key), listing in buckets.items():
-            mapped = self._workspace_root(root_key, mapping)
+            mapped = workspace_folder(mapping, root_key)
             if mapped is None:
                 raise self.mod.CoreError(
                     "capability_missing",

@@ -136,10 +136,10 @@ struct WorkPage: View {
 
     private func modelFilter(_ names: [String]) -> some View {
         let clear = desk.workModels.isEmpty ? [] : [MenuRow(title: tr("清除筛选", "Clear filter")) { desk.workModels = [] }]
-        return BoxMenu(title: tr("模型", "Models"), rows: names.map { model in
+        return BoxMenu(title: tr("模型", "Models"), rows: { names.map { model in
             let on = desk.workModels.contains(model)
             return MenuRow(title: model, checked: on) { if on { desk.workModels.remove(model) } else { desk.workModels.insert(model) } }
-        } + clear) { active in
+        } + clear }) { active in
             let count = desk.workModels.count
             HStack(spacing: 8) {
                 Text(count == 0 ? tr("模型", "Models") : tr("模型（\(count)）", "Models (\(count))"))

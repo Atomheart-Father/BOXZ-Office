@@ -29,7 +29,7 @@ for _p in (str(_HERE), str(_HERE / "lib")):
 
 import office_core as core_mod
 from delivery import dispatch as dispatch_mod, due as due_mod, selection as selection_mod, worker as worker_mod
-from lib import backups, host_discovery, telegram, work_once, work_periodic
+from lib import backups, host_discovery, shared_tools, telegram, work_once, work_periodic
 from lib.watchdog import shell_tool
 from lib.work_history import attribute_usage
 from r import endpoint as endpoint_mod
@@ -169,6 +169,7 @@ class Officed:
         self.store = self.core.storage
         self.ep = endpoint_mod.Endpoints(core_mod, self.core, self.socket_path.parent)
         self.assistant = work_once.Assistant(self.core, self.ep, self._rearm)
+        self.shared_tools = shared_tools.SharedTools(self.core, self.ep, self._rearm, self._log)
         self.telegram = telegram.Telegram(self.home, self.core, self._ask_as_boss, self._log)
         self._by_digest = {}
         self._bindings = []
@@ -222,6 +223,7 @@ class Officed:
             # Only now: a caller let in earlier would still hold the credential of the last run.
             self._server.listen(16)
             self.assistant.recover()
+            self.shared_tools.recover()
             return self
         except BaseException:
             self._cleanup_listener()
@@ -323,6 +325,22 @@ class Officed:
     def token_path_for(self, binding):
         return self.descriptor_dir / ("%s.token" % _path_stem(binding.binding_id))
 
+    def _authority_ref(self, binding, database):
+        """The name open sessions, and App actions whose answer was lost, know this mailbox in this database by.
+
+        Not st_dev: macOS may number the same disk differently after a restart. Up to 6.1 it was part of the
+        name, and a mailbox that still has such a name keeps it: a new one would make every open session reconnect.
+        """
+        storage = (database.st_ino, getattr(database, "st_birthtime", None))
+        ref, earlier = (_digest(json.dumps((*part, *storage, binding.binding_id, binding.actor,
+                                            binding.generation, binding.instance)))
+                        for part in ((), (database.st_dev,)))
+        try:
+            current = json.loads(self.descriptor_path_for(binding).read_text(encoding="utf-8")).get("authorityRef")
+        except (OSError, ValueError, AttributeError):
+            current = None
+        return earlier if current == earlier else ref
+
     def _write_descriptor(self, bindings=None):
         """写每个绑定自己的描述文件与凭据（两份都 0600）。
 
@@ -335,7 +353,6 @@ class Officed:
         if not bindings:
             return
         database = self.store.db_path.stat()
-        storage_identity = (database.st_dev, database.st_ino, getattr(database, "st_birthtime", None))
         for b in bindings:
             tpath = self.token_path_for(b)
             _write_private(tpath, b.token)
@@ -347,8 +364,7 @@ class Officed:
                 "bindingId": b.binding_id,
                 "generation": b.generation,
                 "instance": b.instance,
-                "authorityRef": _digest(json.dumps((*storage_identity, b.binding_id, b.actor,
-                                                    b.generation, b.instance))),
+                "authorityRef": self._authority_ref(b, database),
                 "hostSessionRef": b.host_session_ref,
             }
             dpath = self.descriptor_path_for(b)
@@ -372,7 +388,8 @@ class Officed:
         """Issue a new personal mailbox after native registration or explicit boss provisioning."""
         surface, session_ref = req.get("surface", "pi"), req.get("session_ref")
         if (set(req) - {"op", "session_ref", "surface", "req_id"}
-                or surface not in host_discovery.HOSTS or not isinstance(session_ref, str)):
+                or not isinstance(surface, str) or not isinstance(session_ref, str)
+                or surface not in host_discovery.HOSTS and not host_discovery.OTHER.fullmatch(surface + "-" + session_ref)):
             return {"ok": False, "code": "invalid_request", "message": "A supported host and its native session reference are required"}
         with self.core._authority_lock():
             with self.core._txn(read_only=True) as conn:
@@ -399,7 +416,7 @@ class Officed:
                     session_ref = str(uuid.UUID(session_ref))
                 except ValueError:
                     return {"ok": False, "code": "invalid_request", "message": "A native session UUID is required"}
-            elif not re.fullmatch(r"ses_[A-Za-z0-9]+", session_ref):
+            elif surface == "opencode" and not re.fullmatch(r"ses_[A-Za-z0-9]+", session_ref):
                 return {"ok": False, "code": "invalid_request", "message": "An OpenCode session ID is required"}
 
             def same_session(ref):
@@ -410,7 +427,7 @@ class Officed:
                 return {"ok": False, "code": "conflict", "message": "The request does not match the native session"}
             if rejoin_actor is not None or rejoin_generation is not None:
                 actor, generation = rejoin_actor, rejoin_generation
-                if (not re.fullmatch(r"employee-[0-9a-f]{32}", actor or "")
+                if (not host_discovery.is_issued(actor, expected_binding, session_ref)
                         or type(generation) is not int or generation < 2):
                     return {"ok": False, "code": "invalid_request", "message": "Incomplete rejoin parameters"}
 
@@ -517,8 +534,11 @@ class Officed:
             if any(same_session(it.get("host_session_ref") or "") for it in items):
                 return {"ok": False, "code": "conflict", "message": "This session is already in the binding supply"}
             # The requester does not choose an existing mailbox or position.
-            actor = "employee-" + secrets.token_hex(16)
+            own_mail = host_discovery.checks_own_mail(session_ref)
+            actor = surface + "-" + session_ref if own_mail else "employee-" + secrets.token_hex(16)
             while any(it["binding_id"] == actor or it["actor"] == actor for it in items) or (self.home / actor).exists():
+                if own_mail:
+                    return {"ok": False, "code": "conflict", "message": "This name is taken; join again for another"}
                 actor = "employee-" + secrets.token_hex(16)
             binding_id = expected_binding if surface == "pi" and expected_binding else (surface + "-" + session_ref if surface != "pi" else actor)
             with self.core._txn(read_only=True) as conn:
@@ -550,7 +570,7 @@ class Officed:
         actor, instance = item.get('actor', ''), item.get('instance', '')
         if (set(item) != {'binding_id', 'actor', 'generation', 'instance', 'surface', 'host_session_ref'}
                 or item['binding_id'] != expected or item['surface'] != surface or item['generation'] != 1
-                or not re.fullmatch(r'employee-[0-9a-f]{32}', actor)
+                or not host_discovery.is_issued(actor, expected, session)
                 or not re.fullmatch(re.escape(surface) + r'-[0-9a-f]{32}', instance)
                 or (event['binding_id'], event['actor'], event['op'], event['generation'], event['instance'])
                    != (expected, actor, 'registered', 1, instance)):
@@ -844,6 +864,8 @@ class Officed:
                 return self.ep.refused(exc)
         ctx = dict(b.ctx)
         req.pop('req_id', None)  # echoed by _one(), never passed to Core's business signature
+        if str(req.get("op")).startswith("shared_tool."):
+            return self.shared_tools.request(req, ctx)
         kind = req.get("kind")
         if req.get("op") == "host.event" and (kind in ("turn_start", "session_idle", "loaded")
                 or kind == "tool_start" and shell_tool(req.get("tool_name"))):
@@ -865,7 +887,12 @@ class Officed:
                          or (op == "round.run.end" and req.get("native_ref") is not None and result.get("recorded") == []))
         if frame.get("ok") and not unchanged_due and not core_mod.read_only_request(req, b.ctx):
             self._rearm()
+            if str(op).partition(".")[0] in self._SHARED_TOOL_FACTS:
+                self.shared_tools.refresh()
         done = (frame.get("result") or {}).get("executed") or {}
+        if done.get("op") == "shared_tool.register":
+            with suppress(core_mod.CoreError):    # Office is closing: the next start reports it.
+                self.shared_tools.approved(frame["result"]["request_ref"])
         if req.get("op") == "request.decide" and done.get("op") == "identity.join":
             try:
                 frame["result"].update(self._issue_join(
@@ -874,6 +901,9 @@ class Officed:
             except Exception:  # The request decision has already committed.
                 return {"ok": False, "code": "outcome_unknown", "message": "The approval was recorded but issuing the identity is unconfirmed; retry with the same key"}
         return frame
+
+    #: Changes to who holds a position, what a project is called or the language can change what the shared tools Skill says.
+    _SHARED_TOOL_FACTS = frozenset({"request", "position", "handover", "identity", "binding", "project", "office"})
 
     def _ask_as_boss(self, req):
         """The request the App would send, over the Boss's own connection."""
@@ -884,7 +914,8 @@ class Officed:
         """A1：未登记会话只能自助登记个人信箱，凭据落到原生会话描述符。"""
         ns = req["native_session"]
         if not (set(req) <= {"op", "kind", "reason", "native_session", "act_key", "req_id"} and set(ns) == ({"surface", "ref", "session_ref"} if ns.get("surface") == "pi" else {"surface", "ref"})
-                and req.get("op") == "request.create" and req.get("kind") == "join" and ns["surface"] in host_discovery.HOSTS):
+                and req.get("op") == "request.create" and req.get("kind") == "join"
+                and (ns["surface"] in host_discovery.HOSTS or host_discovery.OTHER.fullmatch("%s-%s" % (ns["surface"], ns["ref"])))):
             return {"ok": False, "code": "unauthorized_attempt", "message": "An unregistered session can only register its own mailbox"}
         who = "%s-%s" % (ns["surface"], ns["ref"])
         try:
@@ -1544,6 +1575,7 @@ class Officed:
     def stop(self):
         self._stop.set()
         self.assistant.stop()
+        self.shared_tools.stop()
         self.telegram.stop()
         with self._wake:
             self._wake.notify()

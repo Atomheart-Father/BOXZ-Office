@@ -378,7 +378,7 @@ class BatchHandler(Handler):
         started = self.begin_round(conn, row, facts["consumers"])
         plan = started if isinstance(started, dict) else {}
         reason = plan.get("reason")
-        if reason in ("quota_blocked", "paused") and self.warn is not None:
+        if reason in ("quota_blocked", "paused", "checks_own_mail") and self.warn is not None:
             self.warn(conn, facts["unit"], at, reason)
         if reason == "manual" or nothing_to_send(plan):
             cleared = due_mod.clear_batch(conn, facts["unit"], expected_version=row["version"], now_ts=at)

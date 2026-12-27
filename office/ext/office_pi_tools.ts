@@ -8,7 +8,7 @@ import { createOfficeSocket, isReconnectRefusal, officeHome, openControlledEndpo
 import { renderToolResult } from "./office_result.mjs";
 import { piEndpointIdentity } from "./office_pi_session.mjs";
 import { toolSpecs, TOOL_NAMES } from "./office_tool_spec.mjs";
-import { managerGuide } from "./office_host.mjs";
+import { sessionGuide } from "./office_host.mjs";
 import TOOL_TEXT from "./office_tool_text.json" with { type: "json" };
 
 export default function officePiTools(pi: any, options: { scope?: "join" | "full"; home?: string; session?: (ctx: any) => {ref: string; session_ref: string} } = {}) {
@@ -19,7 +19,7 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 
 	let live: { endpoint: any; office: any; socket: any } | undefined;
 	const GUIDED = "office_work_create";
-	const guide = managerGuide(locale);
+	const guide = sessionGuide(locale);
 	const guidance = () => [guide.text()].filter(Boolean);
 	const closeLive = () => {
 		const l = live;

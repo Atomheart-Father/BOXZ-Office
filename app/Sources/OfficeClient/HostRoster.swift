@@ -24,7 +24,7 @@ public struct HostThread: Sendable, Equatable, Identifiable {
             return known.compactMap { host, _ in
                 guard hosts.remove(host) != nil else { return nil }
                 let hosted = known.filter { $0.0 == host }.map { $0.1 }
-                let primary = hosted.first(where: { $0.actor.hasPrefix("employee-") }) ?? hosted[0]
+                let primary = hosted.first(where: { $0.position == nil }) ?? hosted[0]
                 // 缺宿主的岗位绑定只有在同一个原生会话能唯一归组时才随卡显示。
                 let aliases = singleHost ? rows.filter { $0.harness == nil } : []
                 return HostThread(harness: host, sessionRef: ref, bindings: [primary] + hosted.filter { $0 != primary } + aliases)

@@ -24,7 +24,7 @@ _READ_ONLY_NOTICES = ("accepted", "cancelled", "unassigned", "review_unassigned"
 _READ_ONLY_SYSTEMS = {"request.done", "request.refused", *("work." + notice for notice in _READ_ONLY_NOTICES)}
 #: Office's letters that wake their reader and leave nothing owed.
 _NOTIFY_SYSTEMS = _READ_ONLY_SYSTEMS | {"position.welcome", "position.duties_updated", "work.once", "work.cycle", "work.digest",
-                                        "session.continue"}
+                                        "session.continue", "shared_tool"}
 _APPROVAL_NOTICES = {"request.pending": "request-pending", "request.to_user": "request-to_user"}
 
 NEED_PURE_NEG = frozenset({"仅告知", "无需回复", "无需单独回复", "不用回复", "无需操作", "无需处理",
@@ -37,8 +37,7 @@ _NEED_STRIP = re.compile(r"[\s，,。.;；:：!！?？（）()\[\]【】\"'“�
 
 
 def letter_read_accepts(letter_id, direction, accept_on_read, surface):
-    return bool(letter_id and direction == "inbox" and accept_on_read is True
-                and surface in host_discovery.HOSTS)
+    return bool(letter_id and direction == "inbox" and accept_on_read is True and surface)
 
 
 def normalize_need(text):
@@ -670,7 +669,23 @@ class MailOperations:
                 result["waiting_count"] = self._inbox_waiting_count(conn, box)
             if paged:
                 result.update(has_more=more, next_cursor=rows[-1]["letter_id"] if more else None)
+            if target is None and cursor is None and (unread := self._other_unread(conn, actor)):
+                result["other_inboxes"] = unread
             return result
+
+    def _checks_own_mail(self, conn):
+        """Whether the session asking is one Office cannot wake."""
+        row = conn.execute("SELECT host_session_ref FROM bindings WHERE binding_id=?",
+                           ((self._pending_ctx_ctx() or {}).get("binding_id"),)).fetchone()
+        return row is not None and host_discovery.checks_own_mail(row[0])
+
+    def _other_unread(self, conn, actor):
+        """Letters waiting at the positions of whoever checks their own mail; anyone else is woken with the letter's ID."""
+        if not self._checks_own_mail(conn):
+            return []
+        return [{"target": "@" + row[0], "unread": row[1]} for row in conn.execute(
+            "SELECT s.box, count(*) FROM letter_states s JOIN position_holders p ON p.position=s.box"
+            " WHERE p.holder=? AND s.state='delivered' AND s.accepted_at IS NULL GROUP BY s.box ORDER BY s.box", (actor,))]
 
     @staticmethod
     def _system_kind(row):

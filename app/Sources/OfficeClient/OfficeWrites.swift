@@ -170,6 +170,17 @@ public struct OfficeWrites: Sendable {
         return send("resource.visibility", args, timeout: resourceTimeout)
     }
 
+    public func setSharedTool(_ name: String, _ change: SharedToolChange, actKey: String) -> WriteOutcome {
+        var args: [String: Any] = ["name": name, "act_key": actKey]
+        switch change {
+        case .enabled(let on, let project): args["enabled"] = on; args["project_ref"] = project
+        case .maintainer(let who): args["maintainer"] = who ?? ""
+        case .service(let running): args["running"] = running
+        case .remove: args["remove"] = true
+        }
+        return send("shared_tool.set", args, timeout: resourceTimeout)
+    }
+
     /// 写后端面板语言，供所有宿主和工具文案动态读取。
     public func setLocale(_ locale: String, actKey: String) -> WriteOutcome {
         send("office.locale.set", ["locale": locale, "act_key": actKey])

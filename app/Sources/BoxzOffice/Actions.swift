@@ -221,7 +221,7 @@ extension Intent {
                 }
             }
             switch d.state {
-            case "done": return tr("已批准并执行", "Approved and executed") + v
+            case "done": return tr("已批准", "Approved") + v
             case "refused": return tr("已拒绝", "Rejected") + v
             case "pending": return tr("批准已记录。该申请仍有其他事项待批", "Your approval is recorded. Other items in this request are still pending") + v
             default: return tr("邮局已受理", "Accepted by Office") + v + (d.state.map { " · \($0)" } ?? "")

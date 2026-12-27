@@ -2,6 +2,8 @@ import Foundation
 
 /// 一条待批申请。
 public struct PendingRequest: Sendable, Equatable, Identifiable {
+    /// 要批的一项内容，后台按当前语言写好；`code` 是命令、网址这类原样内容。
+    public struct Fact: Sendable, Equatable { public let label: String, value: String, code: Bool }
     public let ref: String
     public let version: Int
     public let state: String
@@ -11,6 +13,7 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
     public let position: String?
     public let reason: String
     public let details: [String]
+    public let facts: [Fact]
     public let cancelWork: Bool?
     public let paramsText: String
     public let body: String?
@@ -42,10 +45,14 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
             : []
         let details = [params["name"], params["action"], proposed?["name"], proposed?["project_ref"]]
             .compactMap { $0 as? String } + newProject + workspaceFields + projectAction + management + (params["letter_ids"] as? [String] ?? [])
-        let paramsText = summaryParams.isEmpty ? "" : ((try? JSONSerialization.data(withJSONObject: summaryParams, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])).flatMap { String(data: $0, encoding: .utf8) } ?? "")
+        let facts = (r["facts"] as? [[String: Any]] ?? []).compactMap { fact -> Fact? in
+            guard let label = fact["label"] as? String, let value = fact["value"] as? String else { return nil }
+            return Fact(label: label, value: value, code: fact["code"] as? Bool ?? false)
+        }
+        let paramsText = summaryParams.isEmpty || !facts.isEmpty ? "" : ((try? JSONSerialization.data(withJSONObject: summaryParams, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])).flatMap { String(data: $0, encoding: .utf8) } ?? "")
         return PendingRequest(ref: ref, version: version, state: state, kind: kind, applicant: applicant,
                               target: r["target"] as? String, position: r["position"] as? String, reason: r["reason"] as? String ?? "",
-                              details: details, cancelWork: kind == "retire" ? (params["cancel_work"] as? Bool ?? false) : nil, paramsText: paramsText, body: params["body"] as? String, createdAt: r["created_at"] as? String,
+                              details: details, facts: facts, cancelWork: kind == "retire" ? (params["cancel_work"] as? Bool ?? false) : nil, paramsText: paramsText, body: params["body"] as? String, createdAt: r["created_at"] as? String,
                               bossCanApprove: canDecide)
     }
 }
@@ -89,10 +96,20 @@ public struct HostBinding: Sendable, Equatable, Identifiable {
     public var deliveryUnresolved: UnresolvedDelivery? = nil
     public var quotaBlocked = false
     public var paused = false
+    /// 用 `office-cli join` 加入的：邮局叫不醒它，它自己来收信。
+    public var checksOwnMail = false
     public var generation: Int? = nil
     /// 窗口还开着，但加载的是旧版邮局。
     public var outdated = false
+    /// 还开着的那个进程，凭它找到会话在哪个终端标签里。
+    public var pid: Int? = nil
+    /// 那个进程后来换成了别的会话，终端里已经不是它了。
+    public var movedOn = false
+    /// 桌面应用给这个会话的地址。
+    public var link: String? = nil
     public var id: String { bindingID }
+    /// 现在有信也叫不醒它。
+    public var mailHeld: Bool { paused || quotaBlocked || checksOwnMail }
 
     public static func parse(_ r: [String: Any]) -> HostBinding? {
         guard let bid = r["binding_id"] as? String, let actor = r["actor"] as? String else { return nil }
@@ -101,8 +118,10 @@ public struct HostBinding: Sendable, Equatable, Identifiable {
                            deliveryPending: r["delivery_pending"] as? Int,
                            deliveryAutomatic: r["delivery_automatic"] as? Int, deliveryInFlight: r["delivery_in_flight"] as? Int,
                            deliveryUnresolved: UnresolvedDelivery.parse(r["delivery_unresolved"]), quotaBlocked: (r["quota"] as? [String: Any])?["blocked"] as? Bool ?? false,
-                           paused: (r["quota"] as? [String: Any])?["paused"] as? Bool ?? false, generation: r["generation"] as? Int,
-                           outdated: r["outdated"] as? Bool ?? false)
+                           paused: (r["quota"] as? [String: Any])?["paused"] as? Bool ?? false,
+                           checksOwnMail: r["checks_own_mail"] as? Bool ?? false, generation: r["generation"] as? Int,
+                           outdated: r["outdated"] as? Bool ?? false,
+                           pid: r["pid"] as? Int, movedOn: r["moved_on"] as? Bool ?? false, link: r["link"] as? String)
     }
 }
 

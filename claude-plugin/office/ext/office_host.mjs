@@ -1,6 +1,6 @@
 // What every host adapter reports in the same shape. An adapter copies what its host said; Core decides what it means.
 
-import { managerInstructions } from "./office_tool_spec.mjs";
+import { sessionInstructions } from "./office_tool_spec.mjs";
 
 /** Who Office says this session is, or undefined when it does not answer at once. */
 export function askContext(core) {
@@ -8,12 +8,15 @@ export function askContext(core) {
 	return Promise.race([read, new Promise((late) => { setTimeout(late, 1500).unref?.(); })]);
 }
 
-/** A manager's guidance for a host that builds its prompt for each run. Ask before the run, then read the text. */
-export function managerGuide(locale) {
+/**
+ * The guidance for a host that builds its prompt for each run. Ask before the run, then read the text.
+ * The shared tools stay as first told: a new one comes with a later answer, and the cached prompt keeps its value.
+ */
+export function sessionGuide(locale) {
 	let context;
 	return {
-		async ask(core) { const now = await askContext(core); if (now?.positions) context = now; },
-		text: () => managerInstructions(locale(), context),
+		async ask(core) { const now = await askContext(core); if (now?.positions) context = context ? { ...now, shared_tools: context.shared_tools } : now; },
+		text: () => sessionInstructions(locale(), context),
 	};
 }
 

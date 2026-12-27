@@ -89,9 +89,18 @@ struct CountBlock: View {
     }
 }
 
-func mailPausedText(_ binding: HostBinding) -> String? {
-    if binding.paused { return tr("已暂停收信", "Mail paused") }
-    return binding.quotaBlocked ? tr("已暂停收信（额度用完）", "Mail paused (out of quota)") : nil
+/// 信到了叫不醒这个会话时，说明为什么。
+struct MailNote: View {
+    let binding: HostBinding
+    var body: some View {
+        if binding.checksOwnMail {
+            Text(tr("自己收信", "Checks its own mail")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                .help(tr("邮局叫不醒它。要它看信时，跟它说一声。", "Office cannot wake it. Ask it to check its mail when you need it to."))
+        } else if binding.paused || binding.quotaBlocked {
+            Text(binding.paused ? tr("已暂停收信", "Mail paused") : tr("已暂停收信（额度用完）", "Mail paused (out of quota)"))
+                .font(Theme.Font.small).foregroundStyle(Theme.bad)
+        }
+    }
 }
 
 func pendingDeliveryText(_ count: Int?) -> String {
@@ -128,12 +137,15 @@ struct BoxButton: View {
     let title: String
     var primary = false
     var disabled = false
+    /// 放在一行里的，和旁边的开关一样高。
+    var small = false
     let action: () -> Void
     @State private var hover = false
     var body: some View {
         let hover = hover && !disabled
         Button(action: action) {
-            Text(title).font(Theme.Font.button).padding(.horizontal, 16).frame(minWidth: 44, minHeight: Theme.control)
+            Text(title).font(small ? Theme.Font.small.weight(.bold) : Theme.Font.button).padding(.horizontal, small ? 14 : 16)
+                .frame(minWidth: 44, minHeight: small ? 30 : Theme.control)
                 .foregroundStyle(primary || hover ? Theme.paper : Theme.ink)
                 .background(primary || hover ? Theme.ink : .clear, ignoresSafeAreaEdges: [])
                 .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))

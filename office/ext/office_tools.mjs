@@ -104,9 +104,11 @@ export function validateArgs(tool, args = {}) {
 		if (!invalid) return null;
 	}
 	const allowed = Object.keys(properties);
+	const choices = properties[invalid?.slice("arguments.".length)]?.enum;
 	const [error, zh, en] = unknown.length ? ["unknown_arguments", `不认识的字段 ${unknown.join("、")}`, `unknown field ${unknown.join(", ")}`]
 		: missing.length ? ["missing_required_arguments", `缺少 ${missing.join("、")}`, `missing ${missing.join(", ")}`]
-		: ["invalid_arguments", `${invalid} 不符合要求`, `${invalid} is not valid`];
+		: ["invalid_arguments", `${invalid} 不符合要求${choices ? `，只能填 ${choices.join("、")}` : ""}`,
+			`${invalid} is not valid${choices ? `; use one of ${choices.join(", ")}` : ""}`];
 	const asksFor = ["work.create", "work.update"].includes(tool.op) && (missing.includes("parent_work_ref") || invalid === "arguments.parent_work_ref");
 	return { ok: false, error, sent: false, allowed,
 		...(unknown.length && { unknown }), ...(missing.length && { missing }),

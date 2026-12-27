@@ -9,7 +9,7 @@ struct DrawerView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 16) {
                 heading
-                if case .seat(let addr) = desk.drawer, let thread = desk.session(at: addr) { SessionMenu(desk: desk, thread: thread, shown: [addr]) }
+                if case .seat(let addr) = desk.drawer { SessionMenu(desk: desk, thread: desk.session(at: addr), shown: [addr]) }
                 Spacer(minLength: 0)
                 if let last = desk.drawerTrail.last {
                     BoxButton(title: tr("返回", "Back")) { desk.drawerBack() }.help(title(last.drawer))
@@ -28,12 +28,13 @@ struct DrawerView: View {
                         if case .inbox = desk.drawer { UnresolvedActions(desk: desk) }
                         content
                     }
-                    .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, resource == nil ? 40 : 80)
+                    .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, resource == nil && sharedTool == nil ? 40 : 80)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .environment(\.foldScroll, scroll)
                 .overlay(alignment: .bottom) {
                     if let resource { ResourceOutcome(model: desk.resources, id: resource.id, name: resource.name) }
+                    if let sharedTool { SharedToolOutcome(model: desk.sharedTools, name: sharedTool) }
                 }
             }
             if let footer { Rule(color: Theme.ink); Text(footer).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.horizontal, 24).padding(.vertical, 14) }
@@ -54,12 +55,16 @@ struct DrawerView: View {
         case .project(let ref): desk.projects.value?.first { $0.ref == ref }?.displayName ?? ref
         case .work(let ref): ref
         case .seat(let addr): desk.seatName(addr)
-        case .resource(_, let name): name
+        case .resource(_, let name), .sharedTool(let name): name
         }
     }
 
     private var resource: (id: String, name: String)? {
         if case .resource(let id, let name) = desk.drawer { (id, name) } else { nil }
+    }
+
+    private var sharedTool: String? {
+        if case .sharedTool(let name) = desk.drawer { name } else { nil }
     }
 
     private var footer: String? {
@@ -85,6 +90,8 @@ struct DrawerView: View {
             SeatDrawer(desk: desk, addr: addr).id(addr)
         case .resource(let id, let name):
             ResourceDrawer(model: desk.resources, id: id, name: name).id(id)
+        case .sharedTool(let name):
+            SharedToolDrawer(desk: desk, model: desk.sharedTools, name: name).id(name)
         case nil: EmptyView()
         }
     }

@@ -191,9 +191,9 @@ private struct SeatRow: View {
                 ForEach(threads) { thread in
                     let host = hostName(thread.harness)
                     Button { desk.showOnHostPage(thread.id) } label: {
-                        Text(host).font(Theme.Font.small).underline()
+                        Text(host).font(Theme.Font.small).underline().lineLimit(1)
                     }
-                    .buttonStyle(.plain).focusRing()
+                    .buttonStyle(.plain).focusRing().layoutPriority(1)
                     .help(tr("在宿主页查看 \(host) 会话", "View \(host) session on Hosts"))
                 }
             }
@@ -206,7 +206,7 @@ private struct SeatRow: View {
                 }
                 HStack(spacing: 12) {
                     Text(pendingDeliveryText(desk.deliveryPending(mailbox) ?? party.deliveryPending))
-                    if let held = threads.lazy.compactMap({ mailPausedText($0.primary) }).first { Text(held).foregroundStyle(Theme.bad) }
+                    if let binding = threads.map(\.primary).first(where: \.mailHeld) { MailNote(binding: binding) }
                 }
             }
             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
@@ -261,7 +261,7 @@ private struct UnassignedBlock: View {
                                         Text(hostName(b.harness)).font(Theme.Font.small).foregroundStyle(Theme.ink3)
                                         Text(b.hostSessionRef ?? tr("会话 未知", "Session unknown")).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(1)
                                     }
-                                    if let held = mailPausedText(b) { Text(held).font(Theme.Font.small).foregroundStyle(Theme.bad) }
+                                    MailNote(binding: b)
                                 }
                                 Spacer(minLength: 0)
                                 BoxButton(title: tr("查看会话", "View session")) { desk.showOnHostPage(b.bindingID) }

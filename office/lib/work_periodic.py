@@ -470,7 +470,8 @@ def check_result(conn, work, cycle, *, temporary, final, issue):
         raise ResultRefused("conflict", "本轮还没开始、已结束或已改派",
                             en="This recurring run has not started, has ended or changed assignee")
     if issue and cycle is None:
-        raise _invalid()
+        raise ResultRefused("invalid_request", "issue 只用于周期 Work。去掉它再提交，问题写在 note 里",
+                            en="issue is only for recurring Work. Leave it out and publish again; put the problem in note", field="issue")
     if final and active:
         raise ResultRefused("conflict", "请先结束当前周期轮次", en="Finish the current recurring run first")
 

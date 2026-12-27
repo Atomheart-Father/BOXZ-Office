@@ -17,6 +17,7 @@ enum ReadOp: String {
     case hosts = "release.status"
     case usage = "usage.read"
     case resourceInventory = "resource.inventory"
+    case sharedTools = "shared_tool.list"
     case telegram = "telegram.status"
 }
 
@@ -544,12 +545,17 @@ public struct OfficeReads: Sendable {
 
     /// 全机清单；哪个项目有不同，写在那一行上。
     public func nativeResources() -> Outcome<NativeResourceInventory> {
-        call(.resourceInventory, ["describe": true]) { result in
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            guard let data = try? JSONSerialization.data(withJSONObject: result) else { return nil }
-            return try? decoder.decode(NativeResourceInventory.self, from: data)
-        }
+        call(.resourceInventory, ["describe": true], parse: Self.decoded)
+    }
+
+    /// 会话登记给大家用的工具，连同能选的维护人和项目。
+    public func sharedTools() -> Outcome<SharedToolList> { call(.sharedTools, parse: Self.decoded) }
+
+    private static func decoded<T: Decodable>(_ result: [String: Any]) -> T? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let data = try? JSONSerialization.data(withJSONObject: result) else { return nil }
+        return try? decoder.decode(T.self, from: data)
     }
 
     /// 老板自己的 actor（office.context）。

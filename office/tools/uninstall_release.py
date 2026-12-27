@@ -11,7 +11,7 @@ import tomllib
 from pathlib import Path
 
 from lib import mcp_native
-from lib.managed_skills import MANIFEST
+from lib.managed_skills import MANIFEST, SHARED_TOOLS
 from storage import _atomic_config_write
 
 SERVER = "/ext/office-mcp-server.mjs"
@@ -132,6 +132,10 @@ def _keep_skills(home):
                 link = Path(name)
                 source = link.resolve()
                 if not source.is_relative_to(home) or not source.is_dir():
+                    continue
+                if link.name == SHARED_TOOLS:          # Lists tools that only Office can run.
+                    link.unlink()
+                    del links[name]
                     continue
                 staged = Path(tempfile.mkdtemp(prefix=".office-skill-", dir=link.parent))
                 try:

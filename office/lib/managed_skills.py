@@ -19,6 +19,8 @@ HOSTS = ("codex", "claude", "pi", "opencode", "dsh", "agy")
 SCOPE = "global"
 NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
 MANIFEST = "managed-links.json"
+#: Office's own list of the shared tools (`lib/shared_tools.py`).
+SHARED_TOOLS = "office-shared-tools"
 
 
 class NameConflict(Exception):
@@ -66,7 +68,7 @@ def _manifest_path(office_home):
 
 
 def _owned_map(office_home):
-    """{范围: {name: {链接绝对路径: (dev, ino)}}}；读不到就当没有任何已证实的链接。"""
+    """{范围: {name: {链接绝对路径: 文件编号}}}；读不到就当没有任何已证实的链接。"""
     try:
         data = json.loads(_manifest_path(office_home).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -84,11 +86,11 @@ def _owned_map(office_home):
             parsed = {}
             for path, identity in entries.items():
                 if isinstance(identity, dict):
-                    identity = (identity.get("dev"), identity.get("ino"))
-                elif not (data.get("version") == 1 and isinstance(identity, list) and len(identity) == 2):
-                    continue  # Preview 3 also wrote the same identity as a pair.
-                if all(type(value) is int for value in identity):
-                    parsed[path] = tuple(identity)
+                    identity = identity.get("ino")
+                elif data.get("version") == 1 and isinstance(identity, list) and len(identity) == 2:
+                    identity = identity[1]  # Preview 3 wrote a [dev, ino] pair.
+                if type(identity) is int:
+                    parsed[path] = identity
             if parsed:
                 owned.setdefault(scope, {})[name] = parsed
     return owned
@@ -97,15 +99,16 @@ def _owned_map(office_home):
 def _write_owned(office_home, links):
     path = _manifest_path(office_home)
     path.parent.mkdir(parents=True, exist_ok=True)
-    recorded = {scope: {name: {path: {"dev": dev, "ino": ino} for path, (dev, ino) in entries.items()}
+    recorded = {scope: {name: {path: {"ino": ino} for path, ino in entries.items()}
                         for name, entries in names.items()} for scope, names in links.items()}
     payload = json.dumps({"version": 1, "links": recorded}, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     _atomic_config_write(path, payload.encode("utf-8"))
 
 
 def _identity(link):
+    """链接自己的文件编号。不带磁盘编号：macOS 每次开机都可能换一个。"""
     info = os.lstat(link)
-    return (info.st_dev, info.st_ino) if stat.S_ISLNK(info.st_mode) else None
+    return info.st_ino if stat.S_ISLNK(info.st_mode) else None
 
 
 def _link_state(source, link, owned):

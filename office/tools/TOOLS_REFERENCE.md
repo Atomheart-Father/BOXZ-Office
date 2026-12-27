@@ -2,7 +2,7 @@
 
 [English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [宿主接入与行为差异](HOSTS.md)
 
-六个宿主使用同一套 26 个公开工具，定义在 [office_tool_spec.mjs](../ext/office_tool_spec.mjs)。下表的 `*` 表示必填，每个字段的说明随工具一起给到模型。
+六个宿主使用同一套 28 个公开工具，定义在 [office_tool_spec.mjs](../ext/office_tool_spec.mjs)。下表的 `*` 表示必填，每个字段的说明随工具一起给到模型。
 
 ## 通用规则
 
@@ -71,6 +71,20 @@
 | `office_resource_list` | 列本机 Skills 和 MCP。 | `project_ref`, `workspace_ref` |
 | `office_resource_set` | 开关一个本机 Skill 或 MCP。项目里只能关掉，或重新跟随全局；全局没开的，项目里不能开。若提示归档项目的文件夹找不到，接回后再关一次。 | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
 
+### 共享工具
+
+| 工具 | 用途 | 字段 |
+|---|---|---|
+| `office_shared_tool_call` | 运行一个共享工具。不填 `name` 时列出现有的。超过 45 秒的给 `run_id`，跑完来信；带 `run_id` 再调一次可以现在等。 | `name`, `args`, `run_id` |
+| `office_shared_tool_register` | 登记、更新或删掉一个共享工具。登记就是提交申请，批准之前什么都不跑；管理员或用户批准后，用 `test_args` 真跑一次，跑通才登记，结果来信。更新要带 `expected_version`，只写要改的几项（`params` 要改就整份写全）；改 `run`、`service`、`params` 要再批。 | `name*`, `description`, `params`, `run`, `service`, `maintainer`, `test_args`, `expected_version`, `remove` |
+
+登记时：
+
+- `run` 三选一：`{command:[程序, 参数…], cwd?}`，`{参数名}` 换成调用者填的值，不经过 shell；`{url, method?}`，参数作为 JSON 发过去，GET 放在网址后面；`{mcp:[程序, 参数…], tool, cwd?}`，参数从那个服务器读，不用写。
+- `service` 只给要先开着的本机服务：`{check, start?, stop?, cwd?}`。`check` 是开着时能打开的网址，没开时邮局用 `start` 启动，15 分钟没人用就停掉。`stop` 只在服务归别的程序管时写（要和 `start` 一起写），比如开机自启的、Docker 里的：怎么停它。本来就开着的，邮局不会自己去停。
+- 文件写完整路径，放在长期保留的位置。密钥不写进来，让脚本自己去读。
+- `maintainer` 是出问题找的岗位，没人管就不填。写的是别人时，邮局写信通知它。
+
 ## 例子
 
 交付、退回与再交付：
@@ -94,21 +108,36 @@ office_work_update({ work_ref: "prj-1/W2", action: "continue", note: "密钥已�
 office_work_update({ work_ref: "prj-1/W2", action: "wait", on: "prj-1/W5" })   // W5 做完自动不再等
 ```
 
+登记一个共享工具，再用它：
+
+```js
+office_shared_tool_register({
+  name: "say", description: "把英文文字读成语音，给回 wav 文件的完整路径",
+  params: { text: { type: "string", description: "要读的英文" }, speed: { type: "number", description: "语速", default: 1.0 } },
+  run: { command: ["python3", "/path/to/say/say.py", "{text}", "{speed}"] },
+  maintainer: "@app.dev", test_args: { text: "Hello" }
+})
+// 批准并试跑通过后，任何会话都可以调用：
+office_shared_tool_call({ name: "say", args: { text: "Your report is ready." } })
+```
+
 ## 命令行
 
 安装器把 `office-cli` 放进 `~/.local/bin`（装有 `agy` 时还有 `office-agy`）。
 
 ### `office-cli`
 
-一条命令对应一次工具调用，字段与工具相同。`office-cli --help` 列出全部命令。
+一条命令对应一次工具调用，字段与工具相同。`office-cli --help` 列出全部命令，`office-cli help work create` 说明一条命令的每个字段。
 
 ```sh
+office-cli join qoder                      # 六个宿主之外的 agent 加入，见 HOSTS.md 的「其他 agent」
+office-cli --box qoder-3f2a9c1d list       # 加入后每条命令带上拿到的名字
 office-cli whoami --include-todo
 office-cli send @qa.seat --subject "发布清单" --intent request --need "核对并回复" --body-file note.md
 office-cli --json work get prj-1/W1
 ```
 
-对象字段写 JSON（如 `--create '{"position":{}}'`），布尔字段写 `--final` 或 `--enabled=false`。
+对象字段写 JSON（如 `--create '{"position":{}}'`），列表用逗号隔开，内容里本来就有逗号时写成 JSON 数组，布尔字段写 `--final` 或 `--enabled=false`。
 
 ### `office-agy`（Antigravity 自动唤醒交互入口）
 ```sh

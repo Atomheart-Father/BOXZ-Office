@@ -7,7 +7,7 @@ import { toolSpecs } from '../ext/office_tool_spec.mjs';
 import { renderToolResult } from '../ext/office_result.mjs';
 import { createRoundClient, releaseVersion } from '../ext/office_round.mjs';
 import { createWakeLoop, hostMonitorStore } from '../ext/office_wake_loop.mjs';
-import { hostError, httpStatus, managerGuide, receiptRef, reportSkill, usageEntry } from '../ext/office_host.mjs';
+import { hostError, httpStatus, sessionGuide, receiptRef, reportSkill, usageEntry } from '../ext/office_host.mjs';
 import TOOL_TEXT from '../ext/office_tool_text.json' with { type: 'json' };
 
 export async function receiptPages(storage: any, prefix: string) {
@@ -95,7 +95,7 @@ async function bind(ctx: any, home: string, endpoint: any, expectedSession?: str
       }
     });
     if (signal?.aborted) { await hook.dispose(); await socket.close(); await client.close(); return; }
-    const guide = managerGuide(() => resolveLocale(home));
+    const guide = sessionGuide(() => resolveLocale(home));
     void guide.ask(socket);
     const guideHook = await ctx.session.hook('context', async (event: any) => {
       if (event.sessionID !== sessionID || closed) return;

@@ -31,6 +31,7 @@ enum Drawer: Equatable {
     case work(String)         // work_ref
     case seat(String)         // 席位地址（@岗位 / 个人身份）：看它的信箱、给它写信
     case resource(String, name: String)   // 资源页的一行
+    case sharedTool(String)
 }
 
 /// 宿主页"全部下线 / 下线"的确认框：先列出会下线的绑定，确认后逐个发。进行到哪一步，从每个绑定的 phase 推出来。
@@ -64,6 +65,7 @@ final class DeskModel: ObservableObject {
     }
     /// Resources 页和它的抽屉。
     lazy var resources = ResourcesModel(desk: self)
+    lazy var sharedTools = SharedToolsModel(desk: self)
     /// Work 页当前项目页签（nil = 第一个项目）。
     @Published var workTab: String? {
         didSet { if page == .work && effectiveWorkTab(oldValue) != currentWorkTab { queueMainWork() } }
@@ -252,6 +254,7 @@ final class DeskModel: ObservableObject {
     private func prefetch() async {
         let reads = self.reads
         async let inventory = Task.detached { reads.nativeResources() }.value
+        sharedTools.load()
         await read(Needs(usage: true))
         resources.remember(await inventory)
     }
@@ -260,7 +263,7 @@ final class DeskModel: ObservableObject {
     /// 其它页仍走原来的只读刷新，且不会触发扫描。后台轮询、切页和切项目只调 `refresh()`。
     func refreshFromToolbar() async {
         if page == .resources {
-            resources.scan()
+            if resources.kind == "shared" { sharedTools.load() } else { resources.scan() }
             return
         }
         await refresh()
@@ -272,6 +275,7 @@ final class DeskModel: ObservableObject {
         let readReviews = page == .work
         let readStudio = page == .org
         let reviewGeneration = readReviews ? ticket("reviews") : nil
+        if page == .resources && resources.kind == "shared" { sharedTools.load() }      // 服务会自己开、自己停
         let reads = self.reads
         let identity = socket.identity()
         async let w = Task.detached { reads.context() }.value
@@ -531,7 +535,7 @@ final class DeskModel: ObservableObject {
         switch drawer {
         case .seat(let a): n.mail = [a]
         case .work(let ref): n.work = ref
-        case .inbox, .project, .resource, nil: break
+        case .inbox, .project, .resource, .sharedTool, nil: break
         }
         return n
     }
@@ -596,6 +600,19 @@ final class DeskModel: ObservableObject {
     /// 正用这个信箱收信的在线会话。
     func session(at address: String) -> HostThread? {
         hosts.value?.threads.first { $0.carries(address) }
+    }
+
+    /// 转到这个会话在桌面上的位置。页面上的信息可能是半分钟前的，它或许刚关了窗口、换了会话，所以先问一次后台。
+    func goToSession(_ thread: HostThread, open: (SessionPlace?) -> Void = { $0 == nil ? NSSound.beep() : $0?.open() }) async {
+        var now: HostThread? = thread
+        if let boss = whoami.value {
+            let reads = self.reads
+            if case .ok(let page) = await Task.detached(operation: { reads.hosts(boss: .ok(boss)) }).value {
+                hosts = .done(.ok(page))
+                now = page.threads.first { $0.id == thread.id }
+            }
+        }
+        open(now.flatMap(SessionPlace.find))
     }
 
     /// 从组织页的"未分配"跳到宿主页对应的那张卡。

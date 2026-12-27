@@ -129,11 +129,7 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
     prow = _project_row(conn, project_ref)
     manage = _given(can_manage, project_ref)
     if not manage(project_ref):
-        raise ResultRefused("unauthorized_attempt",
-                            "%r 在这个项目上没有 project.manage，不能建 Work" % actor,
-                            en="%r holds no project.manage on this project and cannot create Work"
-                               % actor, project_ref=project_ref, reason_code="not_project_manager",
-                            needs="project.manage")
+        raise not_a_manager(project_ref)
     if conn.execute("SELECT 1 FROM meta WHERE k=?", (PROJECT_ARCHIVE_PREFIX + project_ref,)).fetchone():
         raise ResultRefused("conflict", "项目已归档", en="The project is archived", reason_code="project_archived")
     who = _resolve_person(conn, assignee, "assignee", is_registered)
@@ -317,6 +313,15 @@ def _check_reference(conn, item, actor):
                             en="resource must be a non-empty string", field="references")
     return {"resource": resource.strip(), "version": item.get("version"),
             "sub": item.get("sub"), "note": item.get("note") or ""}
+
+
+def not_a_manager(project_ref=None):
+    """Said to whoever tries to create Work without managing the project: what to do instead."""
+    return ResultRefused("unauthorized_attempt",
+                         "只有项目的经理能建 Work。请经理派给你（office_lookup 写着经理是谁），或申请一个经理岗位。",
+                         en="Only a manager of the project creates Work. Ask its manager to assign it to you (office_lookup shows who), "
+                            "or request a manager position.",
+                         project_ref=project_ref, reason_code="not_project_manager", needs="project.manage")
 
 
 def _require_holder(conn, actor, row, zh, work_ref, en=None):

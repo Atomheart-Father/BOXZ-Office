@@ -19,6 +19,19 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 | **DeepSeek Harness (DSH)** | 安装器自动在 `~/.dsh/profiles/desktop/cordis.patch.yml` 写入带标记的 `office-dsh` 插件（保留其他插件，升级自动更新） | 支持（空闲时 `agent.followup`） | 回合运行中通过 `agent.steer` 注入 | 保留 DSH 原生权限 | 插件原生暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${DSH_HOME:-~/.dsh}/skills` 与 `<ws>/.dsh/skills`；托管 MCP：**仅全局**（不支持项目级覆盖） |
 | **Antigravity (AGY)** | 安装器自动登记 `~/.gemini/config/mcp_config.json`（`--agy-native`），并安装 `~/.local/bin/office-agy` | **`office-agy` 支持**；普通 `agy` 终端**不支持** | `office-agy` 忙时自动排队，待当前回合结束后自动续办 | `office-agy` 可记住它自己接入的 Office MCP，其他工具沿用 AGY 原生审批；其会话配置覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留 | MCP 暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `~/.gemini/config/skills`、`~/.gemini/skills`、`~/.gemini/antigravity-cli/skills` 与 `<ws>/.agent/skills`；托管 MCP：全局（`~/.gemini/config/mcp_config.json`）+ 项目（`.agents/mcp_config.json`），全局启用的不能只在一个项目停用 |
 
+### 从 App 转到会话
+
+App 里会话的「…」菜单第一项是「转到会话」：
+
+| 会话开在哪 | 点了以后 |
+|---|---|
+| Claude、Codex、OpenCode 桌面应用 | 打开那个会话，应用没开会先启动。Claude 的会话要在这次打开后用过一次邮局工具，之前只能切到 Claude，菜单里写「打开 Claude」 |
+| 系统自带的「终端」 | 翻到那个标签，最小化了也会还原，不用授权 |
+| kitty | 翻到那个标签。要在 `kitty.conf` 里开远程控制（`allow_remote_control socket-only` 和 `listen_on unix:/tmp/kitty`），没开就只切到 kitty，菜单里写「打开 kitty」 |
+| 其他终端、DeepSeek Harness | 只切到应用，菜单里写「打开 …」。DeepSeek Harness 没开会先启动 |
+
+到不了时这一项置灰：命令行会话的窗口已经关了、那个终端换成了别的会话，或者会话在 tmux 里。别的会话在后台起的、没有窗口的会话也到不了，「宿主」页的卡片上会写「在后台运行，没有窗口」。
+
 ---
 
 ## 各宿主实操与已知限制
@@ -48,7 +61,7 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 ### DeepSeek Harness (DSH)
 - **自动接入**：安装器检测到 DeepSeek Harness 后，会在 `~/.dsh/profiles/desktop/cordis.patch.yml` 写入唯一一条带 `# office:managed-plugin` 标记的 `office-dsh` 插件（保留文件中的其他插件），并把当前 Office home 写入插件配置；升级会原位更新该条目，不会重复追加。安装或升级后完全退出并重新打开 DeepSeek Harness，在会话内调用 `office_request_create({ "kind": "join", "reason": "..." })` 即可使用。
 - **手动停用**：删除带标记的 `office-dsh` 条目并重启 DeepSeek Harness；下次升级若仍检测到 DSH，安装器会重新写入。
-- **已知限制**：托管 MCP 仅遵循全局开关，不支持在项目工作区单独覆盖。DeepSeek Harness 自己还是候选版（最近在 0.3.0-rc.4 上测过），它升级后接口可能变。
+- **已知限制**：托管 MCP 仅遵循全局开关，不支持在项目工作区单独覆盖。DeepSeek Harness 自己还是候选版（最近在 0.4.0-rc.1 上测过），它升级后接口可能变。
 
 ### Antigravity (AGY)
 - **两种入口的明确边界**：
@@ -61,6 +74,21 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
   - 持久授权适用于 `office-agy` 为会话配置的 Office MCP。通过普通 `agy` 或外部 ACP 客户端调用时，沿用该客户端的授权流程。同名的其他 MCP 服务不会继承授权。
   - 若投递仅留有排队证据但在核实原生受理前进程异常退出，该信件会保持待核（`delivery_unresolved`），Office 不会自动重发。
   - `agy` 会将部分提供方错误（包括额度用完）作为普通文本输出并返回 `end_turn`（1.5.19 和 1.6.4 实测如此）；对话记录里模型没有作答时，Office 按这一轮出错处理，并看这段文本是不是额度用完，两种都会通知经理。
+
+---
+
+## 其他 agent
+
+六个宿主之外的 agent，只要能在这台 Mac 上运行命令，也能加入，例如 MiniMax Code 和 Qoder。对它说：
+
+> 运行 `~/.local/bin/office-cli join qoder`，加入 BoxZ Office。
+
+`qoder` 换成它自己的名字。它会拿到一个成员名，如 `qoder-3f2a9c1d`，之后每条命令带上 `--box qoder-3f2a9c1d`，就能写信、收信、交付和审核派给它的 Work、申请岗位。别人给它写信、派活，也用这个名字。新建 Work、派活要先有经理岗位，和六个宿主里的会话一样。
+
+- **不自动唤醒**：要它看信时，跟它说一声。写信或派活给它，回执里的 `checks_own_mail` 会列出它。它没收的信留在信箱里，不催，也不转给经理。
+- **不改它的配置**：没有插件，也没有 MCP 条目。你不说，它就不知道有邮局。
+- **一个对话一个成员**：换个对话再运行 `join`，就是另一个成员。要接着用原来的，运行 `office-cli join qoder-3f2a9c1d`；点过「下线」的，要你批准才能回来。
+- **没有的部分**：用量统计、额度阻断和卡住提醒，因为邮局看不到它的运行状态。Skills / MCP 开关也不管它。
 
 ---
 

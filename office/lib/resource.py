@@ -9,7 +9,7 @@ from copy import copy
 from functools import cache, partial
 from pathlib import Path
 
-from lib import host_discovery, local_mcp, managed_mcp, managed_skills, native_resources
+from lib import host_discovery, local_mcp, managed_mcp, managed_skills, native_resources, shared_tools
 from storage import PROJECT_ARCHIVE_PREFIX, read_workspace_map
 
 # Keep the stored key used by earlier versions. Both directions share the same pending scopes.
@@ -626,6 +626,9 @@ class ResourceOperations:
         if workspace is not None:
             facts, native, _ = native_resources.inventory_facts(workspace, writable, read, installed=installed, paths=paths)
             rows, controls = self._project_skills(Path(workspace), rows, facts, native, installed, writable)
+        # The list of shared tools is Office's own file. It is managed tool by tool, not as one more Skill.
+        listing = native_resources.skill_id((shared_tools.skill_folder(home) / "SKILL.md").resolve())
+        rows, controls = [row for row in rows if row["id"] != listing], {key: value for key, value in controls.items() if key[0] != listing}
         mcp, mcp_controls = managed_mcp.inventory(home, workspace, writable, installed=installed)
         controls.update(mcp_controls)
         mcp.sort(key=lambda row: row["id"])

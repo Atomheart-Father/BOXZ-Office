@@ -9,17 +9,19 @@ import {createOfficeTools, validateArgs} from './office_tools.mjs';
 import {renderToolResult} from './office_result.mjs';
 import {createRoundClient, isTransient, releaseVersion} from './office_round.mjs';
 import {createWakeLoop, hostMonitorStore} from './office_wake_loop.mjs';
-import {hostError, httpStatus, managerGuide, receiptRef, reportSkill, typedSkill, usageEntry} from './office_host.mjs';
+import {hostError, httpStatus, sessionGuide, receiptRef, reportSkill, typedSkill, usageEntry} from './office_host.mjs';
 
 export const name = 'office-dsh';
 export const inject = ['agents', 'sessions', 'sessionPersistence', 'tools', 'systemPrompt'];
 const recordType = 'plugin:office/receipt';
+// DSH 0.4 puts one more prefix on the records of a session made before it.
+const isReceipt = type => type === recordType || type === `plugin:${recordType}`;
 
 export function dshMissingReceiptCandidates(events) {
   const saved = new Set(), missing = new Map();
   let active;
   for (const {type, data} of events) {
-    if (type === recordType) {
+    if (isReceipt(type)) {
       if (data?.harnessRef) saved.add(data.harnessRef);
     } else if (type === 'turn/start') {
       active = Number.isInteger(data?.turn) ? {turn:data.turn, ids:[]} : undefined;
@@ -46,7 +48,7 @@ export function dshOfficeReceipts(events) {
       endings.set(data.turn, {type:'agent_settled', aborted:data.reason.kind !== 'completed'});
     } else if (type === 'turn/start') {
       endings.delete(data?.turn);
-    } else if (type === recordType && data) {
+    } else if (isReceipt(type) && data) {
       const end = !data.done && !data.end && endings.get(data.nativeTurn);
       receipts.push({type:'custom', customType:'office.receipt', data:end ? {...data, end} : data});
     }
@@ -108,7 +110,7 @@ export async function apply(ctx, config) {
   if (temporaryWorker()) return;
   if (!config?.home) throw new Error('Office home must be explicit');
   const appendPluginRecord = await recordWriter();
-  const active = new Map(), newcomers = new Map(), retiring = new Set(), watchers = new Map();
+  const active = new Map(), newcomers = new Map(), retiring = new Set(), watchers = new Map(), registered = new WeakMap();
   let unloading = false;
   const locale = () => resolveLocale(config.home);
   const specs = () => toolSpecs(locale());
@@ -127,6 +129,12 @@ export async function apply(ctx, config) {
         return result;
       },
     });
+  }
+
+  /** Before a new connection registers its own: DSH refuses the same tool name twice in a session. */
+  function unregister(agent) {
+    for (const remove of registered.get(agent) ?? []) remove();
+    registered.delete(agent);
   }
 
   function mount(agent) {
@@ -165,10 +173,13 @@ export async function apply(ctx, config) {
     const client = createRoundClient({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
     const socket = createOfficeSocket({socketPath:endpoint.socketPath, tokenFile:endpoint.tokenFile});
     const office = createOfficeTools({endpoint:endpoint.endpoint, core:socket, locale});
-    for (const spec of specs()) if (spec.name !== joinTool.name) register(agent, spec, args => office.callTool(spec.name,args));
-    const guide = managerGuide(locale);
+    unregister(agent);
+    const removers = [];
+    registered.set(agent, removers);
+    for (const spec of specs()) if (spec.name !== joinTool.name) removers.push(register(agent, spec, args => office.callTool(spec.name,args)));
+    const guide = sessionGuide(locale);
     void guide.ask(socket);
-    agent.ctx.systemPrompt.section({name:'office', order:agent.ctx.systemPrompt.getSectionOrder('MCP_SERVERS'), interpolate:false, text:guide.text});
+    removers.push(agent.ctx.systemPrompt.section({name:'office', order:agent.ctx.systemPrompt.getSectionOrder('MCP_SERVERS'), interpolate:false, text:guide.text}));
     let chain = Promise.resolve(), pendingId = '', completedTurn, turnActive = false;
     const officeTurns = new Map();
     let resumePending = agent.inbox.nextTurn.some(message => message.source?.kind === 'office-mail');
@@ -324,7 +335,7 @@ export async function apply(ctx, config) {
       if (!next.ok || sameEndpoint(item.endpoint, next.endpoint)) return;
       clearInterval(timer);
       watchers.delete(ref);
-      void detach(agent).then(() => attach(agent));
+      detach(agent).then(() => attach(agent)).catch(e => console.error('Office DSH:', e));
     }, 500);
     timer.unref?.();
     watchers.set(ref, timer);
@@ -387,6 +398,6 @@ export async function apply(ctx, config) {
     unloading = true;
     for (const {remove} of newcomers.values()) remove();
     newcomers.clear();
-    for (const item of active.values()) detach(item.agent);
+    for (const item of active.values()) { unregister(item.agent); detach(item.agent); }
   });
 }

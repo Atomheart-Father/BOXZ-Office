@@ -22,7 +22,7 @@ import work_release
 import work_result
 import work_runnable
 from delivery import due as delivery_due
-from lib import backups, managed_skills, watchdog
+from lib import backups, managed_skills, shared_tools, watchdog
 from lib.alerts import AlertOperations
 from lib.binding import BindingOperations
 from lib.fields import BOOL, fields
@@ -53,6 +53,7 @@ CODES = (
     "internal",            # 程序错误：不是请求的问题，重试也没用
     "busy",                # 数据库锁竞争未完成事务，可沿幂等协议重发
     "outcome_unknown",     # 原生文件可能已写入，完成回执尚未确认
+    "shared_tool_failed",  # 共享工具自己没跑成；报错里写着找谁
     # 存储打开阶段的三种拒绝：现役库不是当前 schema / 读不了 / 初始化后校验失败。
     # 它们是"这个家现在不能用"的诚实答案，不该被折成别的类别，也不该让进程崩掉。
     "schema_version_mismatch",
@@ -111,6 +112,8 @@ _OPEN_WORK_OPS = frozenset({"letter.send", "request.create", "coord.respond", "w
 OPEN_WORK_EVERY, OPEN_WAIT_EVERY = 3600, 86400
 #: The answers that let someone start on a job. What their position learned for it comes along.
 _KNOWLEDGE_OPS = frozenset({"work.create", "work.update", "work.get", "work.list", "letter.read"})
+#: Where a session that was already open hears of a shared tool registered since: the opening context, or its next job.
+_SHARED_TOOL_OPS = _KNOWLEDGE_OPS | {"office.context"}
 
 def read_only_request(request, ctx):
     """The read contract has one exception: opening an inbox letter may accept it."""
@@ -466,6 +469,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             beside.append(partial(self._open_work, tc, actor, listing=not ends_step))
         if op == "work.publish" and ends_step:
             beside.append(partial(self._with_knowledge_note, actor))
+        if op in _SHARED_TOOL_OPS and not payload.get("summary"):
+            beside.append(partial(self._with_shared_tools, tc, actor, opening=op == "office.context"))
         if temporary_work or not beside or actor == self._request_user():
             return result
         for add in beside:
@@ -628,6 +633,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         principals = work_result.principals(conn, actor)
         seats = {p: ref for p, ref in self._project_managers(conn, project_ref).items() if p in principals}
         if project_ref is None:
+            if not seats:
+                raise work_business.not_a_manager()
             projects = {ref for ref in seats.values() if not conn.execute(
                 "SELECT 1 FROM meta WHERE k=?", (storage.PROJECT_ARCHIVE_PREFIX + ref,)).fetchone()}
             if len(projects) != 1:
@@ -723,6 +730,27 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             note = position_knowledge.note(conn, position, self._locale_of(self._config(), actor), now, corrected=corrected)
         return {**result, "knowledge_note": note}
 
+    def _with_shared_tools(self, tc, actor, result, *, opening):
+        """The opening context names every shared tool. Later answers name the ones not yet told, each once per session."""
+        binding = (tc["binding_id"], tc["generation"])
+        with self._txn(read_only=True) as conn:
+            tools = shared_tools.visible(conn, actor)
+            maintains = shared_tools.maintained_by(conn, actor) if opening else []
+            told = self._binding_state(conn, binding, "shared_tools").get("told")
+        names = [tool["name"] for tool in tools]
+        fresh = [tool for tool in tools if tool["name"] not in (told or ())]
+        # A host asks for the context again before every run, but keeps what it was first told in its prompt.
+        if told is None or fresh and not opening:
+            with self._txn() as conn:
+                self._save_binding_state(conn, binding, "shared_tools", {"told": sorted({*(told or ()), *names})}, time.time())
+        if opening:
+            return {**result, **({"shared_tools": names} if names else {}), **({"maintains_shared_tools": maintains} if maintains else {})}
+        if not fresh:
+            return result
+        locale = "zh" if self._locale_of(self._config(), actor) == "zh" else "en"
+        listed = shared_tools.TEXT["skill"]["and"][locale].join(f"{tool['name']} ({shared_tools.short(tool['description'])})" for tool in fresh[:8])
+        return {**result, "new_shared_tools": shared_tools.TEXT["session"]["new"][locale].format(tools=listed)}
+
     def _open_work(self, tc, actor, result, *, listing=False):
         """Beside the answer, the Work this person still holds: they say what it waits for while still in the turn,
         instead of Office asking about the silence afterwards.
@@ -795,7 +823,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 if created:
                     work_periodic.configure(self, conn, actor, work_flow._work_row(conn, result["work_ref"]),
                                             recurrence, time.time() if now_ts is None else now_ts)
-                return {**result, "recurrence": recurrence}      # It says who runs it, which the assignee does not.
+                # The recurrence says who runs it, which the assignee does not.
+                return {**self._periodic_receipt(conn, result, temporary), "recurrence": recurrence}
             if created:
                 sent = self._notify_initial_assignment(conn, result, objective, now_ts)
                 if result["state"] == work_flow.WORK_ACTIVE:
@@ -866,7 +895,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                         work_periodic._recipient(self, conn, work, state, at) !=
                         work_periodic._recipient(self, conn, work, periodic, at)):
                     work_periodic.retarget_pending(self, conn, at, work_ref=work_ref)
-                return result
+                return self._periodic_receipt(conn, result, state["settings"]["temporary"])
             if action == "cancel":
                 work_periodic.end(self, conn, work_ref, periodic, at)
             if action == "assign":
@@ -874,7 +903,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 if before["assignee_ref"] != result["assignee"]:
                     work_periodic.clear_active(self, conn, work_ref, periodic)
                     work_periodic.save(conn, work_ref, periodic)
-                    return result
+                    return self._periodic_receipt(conn, result, periodic["settings"]["temporary"])
         if action == "assign" and before["assignee_ref"] != result["assignee"]:
             work_once.retarget_deliveries(self, conn, work_ref, before["assignee_ref"], now_ts)
         if result["state"] == work_runnable.WORK_PLANNED:
@@ -1108,6 +1137,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 result["recurrence"] = work_periodic.view(conn, work_ref, periodic)
                 if result["state"] == "Active" and work_periodic.manage(self, conn, actor, result["project_ref"]):
                     result["available_actions"].append("update:schedule")
+            result.update(self._work_folder(conn, result))
             detailed = summary is True or history
             if detailed or {"manager", "assignee"}.intersection(result["your_roles"]):
                 children, omitted = work_business.collaboration(
@@ -1144,7 +1174,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             return result
 
     def _work_notice_brief(self, conn, actor, work_ref, *, version_only=False):
-        """读派工信时带上开工要用的验收：与开 Work 同一份事实，按读信人此刻的权限取。
+        """读派工信时带上开工要用的验收和文件夹：与开 Work 同一份事实，按读信人此刻的权限取。
         周期异常信只带当前版本：经理下一步多半是暂停或改排期。"""
         try:
             work = work_business.get(conn, actor, work_ref=work_ref, person=self._request_person(conn, actor),
@@ -1152,7 +1182,17 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         except (CoreError, work_flow.ResultRefused):
             return {}
         brief = {"acceptance": work["acceptance"]} if work["acceptance"] and not version_only else {}
+        if not version_only:
+            brief.update(self._work_folder(conn, work))
         return {"work": {"work_ref": work_ref, "work_version": work["version"], **brief}}
+
+    def _work_folder(self, conn, work):
+        """Where the assignee delivers: its session may be open on another folder."""
+        if "assignee" not in work["your_roles"] or work["state"] not in work_runnable.WORK_OPEN:
+            return {}
+        mapping = storage.read_workspace_map(self.home, conn)
+        folders = [folder for scope in work["scope"] if (folder := storage.workspace_folder(mapping, scope))]
+        return {"folder": folders[0] if len(folders) == 1 else folders} if folders else {}
 
     def work_runnable(self, actor, *, unit=None, now_ts=None):
         """这个人此刻还能动手的 Work（与 `work.todo`/看门狗**同一谓词**）。
@@ -1180,6 +1220,10 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 roots = [row["project_ref"]]
         return {scope: max((root for root in roots if self.scope_covers((root,), scope)),
                            key=len, default=None) for scope in scopes}, roots
+
+    def _periodic_receipt(self, conn, result, temporary):
+        """Setting a schedule sends no letter, so say here when its runs will wake nobody."""
+        return result if temporary else {**result, **self._held_units(conn, [result["assignee"]])}
 
     def _record_work_notification(self, conn, actor, op, act_key, result, sent, kind):
         # Keep the receipt with the operation so a lost reply can be fetched without sending again.
@@ -1527,6 +1571,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             from delivery.selection import delivery_projection
             units = [actor, *self._carried_position_units(conn, trusted.get("binding_id"))] if trusted.get("binding_id") else [actor]
             delivery = [{"unit": unit, **delivery_projection(conn, unit)} for unit in dict.fromkeys(units)]
+            if self._checks_own_mail(conn):
+                ctx["checks_own_mail"] = True
         ctx.update({
             "locale": locale,
             "company": company,
@@ -1783,7 +1829,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                                     en="loaded version must be a nonempty string or null", field="version")
                 # W3：这不是"回显"——它就是该绑定**当前代次**的加载事实（`bindings.loaded_version`
                 # 的落点）。键含代次，代次由上面已核的可信 ctx 给，所以旧代次写不进当前。
-                result.update(self._loaded_in_txn(conn, binding, version=version, process_pid=process_pid, now_ts=now_ts))
+                result.update(self._loaded_in_txn(conn, binding, version=version, process_pid=process_pid, native_id=native_id, now_ts=now_ts))
             elif kind == "skill_opened":
                 host = re.match(r"ch-([a-z]+)-", str(ctx.get("channel_lifetime_ref") or ""))
                 record_skill_use(conn, skill, ts=float(ts), host=host and host[1])
@@ -2176,7 +2222,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
     #: 该绑定当前加载版本的持久键（与 `quota` / `native_attempts` 同一个 `binding_state`）。
     LOADED_KEY = "loaded"
 
-    def _loaded_in_txn(self, conn, binding, *, version, process_pid=None, now_ts=None):
+    def _loaded_in_txn(self, conn, binding, *, version, process_pid=None, native_id=None, now_ts=None):
         """记下本绑定**本代次**此刻加载的版本（`host.event(kind="loaded")` 的落点）。
 
         为什么写 `binding_state` 而不是 `due` 或 `bindings` 的新列：前者会被消费掉（一消费事实
@@ -2187,7 +2233,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         at = time.time() if now_ts is None else float(now_ts)
         prev = self.loaded_version(conn, binding[0])
         self._save_binding_state(conn, binding, self.LOADED_KEY, {
-            "version": version, "at": at, "process_pid": process_pid,
+            "version": version, "at": at, "process_pid": process_pid, "native_id": native_id,
             "process_birth": (self._pending_ctx_ctx() or {}).get("observed_process_birth")}, at)
         return {"version": version, "previous": prev["version"],
                 "changed": prev["version"] != version}

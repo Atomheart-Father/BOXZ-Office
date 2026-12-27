@@ -6,10 +6,12 @@ import OfficeClient
 struct ResourcesPage: View {
     @ObservedObject var desk: DeskModel
     @ObservedObject var model: ResourcesModel
+    @ObservedObject var shared: SharedToolsModel
 
     init(desk: DeskModel) {
         self.desk = desk
         model = desk.resources
+        shared = desk.sharedTools
     }
 
     var body: some View {
@@ -18,32 +20,46 @@ struct ResourcesPage: View {
                 HStack(alignment: .bottom, spacing: Theme.statGap) {
                     Stat(value: onCount("skill"), label: tr("已启用 Skill", "Skills enabled"))
                     Stat(value: onCount("mcp"), label: tr("已启用 MCP", "MCP servers enabled"))
+                    if let tools = shared.list.value?.items, !tools.isEmpty {
+                        Stat(value: "\(tools.filter(\.enabled).count)", label: tr("已启用共享工具", "Shared tools enabled"))
+                    }
                 }
             }
             HStack(spacing: 12) {
-                BoxSegments(title: tr("种类", "Kind"), selection: $model.kind, options: [("skill", "Skill"), ("mcp", "MCP")])
+                BoxSegments(title: tr("种类", "Kind"), selection: $model.kind, options: [("skill", "Skill"), ("mcp", "MCP"), ("shared", tr("共享工具", "Shared tools"))])
                 SearchField(prompt: tr("搜索名称或用途", "Search by name or purpose"), text: $model.query)
                 // 点完开关或刷新后的结果。放在这一行的空处，下面的列表不往下跳。
-                Text(model.scanning ? tr("正在检查本机 MCP…", "Checking local MCP servers…") : model.error ?? model.notice ?? "")
-                    .font(Theme.Font.small).foregroundStyle(model.error != nil ? Theme.bad : Theme.ink)
+                Text(outcome).font(Theme.Font.small).foregroundStyle(failed ? Theme.bad : Theme.ink)
                     .lineLimit(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 6) {
-                    Square(); Text(tr("开", "On")).padding(.trailing, 8)
-                    Square(filled: false); Text(tr("关", "Off"))
-                    if hasUnknown {
-                        Square(filled: false, dashed: true, tone: Theme.ink3).padding(.leading, 8); Text(tr("状态未知", "Unknown"))
+                if !showsShared {
+                    HStack(spacing: 6) {
+                        Square(); Text(tr("开", "On")).padding(.trailing, 8)
+                        Square(filled: false); Text(tr("关", "Off"))
+                        if hasUnknown {
+                            Square(filled: false, dashed: true, tone: Theme.ink3).padding(.leading, 8); Text(tr("状态未知", "Unknown"))
+                        }
                     }
+                    .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize().accessibilityHidden(true)
                 }
-                .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize().accessibilityHidden(true)
             }
             .padding(.top, 20).padding(.bottom, 10)
             if model.kind == "mcp" { ScanResult(model: model) }
-            PanelBody(panel: model.inventory) { list in table(list) }
+            if showsShared { SharedToolTable(desk: desk, model: shared, query: model.query) }
+            else { PanelBody(panel: model.inventory) { list in table(list) } }
         }
         .onAppear {
             model.settle()
             model.load()
+            shared.load()
         }
+        .onChange(of: model.kind) { if showsShared { shared.load() } }
+    }
+
+    private var showsShared: Bool { model.kind == "shared" }
+    private var failed: Bool { showsShared ? shared.error != nil : model.error != nil }
+    private var outcome: String {
+        if showsShared { return shared.error ?? shared.notice ?? "" }
+        return model.scanning ? tr("正在检查本机 MCP…", "Checking local MCP servers…") : model.error ?? model.notice ?? ""
     }
 
     private func onCount(_ kind: String) -> String {

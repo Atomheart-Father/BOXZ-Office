@@ -2,7 +2,7 @@
 
 [中文](TOOLS_REFERENCE.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
-All six hosts offer the same 26 public tools, defined in [office_tool_spec.mjs](../ext/office_tool_spec.mjs). `*` marks a required field; each field is described to the model with the tool.
+All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](../ext/office_tool_spec.mjs). `*` marks a required field; each field is described to the model with the tool.
 
 ## Common rules
 
@@ -71,6 +71,20 @@ All six hosts offer the same 26 public tools, defined in [office_tool_spec.mjs](
 | `office_resource_list` | List local Skills and MCP servers. | `project_ref`, `workspace_ref` |
 | `office_resource_set` | Turn a local Skill or MCP server on or off. A project can only turn one off or follow the global setting again, not turn on what is off globally. If told the folder of an archived project was not found, reconnect it and turn it off again. | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
 
+### Shared tools
+
+| Tool | Purpose | Fields |
+|---|---|---|
+| `office_shared_tool_call` | Run a shared tool. Without `name` it lists them. After 45 seconds it gives a `run_id` and a letter brings the result; call again with `run_id` to wait now. | `name`, `args`, `run_id` |
+| `office_shared_tool_register` | Register, update or remove a shared tool. Registering submits a request, and nothing runs before the admin or the user approves it; then Office really runs it with `test_args`, registers it only if that works, and writes to you. An update needs `expected_version` and only the fields that change (`params` always in full); changing `run`, `service` or `params` needs approval again. | `name*`, `description`, `params`, `run`, `service`, `maintainer`, `test_args`, `expected_version`, `remove` |
+
+When registering:
+
+- `run` is one of three: `{command:[program, arguments…], cwd?}`, where `{name}` is replaced by what the caller gave and no shell is involved; `{url, method?}`, which gets the parameters as JSON, or in the URL for GET; `{mcp:[program, arguments…], tool, cwd?}`, whose parameters are read from that server, so leave `params` out.
+- `service` is only for a local service that must be running: `{check, start?, stop?, cwd?}`. `check` is a URL that opens while it runs; Office uses `start` when it does not, and stops it after 15 minutes without use. `stop` is only for a service that something else runs, such as one that starts at login or in Docker: how to stop it. Give `start` with it. One that was already running is never stopped by Office on its own.
+- Files need full paths, in a place that stays. Leave keys out and let the script read them.
+- `maintainer` is the position to turn to when it breaks; leave it out if there is nobody. When it is someone else, Office writes to them.
+
 ## Examples
 
 Deliver, return and deliver again:
@@ -94,21 +108,36 @@ office_work_update({ work_ref: "prj-1/W2", action: "continue", note: "Key receiv
 office_work_update({ work_ref: "prj-1/W2", action: "wait", on: "prj-1/W5" })   // ends by itself when W5 is done
 ```
 
+Register a shared tool, then use it:
+
+```js
+office_shared_tool_register({
+  name: "say", description: "Reads English text aloud and gives back the full path of a wav file",
+  params: { text: { type: "string", description: "The English text to read" }, speed: { type: "number", description: "Speaking speed", default: 1.0 } },
+  run: { command: ["python3", "/path/to/say/say.py", "{text}", "{speed}"] },
+  maintainer: "@app.dev", test_args: { text: "Hello" }
+})
+// Once approved and the trial passes, any session can call it:
+office_shared_tool_call({ name: "say", args: { text: "Your report is ready." } })
+```
+
 ## Command line
 
 The installer places `office-cli` in `~/.local/bin`, and `office-agy` too when `agy` is installed.
 
 ### `office-cli`
 
-One command is one tool call with the same fields. `office-cli --help` lists every command.
+One command is one tool call with the same fields. `office-cli --help` lists every command, and `office-cli help work create` explains each field of one.
 
 ```sh
+office-cli join qoder                      # an agent outside the six hosts joins; see "Other agents" in HOSTS.en.md
+office-cli --box qoder-3f2a9c1d list       # after joining, every command carries the name it was given
 office-cli whoami --include-todo
 office-cli send @qa.seat --subject "Release checklist" --intent request --need "Check it and reply" --body-file note.md
 office-cli --json work get prj-1/W1
 ```
 
-Write objects as JSON (`--create '{"position":{}}'`) and booleans as `--final` or `--enabled=false`.
+Write objects as JSON (`--create '{"position":{}}'`), lists separated by commas, or as a JSON array when an item has a comma of its own, and booleans as `--final` or `--enabled=false`.
 
 ### `office-agy` (Antigravity Interactive Auto-Wake Launcher)
 ```sh

@@ -10,6 +10,7 @@ from delivery.process_observer import births
 from delivery.selection import delivery_projection
 from delivery.worker import quota_state
 from lib.fields import STRING, between, fields, optional
+from lib.host_discovery import HOSTS, checks_own_mail, session_link
 from work_history import USAGE_KEYS, UsageSum, attribute_usage, combine_usage
 from work_release import not_releaser, release_projects
 from work_result import may_read_work, now_text, principals
@@ -280,15 +281,17 @@ class UsageOperations:
                           is_latest=None if version is None or latest is None else version == latest)
             if operator:
                 ref = row["host_session_ref"]
-                prefix, _, native_id = row["binding_id"].partition("-")
-                harness = prefix if ref and native_id == ref and prefix in ("codex", "claude", "opencode", "dsh", "agy") else None
+                own_mail = checks_own_mail(ref)
+                name = row["binding_id"].removesuffix("-" + ref) if ref else ""
+                harness = name if name != row["binding_id"] and (own_mail or name in HOSTS) else None
                 if ref and Path(ref).is_absolute() and Path(ref).suffix == ".jsonl":
                     harness = "pi"
                 position = "@" + row["actor"] if self._is_position_address(conn, row["actor"]) else None
                 if ref and ref not in quota_by_session:
                     quota_by_session[ref] = quota_state(conn, row["binding_id"], row["generation"])
                 delivery = delivery_projection(conn, row["actor"]) if ref else {}
-                window.update(host_session_ref=ref or None, harness=harness, position=position,
+                window.update(host_session_ref=ref or None, harness=harness, position=position, checks_own_mail=own_mail,
+                              link=session_link(harness, ref, state.get("native_id")),
                               delivery_pending=delivery.get("pending"), delivery_automatic=delivery.get("automatic"),
                               delivery_in_flight=delivery.get("in_flight"), delivery_unresolved=delivery.get("unresolved"), quota=quota_by_session.get(ref))
             if state.get("process_birth"):
@@ -296,11 +299,14 @@ class UsageOperations:
             windows.append(window)
         # 报版本的是宿主自己的长驻进程，它不在了就不算。一个进程可以先后或同时带几个会话，以它最后一次上报为准。
         alive, current = births(pid for (pid, _), _ in processes.values()), running_version()
-        loaded = {process: windows[index]["version"] for index, (process, _) in sorted(processes.items(), key=lambda item: item[1][1])}
+        latest_in = {process: windows[index] for index, (process, _) in sorted(processes.items(), key=lambda item: item[1][1])}
         for index, ((pid, born), _) in processes.items() if alive is not None else ():
             running = alive.get(pid) == born
             windows[index]["running"] = running
+            if running and operator:
+                # moved_on：这个进程后来换成了别的会话（同一个终端里 /new、/resume）。
+                windows[index].update(pid=pid, moved_on=latest_in[pid, born]["host_session_ref"] != windows[index]["host_session_ref"])
             if current:
-                version = loaded[pid, born]
+                version = latest_in[pid, born]["version"]
                 windows[index]["outdated"] = running and version not in (None, current) and not same_host_files(version)
         return windows

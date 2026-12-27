@@ -7,20 +7,22 @@ struct MenuRow {
     var checked: Bool?
     var danger = false
     var disabled = false
+    /// 鼠标停在这一行上显示。
+    var help = ""
     let action: () -> Void
 }
 
 /// 点开一张直角纸面菜单。系统菜单改不了字体、圆角和底色，所以自己画；↑↓ 回车 Esc 照常可用。
 struct BoxMenu<Trigger: View>: View {
     let title: String                            // 读屏念的名字
-    let rows: [MenuRow]
+    let rows: () -> [MenuRow]                    // 点开时才算
     @ViewBuilder let trigger: (_ active: Bool) -> Trigger
     @StateObject private var popup = MenuPopup()
     @State private var hover = false
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
-        Button { popup.toggle(rows) } label: { trigger(enabled && (hover || popup.isOpen)).contentShape(Rectangle()) }
+        Button { popup.toggle(rows()) } label: { trigger(enabled && (hover || popup.isOpen)).contentShape(Rectangle()) }
             .buttonStyle(.plain).onHover { hover = $0 }.opacity(enabled ? 1 : 0.45)
             .background(MenuAnchor(popup: popup)).focusRing()
             .accessibilityLabel(title)
@@ -35,9 +37,9 @@ struct BoxPicker<Value: Hashable>: View {
 
     var body: some View {
         let current = options.first { $0.value == selection }?.title ?? ""
-        BoxMenu(title: title + " " + current, rows: options.map { option in
+        BoxMenu(title: title + " " + current, rows: { options.map { option in
             MenuRow(title: option.title, checked: option.value == selection) { selection = option.value }
-        }) { active in
+        } }) { active in
             HStack(spacing: 10) {
                 Text(current).font(Theme.Font.small).lineLimit(1)
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
@@ -100,7 +102,7 @@ struct MenuList: View {
             .background(on ? (r.danger ? Theme.bad : Theme.ink) : .clear, ignoresSafeAreaEdges: [])
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).focusEffectDisabled().disabled(r.disabled).opacity(r.disabled ? 0.45 : 1)
+        .buttonStyle(.plain).focusEffectDisabled().disabled(r.disabled).opacity(r.disabled ? 0.45 : 1).help(r.help)
         .onHover { inside in if inside { focus.index = i } else if focus.index == i { focus.index = nil } }
         .accessibilityAddTraits(r.checked == true ? .isSelected : [])
     }

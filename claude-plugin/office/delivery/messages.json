@@ -119,7 +119,7 @@
     },
     "work_blocked_unmanaged": {
       "subject": "Work 受阻：{work_ref}",
-      "body": "{project_ref} 有受阻的 Work，目前没有经理可以处理（岗位空缺、额度用尽或已暂停收信）。请指定一位经理。",
+      "body": "{project_ref} 有受阻的 Work，目前没有经理可以处理（岗位空缺、额度用尽、已暂停收信，或邮局叫不醒它）。请指定一位经理。",
       "need": "为该项目指定可处理的经理"
     },
     "work_still_blocked": {
@@ -145,7 +145,7 @@
     "request_pending": {
       "subject": "申请待批：{ref}",
       "body": "{applicant} 提交了申请 {ref}。\n{item}：{target}\n理由：{reason}",
-      "need": "批准、拒绝或转交上一级"
+      "need": "由你处理：读完信，批准、拒绝，或拿不准就转交上一级（escalate）"
     },
     "request_how": "\n用 office_request_decide 处理，request_ref={ref}，expected_version={version}。",
     "telegram": {
@@ -173,7 +173,7 @@
       "continue_done": "已通知该会话继续。",
       "pause_done": "已暂停：{works}。",
       "pause_left": "以下 Work 正在等待该会话审核，无法暂停：{works}。",
-      "done": "{ref} 已批准并执行。",
+      "done": "{ref} 已批准。",
       "refused": "{ref} 已拒绝。",
       "pending": "批准已记录。{ref} 仍有其他事项待批。",
       "use_buttons": "请先选择“批准”或“拒绝”。如需说明原因，请回复随后的确认消息。",
@@ -203,7 +203,8 @@
       "broadcast": "全员广播",
       "read_mail": "读取信箱中的指定信件",
       "join": "开通个人信箱",
-      "workspace": "登记工作区目录"
+      "workspace": "登记工作区目录",
+      "shared_tool": "登记或更新共享工具"
     },
     "position_duties": {
       "subject": "岗位职责已更新：@{position}",
@@ -225,6 +226,36 @@
       "subject": "申请{outcome}：{ref}",
       "body": "申请 {ref} {outcome}。你无需再次处理。",
       "need": "无需处理"
+    },
+    "shared_tool_maintainer": {
+      "subject": "你现在是共享工具 {name} 的维护人",
+      "body": "由 {who} 指定。别的会话用它出了问题会写信给你。\n用途：{description}\n怎么跑：{how}\n登记的人：{maker}\n要改怎么跑，用 office_shared_tool_register(name={name}, expected_version={version})。",
+      "need": "不用回复"
+    },
+    "shared_tool_done": {
+      "subject": "{name} 跑完了",
+      "body": "{result}",
+      "need": "接着用这个结果"
+    },
+    "shared_tool_failed": {
+      "subject": "{name} 没跑成",
+      "body": "{result}",
+      "need": "按信里说的处理"
+    },
+    "shared_tool_lost": {
+      "subject": "{name} 没跑完",
+      "body": "邮局重启了，{name} 这次没跑完。还需要就再运行一次。",
+      "need": "还需要就再运行一次"
+    },
+    "shared_tool_registered": {
+      "subject": "{name} 已登记为共享工具",
+      "body": "申请 {run_id} 已批准，试跑通过。\n{result}",
+      "need": "看一眼试跑结果对不对"
+    },
+    "shared_tool_not_registered": {
+      "subject": "{name} 没有登记成",
+      "body": "申请 {run_id} 已批准。{result}",
+      "need": "改好再登记一次"
     }
   },
   "en": {
@@ -236,7 +267,7 @@
     "unspecified_need": "None specified",
     "no_reply_need": "no reply needed",
     "no_reply_join": "; ",
-    "read_instruction": "Read with office_letter_read.",
+    "read_instruction": "First read each one with office_letter_read.",
     "reply_instruction": " To reply, set reply_to to the original letter ID. Leave intent out if you only answer; use request if they must act next.",
     "tool_batch": "Office delivered these letters:",
     "work_assigned": {
@@ -347,7 +378,7 @@
     },
     "work_blocked_unmanaged": {
       "subject": "Work blocked: {work_ref}",
-      "body": "{project_ref} has blocked Work, and no manager is available to handle it (vacant, out of quota or mail paused). Appoint a manager.",
+      "body": "{project_ref} has blocked Work, and no manager is available to handle it (vacant, out of quota, mail paused, or one Office cannot wake). Appoint a manager.",
       "need": "Appoint a manager for this project"
     },
     "work_still_blocked": {
@@ -373,7 +404,7 @@
     "request_pending": {
       "subject": "Request pending: {ref}",
       "body": "{applicant} submitted request {ref}.\n{item}: {target}\nReason: {reason}",
-      "need": "Approve, reject or pass to the next level"
+      "need": "Yours to handle: read it, then approve, refuse or, if unsure, escalate to the next level"
     },
     "request_how": "\nUse office_request_decide with request_ref={ref}, expected_version={version}.",
     "telegram": {
@@ -401,7 +432,7 @@
       "continue_done": "The session has been asked to continue.",
       "pause_done": "Paused: {works}.",
       "pause_left": "Awaiting this session's review, so cannot be paused: {works}.",
-      "done": "{ref} was approved and executed.",
+      "done": "{ref} was approved.",
       "refused": "{ref} was rejected.",
       "pending": "Your approval is recorded. {ref} still has items pending.",
       "use_buttons": "Choose Approve or Reject first. To give a reason, reply to the confirmation message that follows.",
@@ -431,7 +462,8 @@
       "broadcast": "Broadcast to everyone",
       "read_mail": "Read specified letters in a mailbox",
       "join": "Open a personal mailbox",
-      "workspace": "Register a workspace folder"
+      "workspace": "Register a workspace folder",
+      "shared_tool": "Register or update a shared tool"
     },
     "position_duties": {
       "subject": "Duties updated: @{position}",
@@ -453,6 +485,36 @@
       "subject": "Request {outcome}: {ref}",
       "body": "{ref} was {outcome}. No action is needed.",
       "need": "No action needed"
+    },
+    "shared_tool_maintainer": {
+      "subject": "You now maintain the shared tool {name}",
+      "body": "Appointed by {who}. Other sessions will write to you when it breaks.\nWhat it does: {description}\nHow it runs: {how}\nRegistered by: {maker}\nTo change how it runs, use office_shared_tool_register(name={name}, expected_version={version}).",
+      "need": "No reply needed"
+    },
+    "shared_tool_done": {
+      "subject": "{name} has finished",
+      "body": "{result}",
+      "need": "Continue with this result"
+    },
+    "shared_tool_failed": {
+      "subject": "{name} did not work",
+      "body": "{result}",
+      "need": "Do as the letter says"
+    },
+    "shared_tool_lost": {
+      "subject": "{name} did not finish",
+      "body": "Office restarted before {name} finished. Run it again if you still need it.",
+      "need": "Run it again if still needed"
+    },
+    "shared_tool_registered": {
+      "subject": "{name} is now a shared tool",
+      "body": "Request {run_id} was approved and the trial run worked.\n{result}",
+      "need": "Check that the trial result is right"
+    },
+    "shared_tool_not_registered": {
+      "subject": "{name} was not registered",
+      "body": "Request {run_id} was approved. {result}",
+      "need": "Fix it and register it again"
     }
   }
 }

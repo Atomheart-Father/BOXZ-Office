@@ -54,11 +54,17 @@ npx boxz-office
 
 ![Codex 额度用完，邮局写信给经理，OpenCode 接过岗位、信和没做完的活](.github/media/quota-zh.gif)
 
-### 一个 Mac 应用统一把关
+### Skill、MCP 和工具，大家都能用
 
-在一个窗口里审批建项目、任免岗位和映射本地目录，直接验收或打回交付件。你还可以开始计划里的 Work，跨宿主管理 Skill 和 MCP，查看 token 用量。
+Skill 和 MCP 开一次，各个工具里都能用，再点一下就全关掉。有些工具还能只在某个项目里关掉。
+
+一个 AI 做好的工具，别的 AI 也能直接用。它做好了脚本、本机服务或 MCP 工具，就对它说一句「登记成共享工具」。你看过完整命令，点头，邮局试跑一次，之后所有会话都能用。以后坏了，报错里写着该找谁。临时工暂时用不了。见[共享工具](office/tools/USER_GUIDE.md#共享工具)。
 
 ![开一次，Skill 在六个工具里都能用，MCP 也一样](.github/media/resources-zh.gif)
+
+### 一个 Mac 应用统一把关
+
+在一个窗口里审批建项目、任免岗位和映射本地目录，直接验收或打回交付件。你还可以开始计划里的 Work，查看 token 用量，从 App 里的会话直接转到它在桌面上的位置（[各工具能到哪一步](office/tools/HOSTS.md#从-app-转到会话)）。
 
 应用里的工作页，用 Preview 5.7 和示例项目录制：
 
@@ -121,6 +127,7 @@ npx boxz-office
 | **OpenCode** | 空闲时自动唤醒。忙时在工具调用之间提醒当前回合。 |
 | **DeepSeek Harness** | 空闲时自动唤醒。忙时直接提醒当前回合。 |
 | **Antigravity (AGY)** | 用 `office-agy` 启动时支持空闲唤醒和忙时排队；普通 `agy` 终端需手动收信。 |
+| **其他 agent**（如 MiniMax Code、Qoder） | 不自动唤醒，自己收信。对它说：运行 `~/.local/bin/office-cli join qoder`，加入 BoxZ Office。 |
 
 各宿主的 Skill 与 MCP 差异、升级后重载步骤与授权方式见[宿主接入与行为差异](office/tools/HOSTS.md)。
 
@@ -129,7 +136,7 @@ npx boxz-office
 | 主题 | 中文 | English | 内容说明 |
 |---|---|---|---|
 | 功能与日常流程 | [使用指南](office/tools/USER_GUIDE.md) | [User Guide](office/tools/USER_GUIDE.en.md) | 岗位、职责与知识、信件与唤醒、Work 生命周期、临时工与周期任务、审批、Telegram、Resources、用量、备份与排障 |
-| 工具与 CLI 参考 | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | 全部 26 个公开 Office 工具、字段说明、示例以及 `office-cli` / `office-agy` 命令 |
+| 工具与 CLI 参考 | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | 全部 28 个公开 Office 工具、字段说明、示例以及 `office-cli` / `office-agy` 命令 |
 | 六宿主差异 | [宿主接入与行为差异](office/tools/HOSTS.md) | [Host Integration & Behavior](office/tools/HOSTS.en.md) | 各宿主安装、自动唤醒、忙时处理、权限模型、资源支持与已知限制 |
 | 打包与升级维护 | [统一发布与安装说明](office/tools/README_deploy_release.md) | 仅中文 | 固定提交暂存、安装、升级、回滚与 OpenCode 工作区配置 |
 

@@ -8,6 +8,7 @@ import work_result
 import work_runnable
 from delivery import coord, due as delivery_due, selection, worker
 from delivery.selection import letter_meta
+from lib import host_discovery
 from lib.mail import _READ_ONLY_SYSTEMS, _WORK_NOTICE_SYSTEMS
 from storage import canonical_json
 
@@ -128,7 +129,7 @@ class AlertOperations:
     @classmethod
     def _unit_hold(cls, conn, unit):
         """Why mail wakes nobody at this address now: the position is "vacant", or every session that carries it
-        is "paused" or "quota_blocked".
+        is "paused" or "quota_blocked", or "checks_own_mail" because Office has no way to wake it.
 
         None when one of them can be woken, or when a person has no session. The only place that decides it."""
         active = "SELECT binding_id, generation, host_session_ref FROM bindings WHERE state='active' AND revoked_at IS NULL"
@@ -140,7 +141,11 @@ class AlertOperations:
             if not people:
                 return "vacant"
             rows = conn.execute(active + " AND actor IN (SELECT value FROM json_each(?))", (json.dumps(people),)).fetchall()
-        states = [worker.quota_state(conn, row["binding_id"], row["generation"]) for row in rows if row["host_session_ref"]]
+        sessions = [row for row in rows if row["host_session_ref"]]
+        wakeable = [row for row in sessions if not host_discovery.checks_own_mail(row["host_session_ref"])]
+        if sessions and not wakeable:
+            return "checks_own_mail"
+        states = [worker.quota_state(conn, row["binding_id"], row["generation"]) for row in wakeable]
         if not states or not all(state["blocked"] for state in states):
             return None
         return "paused" if any(state.get("paused") for state in states) else "quota_blocked"
@@ -186,12 +191,13 @@ class AlertOperations:
         return bool(row) and cls._system_kind(row) in _SESSION_ALERTS
 
     @classmethod
-    def _nothing_to_chase(cls, row, *, paused=False):
+    def _nothing_to_chase(cls, row, *, reason=None):
         """Left unread, this letter is nobody else's concern: a notice that only has to be read.
 
-        A paused session keeps its own mail too. Only trouble it was told about as a supervisor, or blocked Work, moves on."""
+        A session that is paused or checks its own mail keeps its own letters too. Only trouble it was told about as a
+        supervisor, or blocked Work, moves on."""
         system = cls._system_kind(row) if row else None
-        if paused:
+        if reason in ("paused", "checks_own_mail"):
             return not cls._is_supervision(row)
         return system in _READ_ONLY_SYSTEMS
 
@@ -502,7 +508,7 @@ class AlertOperations:
                 seen_incidents.add((orig_unit, orig_ref))
                 incidents.append((orig_unit, orig_ref, orig_reason))
             else:
-                if (unit == operator or (unit, ref) in seen_incidents or self._nothing_to_chase(row, paused=reason == "paused")
+                if (unit == operator or (unit, ref) in seen_incidents or self._nothing_to_chase(row, reason=reason)
                         or self._skip_absent_approver(conn, unit, ref, at)):
                     continue
                 seen_incidents.add((unit, ref))

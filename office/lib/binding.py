@@ -2,6 +2,8 @@
 
 from contextlib import nullcontext
 
+from lib import host_discovery
+
 
 class BindingOperations:
     """Identity facts of the controlled entry, on Core's transaction primitives."""
@@ -49,7 +51,9 @@ class BindingOperations:
                                  f"binding {ctx['binding_id']!r} 未登记（受控入口才能登记 Binding）", en=f"binding {ctx['binding_id']!r} is not registered (only a controlled entry registers a Binding)",
                                  binding_id=ctx["binding_id"])
         if row["state"] != "active" or row["revoked_at"] is not None:
-            raise self.CoreError("forbidden", "这个会话已经下线。用 office_request_create(kind=join, reason=…) 申请回来，批准后再试", en="This session is offline. Ask to come back with office_request_create(kind=join, reason=…), then retry once approved",
+            back = (f"office-cli join {ctx['binding_id']}" if host_discovery.checks_own_mail(row["host_session_ref"])
+                    else "office_request_create(kind=join, reason=…)")
+            raise self.CoreError("forbidden", f"这个会话已经下线。用 {back} 申请回来，批准后再试", en=f"This session is offline. Ask to come back with {back}, then retry once approved",
                                  binding_id=ctx["binding_id"])
         if row["actor"] != ctx["actor"]:
             raise self.CoreError("unauthorized_attempt",

@@ -76,16 +76,7 @@ struct ResourceDrawer: View {
         let files = Set(paths).filter { !$0.isEmpty }.sorted()
         if !files.isEmpty {
             Sec(title: item.kind == "mcp" ? tr("配置位置", "Configured in") : tr("文件位置", "Location"))
-            ForEach(files, id: \.self) { path in
-                HStack(spacing: 10) {
-                    Text((path as NSString).abbreviatingWithTildeInPath).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(path)
-                    Spacer(minLength: 8)
-                    LineButton(tr("在访达中显示", "Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
-                        .font(Theme.Font.small)
-                }
-                .frame(minHeight: 28)
-            }
+            ForEach(files, id: \.self) { FileLine(path: $0) }
         }
     }
 
@@ -165,14 +156,36 @@ struct ResourceOutcome: View {
 
     var body: some View {
         if let about = model.about, about == id || about == model.entry(id, name: name)?.id, let line = model.error ?? model.notice {
-            VStack(alignment: .leading, spacing: 0) {
-                Rule(color: Theme.ink)
-                Text(line).font(Theme.Font.small).foregroundStyle(model.error != nil ? Theme.bad : Theme.ink2)
-                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 24).padding(.vertical, 14)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading).background(Theme.paper)
+            OutcomeBar(line: line, failed: model.error != nil)
         }
+    }
+}
+
+struct OutcomeBar: View {
+    let line: String
+    let failed: Bool
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rule(color: Theme.ink)
+            Text(line).font(Theme.Font.small).foregroundStyle(failed ? Theme.bad : Theme.ink2)
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 24).padding(.vertical, 14)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).background(Theme.paper)
+    }
+}
+
+struct FileLine: View {
+    let path: String
+    var body: some View {
+        HStack(spacing: 10) {
+            Text((path as NSString).abbreviatingWithTildeInPath).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(path)
+            Spacer(minLength: 8)
+            LineButton(tr("在访达中显示", "Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+                .font(Theme.Font.small)
+        }
+        .frame(minHeight: 28)
     }
 }
 

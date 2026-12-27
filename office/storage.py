@@ -27,6 +27,16 @@ _ADDED_COLUMNS = {
     ("round_ref", "content_version"): "ALTER TABLE round_ref ADD COLUMN content_version INTEGER",
     ("position_holders", "manager"): "ALTER TABLE position_holders ADD COLUMN manager INTEGER",
 }
+#: Tables newer than the base schema, added in the same way. A table written into SCHEMA instead would make every
+#: existing database look foreign, and Office would refuse to start on it.
+_ADDED_TABLES = (
+    # Tools that sessions made for each other (`lib/shared_tools.py`). A removed one keeps its row, so its version goes on.
+    """CREATE TABLE IF NOT EXISTS shared_tools(
+  name TEXT PRIMARY KEY, version INTEGER NOT NULL, spec_json TEXT NOT NULL, maintainer TEXT,
+  registered_by TEXT NOT NULL, registered_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1, off_json TEXT NOT NULL DEFAULT '[]', used_json TEXT NOT NULL DEFAULT '{}',
+  removed_at TEXT)""",
+)
 PROJECT_ARCHIVE_PREFIX = "project.archived:"
 HOST_EVENT_RETENTION = 7 * 24 * 60 * 60
 _HOST_EVENT_FLOOR_KEY = "host_progress_floor"
@@ -218,6 +228,23 @@ def read_workspace_map(home, conn=None):
     finally:
         if own:
             conn.close()
+
+
+def workspace_folder(mapping, scope):
+    """一个交付范围 → 本机上那个工作目录（`None` = 没映射）。
+
+    范围可以带子目录（`repo/app`）而映射只登记到仓库根（`repo`）：那就取**最长的已映射祖先**
+    再把剩余段接上去。登记根**就是** `workspace-map` 里那个范围自己（它可以是仓库的子目录，
+    也可以是另一个仓库）—— 所以这里不拼仓库根。
+    """
+    name = str(scope or "").strip("/")
+    while name:
+        hit = mapping.get(name)
+        if isinstance(hit, str) and hit.strip():
+            return str(Path(hit) / "" if name == str(scope or "").strip("/")
+                       else Path(hit) / str(scope).strip("/")[len(name) + 1:])
+        name = name.rsplit("/", 1)[0] if "/" in name else ""
+    return None
 
 
 def workspace_set(conn, ref, path, now_ts=None):
@@ -875,6 +902,8 @@ class Storage:
         conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            for definition in _ADDED_TABLES:
+                conn.execute(definition)
             for (table, column), definition in _ADDED_COLUMNS.items():
                 if not _has_column(conn, table, column):
                     conn.execute(definition)

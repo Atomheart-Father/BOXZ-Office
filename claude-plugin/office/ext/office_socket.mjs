@@ -23,10 +23,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { normLocale } from "./office_tool_spec.mjs";
 
 const REPLY_TIMEOUT_MS = 15000;
-// Resource operations really can take 16–20s on a cold scan/apply. Give only those two
-// operations a longer wire budget; every ordinary request still fails fast at 15s.
+// Resource operations really can take 16–20s on a cold scan/apply, and a shared tool is waited for up to 45s.
+// Give only those a longer wire budget; every ordinary request still fails fast at 15s.
 const SLOW_REPLY_TIMEOUT_MS = 65000;
-const SLOW_REPLY_OPS = new Set(["resource.visibility", "resource.mcp_scan"]);
+const SLOW_REPLY_OPS = new Set(["resource.visibility", "resource.mcp_scan", "shared_tool.call", "shared_tool.register", "shared_tool.list"]);
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 const replyDecoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -313,7 +313,7 @@ export function openControlledEndpoint({ home, box, descriptor, envDescriptor } 
 		return { ok: false, error: "endpoint_untrusted", sent: false,
 			message: `The Office endpoint ${path} is missing ${missing.join(", ")}.` };
 	}
-	if (box && d.actor !== box) {
+	if (box && ![d.actor, d.bindingId].includes(box)) {
 		return { ok: false, error: "endpoint_actor_mismatch", sent: false,
 			message: `The Office endpoint belongs to ${d.actor}, not ${box}.` };
 	}

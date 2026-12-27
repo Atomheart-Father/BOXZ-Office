@@ -79,7 +79,7 @@ struct LaunchScript {
             }
         case .resources:
             let parts = p[1].components(separatedBy: "+")
-            if parts.contains("mcp") { desk.resources.kind = "mcp" }
+            for kind in ["mcp", "shared"] where parts.contains(kind) { desk.resources.kind = kind }
             if parts.contains("open") { (desk.resources.unusedOpen, desk.resources.offOpen) = (true, true) }
             if let q = parts.first(where: { $0.hasPrefix("q=") }) { desk.resources.query = String(q.dropFirst(2)) }
         case .org: desk.unassignedOpen = p[1] == "unassigned"
@@ -102,6 +102,7 @@ struct LaunchScript {
             desk.showsLetter = parts.count > 1 ? parts[1] : ""
             desk.openSeat(parts[0], mail: parts.count > 1)
         case ("resource", let name): desk.drawer = desk.resources.entry("", name: name).map { .resource($0.id, name: name) }
+        case ("shared", let name): desk.drawer = .sharedTool(name)
         default: break
         }
     }

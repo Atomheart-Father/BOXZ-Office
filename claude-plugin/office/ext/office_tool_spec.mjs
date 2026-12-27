@@ -110,7 +110,7 @@ export const OFFICE_TOOLS = [
 			replaces: S("要换掉的待审终稿编号。", "Your pending final submission that this replaces."),
 			final: B("true 正式交付，否则只存稿。", "true delivers; otherwise only a draft is saved."),
 			cycle: I("周期 Work 来信里的轮次。", "Run number from the recurring Work letter.", { minimum: 1 }),
-			issue: B("这一轮有异常，立刻叫经理。", "This run found a problem: wake the manager."),
+			issue: B("周期 Work 才填：这一轮有异常，立刻叫经理。", "Recurring Work only: this run found a problem, wake the manager."),
 		}, ["work_ref"]),
 	write("office_work_review", "work.review",
 		"按 Work 的要求判断这份提交。已有的证据直接用，重点查实质风险。复审先看上次的问题和这次的改动。只为影响交付的问题退回，并写清怎么复查。",
@@ -301,6 +301,30 @@ export const OFFICE_TOOLS = [
 			project_ref: PROJECT,
 			workspace_ref: S("只管这个工作区。", "Only this workspace."),
 		}, ["resource_id", "host", "enabled", "expected_enabled"]),
+	write("office_shared_tool_call", "shared_tool.call",
+		"运行一个共享工具：各会话做好、登记给大家用的脚本、本地服务或 MCP 工具。有哪些、怎么填、坏了找谁，看 office-shared-tools 这个 Skill；什么都不填则列出全部。",
+		"Run a shared tool: a script, local service or MCP tool that a session registered for everyone. The office-shared-tools Skill says which there are, their parameters and who to turn to; with nothing filled in, this lists them.", {
+			name: S("工具名。", "Its name."),
+			args: loose("它的参数，{参数名:值}。文件写完整路径。", "Its parameters as {name:value}. Write files as full paths."),
+			run_id: S("还在跑时，用上次给的编号等结果。", "To wait for a run that is still going: the number you were given."),
+		}),
+	write("office_shared_tool_register", "shared_tool.register",
+		"把你做好、别的会话也用得上的脚本、本地服务或 MCP 工具登记给大家用。登记就是提交申请，管理员或用户批准之前什么都不跑；批准后邮局用 test_args 真跑一次，跑通马上所有会话都能用，结果来信。更新时同一个 name 加 expected_version，只填要改的。",
+		"Register a script, local service or MCP tool you made that other sessions could use too. This is the request itself: nothing runs until the admin or the user approves it. Then Office really runs it with test_args; if that works every session can use it, and a letter tells you. To update one, give the same name with expected_version and only what changes.", {
+			name: S("小写字母、数字、短横线或下划线，如 say。", "Lowercase letters, digits, hyphens or underscores, e.g. say."),
+			description: S("一句话：能做什么，给回什么。", "One sentence: what it does and what it gives back."),
+			params: loose("{参数名:{type,description,default?,optional?,enum?}}，没有就不填；MCP 的不用填。",
+				"{name:{type,description,default?,optional?,enum?}}. Omit if there are none, and for an MCP tool."),
+			run: loose("三选一：{command:[程序,参数…],cwd?}，参数里写 {参数名}，结果打印出来，产出文件就打印完整路径；{url,method?}，参数按 JSON 发；{mcp:[程序,参数…],tool,cwd?}。文件写完整路径，放在长期保留的位置；密钥让脚本自己读。",
+				"One of: {command:[program,arguments…],cwd?}, with {name} where a parameter goes; print the result, or the full path of a file it makes. {url,method?}, which gets the parameters as JSON. {mcp:[program,arguments…],tool,cwd?}. Files need full paths in a place that stays; let the script read any key itself."),
+			service: loose("要先开着的本地服务才填：{check:开着时能打开的网址,start:[程序,参数…],stop?,cwd?}。没开时邮局会启动它。服务归别的程序管时，stop 写怎么停。",
+				"Only if a local service must be running: {check:a URL that opens while it runs,start:[program,arguments…],stop?,cwd?}. Office starts it when it is down. If something else runs the service, stop is how to stop it."),
+			maintainer: S("坏了找哪个岗位，自己或专门看着它的别人（登记好时邮局会告诉它）。没人管就不填。",
+				"The position to turn to when it breaks: you, or someone else who looks after it (Office tells them when it is registered). Omit if nobody does."),
+			test_args: loose("试跑用的参数，也会作为例子给别人看。", "Arguments for the trial run, also shown to others as the example."),
+			expected_version: I("更新或删除时填现在的版本。", "To update or remove: its current version.", { minimum: 1 }),
+			remove: B("不要了就填 true。", "true removes it."),
+		}, ["name"]),
 ];
 
 export const TOOL_NAMES = OFFICE_TOOLS.map((t) => t.name);
@@ -323,7 +347,11 @@ function localize(node, idx) {
 export const toolSpecs = (locale = DEFAULT_LOCALE) => OFFICE_TOOLS.map((t) => localize(t, index(locale)));
 
 const MANAGER = ["你是邮局里的经理 %s。", "You are a manager in Office: %s. "];
-const IF_MANAGER = ["经理看这里：", "For managers: "];
+// A host may open before anyone can tell whose session it is. Recording the first task brings the rest.
+const IF_MANAGER = [
+	"如果你是邮局里的经理：用户要改、要查、要做的每件事，哪怕很小，都先用 office_work_create 记下来，再动手。",
+	"If you are a manager in Office: record every task the user gives you, even a small fix, with office_work_create before you start on it.",
+];
 const WORKFLOW = [
 	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、再跑一轮、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。2. 再动手。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。周期检查等人决定时可暂停。",
 	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, another run, a fix, or a change they ask for after seeing the result goes under the big Work it serves, even a finished one, so anyone can later see what each step was for. If it is not on the list, find it with office_work_list(query). Use new for a new thing they want. Use planned=true for what must wait. 2. Do the task. %h3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. A returned delivery is fixed on the same Work. Pause recurring checks while waiting for a decision.",
@@ -331,20 +359,37 @@ const WORKFLOW = [
 
 // Which jobs to hand to a temporary worker. Said only when the user has set one up: %m is its model.
 const HELP = [
-	"帮手有两种。临时工（小 Work 的 assignee 填 temporary）用的是用户专门为这类活选的模型，现在是 %m，用户在 App 里也看得到进展。凡是写清楚就能单独做的活都交给它：调研、审查或独立评审、从很多文件或网页里收集事实、跑检查或反复跑。你自己的子代理花的是你自己的额度，留给要用到这段对话、要用你自己的工具（比如浏览器）、或者下一步马上要等结果的活。几分钟能做完的自己做。互不相干的一次派几件，派出去的不用自己再做，没别的事就结束本轮，结果会叫醒你。",
-	"Help comes in two kinds. A temporary worker (a small Work with assignee=temporary) runs on the model the user picked for such jobs, now %m, and the user can follow it in the App. Use it for any job you can describe on its own: research, an audit or independent review, collecting facts from many files or pages, running or repeating checks. Your own subagent spends the same quota as you. It is for a job that needs this conversation, your own tools such as the browser, or an answer before your next step. Do yourself what takes a few minutes. Send independent jobs together and leave that part to them. With nothing else to do, end the turn; the result wakes you. ",
+	"帮手有两种。临时工（小 Work 的 assignee 填 temporary）用的是用户专门为这类活选的模型，现在是 %m，用户在 App 里也看得到进展。凡是写清楚就能单独做的活都交给它：调研、审查或独立评审、从很多文件或网页里收集事实、跑检查或反复跑。你自己的子代理花的是你自己的额度，留给要用到这段对话、要用你自己的工具（比如浏览器）、或者下一步马上要等结果的活。几分钟能做完的自己做。互不相干的一次派几件，派出去的不用自己再做，%r",
+	"Help comes in two kinds. A temporary worker (a small Work with assignee=temporary) runs on the model the user picked for such jobs, now %m, and the user can follow it in the App. Use it for any job you can describe on its own: research, an audit or independent review, collecting facts from many files or pages, running or repeating checks. Your own subagent spends the same quota as you. It is for a job that needs this conversation, your own tools such as the browser, or an answer before your next step. Do yourself what takes a few minutes. Send independent jobs together and leave that part to them. %r",
 ];
-const NAMED_IN_WHOAMI = ["office_whoami 的 temporary_worker（没有这一项就是没设临时工，不要派）", "the one office_whoami shows as temporary_worker (if it shows none, there is no temporary worker)"];
 
-const workflow = (idx, model) => WORKFLOW[idx].replace("%h", () => model ? HELP[idx].replace("%m", () => model) : "");
+const RESULT = ["没别的事就结束本轮，结果会叫醒你。", "With nothing else to do, end the turn; the result wakes you. "];
+// One that joined with `office-cli join` is never woken.
+const OWN_MAIL = ["邮局叫不醒你，结果要自己收信看。", "Office cannot wake you: check your letters for the result. "];
+
+const workflow = (idx, model, ownMail) => WORKFLOW[idx].replace("%h", () => model
+	? HELP[idx].replace("%m", () => model).replace("%r", () => (ownMail ? OWN_MAIL : RESULT)[idx]) : "");
+
+// What other sessions made and this one can use. Named here, explained in the Skill. Claude keeps 2,048 characters of all this.
+const SHARED = ["\n这台 Mac 上还有共享工具：%s。要用它们，或用户想让别的会话、别的项目也能用你做的东西，先看 office-shared-tools 这个 Skill。", "\nThis Mac also has shared tools: %s. To use one, or when the user wants other sessions or projects to use something you made, read the office-shared-tools Skill first."];
+const NAMES_LIMIT = 150;
+
+function sharedTools(idx, names) {
+	if (!names?.length) return "";
+	const shown = names.filter((_, i) => names.slice(0, i + 1).join(", ").length <= NAMES_LIMIT);
+	return SHARED[idx].replace("%s", () => shown.join(", ") + (shown.length < names.length ? "…" : ""));
+}
 
 /** The guidance for someone Office knows to be a manager, or "" for anyone else. Naming the position is what makes it followed. */
 export function managerInstructions(locale, context) {
 	const idx = index(locale);
 	const seats = context?.capabilities?.management ? context.positions.map((p) => "@" + p.role).join(", ") : "";
-	return seats && MANAGER[idx].replace("%s", seats) + workflow(idx, context.temporary_worker);
+	return seats && MANAGER[idx].replace("%s", seats) + workflow(idx, context.temporary_worker, context.checks_own_mail);
 }
 
-/** The same for a host that tells the model once at startup, when Office may not know the session yet. */
-export const startupInstructions = (locale, context) =>
-	managerInstructions(locale, context) || IF_MANAGER[index(locale)] + workflow(index(locale), NAMED_IN_WHOAMI[index(locale)]);
+/** What a session Office knows is told in its prompt: how a manager works, and which shared tools there are. */
+export const sessionInstructions = (locale, context) =>
+	(managerInstructions(locale, context) + sharedTools(index(locale), context?.shared_tools)).trim();
+
+/** The same for a host that tells the model once at startup. No context means Office could not say whose session this is. */
+export const startupInstructions = (locale, context) => context ? sessionInstructions(locale, context) : IF_MANAGER[index(locale)];

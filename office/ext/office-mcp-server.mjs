@@ -2,7 +2,7 @@
 // The MCP server for hosts that only take MCP tools (Claude, Codex, AGY). Tools, calls, results and the wire
 // are the shared modules; identity comes from the endpoint Office issued to this session.
 
-import { OFFICE_TOOLS, startupInstructions, toolSpecs } from "../ext/office_tool_spec.mjs";
+import { managerInstructions, OFFICE_TOOLS, startupInstructions, toolSpecs } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
 import { officeNotRunning, renderToolResult } from "../ext/office_result.mjs";
 import { claudeSessionRef, isReconnectRefusal, openSession, requestJoin, resolveLocale, sameEndpoint, splitFlags, temporaryWorker } from "../ext/office_socket.mjs";
@@ -47,9 +47,10 @@ function connect(ref) {
 	return session;
 }
 
-function joinEntry(args, home, ref) {
-	const invalid = validateArgs(joinTool, args);
-	return invalid || requestJoin(home, { surface, ref }, args.reason);
+/** Someone who joins may be made a manager next. Hearing the rule now as well makes it hold once they are. */
+async function joinEntry(args, home, ref) {
+	const res = validateArgs(joinTool, args) || await requestJoin(home, { surface, ref }, args.reason);
+	return res?.ok === false ? res : { ...res, manager_guide: startupInstructions(locale()) };
 }
 
 /** MCP protocol mapping (backend spec §3.1): business refusal is `isError`, malformed input is not. */
@@ -68,7 +69,8 @@ const CLAUDE_IN_VIEW = new Set(["office_work_create", "office_letter_read", "off
 
 // These replace, remove or end something that was there. Every other write adds to the record.
 const CLAUDE_OVERWRITES = new Set(["office_work_update", "office_position_update",
-	"office_position_knowledge_update", "office_request_decide", "office_resource_set", "office_letter_revise"]);
+	"office_position_knowledge_update", "office_request_decide", "office_resource_set", "office_letter_revise",
+	"office_shared_tool_register"]);
 
 function mcpTool(spec) {
 	const tool = { name: spec.name, description: spec.description, inputSchema: spec.parameters };
@@ -96,23 +98,45 @@ function startupRef() {
 	return /\sresume\s.*?\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/.exec(parent.stdout ?? "")?.[1];
 }
 
-/** A manager is told so at once. Anything slow or absent is skipped. */
+// Sessions that have read how a manager works. The opening tells a manager Office already knows; one appointed later,
+// or one the host could not name in time, reads it with the first answer that lets it start on a job.
+const guided = new Set();
+
+/** Who Office says this session is: {} for one that has not joined, undefined when nobody can tell yet. */
 async function startupContext() {
-	const ref = surface && startupRef();
-	const core = ref && connect(ref).core;
-	return core ? askContext(core) : undefined;
+	const ref = surface ? startupRef() : "";
+	if (surface && !ref) return undefined;
+	const { core, problem } = connect(ref);
+	if (!core) return ["not_connected", "registered_pending"].includes(problem.state) ? {} : undefined;
+	const context = await askContext(core);
+	if (managerInstructions(locale(), context)) guided.add(ref);
+	return context?.positions ? context : undefined;
+}
+
+const STARTS_A_JOB = new Set(["office_whoami", "office_letter_read", "office_work_create", "office_work_get",
+	"office_work_list", "office_work_update"]);
+
+async function withGuide(ref, core, name, res) {
+	if (!res || res.ok === false || !STARTS_A_JOB.has(name) || guided.has(ref)) return res;
+	guided.add(ref);
+	const guide = managerInstructions(locale(), name === "office_whoami" ? res : await askContext(core));
+	if (guide) return { ...res, manager_guide: guide };
+	guided.delete(ref);
+	return res;
 }
 
 async function handle(msg) {
 	const { id, method, params } = msg;
 	switch (method) {
-		case "initialize":
+		case "initialize": {
+			const instructions = temporaryWorker() ? "" : startupInstructions(locale(), await startupContext());
 			return {
 				protocolVersion: "2024-11-05",
 				capabilities: { tools: { listChanged: false } },
 				serverInfo: { name: "office-tools", version: "1.1.0" },
-				...(temporaryWorker() ? {} : { instructions: startupInstructions(locale(), await startupContext()) }),
+				...(instructions && { instructions }),
 			};
+		}
 		case "tools/list": {
 			// Capabilities are unknown before the first whoami, so the table is the honest full set:
 			// hiding a management entry would hide it forever (no listChanged), and authorization is
@@ -151,12 +175,14 @@ async function handle(msg) {
 			if (surface && !joinFallback && res?.ok !== false && !activeSession.loaded) {
 				try {
 					activeSession.loading ??= activeSession.core.handle({op: "host.event", kind: "loaded",
-						ts: Date.now() / 1000, version: loadedVersion, act_key: `mcp:loaded:${randomUUID()}`})
+						ts: Date.now() / 1000, version: loadedVersion, act_key: `mcp:loaded:${randomUUID()}`,
+						// Claude Desktop opens a session by an ID of its own. A run started from that session's shell inherits it.
+						native_id: surface === "claude" && !process.env.CLAUDE_CODE_CHILD_SESSION ? process.env.CLAUDE_CODE_HOST_SESSION_ID : undefined})
 						.then(result => { if (result?.ok === true) activeSession.loaded = true; }).finally(() => { activeSession.loading = null; });
 					await activeSession.loading;
 				} catch { /* a failed observation must not replace the business result */ }
 			}
-			return toolResult(res);
+			return toolResult(await withGuide(surface ? ref : "", activeSession.core, name, res));
 		}
 		case "ping":
 			return {};

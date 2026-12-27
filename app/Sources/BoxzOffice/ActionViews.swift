@@ -176,6 +176,7 @@ enum Labels {
         case "deactivate": tr("归档个人信箱", "Archive personal mailbox")
         case "read_mail": tr("读取信件", "Read mail")
         case "broadcast": tr("全员广播", "Broadcast")
+        case "shared_tool": tr("共享工具", "Shared tool")
         default: k
         }
     }
@@ -242,12 +243,25 @@ private struct RequestRow: View {
             let target = r.target == r.applicant ? nil : r.target
             let position = r.position == r.target ? nil : r.position
             // Who asks, for whom, for which position. A session asking to join is named as on the hosts page.
-            let names = [r.applicant, target].compactMap { $0 }.map(desk.seatName) + (position.map { ["@" + $0] } ?? [])
+            // Whoever holds the position it asks about already goes by its name, so it is said once.
+            let names = ([r.applicant, target].compactMap { $0 }.map(desk.seatName) + (position.map { ["@" + $0] } ?? []))
+                .reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } }
             Text(r.kind == "join" ? hostName(r.applicant.components(separatedBy: "-").first) + " · " + r.applicant.suffix(6)
                  : names.joined(separator: " → "))
                 .font(Theme.Font.bodyBold).lineLimit(2)
             if !r.reason.isEmpty { Text(r.reason).font(Theme.Font.f14).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true) }
             if !r.details.isEmpty { Text(r.details.joined(separator: " · ")).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
+            if !r.facts.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(r.facts.enumerated()), id: \.offset) { _, fact in
+                        Labelled(label: fact.label) {
+                            Text(verbatim: fact.value).font(fact.code ? Theme.Font.mono : Theme.Font.small).lineSpacing(3)
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
             requestParameters(r)
             if let body = r.body { FoldingText(text: body).padding(.vertical, 4) }
             if canApprove {

@@ -1,0 +1,382 @@
+{
+ "say": {
+  "description_required": {
+   "zh": "description 要写一句话：能做什么、给回什么。",
+   "en": "description needs one sentence: what it does and what it gives back."
+  },
+  "description_long": {
+   "zh": "description 最多 {limit} 个字，现在 {count} 个。细节写进参数说明。",
+   "en": "description can have {limit} characters at most; this has {count}. Put details in the parameter descriptions."
+  },
+  "params_shape": {
+   "zh": "params 写成 {{参数名:{{type,description,default}}}}，参数名用字母、数字、下划线。",
+   "en": "Write params as {{name:{{type,description,default}}}}. Names use letters, digits and underscores."
+  },
+  "param_type": {
+   "zh": "参数 {name} 的 type 只能是：{types}。",
+   "en": "The type of parameter {name} must be one of: {types}."
+  },
+  "param_description": {
+   "zh": "参数 {name} 要有 description，别的会话靠它知道填什么。",
+   "en": "Parameter {name} needs a description; other sessions rely on it to know what to put there."
+  },
+  "needs_script": {
+   "zh": "{what} 里有管道、重定向、变量这类要 shell 才认的写法。把它写进一个脚本文件，再登记那个脚本。",
+   "en": "{what} uses pipes, redirection or variables, which need a shell. Put it in a script file and register that script."
+  },
+  "command_shape": {
+   "zh": "{what} 写成数组：[程序, 参数…]，例如 [\"python3\", \"/path/to/say.py\", \"{{text}}\"]。",
+   "en": "Write {what} as a list: [program, arguments…], for example [\"python3\", \"/path/to/say.py\", \"{{text}}\"]."
+  },
+  "full_path": {
+   "zh": "{path} 要写完整路径，或者填 cwd。",
+   "en": "Write the full path of {path}, or give cwd."
+  },
+  "stop_alone": {
+   "zh": "service.stop 要和 service.start 一起写，不然停了就开不回来。",
+   "en": "Give service.stop together with service.start; otherwise it could be stopped but not started again."
+  },
+  "no_program": {
+   "zh": "这台 Mac 上找不到程序 {program}，或它不能执行。写完整路径，并确认有执行权限。",
+   "en": "The program {program} was not found on this Mac or cannot be executed. Give its full path and check that it is executable."
+  },
+  "secret": {
+   "zh": "{what} 里像是有密钥。别写进登记里：让脚本自己从原来的地方读，再登记那个脚本。",
+   "en": "{what} seems to hold a key. Do not register keys: let a script read it from where it is kept, and register that script."
+  },
+  "no_folder": {
+   "zh": "cwd 要填一个存在的文件夹的完整路径：{path}",
+   "en": "cwd must be the full path of an existing folder: {path}"
+  },
+  "temporary_place": {
+   "zh": "{path} 在临时文件夹、缓存或临时工作区里，会被清掉。先复制到长期保留的位置，比如你的项目里，再登记复制出来的那份。",
+   "en": "{path} is in a temporary folder, a cache or a temporary worktree and will be cleared. Copy it somewhere that stays, such as your project, and register the copy."
+  },
+  "url_shape": {
+   "zh": "{what} 要填完整网址，如 http://127.0.0.1:8188/health。",
+   "en": "{what} needs a full URL, such as http://127.0.0.1:8188/health."
+  },
+  "object_shape": {
+   "zh": "{what} 要写成对象，可填：{known}。",
+   "en": "{what} must be an object with: {known}."
+  },
+  "unknown_fields": {
+   "zh": "{what} 里不认识：{extra}。可填：{known}。",
+   "en": "{what} has unknown fields: {extra}. It takes: {known}."
+  },
+  "run_shape": {
+   "zh": "run 三选一：{{command:[程序,参数…]}}、{{url,method}}、{{mcp:[程序,参数…],tool}}。",
+   "en": "run takes exactly one of {{command:[program,arguments…]}}, {{url,method}}, {{mcp:[program,arguments…],tool}}."
+  },
+  "mcp_tool": {
+   "zh": "run.tool 要填那个 MCP 服务器里的工具名。",
+   "en": "run.tool must name the tool in that MCP server."
+  },
+  "param_unused": {
+   "zh": "参数 {name} 没有用到。在 run.command 里写上 {{{name}}}，或去掉这个参数。",
+   "en": "Parameter {name} is not used. Put {{{name}}} in run.command, or drop the parameter."
+  },
+  "arg_type": {
+   "zh": "参数 {name} 要是 {type}。",
+   "en": "Parameter {name} must be a {type}."
+  },
+  "arg_choice": {
+   "zh": "参数 {name} 只能是：{choices}。",
+   "en": "Parameter {name} must be one of: {choices}."
+  },
+  "args_shape": {
+   "zh": "args 要写成对象。它的参数：\n{table}",
+   "en": "args must be an object. Its parameters:\n{table}"
+  },
+  "args_unknown": {
+   "zh": "没有这个参数：{names}。它的参数：\n{table}",
+   "en": "No such parameter: {names}. Its parameters:\n{table}"
+  },
+  "args_missing": {
+   "zh": "缺参数：{names}。它的参数：\n{table}",
+   "en": "Missing: {names}. Its parameters:\n{table}"
+  },
+  "no_run": {
+   "zh": "没有 {run_id} 这次运行：隔了一天以上，或邮局重启过。重新运行一次。",
+   "en": "There is no run {run_id}: it is more than a day old, or Office restarted. Run the tool again."
+  },
+  "no_tool": {
+   "zh": "没有叫 {name} 的共享工具。现有：{names}。",
+   "en": "There is no shared tool called {name}. There are: {names}."
+  },
+  "off": {
+   "zh": "{name} 被用户在 App 里关掉了，现在不能用，也不能重新登记。要用就请用户打开。",
+   "en": "The user turned {name} off in the App, so it cannot be used or registered again. Ask the user to turn it on if it is needed."
+  },
+  "off_here": {
+   "zh": "{name} 在你的项目里被用户关掉了。要用就请用户打开。",
+   "en": "The user turned {name} off for your project. Ask the user to turn it on if it is needed."
+  },
+  "no_output": {
+   "zh": "跑完了，没有输出。",
+   "en": "It finished without output."
+  },
+  "stopped": {
+   "zh": "{name} 这次没跑完：用户在邮局 App 里停了它，不是坏了。还要用就先问用户。",
+   "en": "{name} did not finish: the user stopped it in the Office App. It is not broken. Ask the user before you run it again."
+  },
+  "restarted": {
+   "zh": "邮局重启了，{name} 这次没跑完。还需要就再运行一次。",
+   "en": "Office restarted before {name} finished. Run it again if you still need it."
+  },
+  "last_ok": {
+   "zh": "上次跑成：{at}。",
+   "en": "It last worked on {at}. "
+  },
+  "failed": {
+   "zh": "{name} 没跑成：{error}\n先看是不是参数填错了。",
+   "en": "{name} did not work: {error}\nCheck your arguments first."
+  },
+  "still_running": {
+   "zh": "还在跑。去做别的，或结束这一轮，跑完邮局写信告诉你。要现在等，就用 run_id={run_id} 再调一次。",
+   "en": "Still running. Do something else or end the turn; Office writes to you when it is done. To wait for it now, call again with run_id={run_id}."
+  },
+  "no_maintainer": {
+   "zh": "没有 {who} 这个岗位或会话。填现有的岗位，没人管就不填。",
+   "en": "There is no position or session {who}. Name an existing position, or leave it out if nobody looks after it."
+  },
+  "taken": {
+   "zh": "已经有一个 {name} 了，维护人：{who}。内容：{now}\n是另一个东西就换个名字；要更新这一条，填 expected_version={version}，只写要改的几项。",
+   "en": "There already is a {name}, maintained by {who}: {now}\nIf yours is something else, use another name. To update this one, give expected_version={version} and only the fields that change."
+  },
+  "stale": {
+   "zh": "{name} 刚被别人改过，现在是第 {version} 版：{now}\n看过再决定要不要改，填 expected_version={version}。",
+   "en": "{name} has just been changed and is now version {version}: {now}\nLook at it first, then change it with expected_version={version} if that is still needed."
+  },
+  "not_yours": {
+   "zh": "{name} 由 @{who} 维护，要改就写信给它。",
+   "en": "{name} is maintained by @{who}. Write to them about a change."
+  },
+  "name_shape": {
+   "zh": "name 用小写字母、数字、短横线或下划线，最多 40 个，如 say、image-generate。",
+   "en": "name uses lowercase letters, digits, hyphens or underscores, up to 40, such as say or image-generate."
+  },
+  "fields_missing": {
+   "zh": "第一次登记还要填：{names}。",
+   "en": "A first registration also needs: {names}."
+  },
+  "test_args": {
+   "zh": "要用 test_args 试跑一次，填一组真能跑通的参数。{why}",
+   "en": "test_args is needed for a trial run: give arguments that really work. {why_en}"
+  },
+  "trial_failed": {
+   "zh": "没有登记：试跑没通过。{error}\n改好再登记；怎么跑没变就不用再批。邮局在后台运行它，读不到你这个会话的环境变量和当前文件夹。",
+   "en": "Not registered: the trial run failed. {error}\nFix it and register again; no new approval is needed unless the way it runs changes. Office runs it in the background, without your session's environment variables or current folder."
+  },
+  "registered": {
+   "zh": "登记好了，所有会话现在就能用。看一下 trial 里的结果对不对。",
+   "en": "Registered. Every session can use it now. Check that the result in trial is right."
+  },
+  "updated": {
+   "zh": "已更新，所有会话马上用新的。",
+   "en": "Updated. Every session uses the new one from now on."
+  },
+  "the_user": {
+   "zh": "用户",
+   "en": "the user"
+  },
+  "service_was_on": {
+   "zh": "它的服务登记时已经开着，start 这条命令没有试到。",
+   "en": "Its service was already running, so the start command was not tried."
+  },
+  "service_left": {
+   "zh": "start 把服务交给了别的程序，邮局停不了它，会一直占着内存。写服务本身的命令，或用 stop 写明怎么停，邮局才能在没人用时停掉它。",
+   "en": "start hands the service to another program, so Office cannot stop it and it keeps its memory. Give the service's own command, or say in stop how to stop it, and Office stops it when nobody uses it."
+  },
+  "trial_lost": {
+   "zh": "没有登记：试跑时邮局重启了。用同样的内容再登记一次，不用再批。",
+   "en": "Not registered: Office restarted during the trial run. Register it again with the same content; no new approval is needed."
+  },
+  "asked": {
+   "zh": "还没登记。已提交申请 {ref}，等{who}批准。批准后邮局自动试跑，跑通就登记，结果写信告诉你。先做别的，或结束这一轮。",
+   "en": "Not registered yet. Request {ref} is waiting for approval by {who}. Once approved, Office tries it, registers it if it works, and writes to you with the result. Do something else or end the turn."
+  },
+  "in_the_app": {
+   "zh": "用户（在邮局 App 右上角）",
+   "en": "the user (top right in the Office App)"
+  }
+ },
+ "ask": {
+  "command": {
+   "zh": "命令",
+   "en": "Command"
+  },
+  "url": {
+   "zh": "请求",
+   "en": "Request"
+  },
+  "mcp": {
+   "zh": "MCP 服务器",
+   "en": "MCP server"
+  },
+  "tool": {
+   "zh": "MCP 工具",
+   "en": "MCP tool"
+  },
+  "cwd": {
+   "zh": "运行文件夹",
+   "en": "Runs in"
+  },
+  "check": {
+   "zh": "本地服务",
+   "en": "Local service"
+  },
+  "start": {
+   "zh": "启动服务",
+   "en": "Start service"
+  },
+  "stop": {
+   "zh": "停止服务",
+   "en": "Stop service"
+  },
+  "service_cwd": {
+   "zh": "服务文件夹",
+   "en": "Service runs in"
+  },
+  "params": {
+   "zh": "参数",
+   "en": "Parameters"
+  },
+  "example": {
+   "zh": "试跑参数",
+   "en": "Trial run with"
+  },
+  "maintainer": {
+   "zh": "维护人",
+   "en": "Maintainer"
+  },
+  "update": {
+   "zh": "更新",
+   "en": "Update"
+  },
+  "version": {
+   "zh": "现在是第 {version} 版",
+   "en": "Now at version {version}"
+  },
+  "now": {
+   "zh": "现在的{what}",
+   "en": "{what} now"
+  },
+  "after": {
+   "zh": "改后的{what}",
+   "en": "{what} after"
+  },
+  "check_it": {
+   "zh": "批准后邮局马上试跑，跑通就给所有会话用。先打开它运行的脚本，看清它做什么、参数会传到哪里。然后三选一，办完这份申请：\n- approve：没问题。\n- refuse：有问题，写明原因。\n- escalate：看不到它到底跑什么（比如网上的包）、拿不准，或该由用户决定，写明哪里拿不准。这样只是把它送到用户的 App 里，不等于批准；只在聊天里问，用户在 App 里看不到这份申请。",
+   "en": "Once approved, Office tries it at once and, if it works, gives it to every session. First open the script it runs and see what it does and where the parameters go. Then finish this request with one of three answers:\n- approve: it is fine.\n- refuse: something is wrong; give the reason.\n- escalate: you cannot see what it really runs (a package from the internet, say), you are unsure, or the user should decide; say what is unclear. This only puts it in the user's App and approves nothing; if you just ask in this chat, the request does not show there."
+  }
+ },
+ "turn_to": {
+  "ok": {
+   "zh": "它由同一个邮局里的 @{who} 维护，你不说它不知道坏了：用 office_letter_send 告诉它，附上你填的参数和上面的报错。",
+   "en": "@{who}, a colleague in this Office, maintains it and will not know it broke unless you say so: tell them with office_letter_send, with your arguments and the error above."
+  },
+  "you": {
+   "zh": "它归你维护，是这样跑的：{how}\n修好后，要改怎么跑就用 office_shared_tool_register(name={name}, expected_version={version}) 更新。",
+   "en": "You maintain it. It runs like this: {how}\nOnce fixed, update it with office_shared_tool_register(name={name}, expected_version={version}) if the way it runs changes."
+  },
+  "vacant": {
+   "zh": "维护它的岗位 @{who} 现在没人。它是这样跑的：{how}\n能修就修，修好用 office_shared_tool_register(name={name}, expected_version={version}) 更新；修不了就告诉用户。",
+   "en": "@{who}, the position that maintains it, has nobody in it now. It runs like this: {how}\nFix it if you can and update it with office_shared_tool_register(name={name}, expected_version={version}); otherwise tell the user."
+  },
+  "none": {
+   "zh": "没有人维护它。它是这样跑的：{how}\n能修就修，修好用 office_shared_tool_register(name={name}, expected_version={version}) 更新；修不了就告诉用户。",
+   "en": "Nobody maintains it. It runs like this: {how}\nFix it if you can and update it with office_shared_tool_register(name={name}, expected_version={version}); otherwise tell the user."
+  },
+  "gone": {
+   "zh": "没有人维护它。它是这样跑的：{how}\n能修就修，修好用 office_shared_tool_register(name={name}, expected_version={version}) 更新；修不了就告诉用户。",
+   "en": "Nobody maintains it. It runs like this: {how}\nFix it if you can and update it with office_shared_tool_register(name={name}, expected_version={version}); otherwise tell the user."
+  }
+ },
+ "skill": {
+  "description": {
+   "zh": "这台 Mac 上各会话共享的工具：{names}。要用其中一个时看这里。用户想让别的会话或别的项目也能用你做的脚本、本地服务或 MCP 工具时，也先看这里。",
+   "en": "Tools that sessions on this Mac share: {names}. Read this to use one, and also whenever the user wants other sessions or projects to be able to use a script, local service or MCP tool you made."
+  },
+  "description_none": {
+   "zh": "把你做好的脚本、本地服务或 MCP 工具登记成共享工具，这台 Mac 上别的会话就都能直接用。用户想让别的会话或别的项目也能用某个东西时，先看这里。",
+   "en": "Register a script, local service or MCP tool you made as a shared tool, so that every other session on this Mac can use it. Read this whenever the user wants other sessions or projects to be able to use something."
+  },
+  "none": {
+   "zh": "现在还没有登记过。",
+   "en": "None are registered yet."
+  },
+  "intro": {
+   "zh": "# 共享工具\n\n各会话做好、大家都能用的工具。用 `office_shared_tool_call` 运行，填 name 和 args；文件写完整路径。没开着的服务会自动启动，坏了时报错里会写找谁。\n\n没有 `office_shared_tool_call` 的话（比如你是临时工），就在结果里写明要用哪个、填什么参数，由派活的人来跑。\n\n这个文件由邮局自动生成，改了会被覆盖。",
+   "en": "# Shared tools\n\nTools that one session made and every session can use. Run one with `office_shared_tool_call`, giving name and args; write files as full paths. A service that is not running is started for you, and an error says who to turn to.\n\nIf you do not have `office_shared_tool_call` (a temporary worker, for example), say in your result which tool is needed and with what arguments, so that whoever gave you the job can run it.\n\nOffice writes this file itself; edits are overwritten."
+  },
+  "no_params": {
+   "zh": "- 没有参数",
+   "en": "- No parameters"
+  },
+  "required": {
+   "zh": "必填",
+   "en": "required"
+  },
+  "optional": {
+   "zh": "可不填",
+   "en": "optional"
+  },
+  "default": {
+   "zh": "默认 {value}",
+   "en": "default {value}"
+  },
+  "choices": {
+   "zh": "，可选 {values}",
+   "en": ", one of {values}"
+  },
+  "colon": {
+   "zh": "：",
+   "en": ": "
+  },
+  "and": {
+   "zh": "、",
+   "en": ", "
+  },
+  "example": {
+   "zh": "- 例子：args={args}",
+   "en": "- Example: args={args}"
+  },
+  "made_by": {
+   "zh": "- 登记：{who}，{at}，第 {version} 版",
+   "en": "- Registered by {who} on {at}, version {version}"
+  },
+  "off_in": {
+   "zh": "- 这些项目里不能用：{projects}",
+   "en": "- Off in these projects: {projects}"
+  },
+  "guide": {
+   "zh": "## 登记一个新的\n\n你做的脚本、本地服务或 MCP 工具，别的会话也要用，就用 `office_shared_tool_register` 登记；只留下文件路径，别的会话不会知道。登记就是提交申请：送给管理员或用户批，批准之前什么都不会跑，所以直接登记就行。批准后邮局真跑一次，跑通了所有会话马上能用，结果来信告诉你。只用一次的不用登记。\n\n```\noffice_shared_tool_register(\n  name=\"say\",\n  description=\"把英文文字读成语音，给回 wav 文件的完整路径\",\n  params={\"text\": {\"type\": \"string\", \"description\": \"要读的英文\"},\n          \"speed\": {\"type\": \"number\", \"description\": \"语速\", \"default\": 1.0}},\n  run={\"command\": [\"python3\", \"/path/to/say/say.py\", \"{text}\", \"{speed}\"]},\n  maintainer=\"@app.dev\",\n  test_args={\"text\": \"Hello\"})\n```\n\n- **run** 三选一：\n  - `{command:[程序, 参数…]}`：`{参数名}` 会换成调用者填的值。不经过 shell，要管道或变量就写成脚本。结果打印出来；产出文件就打印它的完整路径。\n  - `{url, method}`：参数作为 JSON 发过去，GET 则放在网址后面。\n  - `{mcp:[程序, 参数…], tool}`：现成 MCP 服务器里的一个工具，params 不用写。\n- **service**：要先开着的本地服务才填，`{check, start:[程序, 参数…], stop, cwd}`。check 是开着时能打开的网址；没开时邮局用 start 启动，15 分钟没人用就停掉。start 写服务本身的命令。服务归系统或 Docker 这类程序管时（比如开机自启的），start 和 stop 写它们的启动、停止命令；本来就开着的，邮局不会自己去停。\n- **文件**写完整路径。在临时文件夹、缓存或临时工作区里的会被清掉：先复制到你的项目里（比如 tools/），登记复制出来的那份，不用问放哪。\n- **密钥**不写进来：放在只有用户能读、不进 git 的文件里，让脚本去读。邮局在后台运行它，读不到你的环境变量。\n- **maintainer**：坏了找哪个岗位。可以是你，也可以是专门看着它的别人；填了别人，登记好时邮局会告诉它。坏了不会自动通知，由用的人写信。没人管就不填。\n- **test_args**：批准后邮局用它真跑一次，跑通了才登记。\n\n## 更新或删掉\n\n用同一个 name 再登记，填 `expected_version`（上面写着现在是第几版），只写要改的几项，没写的保持原样；params 要改就整份写全。改 run、service、params 要再批准一次，改别的马上生效。不要了就填 `remove=true`。你是维护人或登记的人，或者它没有维护人，就直接改；别人维护的，写信给它。",
+   "en": "## Registering a new one\n\nIf you made a script, a local service or an MCP tool that other sessions need too, register it with `office_shared_tool_register`; they never learn of a file path you only mention. Registering is the request itself: it goes to the admin or the user to approve and nothing runs before that, so just register. Once approved, Office really runs it; if that works every session can use it at once, and a letter tells you. Something needed only once is not registered.\n\n```\noffice_shared_tool_register(\n  name=\"say\",\n  description=\"Reads English text aloud and gives back the full path of a wav file\",\n  params={\"text\": {\"type\": \"string\", \"description\": \"The English text to read\"},\n          \"speed\": {\"type\": \"number\", \"description\": \"Speaking speed\", \"default\": 1.0}},\n  run={\"command\": [\"python3\", \"/path/to/say/say.py\", \"{text}\", \"{speed}\"]},\n  maintainer=\"@app.dev\",\n  test_args={\"text\": \"Hello\"})\n```\n\n- **run**, one of three:\n  - `{command:[program, arguments…]}`: `{name}` is replaced by what the caller gave. No shell is involved, so put pipes or variables in a script. Print the result; for a file, print its full path.\n  - `{url, method}`: the parameters are sent as JSON, or in the URL for GET.\n  - `{mcp:[program, arguments…], tool}`: one tool of an MCP server. Leave params out.\n- **service**: only for a local service that must be running, `{check, start:[program, arguments…], stop, cwd}`. check is a URL that opens while it runs; Office uses start when it does not, and stops the service once nobody has used it for 15 minutes. Give the service's own command in start. If something else runs the service, such as launchd at login or Docker, give its commands to start and to stop it; one that was already running is never stopped by Office on its own.\n- **Files** need full paths. A temporary folder, a cache or a temporary worktree gets cleared: copy the file into your project first (tools/, for example) and register the copy, without asking where to put it.\n- **Keys** are not registered: keep a key in a file that only the user can read and git ignores, and let the script read it. Office runs it in the background, without your environment variables.\n- **maintainer**: the position to turn to when it breaks. It can be you, or someone else who looks after it; Office tells them once it is registered. Nobody is told when it breaks: whoever uses it writes to them. Leave it out if there is nobody.\n- **test_args**: once approved, Office really runs it with these, and registers it only if that works.\n\n## Updating or removing\n\nRegister the same name again with `expected_version` (its version is listed above) and only the fields that change; the rest stays as it is, and params are written in full. A change to run, service or params needs approval again; the rest applies at once. Give `remove=true` when it is no longer needed. If you maintain it or registered it, or nobody maintains it, change it yourself; otherwise write to its maintainer."
+  },
+  "keeper": {
+   "ok": {
+    "zh": "- 维护人：@{who}",
+    "en": "- Maintainer: @{who}"
+   },
+   "vacant": {
+    "zh": "- 维护人：@{who}，现在没人在岗",
+    "en": "- Maintainer: @{who}, a position with nobody in it now"
+   },
+   "gone": {
+    "zh": "- 维护人：没有",
+    "en": "- Maintainer: none"
+   },
+   "none": {
+    "zh": "- 维护人：没有",
+    "en": "- Maintainer: none"
+   }
+  }
+ },
+ "session": {
+  "new": {
+   "zh": "可用的共享工具：{tools}。用 office_shared_tool_call 运行，参数看 office-shared-tools 这个 Skill。",
+   "en": "Shared tools you can use: {tools}. Run them with office_shared_tool_call; the office-shared-tools Skill lists their parameters."
+  }
+ }
+}

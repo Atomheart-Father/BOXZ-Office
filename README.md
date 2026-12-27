@@ -54,11 +54,17 @@ When a session fails, runs out of quota or stops with Work unfinished, or a lett
 
 ![Codex reaches its usage limit, Office writes to the manager, and OpenCode takes over the role with its letters and unfinished job](.github/media/quota-en.gif)
 
-### One Mac app for oversight
+### Skills, MCP servers and tools that every agent can use
 
-Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, manage shared Skills and MCP servers across hosts, and inspect token usage.
+Turn a Skill or an MCP server on once for all your tools, and off again with one click. Some tools also let you turn one off for a single project.
+
+A tool one agent makes, the others can use too. Ask the agent that made a script, a local service or an MCP tool to register it as a shared tool. You see the exact command and approve it, Office tries it once, and then any session can run it. If it breaks later, the error says who to ask. Temporary workers can't use shared tools yet. See [Shared tools](office/tools/USER_GUIDE.en.md#shared-tools).
 
 ![One switch turns a Skill on in all six tools, and another does the same for an MCP server](.github/media/resources-en.gif)
+
+### One Mac app for oversight
+
+Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, inspect token usage, and go from a session in the app to that session on your desktop ([how far each tool lets you go](office/tools/HOSTS.en.md#go-to-a-session-from-the-app)).
 
 The Work page of the app, recorded on Preview 5.7 with a sample project:
 
@@ -121,6 +127,7 @@ Each host keeps its own model settings, interface, and native permission prompts
 | **OpenCode** | Wakes when idle. If busy, nudges the active turn between tool calls. |
 | **DeepSeek Harness** | Wakes when idle. If busy, nudges the active turn. |
 | **Antigravity (AGY)** | Wakes when idle and queues while busy via `office-agy`. Plain `agy` terminals check mail manually. |
+| **Any other agent** (MiniMax Code, Qoder and so on) | Never woken; it checks its own mail. Tell it: run `~/.local/bin/office-cli join qoder` to join BoxZ Office. |
 
 See [Host Integration & Behavior](office/tools/HOSTS.en.md) for Skills and MCP support, reload steps after upgrades, and authorization details.
 
@@ -129,7 +136,7 @@ See [Host Integration & Behavior](office/tools/HOSTS.en.md) for Skills and MCP s
 | Topic | English | 中文 | What it covers |
 |---|---|---|---|
 | Features & workflows | [User Guide](office/tools/USER_GUIDE.en.md) | [使用指南](office/tools/USER_GUIDE.md) | Roles, duties and knowledge, mail and wake, Work lifecycle, temporary and recurring work, approvals, Telegram, Resources, usage, backup, and troubleshooting |
-| Tools & CLI reference | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | All 26 public Office tools, field schemas, examples, and `office-cli` / `office-agy` commands |
+| Tools & CLI reference | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | All 28 public Office tools, field schemas, examples, and `office-cli` / `office-agy` commands |
 | Six-host matrix | [Host Integration & Behavior](office/tools/HOSTS.en.md) | [宿主接入与行为差异](office/tools/HOSTS.md) | Host installation, auto-wake, busy-turn handling, permissions, resource support, and host limits |
 | Packaging & upgrades | (Chinese only) | [统一发布与安装说明](office/tools/README_deploy_release.md) | Immutable-commit staging, installation, upgrades, rollback, and OpenCode workspace setup |
 

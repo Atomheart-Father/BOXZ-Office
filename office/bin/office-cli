@@ -4,11 +4,13 @@
 //
 // Exit codes: 0 ok, 2 refused, 3 not connected (nothing was sent), 4 unknown (do not retry blindly).
 
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { OFFICE_TOOLS } from "../ext/office_tool_spec.mjs";
+import { dirname } from "node:path";
+import { managerInstructions, OFFICE_TOOLS, toolSpecs } from "../ext/office_tool_spec.mjs";
 import { createOfficeTools, validateArgs } from "../ext/office_tools.mjs";
 import { outcomeOf, exitCodeOf, renderToolResult, OUTCOMES } from "../ext/office_result.mjs";
-import { openSession, splitFlags } from "../ext/office_socket.mjs";
+import { openSession, requestJoin, resolveLocale, splitFlags } from "../ext/office_socket.mjs";
 import { installPiHome } from "../ext/office_pi_install.mjs";
 import { installOpenCode } from "../ext/office_opencode_install.mjs";
 import { installCodexMonitor } from "../ext/office_codex_install.mjs";
@@ -17,12 +19,15 @@ import { installCodexMonitor } from "../ext/office_codex_install.mjs";
 //  This is argv shape only. Every field name, type and `required` comes from the tool's schema.
 const VERBS = {
 	whoami: { tool: "office_whoami", positional: [] },
-	lookup: { tool: "office_lookup", positional: [] },
+	lookup: { tool: "office_lookup", positional: ["query"] },
 	"coord respond": { tool: "office_coord_respond", positional: ["item", "choice"] },
 	"request create": { tool: "office_request_create", positional: ["kind", "target"] },
 	"request list": { tool: "office_request_list", positional: [] },
 	"request decide": { tool: "office_request_decide", positional: ["request_ref", "decision"] },
-	"handover return": { tool: "office_position_update", positional: ["position"], fixed: { action: "return" } },
+	"position profile": { tool: "office_position_profile", positional: ["position"] },
+	"position update": { tool: "office_position_update", positional: ["position", "action"] },
+	"knowledge read": { tool: "office_position_knowledge_read", positional: ["position"] },
+	"knowledge update": { tool: "office_position_knowledge_update", positional: ["position", "action"] },
 	"identity join": { name: "identity join", op: "identity.join", positional: ["session_ref"],
 		parameters: { properties: { session_ref: { type: "string" }, surface: { type: "string" } },
 			required: ["session_ref"], additionalProperties: false } },
@@ -43,10 +48,14 @@ const VERBS = {
 	"work review": { tool: "office_work_review", positional: ["work_ref"] },
 	"resources list": { tool: "office_resource_list", positional: [] },
 	"resources set": { tool: "office_resource_set", positional: ["resource_id", "host"] },
+	"shared-tool call": { tool: "office_shared_tool_call", positional: ["name"] },
+	"shared-tool register": { tool: "office_shared_tool_register", positional: ["name"] },
 };
 
-//: Verbs this program answers itself: no tool, no wire, no session.
+//: Verbs this program answers itself, for someone who has no session yet.
 const LOCAL_VERBS = {
+	join: "<name>: join Office under your tool's name, such as qoder; with the full name it gave you before, come back as the same member",
+	"help <command>": "what a command does and what each field means",
 	"install codex-hooks": "[--home DIR]: install the Codex status hooks",
 	"install opencode": "[--home DIR]: install or upgrade the OpenCode plugin",
 	"install pi": "--home DIR: install or upgrade the Pi extension",
@@ -62,10 +71,12 @@ const BY_NAME = Object.fromEntries(OFFICE_TOOLS.map((t) => [t.name, t]));
  * `VERBS` and the field names from each tool's own schema, so the only prose left is the header.
  */
 function usage() {
-	const lines = [`office-cli [--home DIR] [--box BOX] [--descriptor FILE] [--json] [--locale zh|en]`, ""];
+	const lines = ["First time here: office-cli join <the name of your tool>, for example office-cli join qoder.",
+		"It gives you a name. Add --box <that name> to every other command.", "",
+		"office-cli [--home DIR] [--box BOX] [--descriptor FILE] [--json] [--locale zh|en]", ""];
 	const width = Math.max(...Object.keys(VERBS).map((v) => v.length));
 	for (const [verb, spec] of Object.entries(VERBS)) {
-		const props = Object.keys((BY_NAME[spec.tool] ?? spec).parameters?.properties ?? {});
+		const props = Object.keys((BY_NAME[spec.tool] ?? spec).parameters?.properties ?? {}).filter((p) => !(p in (spec.fixed ?? {})));
 		const free = spec.positional.filter((p) => !props.includes(p));
 		const shown = [...spec.positional, ...props.filter((p) => !spec.positional.includes(p))];
 		const flags = shown.map((f) => (spec.positional.includes(f) || free.includes(f)
@@ -76,11 +87,75 @@ function usage() {
 		lines.push(`  ${verb.padEnd(width)}  ${flags.join(" ")}`.trimEnd());
 	}
 	const lw = Math.max(...Object.keys(LOCAL_VERBS).map((v) => v.length));
-	lines.push("", "Local (no wire, no session):");
+	lines.push("", "Without joining first:");
 	for (const [verb, what] of Object.entries(LOCAL_VERBS))
 		lines.push(`  ${verb.padEnd(lw)}  ${what}`);
-	lines.push("", "Identity is never an argument: it comes from the controlled endpoint the host delivered.");
 	return lines.join("\n");
+}
+
+//: A session remembers the version it read; every command here starts afresh, so it has to be given.
+const WORK_VERSION = {
+	zh: "work_version，派活的信和 work get 里都写着。work publish 一定要填；work update 改目标或验收、schedule、cancel 时填。",
+	en: "work_version, shown in the letter that assigned the Work and by work get. Always needed for work publish, and for work update when it changes the objective or acceptance, schedules or cancels.",
+};
+
+/** One command in full, in the words of the tool it calls. */
+function explain(verb, locale) {
+	const { tool, positional, fixed = {} } = VERBS[verb];
+	const spec = toolSpecs(locale).find(({ name }) => name === tool);
+	if (!spec) return usage();
+	const { properties = {}, required = [] } = spec.parameters;
+	const about = (name, field) => name === "expected_version" && tool.startsWith("office_work_")
+		? WORK_VERSION[locale === "en" ? "en" : "zh"] : field.description ?? "";
+	return [`office-cli ${verb}`, spec.description, "", ...Object.entries(properties).filter(([name]) => !(name in fixed)).map(([name, field]) =>
+		`  ${positional.includes(name) ? `<${name}>` : `--${name.replace(/_/g, "-")}`}${required.includes(name) ? " *" : ""}  ${about(name, field)}`.trimEnd())].join("\n");
+}
+
+/** The commands we print must run as printed: a new Mac does not look in ~/.local/bin. */
+const asTyped = (text) => (process.env.PATH ?? "").split(":").includes(dirname(process.argv[1]))
+	? text : text.replaceAll("office-cli ", `${process.argv[1]} `);
+const NOT_JOINED = {
+	zh: "没说你是谁。加入过就带上你的名字：office-cli --box <名字> …；还没加入，先运行 office-cli join <你这个工具的名字>，例如 office-cli join qoder。",
+	en: "Office does not know who you are. If you have joined, add your name: office-cli --box <name> ... If not, run office-cli join <the name of your tool> first, for example office-cli join qoder.",
+};
+const JOINED = {
+	zh: (box) => `你已加入邮局，名字是 ${box}。不用再运行 join，再运行会多出一个成员。之后每条命令都带上 --box ${box}：
+  office-cli --box ${box} whoami --include-todo    你的岗位和待办
+  office-cli --box ${box} list                     收信，再用 read <letter_id> 看一封
+  office-cli --box ${box} send <收件人> …           写信，用 lookup 查收件人
+  office-cli --box ${box} work get <编号>           看派给你的 Work，做完用 work publish 交付
+只有项目的经理能建 Work、派活。用户让你管项目时，用 request create 申请经理岗位，批准后再看一次 whoami。
+邮局叫不醒你：用户让你看信时，或者开始、做完一件事时，自己收一次。
+全部命令：office-cli help。一条命令怎么填：office-cli help work publish`,
+	en: (box) => `You have joined Office as ${box}. Do not run join again: that makes another member. Add --box ${box} to every command from now on:
+  office-cli --box ${box} whoami --include-todo    your positions and what waits for you
+  office-cli --box ${box} list                     your letters; open one with read <letter_id>
+  office-cli --box ${box} send <to> ...            write a letter; lookup finds the address
+  office-cli --box ${box} work get <ID>            open Work assigned to you; deliver it with work publish
+Only a project's manager creates and assigns Work. If the user wants you to manage one, ask for a manager position with request create, and run whoami again once it is approved.
+Office cannot wake you: check your letters when the user asks, and when you start or finish a task.
+Every command: office-cli help. How to fill one in: office-cli help work publish`,
+};
+
+const WAITING = {
+	zh: (box) => `${box} 之前被下线了。已经申请回来，要用户在邮局 App 右上角批准，请告诉用户。批准后照旧带 --box ${box} 用。`,
+	en: (box) => `${box} was taken offline. Your request to come back waits for the user's approval, top right in the Office App; tell them. Once approved, carry on with --box ${box}.`,
+};
+
+/** Join under the agent's own name. Given the full name it had before, it is the same member again. */
+async function join(opts, [name = "", ...rest]) {
+	const locale = resolveLocale(opts.home, opts.locale);
+	const own = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 40);
+	if (!own || own === "help" || name.startsWith("-") || rest.length) return fail("join <name>, for example: office-cli join qoder");
+	const [, surface, ref] = /^(.+)-([0-9a-f]{8})$/.exec(own) ?? [, own.slice(0, 31).replace(/-+$/, ""), randomBytes(4).toString("hex")];
+	const box = `${surface}-${ref}`;
+	const got = await requestJoin(opts.home, { surface, ref }, "office-cli join");
+	const res = got.reason_code === "already_issued" ? { ok: true, issuance: "issued" } : got;
+	// One the user took offline waits for their approval to come back.
+	const says = res.issuance === "issued" ? JOINED : res.state === "pending" ? WAITING : null;
+	if (says && !opts.json) process.stdout.write(asTyped(says[locale === "en" ? "en" : "zh"](box)) + "\n");
+	else report(outcomeOf(res) === OUTCOMES.ok ? { ...res, box } : res, locale, opts.json);
+	process.exitCode = exitCodeOf(res);
 }
 
 function fail(message, code = 2) {
@@ -127,19 +202,20 @@ function coerce(prop, raw) {
 		// Array shapes are decided by the schema's own `items`, never by a second flag:
 		//   * objects only (`relations`, `references`) -- every element is JSON;
 		//   * string-or-object (`work_publish/files`, `work_update/add`) -- JSON when the text *is*
-		//     JSON, otherwise the plain comma list exactly as before.
+		//     JSON, otherwise the plain comma list exactly as before;
+		//   * strings only (`duties`, `to`) -- a JSON array, for text that has commas of its own, or the list.
 		// A JSON object carries commas and braces of its own, so the platform parser splits it, not a
 		// scanner: a complete array parses as itself, a `{...}` is the same array without brackets,
 		// and anything the parser rejects stays one text element for the shared validator to refuse.
 		const items = prop?.items ?? {};
 		const typed = items.type === "object" || (items.anyOf ?? []).some((t) => t?.type === "object");
 		const text = String(raw).trim();
-		if (typed && (items.type === "object" || /^[[{]/.test(text))) {
+		if (typed ? items.type === "object" || /^[[{]/.test(text) : text.startsWith("[")) {
 			try {
 				const arr = JSON.parse(text.startsWith("[") ? text : `[${text}]`);
 				if (Array.isArray(arr)) return arr;
 			} catch { /* not JSON: falls through as text */ }
-			return [text];
+			if (typed) return [text];
 		}
 		return text.split(",").map((s) => s.trim()).filter(Boolean);
 	}
@@ -172,17 +248,20 @@ function toArgs(tool, positional, tail) {
 		const name = (eq > 0 ? a.slice(0, eq) : a).slice(2).replace(/-/g, "_");
 		const prop = props[name] ?? (name === "body_file" ? props.body : undefined);
 		if (prop?.type === "boolean") {
-			// bare = true; `--x=false` / `--x=true` honoured as written; anything else refused
+			// bare = true; `--x=false` and `--x false` honoured as written; anything else refused
 			// before anything is sent — a wrong explicit value must not become true.
-			const v = eq > 0 ? a.slice(eq + 1) : "true";
+			const said = eq <= 0 && /^(true|false)$/.test(tail[i + 1] ?? "");
+			const v = eq > 0 ? a.slice(eq + 1) : said ? tail[i + 1] : "true";
 			if (v !== "true" && v !== "false")
 				throw new Error(`--${name.replace(/_/g, "-")} is a switch: --x or --x=false, not ${JSON.stringify(v)}`);
 			args[name] = v === "true";
-			i += 1;
+			i += said ? 2 : 1;
 			continue;
 		}
 		const value = eq > 0 ? a.slice(eq + 1) : tail[i + 1];
-		if (value === undefined) throw new Error(`--${name.replace(/_/g, "-")} needs a value`);
+		// The next field's own flag is not this one's value; text that starts with `--` goes as `--x=--text`.
+		const next = eq <= 0 && value?.startsWith("--") && value.slice(2).split("=")[0].replace(/-/g, "_");
+		if (value === undefined || props[next]) throw new Error(`--${name.replace(/_/g, "-")} needs a value`);
 		args[name] = coerce(prop, value);
 		i += eq > 0 ? 1 : 2;
 	}
@@ -204,7 +283,10 @@ function main(argv) {
 		fail(e.message);
 		return;
 	}
-	const { opts, verb, tail } = parsed;
+	const { opts } = parsed;
+	// `<command> --help` asks what a command does; it must never run it.
+	const asks = parsed.tail.some((word, i, { length }) => ["--help", "-h"].includes(word) && [0, length - 1].includes(i));
+	const [verb, tail] = asks ? ["help", [parsed.verb]] : [parsed.verb, parsed.tail];
 	if (verb === "install pi") {
 		if (!opts.home || tail.length) return fail("install pi --home DIR");
 		try { process.stdout.write(JSON.stringify(installPiHome(opts.home)) + "\n"); }
@@ -218,6 +300,12 @@ function main(argv) {
 			const version = result.version ? ` (${result.version})` : "";
 			process.stdout.write(opts.json ? JSON.stringify(result) + "\n" : `${result.state}: ${result.path}${version}\n`);
 		} catch (e) { fail(e.message); }
+		return;
+	}
+	if (verb === "join") return join(opts, tail);
+	const about = verb === "help" && tail.join(" ");
+	if (VERBS[about] || LOCAL_VERBS[about]) {
+		process.stdout.write((VERBS[about] ? explain(about, resolveLocale(opts.home, opts.locale)) : `office-cli ${about} ${LOCAL_VERBS[about]}`) + "\n");
 		return;
 	}
 	if (!verb || verb === "help" || verb === "--help" || verb === "-h") {
@@ -253,7 +341,8 @@ function main(argv) {
 	// No endpoint is a real answer ("the line is not there"), not an empty result: show it through the
 	// same renderer and exit 3. Nothing is written and no local store is consulted.
 	if (!session.ok) {
-		report(session.problem, locale, opts.json);
+		if (session.problem.state === "not_connected" && !opts.json) process.stderr.write(asTyped(NOT_JOINED[locale === "en" ? "en" : "zh"]) + "\n");
+		else report(session.problem, locale, opts.json);
 		process.exitCode = 3;
 		return;
 	}
@@ -268,10 +357,11 @@ function main(argv) {
 		if (res?.error === "work_version_required" && typeof args.work_ref === "string") {
 			const command = `office-cli work get ${args.work_ref}`;
 			res.message = locale === "en"
-				? `${res.message} Run \`${command}\` to read version, then add \`--expected-version <version>\` to this command and retry.`
-				: `${res.message} 先运行 \`${command}\` 读取 version，再在本命令末尾加 \`--expected-version <version>\` 重试。`;
+				? `${res.message} Run \`${command}\` to read work_version, then add \`--expected-version <version>\` to this command and retry.`
+				: `${res.message} 先运行 \`${command}\` 读取 work_version，再在本命令末尾加 \`--expected-version <version>\` 重试。`;
 		}
-		report(res, locale, opts.json, verb === "work get" || verb === "work create");
+		const guide = verb === "whoami" && managerInstructions(locale, res);
+		report(guide ? { ...res, manager_guide: guide } : res, locale, opts.json, verb === "work get" || verb === "work create");
 		process.exitCode = exitCodeOf(res);
 	}).catch((e) => {
 		// An exception here is our own defect, not a business answer: say unknown, never "ok".

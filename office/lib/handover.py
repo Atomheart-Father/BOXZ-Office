@@ -10,7 +10,7 @@ from pathlib import Path
 
 import storage
 from delivery import due
-from lib import work_flow, work_result
+from lib import host_discovery, shared_tools, work_flow, work_result
 from lib.fields import BOOL, fields, one_of
 
 
@@ -23,6 +23,7 @@ class HandoverOperations:
         "deactivate": set(), "retire": {"cancel_work"}, "unbind": {"target_generation"}, "pause": set(), "resume": set(),
         "broadcast": {"body"}, "read_mail": {"letter_ids"}, "join": {"session_ref"},
         "workspace": {"path", "project_ref", "expected_path", "remove"},
+        "shared_tool": {"description", "params", "run", "service", "maintainer", "test_args", "expected_version"},
     }
     _REQUEST_TIERS = {"manager": 0, "admin": 1, "user": 2}
 
@@ -470,8 +471,9 @@ class HandoverOperations:
                              (self.canonical_json(result), request_ref))
                 # A session coming back has its old mailbox again the moment it is approved.
                 applicant = state == "done" and rparams.get("rejoin_actor") or row["applicant"]
-                self._request_letter(conn, applicant, request_ref, "done" if state == "done" else "refused",
-                                     now_ts, by=actor, reason=reason or "-")
+                if state != "done" or row["kind"] != "shared_tool":      # That one hears once it was tried.
+                    self._request_letter(conn, applicant, request_ref, "done" if state == "done" else "refused",
+                                         now_ts, by=actor, reason=reason or "-")
                 out = {"ok": True, "request_ref": request_ref, "state": state, "version": version}
                 if state == "done":
                     out.update(executed=execution)
@@ -579,6 +581,8 @@ class HandoverOperations:
                     "target": row["to_ref"],
                     "params": self._request_asked(params),
                     "can_decide": bool(pending and power),
+                    **({"facts": shared_tools.facts(conn, row["position"], params, self._locale_of(self._config(), actor))}
+                       if row["kind"] == "shared_tool" and actor == authority[0] else {}),
                 })
                 last_rowid = row["rowid"]
         return {"ok": True, "requests": requests, "next_cursor": next_cursor}
@@ -619,6 +623,8 @@ class HandoverOperations:
         """申请的执行（`request.create` 当场执行与 `request.decide` 批准共用，同一事务）。"""
         if kind == "workspace":
             return self._workspace_apply(conn, actor, target, rparams, now, act_key)
+        if kind == "shared_tool":                            # 只记下获批；提交后由 officed 试跑，跑通才登记
+            return shared_tools.approve(conn, act_key.partition(":")[2], target, actor)
         if kind == "manager":
             manager = rparams.get("manager", True)
             project = self._check_manager_change(conn, target, manager)
@@ -693,6 +699,15 @@ class HandoverOperations:
             return
         if kind == "workspace":
             self._workspace_check(conn, target, rparams)
+            return
+        if kind == "shared_tool":
+            rules = shared_tools.Registration(self)
+            rparams["run"] = rules.run(rparams.get("run"))
+            if rparams.get("service"):
+                rparams["service"] = rules.service(rparams["service"])
+            if "mcp" not in rparams["run"]:
+                rparams["params"] = rules.parameters(rparams.get("params"))
+                rules.fits(rparams)
             return
         if kind == "project_archive":
             if not self._runs_office(conn, actor) and not self._can_manage_project(conn, actor, target):
@@ -948,10 +963,15 @@ class HandoverOperations:
     def _join_check(self, conn, binding_id, applicant, rparams):
         m = (re.fullmatch(r"(claude|codex|pi|agy)-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", binding_id)
              or re.fullmatch(r"(dsh)-((?:session-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", binding_id)
-             or re.fullmatch(r"(opencode)-(ses_[A-Za-z0-9]+)", binding_id))
+             or re.fullmatch(r"(opencode)-(ses_[A-Za-z0-9]+)", binding_id)
+             or host_discovery.OTHER.fullmatch(binding_id))
         if not (m and binding_id == applicant):
             raise self.CoreError("invalid_request", "加入申请只能指向自己的候选会话", en="A join request can only name your own session", reason_code="join_self_only", field="target")
         surface, ref = m.groups()
+        if surface in host_discovery.HOSTS and host_discovery.checks_own_mail(ref):
+            raise self.CoreError("invalid_request", f"邮局在 {surface} 里有自己的工具，用它加入才能被信叫醒：在会话里调 office_request_create，kind=join",
+                                 en=f"Office has its own tools in {surface}, and joining there lets letters wake you: call office_request_create with kind=join in the session",
+                                 reason_code="join_in_host", field="target")
         if surface == "pi":
             try:
                 ref, _ = self._pi_session_ref(rparams["session_ref"], ref)
@@ -980,7 +1000,7 @@ class HandoverOperations:
                 "SELECT 1 FROM bindings WHERE host_session_ref=? AND binding_id<>? AND state='active'"
                 " AND revoked_at IS NULL AND binding_id NOT IN (SELECT position FROM position_holders)",
                 (ref, binding_id)).fetchone()
-            if (revoked and actor and re.fullmatch(r"employee-[0-9a-f]{32}", actor)
+            if (revoked and host_discovery.is_issued(actor, binding_id, ref)
                     and not archived and not is_position and not occupied):
                 rparams["rejoin_actor"] = actor
                 rparams["rejoin_prev_generation"] = revoked["generation"]
@@ -1111,14 +1131,17 @@ class HandoverOperations:
         person = None if row["kind"] == "retire" else row["to_ref"]
         target = " → ".join(part for part in dict.fromkeys((person, position)) if part)
         asked = self._request_asked(params)
-        if asked:
-            target += "\n" + json.dumps(asked, ensure_ascii=False)
         for name in names:
+            what = target
+            if row["kind"] == "shared_tool":
+                what += "\n" + shared_tools.asked(conn, row["position"], params, self._locale_of(self._config(), name), name != self._request_user())
+            elif asked:
+                what += "\n" + json.dumps(asked, ensure_ascii=False)
             # The Boss decides with the buttons in the App or on the phone; a session needs the tool's name.
             how = "" if name == self._request_user() else self.notice_text(name, "request_how").format(
                 ref=row["request_ref"], version=row["version"])
             self._request_letter(conn, name, row["request_ref"], "pending", now_ts, applicant=row["applicant"],
-                                 item=self.notice_text(name, "request_items")[item], target=target,
+                                 item=self.notice_text(name, "request_items")[item], target=what,
                                  reason=row["reason"] + note + how, version=row["version"])
 
     def _pending_position_approval_routes(self, conn, roles):
