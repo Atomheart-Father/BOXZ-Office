@@ -42,6 +42,12 @@ Give a project role an address such as `@relay.engineer`. When a session resets 
 
 ![A long chat scrolls its goal out of sight, while Office keeps the goal, the unfinished Work and the lessons beside it](.github/media/handover-en.gif)
 
+### Files every job should follow
+
+Add plans, rules and design files to a project's document list. Whoever starts work in that project gets the list from Office, temporary workers included. The files stay where they are, so when someone changes one, the next session reads the new version.
+
+Drag files into the project in the app. Sessions also add such files themselves when they come across one. See [project documents](office/tools/USER_GUIDE.en.md#project-documents).
+
 ### Temporary workers on your existing setup
 
 For one-off jobs or scheduled checks, a project lead can launch a temporary worker using your existing host login and installed Skills. It edits only the project folder and returns a summary when done.
