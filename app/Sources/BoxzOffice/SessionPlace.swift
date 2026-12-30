@@ -62,6 +62,12 @@ enum SessionPlace: Equatable {
 
     static var exact: String { tr("转到会话", "Go to session") }
     static var noWindow: String { tr("在后台运行，没有窗口", "In the background, no window") }
+    /// 到不了的原因。
+    static func missing(_ thread: HostThread) -> String {
+        if hidden(thread) { return noWindow }
+        return thread.bindings.contains(where: \.movedOn) ? tr("这个窗口里已经是别的会话", "Its window now has another session")
+            : tr("没有找到它的窗口", "Its window was not found")
+    }
     var title: String {
         switch self {
         case .app(let app): tr("打开 ", "Open ") + (app.localizedName ?? "")

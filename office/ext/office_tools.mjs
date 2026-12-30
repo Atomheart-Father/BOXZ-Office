@@ -167,6 +167,7 @@ export function buildBody(tool, args) {
 		break;
 	case "office.context":
 		body.include_todo ??= false;
+		body.shown = true;          // The model reads this answer. What a host asks for itself is not all shown to it.
 		break;
 	}
 	return body;

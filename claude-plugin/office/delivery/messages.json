@@ -61,6 +61,11 @@
       "body": "信件 {ref} 已等待 20 分钟，{unit} 尚未收到。请检查该会话是否已关闭或额度已用尽。信件仍保留在其收件箱中，会话恢复后将自动投递。",
       "need": "检查该会话无法收信的原因"
     },
+    "delivery_unconfirmed_unclear": {
+      "subject": "信件送达未确认：{unit}",
+      "body": "信件 {ref} 在送往 {unit} 途中中断，已过 20 分钟，仍无法确认对方是否收到。为避免重复，邮局不会再自动投递。信件仍保留在其收件箱中。请确认该会话已打开，并写信或直接告诉它查看收件箱。",
+      "need": "请该会话查看收件箱"
+    },
     "delivery_unconfirmed_vacant": {
       "subject": "岗位空缺，信件未送达：{unit}",
       "body": "信件 {ref} 已等待 20 分钟，{unit} 目前空缺。指定任职会话后，信件将自动投递。",
@@ -98,7 +103,8 @@
       "none": "无"
     },
     "open_work": {
-      "note": "这些活还记在你名下。能接着做的先接着做。结束这一轮之前，其余的说清楚：做完的用 office_work_publish 交付（final=true）；在等的用 office_work_update 标 action=wait，on 写等谁，或 Work 编号；不要的就取消，或告诉派活的人。能做的活没说清就停下，15 分钟后邮局会发停工提醒。"
+      "note": "这些活还记在你名下。能接着做的先接着做。结束这一轮之前，其余的说清楚：做完的用 office_work_publish 交付（final=true）；在等的用 office_work_update 标 action=wait，on 写等谁，或 Work 编号；不要的就取消，或告诉派活的人。",
+      "alert": "能做的活没说清就停下，15 分钟后邮局会发停工提醒。"
     },
     "session_continue": {
       "subject": "请继续执行",
@@ -320,6 +326,11 @@
       "body": "Letter {ref} has been waiting for 20 minutes and {unit} has not received it. Check whether the session is closed or out of quota. The letter stays in its inbox and is delivered automatically when the session resumes.",
       "need": "Find out why the session is not receiving mail"
     },
+    "delivery_unconfirmed_unclear": {
+      "subject": "Letter delivery unconfirmed: {unit}",
+      "body": "Letter {ref} was cut off on its way to {unit}, and after 20 minutes it is still unclear whether it arrived. Office does not deliver it again on its own, to avoid sending it twice. The letter stays in its inbox. Make sure the session is open, then write to it or tell it directly to check its inbox.",
+      "need": "Have the session check its inbox"
+    },
     "delivery_unconfirmed_vacant": {
       "subject": "Position vacant, letter not delivered: {unit}",
       "body": "Letter {ref} has been waiting for 20 minutes because {unit} is vacant. It is delivered automatically once someone is appointed.",
@@ -357,7 +368,8 @@
       "none": "none"
     },
     "open_work": {
-      "note": "Still open in your name. If one can move on now, carry on with it. Before you end the turn, settle the rest: done, deliver it with office_work_publish final=true; waiting, office_work_update action=wait with on=the person or Work ID; no longer needed, cancel it or tell whoever assigned it. Stop with unsettled Work you could be doing and an alert goes out after 15 minutes."
+      "note": "Still open in your name. If one can move on now, carry on with it. Before you end the turn, settle the rest: done, deliver it with office_work_publish final=true; waiting, office_work_update action=wait with on=the person or Work ID; no longer needed, cancel it or tell whoever assigned it.",
+      "alert": " Stop with unsettled Work you could be doing and an alert goes out after 15 minutes."
     },
     "session_continue": {
       "subject": "Please continue",

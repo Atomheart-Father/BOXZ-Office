@@ -34,6 +34,11 @@ class Refused(Exception):
 
 
 # ------------------------------------------------------------------ 渲染（整版正文是派生物）
+def line(entry):
+    """一条经验在整版正文里的样子。续行保持缩进，旧版本读取快照也能区分条目和子项。"""
+    return "- " + (entry.get("text") or "").strip().replace("\n", "\n  ")
+
+
 def render(position, entries):
     """条目 → 整版正文（确定性：同一批条目永远同一份字节）。`id/why/when` 不进正文。"""
     order, by_sec = [], {}
@@ -42,12 +47,11 @@ def render(position, entries):
         if sec not in by_sec:
             by_sec[sec] = []
             order.append(sec)
-        by_sec[sec].append((e.get("text") or "").strip())
+        if (e.get("text") or "").strip():
+            by_sec[sec].append(line(e))
     lines = ["# " + position]
     for sec in order:
-        lines += ["", "## " + sec]
-        # 续行保持缩进，旧版本读取快照也能区分条目和子项。
-        lines += ["- " + t.replace("\n", "\n  ") for t in by_sec[sec] if t]
+        lines += ["", "## " + sec, *by_sec[sec]]
     return "\n".join(lines) + "\n"
 
 

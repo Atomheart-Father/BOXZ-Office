@@ -43,7 +43,8 @@ class BesideOperations:
     def _with_beside(self, binding, actor, op, payload, result):
         delivers = op == "work.publish" and payload.get("final") or op == "work.create" and payload.get("result")
         ends_step = delivers or op in STEP_ENDS
-        moments = ((op in KNOWLEDGE_OPS, self._with_knowledge),
+        moments = ((op == "letter.read" or op == "office.context" and payload.get("shown"), self._has_read),
+                   (op in KNOWLEDGE_OPS, self._with_knowledge),
                    (op in DOCUMENT_OPS, self._with_documents),
                    (ends_step, self._open_work),
                    (op == "work.create" and not ends_step, self._work_so_far),
@@ -118,12 +119,30 @@ class BesideOperations:
             return
         now, told = time.time(), dict(self._told_of(conn, binding, kind) or {})
         for key, version in items.items():
-            told.pop(key, None)
+            before = told.pop(key, None)
             if version is not None:
-                told[key] = [version, None if stays else now, True]
+                told[key] = [version, None if stays or before and before[:2] == [version, None] else now, True]
         self._save_told(conn, binding, kind, told, now)
 
     # ------------------------------------------------------------ what a position learned
+    def _has_read(self, binding, actor, op, payload, result):
+        """The general entries stand in who it is and in the letter that welcomes it to a position. Having read them there,
+        it need not get them with its first job as well."""
+        letter = result.get("letter") or {}
+        if op != "office.context" and letter.get("system_kind") != "position.welcome":
+            return result
+        now = time.time()
+        with self._txn() as conn:
+            read = ({seat["role"]: seat["knowledge"]["general"] for seat in result["positions"]} if op == "office.context" else
+                    {position: [entry for entry in position_knowledge.general(conn, position)[0]
+                                if position_knowledge.line(entry) in letter["body"]] for position in self._positions_of(conn, actor)})
+            for position, entries in read.items():
+                if entries:
+                    kind = "knowledge:" + position
+                    self._save_told(conn, binding, kind, {**(self._told_of(conn, binding, kind) or {}),
+                                                          **{entry["id"]: [entry["version"], now] for entry in entries}}, now)
+        return result
+
     def _with_knowledge(self, binding, actor, op, payload, result):
         """What the position learned for the job this answer lets its reader start on."""
         with self._txn(read_only=True) as conn:
@@ -237,17 +256,13 @@ class BesideOperations:
             tools = {tool["name"]: tool for tool in shared_tools.visible(conn, actor)}
             maintains = shared_tools.maintained_by(conn, actor) if opening else []
             first = self._told_of(conn, binding, "shared_tools") is None
-            by_command = self._checks_own_mail(conn, binding[0])
         names = dict.fromkeys(tools, 0)
         if opening:
-            # A host asks for the context again before every run, but keeps in its prompt what it was told first. One that
-            # joined by command has no such prompt: what it asked for goes with its context, the general entries too.
-            if first or by_command:
+            # A host asks before every run, and keeps in its prompt what it was told first. What a model asked for itself
+            # (`shown`) goes with its context.
+            if first or payload.get("shown"):
                 with self._txn() as conn:
-                    self._knows(conn, binding, "shared_tools", names, stays=not by_command)
-                    for seat in result["positions"] if by_command else ():
-                        shown, versions = seat["knowledge"]["general"], position_knowledge.at(conn, seat["role"], (), None)[0]
-                        self._knows(conn, binding, "knowledge:" + seat["role"], {one["id"]: versions[one["id"]] for one in shown})
+                    self._knows(conn, binding, "shared_tools", names, stays=not payload.get("shown"))
             return {**result, **({"shared_tools": list(tools)} if tools else {}), **({"maintains_shared_tools": maintains} if maintains else {})}
         fresh, _gone = self._tell(binding, "shared_tools", names, limit=8)
         if not fresh:
@@ -299,6 +314,7 @@ class BesideOperations:
             rows = self._held_work(conn, actor)
             if not rows:
                 return result
+            by_command = self._checks_own_mail(conn, binding[0])
             asked = self._told_of(conn, binding, "open_work_asked") or {}
             ready = [item["work_ref"] for item in work_runnable.runnable_work(
                          conn, actor, person=self._request_person(conn, actor), now_ts=now)["items"]
@@ -319,5 +335,6 @@ class BesideOperations:
             return result
         with self._txn() as conn:
             self._knows(conn, binding, "open_work", dict.fromkeys(shown, 0))
+        text = self.notice_text(actor, "open_work")
         return {**result, "open_work": self._work_shown(rows, [ref for ref in rows if ref in shown]),
-                "open_work_note": self.notice_text(actor, "open_work")["note"]}
+                "open_work_note": text["note"] + ("" if by_command else text["alert"])}

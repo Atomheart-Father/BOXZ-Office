@@ -553,12 +553,14 @@ class AlertOperations:
                         self._arm_batch_due(
                             conn, [{"box": recipient}], touched=[recipient], now_ts=at)
                 continue
+            if first_reason != "vacant" and selection.unresolved_refs(conn, orig_unit, only=(first_ref,)):
+                first_reason = "unclear"        # Cut off on its way: nothing sends it again.
             self._warn_unaccepted(conn, orig_unit, first_ref, recipient, at, first_reason, fallback=fallback)
 
     def _warn_unaccepted(self, conn, unit, ref, recipient, at, reason=None, *, fallback=False):
         if not recipient or recipient == unit:
             return
-        suffix, fields = {"vacant": "_vacant", "quota_blocked": "_quota"}.get(reason, ""), {"unit": unit, "ref": ref}
+        suffix, fields = {"vacant": "_vacant", "quota_blocked": "_quota", "unclear": "_unclear"}.get(reason, ""), {"unit": unit, "ref": ref}
         orig = conn.execute("SELECT from_actor, meta_json, subject, body, need FROM letters WHERE letter_id=?", (ref,)).fetchone()
         if self._is_session_alert(orig):
             # The reader cannot open another mailbox, and what needs doing is the matter itself.

@@ -1374,8 +1374,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         return self.storage.restore(snap, refs=refs)
 
     # ================================================================ 上下文（只读）
-    def office_context(self, actor, *, summary=False, include_todo=True, now_ts=None):
-        """`office.context` —— whoami 就是它，没有第二种形状。
+    def office_context(self, actor, *, summary=False, include_todo=True, shown=False, now_ts=None):
+        """`office.context` —— whoami 就是它，没有第二种形状。`shown`：模型自己查的，答复它看得到；宿主替它取的不带。
 
         只读一次事务，字段全部来自受控身份 + 同源配置 + Core 事实：`actor`、`locale`、
         `company`、`mailbox`、`positions`、`managers`、`capabilities`、`loaded`，按需附 `todo`。

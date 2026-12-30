@@ -104,7 +104,7 @@ struct SessionMenu: View {
         // Nothing tells Office where one that joined by command runs, so there is no window to go to and no waking to pause.
         let ownMail = thread.primary.checksOwnMail
         var rows = ownMail ? [] : [MenuRow(title: place?.title ?? SessionPlace.exact, disabled: place == nil,
-                            help: place != nil ? "" : SessionPlace.hidden(thread) ? SessionPlace.noWindow : tr("没有找到它的窗口", "Its window was not found")) { Task { await desk.goToSession(thread) } }]
+                            help: place != nil ? "" : SessionPlace.missing(thread)) { Task { await desk.goToSession(thread) } }]
         rows += (thread.positionAddresses + personal).filter { !shown.contains($0) }.map { address in
             MenuRow(title: personal == [address] ? tr("个人信箱", "Personal inbox") : address) { desk.openSeat(address, mail: personal.contains(address)) }
         }
