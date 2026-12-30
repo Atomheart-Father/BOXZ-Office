@@ -19,6 +19,18 @@ BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿�
 | **DeepSeek Harness (DSH)** | 安装器自动在 `~/.dsh/profiles/desktop/cordis.patch.yml` 写入带标记的 `office-dsh` 插件（保留其他插件，升级自动更新） | 支持（空闲时 `agent.followup`） | 回合运行中通过 `agent.steer` 注入 | 保留 DSH 原生权限 | 插件原生暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `${DSH_HOME:-~/.dsh}/skills` 与 `<ws>/.dsh/skills`；托管 MCP：**仅全局**（不支持项目级覆盖） |
 | **Antigravity (AGY)** | 安装器自动登记 `~/.gemini/config/mcp_config.json`（`--agy-native`），并安装 `~/.local/bin/office-agy` | **`office-agy` 支持**；普通 `agy` 终端**不支持** | `office-agy` 忙时自动排队，待当前回合结束后自动续办 | `office-agy` 可记住它自己接入的 Office MCP，其他工具沿用 AGY 原生审批；其会话配置覆盖层只隐藏安装器写入的全局 Office，普通 `agy` 仍保留 | MCP 暴露工具；Skills 共享链接投影：`.agents/skills`，原生同时扫描 `~/.gemini/config/skills`、`~/.gemini/skills`、`~/.gemini/antigravity-cli/skills` 与 `<ws>/.agent/skills`；托管 MCP：全局（`~/.gemini/config/mcp_config.json`）+ 项目（`.agents/mcp_config.json`），全局启用的不能只在一个项目停用 |
 
+### 规矩和文档什么时候再给一遍
+
+岗位经验、项目文档、没做完的活、共享工具，会话开活时顺带收到。还在它上下文里、又没变过的不重复给；改了的只给那一条，删掉的说一声。上下文压缩过就再给一遍，各工具报压缩的早晚不一样：
+
+| 会话开在哪 | 邮局什么时候知道压缩了 | 一直没有压缩时 |
+|---|---|---|
+| Claude Code、Pi、OpenCode、DeepSeek Harness | 压缩完马上知道，下一次开活就再给 | 满一天再给一次 |
+| Codex、Antigravity | 这一轮结束时才知道 | 满一小时，下一次开活再给 |
+| 其他 agent（用命令加入的） | 不知道 | 满一小时，下一次开活再给；换个对话用原来的名字 `join`，马上全部再给 |
+
+更新邮局以后还没重开的窗口可能不会报压缩，所以和最后两行一样，满一小时就再给。「宿主」页会标出这样的窗口，重开一次就恢复。
+
 ### 从 App 转到会话
 
 App 里会话的「…」菜单第一项是「转到会话」：
@@ -86,7 +98,7 @@ App 里会话的「…」菜单第一项是「转到会话」：
 `qoder` 换成它自己的名字。它会拿到一个成员名，如 `qoder-3f2a9c1d`，之后每条命令带上 `--box qoder-3f2a9c1d`，就能写信、收信、交付和审核派给它的 Work、申请岗位。别人给它写信、派活，也用这个名字。新建 Work、派活要先有经理岗位，和六个宿主里的会话一样。
 
 - **不改它的配置**：没有插件，也没有 MCP 条目。你不说，它就不知道有邮局；会读 `~/.agents/skills` 的（如 MiniMax Code）能看到 `office-shared-tools` 这个 Skill。
-- **一个对话一个成员**：换个对话再运行 `join`，就是另一个成员。要接着用原来的，运行 `office-cli join qoder-3f2a9c1d`；点过「下线」的，要你批准才能回来。
+- **一个对话一个成员**：换个对话再运行 `join`，就是另一个成员。要接着用原来的，运行 `office-cli join qoder-3f2a9c1d`，规矩和项目文档会重新给它一遍；点过「下线」的，要你批准才能回来。
 
 和六个宿主里的会话比：
 
@@ -94,6 +106,7 @@ App 里会话的「…」菜单第一项是「转到会话」：
 |---|---|---|
 | 写信收信、交付、审核、申请岗位、岗位经验、共享工具 | 有 | 一样，用命令做 |
 | 来信 | 邮局叫醒它 | 邮局叫不醒，它自己等信、收信，见下面。写信、派活的人从回执的 `checks_own_mail` 看得到 |
+| 岗位经验、项目文档再给一遍 | 上下文压缩后；各工具的早晚[见上](#规矩和文档什么时候再给一遍) | 邮局看不到它压缩，满一小时、下一次开活时再给 |
 | 要处理的信 20 分钟没收 | 转给经理或你 | 不催，也不转 |
 | 活没做完就停了、额度用完、出错 | 提醒经理 | 没有提醒，邮局看不到它在不在运行 |
 | 它在 Work 上写明在等什么 | 提醒经理 | 一样 |

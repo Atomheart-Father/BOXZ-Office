@@ -921,6 +921,8 @@ class Officed:
         try:
             result = self.core.request_create(who, kind="join", target=who, reason=req.get("reason"), params={"session_ref": ns["session_ref"]} if ns["surface"] == "pi" else None, act_key=req.get("act_key") or "join:" + who)
         except core_mod.CoreError as exc:
+            if exc.detail.get("reason_code") == "already_issued" and host_discovery.checks_own_mail(ns["ref"]):
+                self.core.starts_afresh(who)
             return self.ep.refused(exc)
         if result["state"] == "done":
             try:

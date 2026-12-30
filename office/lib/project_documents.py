@@ -18,8 +18,8 @@ NAME_LIMIT, ABOUT_LIMIT = 60, 200
 REMOVED_SHOWN = 5           # How many of the ones taken off the App still offers to put back.
 
 NOTE = {
-    "read": ("和手上这件有关的先读；它管的规矩变了，就改那份文件。",
-             "Read the ones that bear on this Work first. When a rule in one changes, change that file."),
+    "read": ("和手上的活有关的先读；它管的规矩变了，就改那份文件。",
+             "Read the ones that bear on your work first. When a rule in one changes, change that file."),
     "missing": ("标着 missing 的文件不在原处了：找得到就用 office_project_document 按原名重新加，找不到就告诉用户。",
                 "A file marked missing is no longer there: if you can find it, add it again under the same name with office_project_document; otherwise tell the user."),
     "about": ("没写 about 的，读过后用 office_project_document 按原名重新加，补上它管什么。",
@@ -53,7 +53,8 @@ def load(conn, project, *, removed=False):
 
 
 def versions(documents):
-    return {doc["name"]: [doc["about"], doc["file"]] for doc in documents}
+    """What a session has to hear of again when it changes: what a document governs, where it is, and that it went missing."""
+    return {doc["name"]: [doc["about"], doc["file"], *(["missing"] if _gone(doc["file"]) else ())] for doc in documents}
 
 
 def shown(documents):

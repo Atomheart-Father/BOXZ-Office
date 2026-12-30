@@ -40,7 +40,7 @@ const VERBS = {
 	wait: { name: "wait", op: "letter.pending", positional: [], parameters: { properties: {}, additionalProperties: false }, about: [
 		"等来信，有信就结束，并列出是哪几封。放到后台运行，不要干等：命令结束时，能接着干活的工具就会去看信。抄送和仅告知的信不算。邮局会自动叫醒的会话不用它。",
 		"Wait for a letter, then end and list what came. Run it in the background and do not sit and wait: when it ends, a tool that carries on after a background command goes and reads the letter. Copies and FYIs do not end it. A session that Office wakes has no use for it."] },
-	list: { tool: "office_letter_list", positional: [] },
+	list: { tool: "office_letter_list", positional: ["target"] },
 	read: { tool: "office_letter_read", positional: ["letter_id"] },
 	archive: { tool: "office_letter_archive", positional: ["letter_id"] },
 	revise: { tool: "office_letter_revise", positional: ["letter_id", "to"] },
@@ -124,6 +124,10 @@ const asTyped = (text) => (process.env.PATH ?? "").split(":").includes(dirname(p
 const NOT_JOINED = {
 	zh: "没说你是谁。加入过就带上你的名字：office-cli --box <名字> …；还没加入，先运行 office-cli join <你这个工具的名字>，例如 office-cli join qoder。",
 	en: "Office does not know who you are. If you have joined, add your name: office-cli --box <name> ... If not, run office-cli join <the name of your tool> first, for example office-cli join qoder.",
+};
+const NOT_FOUND = {
+	zh: (box) => `邮局里找不到 ${box}。--box 后面是你加入时拿到的名字，例如 qoder-3f2a9c1d；看岗位的信，用 office-cli --box <名字> list @<岗位>。`,
+	en: (box) => `Office has no ${box}. --box takes the name you got when you joined, for example qoder-3f2a9c1d. For the letters of a position: office-cli --box <name> list @<position>.`,
 };
 const JOINED = {
 	zh: (box) => `你已加入邮局，名字是 ${box}。不用再运行 join，再运行会多出一个成员。之后每条命令都带上 --box ${box}：
@@ -400,7 +404,9 @@ function main(argv) {
 	// No endpoint is a real answer ("the line is not there"), not an empty result: show it through the
 	// same renderer and exit 3. Nothing is written and no local store is consulted.
 	if (!session.ok) {
-		if (session.problem.state === "not_connected" && !opts.json) process.stderr.write(asTyped(NOT_JOINED[locale === "en" ? "en" : "zh"]) + "\n");
+		const says = { not_connected: NOT_JOINED[locale === "en" ? "en" : "zh"],
+			registered_pending: opts.box && NOT_FOUND[locale === "en" ? "en" : "zh"](opts.box) }[session.problem.state];
+		if (says && !opts.json) process.stderr.write(asTyped(says) + "\n");
 		else report(session.problem, locale, opts.json);
 		process.exitCode = 3;
 		return;
@@ -420,6 +426,8 @@ function main(argv) {
 				? `${res.message} Run \`${command}\` to read work_version, then add \`--expected-version <version>\` to this command and retry.`
 				: `${res.message} 先运行 \`${command}\` 读取 work_version，再在本命令末尾加 \`--expected-version <version>\` 重试。`;
 		}
+		for (const inbox of res?.other_inboxes ?? [])
+			inbox.open_with = asTyped(`office-cli ${opts.box ? `--box ${opts.box} ` : ""}list ${inbox.target}`);
 		const guide = verb === "whoami" && managerInstructions(locale, res);
 		report(guide ? { ...res, manager_guide: guide } : res, locale, opts.json, verb === "work get" || verb === "work create");
 		process.exitCode = exitCodeOf(res);

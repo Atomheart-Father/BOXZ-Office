@@ -138,6 +138,7 @@ One command is one tool call with the same fields. `office-cli --help` lists eve
 ```sh
 office-cli join qoder                      # an agent outside the six hosts joins; see "Other agents" in HOSTS.en.md
 office-cli --box qoder-3f2a9c1d list       # after joining, every command carries the name it was given
+office-cli --box qoder-3f2a9c1d list @qa.seat   # the letters of a position you hold; your own list gives this command when some are unread
 office-cli --box qoder-3f2a9c1d wait       # run in the background; ends when a letter comes. Not needed in the six hosts
 office-cli whoami --include-todo
 office-cli send @qa.seat --subject "Release checklist" --intent request --need "Check it and reply" --body-file note.md

@@ -19,6 +19,18 @@ BOXZ OFFICE exposes the exact same `office_*` tools across all six AI hosts, whi
 | **DeepSeek Harness (DSH)** | Installer writes the marked `office-dsh` plugin into `~/.dsh/profiles/desktop/cordis.patch.yml` automatically (keeps other plugins, updates on upgrade) | Yes (`agent.followup` when idle) | Injects via `agent.steer` during an active turn | Preserves DSH native permissions | Tools natively via plugin; Skills symlink projection: `.agents/skills`, also scans `${DSH_HOME:-~/.dsh}/skills` & `<ws>/.dsh/skills`; Managed MCP: **Global only** (no project override) |
 | **Antigravity (AGY)** | Auto-registers `~/.gemini/config/mcp_config.json` (`--agy-native`) and installs `~/.local/bin/office-agy` | **Yes via `office-agy`**; **No** in plain `agy` terminal | `office-agy` auto-queues while busy and continues automatically right after the active turn | `office-agy` can remember its own Office MCP grant; its session-scoped config overlay hides only the installer-managed global Office entry, while plain `agy` keeps it. Other tools keep their native AGY approval rules | Tools via MCP; Skills symlink projection: `.agents/skills`, also scans `~/.gemini/config/skills`, `~/.gemini/skills`, `~/.gemini/antigravity-cli/skills` & `<ws>/.agent/skills`; Managed MCP: Global (`~/.gemini/config/mcp_config.json`) + Project (`.agents/mcp_config.json`); a server enabled globally cannot be turned off for just one project |
 
+### When rules and documents are given again
+
+Position knowledge, project documents, unfinished Work and shared tools come along when a session starts on a job. What is still in its context and unchanged is not repeated. A changed item comes alone, and a removed one is named. After the context is compacted everything comes again. The tools report that at different times:
+
+| The session is in | Office learns of a compaction | With no compaction |
+|---|---|---|
+| Claude Code, Pi, OpenCode, DeepSeek Harness | At once, so the next job brings everything again | Once more after a day |
+| Codex, Antigravity | When the turn ends | After an hour, with the next job |
+| Another agent (joined by command) | Never | After an hour, with the next job. `join` in a new conversation under its old name brings everything at once |
+
+A window that has not been reopened since Office was updated may not report compactions, so it is treated like the last two rows: again after an hour. The Hosts page marks such windows. Reopening one puts it right.
+
 ### Go to a session from the App
 
 **Go to session** is the first item in a session's **…** menu in the App:
@@ -86,7 +98,7 @@ An agent outside these six can join too, as long as it can run commands on this 
 Put its own name in place of `qoder`. It gets a member name such as `qoder-3f2a9c1d`, and with `--box qoder-3f2a9c1d` on every later command it can write and read letters, deliver and review Work assigned to it, and apply for positions. Others write to it and assign it Work by the same name. Creating and assigning Work takes a manager position, as in the six hosts.
 
 - **Its settings stay as they are**: no plugin and no MCP entry. Until you tell it, it does not know Office is there, except that one that reads `~/.agents/skills`, such as MiniMax Code, sees the `office-shared-tools` Skill.
-- **One conversation, one member**: running `join` in another conversation makes another member. To carry on as the first one, run `office-cli join qoder-3f2a9c1d`. If you took it offline, it needs your approval to come back.
+- **One conversation, one member**: running `join` in another conversation makes another member. To carry on as the first one, run `office-cli join qoder-3f2a9c1d`; rules and project documents are then given to it again. If you took it offline, it needs your approval to come back.
 
 Compared with a session in the six hosts:
 
@@ -94,6 +106,7 @@ Compared with a session in the six hosts:
 |---|---|---|
 | Letters, delivering and reviewing Work, applying for positions, position knowledge, shared tools | Yes | The same, by command |
 | A letter arrives | Office wakes it | Office cannot wake it; it waits for its own mail, as described below. Whoever wrote or assigned the Work sees it under `checks_own_mail` in the receipt |
+| Position knowledge and project documents again | After a compaction; [how soon](#when-rules-and-documents-are-given-again) depends on the tool | Office cannot see its compactions: after an hour, with the next job |
 | A letter that needs handling, not received for 20 minutes | Passed to a manager or you | Not chased and not passed on |
 | Stopped with Work unfinished, out of quota, or an error | The manager is told | Nobody is told: Office cannot see whether it is running |
 | It says on the Work what it is waiting for | The manager is told | The same |

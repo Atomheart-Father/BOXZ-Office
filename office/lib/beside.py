@@ -13,7 +13,7 @@ import work_business
 import work_flow
 import work_result
 import work_runnable
-from lib import project_documents, shared_tools, work_once, work_periodic
+from lib import project_documents, shared_tools, work_once, work_periodic, work_usage
 from lib.mail import letter_meta
 
 HOUR, DAY = 3600, 86400
@@ -71,12 +71,22 @@ class BesideOperations:
     def _holds_since(self, conn, binding, now):
         """What this session was told after this moment is still in its context.
 
-        It goes when the context is compacted, and the session's tool reports that. A session that never reported one may
-        not be able to (it joined by command, or its window is older than this), and Codex and Antigravity do so only when
-        the turn ends. For those, nothing counts as still there after an hour. For the others it is a day: a report can get
-        lost while Office restarts, and a conversation can be taken back to an earlier point."""
-        at = self._binding_state(conn, binding, "compacted").get("at", 0)
-        return max(at, now - (DAY if at and not binding[0].startswith(("codex-", "agy-")) else HOUR))
+        It goes when the context is compacted, and the session's tool reports that. One that joined by command never does,
+        Codex and Antigravity do so only when the turn ends, and a window not reopened since an update may not know how:
+        for those, nothing counts as still there after an hour. For the others it is a day: a report can get lost while
+        Office restarts, and a conversation can be taken back to an earlier point."""
+        late = (binding[0].startswith(("codex-", "agy-")) or self._checks_own_mail(conn, binding[0])
+                or work_usage.needs_reopening(self.loaded_version(conn, binding[0])["version"]))
+        return max(self._binding_state(conn, binding, "compacted").get("at", 0), now - (HOUR if late else DAY))
+
+    def starts_afresh(self, binding_id):
+        """Joined by command once more under the name it had: a new conversation goes on as this member, and holds nothing
+        of what the last one was told."""
+        now = time.time()
+        with self._txn() as conn:
+            row = conn.execute("SELECT generation FROM bindings WHERE binding_id=? AND state='active'", (binding_id,)).fetchone()
+            if row:
+                self._save_binding_state(conn, (binding_id, row["generation"]), "compacted", {"at": now}, now)
 
     def _tell(self, binding, kind, items, among=None, *, again=None, limit=None):
         """(which of `items` to say now, which it still holds that are gone). Both are written down as said.
@@ -227,12 +237,17 @@ class BesideOperations:
             tools = {tool["name"]: tool for tool in shared_tools.visible(conn, actor)}
             maintains = shared_tools.maintained_by(conn, actor) if opening else []
             first = self._told_of(conn, binding, "shared_tools") is None
+            by_command = self._checks_own_mail(conn, binding[0])
         names = dict.fromkeys(tools, 0)
         if opening:
-            # A host asks for the context again before every run, but keeps in its prompt what it was told first.
-            if first:
+            # A host asks for the context again before every run, but keeps in its prompt what it was told first. One that
+            # joined by command has no such prompt: what it asked for goes with its context, the general entries too.
+            if first or by_command:
                 with self._txn() as conn:
-                    self._knows(conn, binding, "shared_tools", names, stays=True)
+                    self._knows(conn, binding, "shared_tools", names, stays=not by_command)
+                    for seat in result["positions"] if by_command else ():
+                        shown, versions = seat["knowledge"]["general"], position_knowledge.at(conn, seat["role"], (), None)[0]
+                        self._knows(conn, binding, "knowledge:" + seat["role"], {one["id"]: versions[one["id"]] for one in shown})
             return {**result, **({"shared_tools": list(tools)} if tools else {}), **({"maintains_shared_tools": maintains} if maintains else {})}
         fresh, _gone = self._tell(binding, "shared_tools", names, limit=8)
         if not fresh:
@@ -288,12 +303,17 @@ class BesideOperations:
             ready = [item["work_ref"] for item in work_runnable.runnable_work(
                          conn, actor, person=self._request_person(conn, actor), now_ts=now)["items"]
                      if item["work_ref"] in rows]
-            if any(entry[1] > now - HOUR for entry in asked.values()):
-                ready = [ref for ref in ready if ref not in asked]          # New Work at once; the rest together, once an hour.
+            # New Work at once. The rest together, once an hour: when one is due again the others come along, so that each
+            # does not come at a time of its own, except what was named within half an hour. The longest unnamed go first:
+            # a long list takes more than one answer, and its end must get its turn.
+            again = HOUR / 2
+            ready.sort(key=lambda ref: asked[ref][1] if ref in asked else 0)
+            if not any(ref in asked and asked[ref][1] <= now - HOUR for ref in ready):
+                ready = [ref for ref in ready if ref not in asked]
             day_ago = work_result.now_text(now - DAY)
             stale = [ref for ref, row in rows.items() if (wait := work_business._waiting(row)) and wait.get("at", day_ago) < day_ago]
         refs = dict.fromkeys(rows, 0)
-        shown = self._tell(binding, "open_work_asked", refs, ready, again=HOUR, limit=WORK_SHOWN)[0]
+        shown = self._tell(binding, "open_work_asked", refs, ready, again=again, limit=WORK_SHOWN)[0]
         shown += self._tell(binding, "open_work_asked", refs, stale, again=DAY, limit=WORK_SHOWN - len(shown))[0]
         if not shown:
             return result

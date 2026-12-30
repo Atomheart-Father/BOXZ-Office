@@ -673,10 +673,10 @@ class MailOperations:
                 result["other_inboxes"] = unread
             return result
 
-    def _checks_own_mail(self, conn):
-        """Whether the session asking is one Office cannot wake."""
+    def _checks_own_mail(self, conn, binding_id=None):
+        """Whether this session, by default the one asking, is one Office cannot wake."""
         row = conn.execute("SELECT host_session_ref FROM bindings WHERE binding_id=?",
-                           ((self._pending_ctx_ctx() or {}).get("binding_id"),)).fetchone()
+                           (binding_id or (self._pending_ctx_ctx() or {}).get("binding_id"),)).fetchone()
         return row is not None and host_discovery.checks_own_mail(row[0])
 
     def letter_pending(self, actor, *, now_ts=None):

@@ -138,6 +138,7 @@ office_shared_tool_call({ name: "say", args: { text: "Your report is ready." } }
 ```sh
 office-cli join qoder                      # 六个宿主之外的 agent 加入，见 HOSTS.md 的「其他 agent」
 office-cli --box qoder-3f2a9c1d list       # 加入后每条命令带上拿到的名字
+office-cli --box qoder-3f2a9c1d list @qa.seat   # 看自己岗位的信；列自己的信时，哪个岗位有没看的，会连这条命令一起给出
 office-cli --box qoder-3f2a9c1d wait       # 放到后台等信，来信就结束；六个宿主里的会话不用它
 office-cli whoami --include-todo
 office-cli send @qa.seat --subject "发布清单" --intent request --need "核对并回复" --body-file note.md

@@ -53,6 +53,11 @@ def same_host_files(version):
         return False
 
 
+def needs_reopening(version):
+    """Whether a session that loaded this release still runs host code from before ours. An unknown one counts as ours."""
+    return running_version() is not None and version not in (None, running_version()) and not same_host_files(version)
+
+
 def record_temporary_usage(conn, run, manager, usage):
     """An ephemeral process uses its Work as the only attribution target."""
     # Claude names each model it used. The others run one, recorded as sessions do: without the provider.
@@ -298,7 +303,7 @@ class UsageOperations:
                 processes[len(windows)] = (state["process_pid"], state["process_birth"]), state["at"]
             windows.append(window)
         # 报版本的是宿主自己的长驻进程，它不在了就不算。一个进程可以先后或同时带几个会话，以它最后一次上报为准。
-        alive, current = births(pid for (pid, _), _ in processes.values()), running_version()
+        alive = births(pid for (pid, _), _ in processes.values())
         latest_in = {process: windows[index] for index, (process, _) in sorted(processes.items(), key=lambda item: item[1][1])}
         for index, ((pid, born), _) in processes.items() if alive is not None else ():
             running = alive.get(pid) == born
@@ -306,7 +311,6 @@ class UsageOperations:
             if running and operator:
                 # moved_on：这个进程后来换成了别的会话（同一个终端里 /new、/resume）。
                 windows[index].update(pid=pid, moved_on=latest_in[pid, born]["host_session_ref"] != windows[index]["host_session_ref"])
-            if current:
-                version = latest_in[pid, born]["version"]
-                windows[index]["outdated"] = running and version not in (None, current) and not same_host_files(version)
+            if running_version():
+                windows[index]["outdated"] = running and needs_reopening(latest_in[pid, born]["version"])
         return windows
