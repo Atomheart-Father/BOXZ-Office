@@ -355,11 +355,13 @@ struct ResourceSections {
         }
     }
 
-    private static func words(_ raw: String) -> String {
+    static func words(_ raw: String) -> String {
         switch raw {
         case "unsupported": tr("不支持", "not supported")
         case "unsupported: can only be switched off globally": tr("仅支持在全局停用", "can only be disabled globally")
         case "unsupported: has no switch for one Skill": tr("不支持单独停用", "cannot disable a single Skill")
+        case "unsupported: Claude Desktop takes it from the Claude account":
+            tr("桌面版里的要到 Claude 账号设置里关", "in the desktop app, turn it off in your Claude account settings")
         default: raw.replacing(#/^(?:conflict|error|missing): /#, with: "")
         }
     }

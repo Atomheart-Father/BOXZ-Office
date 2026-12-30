@@ -14,12 +14,9 @@ DEFAULT_SECTION = "Practice"
 OPS = ("add", "replace", "remove", "restore")
 HISTORY_SHOWN = 50           # 读口最多列几条快照索引
 USE_FOR = ("general", "plan", "execute", "review")
-GIVEN_EVERY = 3600           # 同一个会话多少秒内不重复给同一条
-NOTE_EVERY = 86400           # 同一个岗位多久最多提醒一次；这段时间里改过经验的也不提
+NOTE_QUIET = 86400           # 改过经验以后，这段时间里不提醒
 NOTE_AFTER = 10              # 离上次改经验或提醒，又交付了这么多件
 _USE_MARKER = "OFFICE_KNOWLEDGE_USE:"
-#: 每个岗位一行：各条上次在哪个会话、什么时候给出，以及上次提醒的时间。
-_USED_PREFIX = "knowledge.used:"
 
 TEXT = json.loads((Path(__file__).with_name("position_knowledge_text.json")).read_text(encoding="utf-8"))
 
@@ -112,64 +109,43 @@ def _brief(entry):
     return {"id": entry["id"], "version": entry["version"], "text": entry["text"], **({"when": paths} if paths else {})}
 
 
-def pick(conn, position, uses, project_ref, *, session, now, compacted=0):
-    """这个时机要给的条目，按类分好；这个会话一小时内看过的不再给，除非 `compacted` 那一刻它的上下文压缩过。没有可给的就是 None。"""
-    entries, given = _live(conn, position), _used(conn, position).get("given", {})
-    out, omitted = {"position": position}, 0
-    for use in uses:
-        fitting, left_out = _fitting([e for e in entries if e["use_for"] == use and _applies(e, project_ref)])
-        fresh = []
-        for entry in fitting:
-            version, at, seen_by = given.get(entry["id"], (None, 0, None))
-            if (version, seen_by) != (entry["version"], session) or at <= max(now - GIVEN_EVERY, compacted):
-                fresh.append(_brief(entry))
+def at(conn, position, uses, project_ref):
+    """现行全部条目的版本；再按类列出这个时机该给的条目，和放不下的条数。哪几条这个会话手上已经有，由 `lib/beside.py` 判。"""
+    entries = _live(conn, position)
+    return ({entry["id"]: entry["version"] for entry in entries},
+            {use: _fitting([e for e in entries if e["use_for"] == use and _applies(e, project_ref)]) for use in uses})
+
+
+def beside(position, fitting, due, gone):
+    """要给的条目按类放进回执；给过、后来删掉的只说编号。没有可说的就是空的。"""
+    out, omitted = {}, 0
+    for use, (entries, left_out) in fitting.items():
+        fresh = [_brief(entry) for entry in entries if entry["id"] in due]
         if fresh:
             out[use] = fresh
             omitted += left_out
-    if len(out) == 1:
-        return None
-    return {**out, "omitted": omitted} if omitted else out
-
-
-def mark_given(conn, hint, *, session, now):
-    """记下刚给出去的这几条。"""
-    position = hint["position"]
-    live = {entry["id"] for entry in _live(conn, position)}
-    used = _used(conn, position)
-    used["given"] = {**{ref: seen for ref, seen in used.get("given", {}).items() if ref in live},
-                     **{entry["id"]: [entry["version"], now, session] for use in USE_FOR for entry in hint.get(use, ())}}
-    _save_used(conn, position, used)
-
-
-def _used(conn, position):
-    row = conn.execute("SELECT v FROM meta WHERE k=?", (_USED_PREFIX + position,)).fetchone()
-    return json.loads(row[0]) if row else {}
-
-
-def _save_used(conn, position, used):
-    conn.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                 (_USED_PREFIX + position, json.dumps(used)))
+    if gone:
+        out["removed"] = gone
+    if omitted:
+        out["omitted"] = omitted
+    return {"position_knowledge": {"position": position, **out}} if out else {}
 
 
 # ------------------------------------------------------------------ 提醒：交付时顺带一句，不要求做什么
-def worth_noting(conn, position, *, corrected, closes_big, now):
-    """刚交付的这件值不值得提一句：照别人的意见改过，收尾了一整件大活，或攒了不少件。一天最多一次。
-    照意见改过的多半带着新规矩，所以当天因为后两种提过也照提。当天改过经验的都不提。"""
+def worth_noting(conn, position, *, eventful, noted, now):
+    """刚交付的这件值不值得提一句：照别人的意见改过或收尾了一整件大活（`eventful`），或离上次改经验、提醒又攒了不少件。
+    当天改过经验的都不提。"""
     changed = conn.execute("SELECT max(max(updated_at, coalesce(removed_at, ''))) FROM knowledge WHERE position=?",
                            (position,)).fetchone()[0] or ""
-    noted, day = _used(conn, position).get("noted", {}), now_text(now - NOTE_EVERY)
-    last = max([changed, *(now_text(at) for why, at in noted.items() if why == "corrected" or not corrected)])
-    if last > day:
+    if changed > now_text(now - NOTE_QUIET):
         return False
-    return corrected or closes_big or conn.execute(
+    return eventful or conn.execute(
         "SELECT count(DISTINCT s.work_ref) FROM subs s JOIN work w ON w.work_ref=s.work_ref WHERE s.final=1"
         " AND s.created_at>? AND (w.assignee_ref=? OR w.assignee_ref=(SELECT holder FROM position_holders WHERE position=?))",
-        (last, position, position)).fetchone()[0] >= NOTE_AFTER
+        (max(changed, now_text(noted)), position, position)).fetchone()[0] >= NOTE_AFTER
 
 
-def note(conn, position, locale, now, *, corrected):
-    used = _used(conn, position)
-    _save_used(conn, position, {**used, "noted": {**used.get("noted", {}), "corrected" if corrected else "other": now}})
+def note(position, locale):
     return TEXT["note"]["zh" if locale == "zh" else "en"].format(position=position)
 
 
@@ -209,9 +185,13 @@ def _chars(entries):
 
 
 def _with_given(conn, position, entries):
-    """每条加上上次给出的时间；没有这一项就是还没给过。"""
-    given = _used(conn, position).get("given", {})
-    return [{**e, **({"given_at": now_text(given[e["id"]][1])} if e["id"] in given else {})} for e in entries]
+    """每条加上上次给出的时间，不论给了哪个会话；没有这一项就是还没给过。会话自己写的那次不算。"""
+    given = {}
+    for (value,) in conn.execute("SELECT value_json FROM binding_state WHERE key=?", ("told:knowledge:" + position,)):
+        for ref, entry in json.loads(value)["told"].items():
+            if len(entry) == 2:
+                given[ref] = max(given.get(ref, 0), entry[1])
+    return [{**e, **({"given_at": now_text(given[e["id"]])} if e["id"] in given else {})} for e in entries]
 
 
 def _version(conn, position):

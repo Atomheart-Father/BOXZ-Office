@@ -9,12 +9,10 @@ import re
 import sqlite3
 import threading
 import time
-import traceback
 from functools import partial
 from pathlib import Path
 
 import storage
-import position_knowledge
 import work_business
 import work_flow
 from lib import work_once, work_periodic
@@ -22,8 +20,9 @@ import work_release
 import work_result
 import work_runnable
 from delivery import due as delivery_due
-from lib import backups, managed_skills, shared_tools, watchdog
+from lib import backups, managed_skills, watchdog
 from lib.alerts import AlertOperations
+from lib.beside import BesideOperations
 from lib.binding import BindingOperations
 from lib.fields import BOOL, fields
 from lib.handover import HandoverOperations
@@ -92,7 +91,7 @@ _CONTROL_KEYS = ("now_ts",)
 
 PROJECT_MANAGE = "project.manage"
 
-from lib.mail import SYSTEM_MAIL_SENDER, letter_meta, letter_read_accepts
+from lib.mail import SYSTEM_MAIL_SENDER, letter_read_accepts
 
 WORK_ACTIVE = "Active"
 WORK_DONE = "Done"
@@ -105,18 +104,6 @@ _HANDLE_READ_OPS = frozenset({"office.context", "office.lookup", "letter.read", 
                               "work.list", "work.get", "knowledge.read", "letter.pending",
                               "resource.inventory", "usage.read", "release.status", "request.list",
                               "round.owner.show", "round.payload", "position.profile"})
-
-#: One step ends here and the session may stop, so the answer names the Work it still holds. Recording or changing
-#: Work and saving a draft happen in the middle of a job: naming it then would only talk over what is being done.
-_OPEN_WORK_OPS = frozenset({"letter.send", "request.create", "coord.respond", "work.publish", "work.review"})
-#: The same Work is named at most this often (seconds): one that can move on, and one left waiting for this long.
-OPEN_WORK_EVERY, OPEN_WAIT_EVERY = 3600, 86400
-#: The answers that let someone start on a job. What their position learned for it comes along.
-_KNOWLEDGE_OPS = frozenset({"work.create", "work.update", "work.get", "work.list", "letter.read"})
-#: And the project's documents. A list of Work opens no job.
-_DOCUMENT_OPS = _KNOWLEDGE_OPS - {"work.list"}
-#: Where a session that was already open hears of a shared tool registered since: the opening context, or its next job.
-_SHARED_TOOL_OPS = _KNOWLEDGE_OPS | {"office.context"}
 
 def read_only_request(request, ctx):
     """The read contract has one exception: opening an inbox letter may accept it."""
@@ -218,7 +205,7 @@ _TXN_CORE = contextvars.ContextVar("office_txn_core", default=None)
 
 
 class Core(BindingOperations, PositionOperations, MailOperations, AlertOperations,
-           HandoverOperations, RoundOperations, ResourceOperations, UsageOperations, DocumentOperations):
+           HandoverOperations, RoundOperations, ResourceOperations, UsageOperations, DocumentOperations, BesideOperations):
     """Office Core。home 显式传入（测试与真实运行都不依赖导入期常量）。"""
 
     #: 显式 mixin 契约：这些是 Core 拥有的规则/事实引用，不是复制的策略。
@@ -470,25 +457,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         with self._txn(read_only=True) as conn:
             actor = self._verify_trusted_ctx(conn, tc)
         result = self._with_pending(tc, lambda: getattr(self, method)(actor, **payload))
-        delivers = op == "work.publish" and payload.get("final") or op == "work.create" and payload.get("result")
-        ends_step = delivers or op in _OPEN_WORK_OPS and op != "work.publish"
-        beside = [partial(self._with_knowledge, tc, actor, op, payload)] if op in _KNOWLEDGE_OPS else []
-        if op in _DOCUMENT_OPS:
-            beside.append(partial(self._with_documents, tc, actor, op, payload))
-        if ends_step or op == "work.create":
-            beside.append(partial(self._open_work, tc, actor, listing=not ends_step))
-        if delivers:
-            beside.append(partial(self._with_knowledge_note, actor))
-        if op in _SHARED_TOOL_OPS and not payload.get("summary"):
-            beside.append(partial(self._with_shared_tools, tc, actor, opening=op == "office.context"))
-        if temporary_work or not beside or actor == self._request_user():
-            return result
-        for add in beside:
-            try:
-                result = add(result)
-            except Exception:                   # noqa: BLE001  The operation itself has already committed.
-                traceback.print_exc()
-        return result
+        return result if temporary_work else self._with_beside((tc["binding_id"], tc["generation"]), actor, op, payload, result)
 
     def office_locale_set(self, actor, *, locale, act_key):
         """Boss-only backend locale truth: atomically persist `panel.locale`. Idempotent per act_key."""
@@ -653,164 +622,6 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             project_ref = projects.pop()
         positions = [p for p, ref in seats.items() if ref == project_ref]
         return project_ref, positions.pop() if len(positions) == 1 else None
-
-    def _with_knowledge(self, tc, actor, op, payload, result):
-        """Beside the answer, what the position learned for the job this answer lets its reader start on."""
-        now, session = time.time(), "%s:%s" % (tc["binding_id"], tc["generation"])
-        with self._txn(read_only=True) as conn:
-            moment = self._knowledge_moment(conn, actor, op, payload, result)
-            hint = moment and position_knowledge.pick(
-                conn, *moment, session=session, now=now, compacted=self._compacted_at(conn, (tc["binding_id"], tc["generation"])))
-        if not hint:
-            return result
-        with self._txn() as conn:
-            position_knowledge.mark_given(conn, hint, session=session, now=now)
-        work = result["letter"].get("work") if op == "letter.read" else None
-        if work:                                                # The letter says it comes with the Work.
-            return {**result, "letter": {**result["letter"], "work": {**work, "position_knowledge": hint}}}
-        return {**result, "position_knowledge": hint}
-
-    def _knowledge_moment(self, conn, actor, op, payload, result):
-        """(position, uses, project) of the job this answer opens, or None when it opens none.
-
-        Handing out, doing and reviewing Work each have entries of their own; the general ones go with all three."""
-        mine = work_result.principals(conn, actor)
-
-        def manages(project):
-            seats = self._project_managers(conn, project).keys() & mine
-            return next(iter(seats)) if len(seats) == 1 else None
-
-        if any(payload.get(key) for key in ("cursor", "summary", "history", "material", "source", "reviewable")):
-            return None                                         # Looking something up, not starting.
-        if op == "work.list":
-            project = payload.get("project_ref")
-            position = manages(project) if project and payload.get("role") == "managed" else None
-            return position and (position, ("general", "plan"), project)
-        ref = result.get("work_ref")
-        if op == "letter.read":
-            letter = result.get("letter") if payload.get("accept_on_read") and result["box"] in mine else None
-            if not letter:
-                return None
-            if not letter["system"]:
-                # A helper often gets its jobs by letter, with no Work. What a manager is asked by letter is mostly questions.
-                position = work_flow.knowledge_position(conn, result["box"])
-                if not position or letter.get("letter_class") != "request" or letter["terminal"]:
-                    return None
-                seat = conn.execute("SELECT project_ref, manager FROM position_holders WHERE position=?", (position,)).fetchone()
-                return None if seat["manager"] else (position, ("general", "execute"), seat["project_ref"])
-            ref = letter_meta(conn.execute("SELECT meta_json FROM letters WHERE letter_id=?",
-                                           (letter["letter_id"],)).fetchone()[0]).get("work_ref")
-        elif op == "work.update" and payload["action"] not in ("start", "assign"):
-            return None
-        work = conn.execute("SELECT * FROM work WHERE work_ref=?", (ref,)).fetchone()
-        opened = op in ("work.get", "letter.read")
-        if work is None or opened and work["waiting_json"]:
-            return None
-        state, manager = work["state"], manages(work["project_ref"])
-        if opened and state == work_flow.WORK_SUBMITTED and work["reviewer_ref"] in mine:
-            whose, uses = work["reviewer_ref"], ("review",)
-        elif ((state == work_flow.WORK_ACTIVE or op == "work.create" and payload.get("result")) and work["assignee_ref"] in mine
-                and work_once.read(conn, work_once.RUN_PREFIX + ref) is None):
-            # How to split a big Work is decided when its manager starts on it.
-            whose, uses = work["assignee_ref"], ("plan", "execute") if work_business.big_of(conn, ref) == ref else ("execute",)
-        elif manager and state == (work_runnable.WORK_PLANNED if opened else work_flow.WORK_ACTIVE):
-            whose, uses = manager, ("plan",)
-        else:
-            return None
-        position = work_flow.knowledge_position(conn, whose)
-        return position and (position, ("general", *uses), work["project_ref"])
-
-    def _with_knowledge_note(self, actor, result):
-        """A word at a natural end that what was learned can be kept. Nothing waits for it, and it comes twice a day at most."""
-        now, ref = time.time(), result["work_ref"]
-        with self._txn() as conn:
-            position = work_flow.knowledge_position(conn, work_flow._work_row(conn, ref)["assignee_ref"])
-            if position is None:
-                return result
-            big = work_flow._work_row(conn, work_business.big_of(conn, ref))
-            owns_big = work_flow.knowledge_position(conn, big["assignee_ref"]) == position
-            corrected = (conn.execute("SELECT 1 FROM reviews WHERE work_ref=? AND decision='return'", (ref,)).fetchone() is not None
-                         or owns_big and work_business.added_after_delivery(conn, ref, big["work_ref"]))
-            steps = [row[0] for row in conn.execute(
-                "SELECT w.state FROM work_relations r JOIN work w ON w.work_ref=r.work_ref WHERE r.target_work_ref=?"
-                " AND r.relation='belongs_to' AND r.removed_at IS NULL", (big["work_ref"],))]
-            closes_big = (owns_big and len(steps) > 1
-                          and not {work_runnable.WORK_PLANNED, work_flow.WORK_ACTIVE}.intersection([big["state"], *steps]))
-            if not position_knowledge.worth_noting(conn, position, corrected=corrected, closes_big=closes_big, now=now):
-                return result
-            note = position_knowledge.note(conn, position, self._locale_of(self._config(), actor), now, corrected=corrected)
-        return {**result, "knowledge_note": note}
-
-    def _with_shared_tools(self, tc, actor, result, *, opening):
-        """The opening context names every shared tool. Later answers name the ones not yet told, each once per session."""
-        binding = (tc["binding_id"], tc["generation"])
-        with self._txn(read_only=True) as conn:
-            tools = shared_tools.visible(conn, actor)
-            maintains = shared_tools.maintained_by(conn, actor) if opening else []
-            told = self._binding_state(conn, binding, "shared_tools").get("told")
-        names = [tool["name"] for tool in tools]
-        fresh = [tool for tool in tools if tool["name"] not in (told or ())]
-        # A host asks for the context again before every run, but keeps what it was first told in its prompt.
-        if told is None or fresh and not opening:
-            with self._txn() as conn:
-                self._save_binding_state(conn, binding, "shared_tools", {"told": sorted({*(told or ()), *names})}, time.time())
-        if opening:
-            return {**result, **({"shared_tools": names} if names else {}), **({"maintains_shared_tools": maintains} if maintains else {})}
-        if not fresh:
-            return result
-        locale = "zh" if self._locale_of(self._config(), actor) == "zh" else "en"
-        listed = shared_tools.TEXT["skill"]["and"][locale].join(f"{tool['name']} ({shared_tools.short(tool['description'])})" for tool in fresh[:8])
-        return {**result, "new_shared_tools": shared_tools.TEXT["session"]["new"][locale].format(tools=listed)}
-
-    def _open_work(self, tc, actor, result, *, listing=False):
-        """Beside the answer, the Work this person still holds: they say what it waits for while still in the turn,
-        instead of Office asking about the silence afterwards.
-
-        `work_runnable` decides what can move on, as it does for the alert about a session that stopped. A wait that
-        has stood for a day is named too, in case it was forgotten. Nothing is named again before its time. A manager's
-        new Work comes with the list instead, Planned included and nothing asked: what this session has not seen lately."""
-        now, binding = time.time(), (tc["binding_id"], tc["generation"])
-        with self._txn(read_only=True) as conn:
-            mine = sorted(work_result.principals(conn, actor))
-            rows = {row["work_ref"]: row for row in conn.execute(
-                "SELECT work_ref, state, waiting_json, substr(objective, 1, 80) AS objective FROM work"
-                f" WHERE state IN ('Planned','Active') AND assignee_ref IN ({','.join('?' * len(mine))})"
-                " AND NOT EXISTS(SELECT 1 FROM meta WHERE k IN (?||work_ref, ?||work_ref)) ORDER BY rowid DESC",
-                (*mine, work_once.RUN_PREFIX, work_periodic.PREFIX))}
-            if listing:
-                if "recurrence" in result or not self._can_manage_project(conn, actor, result["project_ref"]):
-                    return result
-            if not rows:
-                return result
-            ready = [item["work_ref"] for item in work_runnable.runnable_work(
-                         conn, actor, person=self._request_person(conn, actor), now_ts=now)["items"]
-                     if item["work_ref"] in rows]
-            waits = {ref: work_business._waiting(row) for ref, row in rows.items()}
-            day_ago = work_result.now_text(now - OPEN_WAIT_EVERY)
-            stale = [ref for ref, wait in waits.items() if wait and wait.get("at", day_ago) < day_ago]
-            told = {ref: at for ref, at in self._binding_state(conn, binding, "open_work").items() if ref in rows}
-            forgotten = max(now - OPEN_WORK_EVERY, self._compacted_at(conn, binding))
-            seen = {ref: at for ref, at in self._binding_state(conn, binding, "open_work_list").items()
-                    if ref in rows and at > forgotten}
-            named = [ref for refs, every in ((ready, OPEN_WORK_EVERY), (stale, OPEN_WAIT_EVERY))
-                     if any(now - told.get(ref, 0) >= every for ref in refs) for ref in refs]
-        # They have just written the new one down themselves.
-        shown = [ref for ref in rows if (ref != result["work_ref"] and ref not in seen if listing else ref in named)][:8]
-        with self._txn() as conn:
-            fresh = dict.fromkeys([*shown, *([result["work_ref"]] if listing else ())], now)
-            if fresh:
-                self._save_binding_state(conn, binding, "open_work_list", {**seen, **fresh}, now)
-            if shown and not listing:
-                self._save_binding_state(conn, binding, "open_work", {**told, **dict.fromkeys(named, now)}, now)
-        if not shown:
-            return result
-        result = {**result, "open_work": [
-            {"work_ref": ref, "state": rows[ref]["state"], "objective": rows[ref]["objective"],
-             **({"waiting": waits[ref].get("on") or waits[ref].get("reason"), "since": waits[ref].get("at")}
-                if waits[ref] else {})} for ref in shown]}
-        if not listing:
-            result["open_work_note"] = self.notice_text(actor, "open_work")["note"]
-        return result
 
     def work_create(self, actor, *, project_ref=None, objective, assignee=None, review=None,
                     acceptance=None, references=(), relations=(), scope=None, planned=False, act_key,
@@ -1917,7 +1728,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             elif kind == "session_idle":
                 result.update(self._monitor_idle(conn, binding, ts, native_id, now_ts, process_pid))
             elif kind == "compacted":
-                self._save_binding_state(conn, binding, "compacted", {"at": max(float(ts), self._compacted_at(conn, binding))}, ts)
+                self._save_binding_state(conn, binding, "compacted", {
+                    "at": max(float(ts), self._binding_state(conn, binding, "compacted").get("at", 0))}, ts)
             elif kind == "session_end":
                 result['monitor_recorded'] = self._monitor_session_end(conn, binding, ts)
                 if type(ts) in (int, float) and math.isfinite(ts):
@@ -2019,10 +1831,6 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
     #: Valid native host events.
     HOST_EVENT_KINDS = ("tool_start", "tool_progress", "tool_end", "turn_start", "turn_end", "session_idle", "session_end", "compacted", "quota", "loaded", "skill_opened",
                         "model_progress", "round.started", "round.accepted")
-
-    def _compacted_at(self, conn, binding):
-        """When this session's context was last compacted: whatever it had been given before is gone from it."""
-        return self._binding_state(conn, binding, "compacted").get("at", 0)
 
     def _monitor_state(self, conn, binding):
         return self._binding_state(conn, binding, "turn_monitor")

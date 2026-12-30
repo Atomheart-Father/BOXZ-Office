@@ -702,12 +702,19 @@ class MailOperations:
         return {"ok": True, "letters": [{**item, "told": item["letter_id"] in told} for item in letters]}
 
     def _other_unread(self, conn, actor):
-        """Letters waiting at the positions of whoever checks their own mail; anyone else is woken with the letter's ID."""
-        if not self._checks_own_mail(conn):
-            return []
-        return [{"target": "@" + row[0], "unread": row[1]} for row in conn.execute(
-            "SELECT s.box, count(*) FROM letter_states s JOIN position_holders p ON p.position=s.box"
-            " WHERE p.holder=? AND s.state='delivered' AND s.accepted_at IS NULL GROUP BY s.box ORDER BY s.box", (actor,))]
+        """What nobody has opened yet at the positions this person holds, as their own list does not show it. A letter that only
+        informs wakes nobody, so this is the only word of it until the next one that does."""
+        waiting = {}
+        for row in conn.execute(
+                "SELECT l.letter_id, l.from_actor, l.meta_json, l.need, s.* FROM letter_states s JOIN letters l USING(letter_id)"
+                " JOIN position_holders p ON p.position=s.box WHERE p.holder=? AND s.state='delivered' AND s.accepted_at IS NULL"
+                " AND s.category IS NOT 'cc' ORDER BY s.box", (actor,)):
+            waiting.setdefault(row["box"], []).append(row)
+        counts = {}
+        for box, rows in waiting.items():
+            facts = self._mail_facts(conn, rows, box=box)
+            counts[box] = sum(not self._letter_lifecycle(row, row, facts=facts, box=box)["terminal"] for row in rows)
+        return [{"target": "@" + box, "unread": count} for box, count in counts.items() if count]
 
     @staticmethod
     def _system_kind(row):

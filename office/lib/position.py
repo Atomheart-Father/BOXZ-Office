@@ -538,7 +538,10 @@ class PositionOperations:
                 except position_knowledge.Refused as e:
                     raise self._knowledge_refusal(e)
 
-            return self.storage.once(conn, actor, "knowledge.update", act_key, params, now_ts, act)
+            done = self.storage.once(conn, actor, "knowledge.update", act_key, params, now_ts, act)
+            if done["id"] and position in self._positions_of(conn, actor):         # Whoever wrote it knows it.
+                self._knows(conn, self._current_binding(), "knowledge:" + position, {done["id"]: done.get("entry_version")})
+            return done
 
     def position_summaries(self, conn, actor):
         """`office.context` 的岗位摘要：每个**本人在任**的岗位加上职责与通用经验（别的岗位不碰）。"""

@@ -32,6 +32,8 @@ def _save_mcp_pending(conn, key, workspaces):
 #: Why a tool still has a Skill after its row was turned off.
 _LEFT_ON = {"global_only": "unsupported: can only be switched off globally",
             "no_switch": "unsupported: has no switch for one Skill"}
+#: The desktop app hands these to its sessions as a plugin, which the switch for one Skill does not reach.
+_CLAUDE_ACCOUNT = "unsupported: Claude Desktop takes it from the Claude account"
 
 #: These follow the global MCP setting in every project.
 _GLOBAL_MCP = ("agy", "dsh")
@@ -117,14 +119,17 @@ def _in_use(group):
                 next((row for row in group if "source_path" not in row), group[0]))
 
 
+def _from_claude_account(source):
+    return (Path(native_resources.managed_global_dirs()[1]) / "synced").resolve() in Path(source).resolve().parents
+
+
 def _only_copies(rows, installed, linked):
     """用户自己的 Skill 里只有一份、又不是每个工具都看得到的。Claude 账号同步来的由 Claude 增删，不往别处放。"""
-    synced = (Path(native_resources.managed_global_dirs()[1]) / "synced").resolve()
     names = Counter(row["name"] for row in rows)
     everyone = {host for host in managed_skills.HOSTS if installed.get(host)}
     for row in rows:
         source = _skill_source(row)
-        if source is None or names[row["name"]] > 1 or synced in source.resolve().parents:
+        if source is None or names[row["name"]] > 1 or _from_claude_account(source):
             continue
         if row["name"] in linked or everyone - {host["host"] for host in row["hosts"]}:
             yield source.resolve()
@@ -1031,6 +1036,9 @@ class ResourceOperations:
                 left_on = {tool["host"]: _LEFT_ON[tool["reason"]] for tool in target["hosts"]
                            if tool.get("enabled") and tool.get("reason") in _LEFT_ON
                            } if host == "shared" and not enabled and not is_mcp else {}
+                if not enabled and not is_mcp and host in ("shared", "claude") and any(
+                        tool["host"] == "claude" and _from_claude_account(tool["source"]) for tool in target["hosts"]):
+                    left_on["claude"] = _CLAUDE_ACCOUNT
                 warnings = {**left_on, **(getattr(control, "warnings", None) or {}), **workspace_warnings}
                 if warnings:
                     result["warnings"] = warnings

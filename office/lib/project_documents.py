@@ -7,7 +7,6 @@ change the list. It comes along when somebody starts on Work, and a project with
 import errno
 import os
 import stat
-import time
 from pathlib import Path
 
 from lib import shared_tools
@@ -17,7 +16,6 @@ from storage import PROJECT_ARCHIVE_PREFIX
 LIMIT = 20                  # Documents per project. Every session starting on Work reads the whole list.
 NAME_LIMIT, ABOUT_LIMIT = 60, 200
 REMOVED_SHOWN = 5           # How many of the ones taken off the App still offers to put back.
-GIVEN_EVERY = 3600          # One session is not given an unchanged list again within this many seconds.
 
 NOTE = {
     "read": ("和手上这件有关的先读；它管的规矩变了，就改那份文件。",
@@ -26,6 +24,8 @@ NOTE = {
                 "A file marked missing is no longer there: if you can find it, add it again under the same name with office_project_document; otherwise tell the user."),
     "about": ("没写 about 的，读过后用 office_project_document 按原名重新加，补上它管什么。",
               "One without about: once you have read it, add it again under the same name with office_project_document and say what it governs."),
+    "removed": ("project_documents_removed 里的已经移出名单，不用再照着做。",
+                "Those in project_documents_removed were taken off the list. Stop following them."),
 }
 
 
@@ -52,8 +52,8 @@ def load(conn, project, *, removed=False):
            else " AND removed_at IS NULL ORDER BY rowid"), (project,))]
 
 
-def signature(documents):
-    return [[doc["name"], doc["about"], doc["file"]] for doc in documents]
+def versions(documents):
+    return {doc["name"]: [doc["about"], doc["file"]] for doc in documents}
 
 
 def shown(documents):
@@ -62,12 +62,15 @@ def shown(documents):
              **({"missing": True} if _gone(doc["file"]) else {})} for doc in documents]
 
 
-def given(documents, locale):
-    """What goes beside the answer that opens a job."""
+def beside(documents, gone, locale):
+    """What goes beside the answer that opens a job: the documents to read, and the names of those taken off."""
+    if not documents and not gone:
+        return {}
     rows, lang = shown(documents), 0 if locale == "zh" else 1
-    notes = ["read", *(["missing"] if any("missing" in row for row in rows) else ()),
-             *(["about"] if any("about" not in row for row in rows) else ())]
-    return {"project_documents": rows, "project_documents_note": ("" if lang == 0 else " ").join(NOTE[key][lang] for key in notes)}
+    notes = [*(["read"] if rows else ()), *(["missing"] if any("missing" in row for row in rows) else ()),
+             *(["about"] if any("about" not in row for row in rows) else ()), *(["removed"] if gone else ())]
+    return {**({"project_documents": rows} if rows else {}), **({"project_documents_removed": gone} if gone else {}),
+            "project_documents_note": ("" if lang == 0 else " ").join(NOTE[key][lang] for key in notes)}
 
 
 def for_app(core, conn, project):
@@ -173,38 +176,9 @@ class DocumentOperations:
                 by, at = (row["added_by"], row["added_at"]) if path == row["file"] else (actor, now)
                 conn.execute("UPDATE project_documents SET name=?, about=?, file=?, added_by=?, added_at=? WHERE rowid=?",
                              (name, about, path, by, at, row["rowid"]))
-        after = load(conn, project)
-        self._documents_known(conn, before, after)
+        # Whoever changed the list knows the change, so it is no reason to tell them.
+        before, after = versions(before), versions(load(conn, project))
+        self._knows(conn, self._current_binding(), "documents:" + project,
+                    {doc: after.get(doc) for doc in {**before, **after} if before.get(doc) != after.get(doc)})
         return {"ok": True, "project_ref": project, "name": name, "documents": len(after),
                 **({"removed": True} if action == "remove" else {"file": path, **({"replaced": True} if replaced else {})})}
-
-    def _documents_known(self, conn, before, after):
-        """Whoever changed the list knows the change, so it is no reason to give them the list again."""
-        binding = self._current_binding()
-        if not binding[0]:
-            return
-        told, now = self._binding_state(conn, binding, "documents"), time.time()
-        if not before or told.get("list") == signature(before):
-            self._save_binding_state(conn, binding, "documents", {"list": signature(after), "at": told["at"] if before else now}, now)
-
-    def _with_documents(self, tc, actor, op, payload, result):
-        """Beside the answer that opens a job, the project's documents."""
-        if (any(payload.get(key) for key in ("cursor", "summary", "history", "material", "source", "planned"))
-                or op == "work.update" and payload["action"] != "start"):
-            return result
-        letter = result.get("letter") if op == "letter.read" else None
-        ref = (letter.get("work") or {}).get("work_ref") if letter else result.get("work_ref")
-        now, binding = time.time(), (tc["binding_id"], tc["generation"])
-        with self._txn(read_only=True) as conn:
-            work = ref and conn.execute("SELECT project_ref, state FROM work WHERE work_ref=?", (ref,)).fetchone()
-            if not work or work["state"] not in ("Planned", "Active", "Submitted") and op != "work.create":
-                return result
-            documents = load(conn, work["project_ref"])
-            told, compacted = self._binding_state(conn, binding, "documents"), self._compacted_at(conn, binding)
-        if (not documents or told.get("list") == signature(documents)
-                and told.get("at", 0) > max(now - GIVEN_EVERY, compacted)):
-            return result
-        with self._txn() as conn:
-            self._save_binding_state(conn, binding, "documents", {"list": signature(documents), "at": now}, now)
-        beside = given(documents, self._locale_of(self._config(), actor))
-        return {**result, "letter": {**letter, "work": {**letter["work"], **beside}}} if letter else {**result, **beside}

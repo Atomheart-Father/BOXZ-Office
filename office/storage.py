@@ -690,6 +690,26 @@ def _managers_from_grants(conn):
         conn.execute("UPDATE handover_requests SET state='withdrawn' WHERE state='pending' AND kind IN ('grant','revoke')")
 
 
+def _told_per_session(conn):
+    """What a session was told used to be kept in five shapes, each source its own; now in one, by session (`lib/beside.py`).
+    When each entry of a position was last given is shown to people, so that carries over where it can be read: nothing here
+    may keep Office from starting. The rest is simply told once more."""
+    for key, value in conn.execute("SELECT k, v FROM meta WHERE k GLOB 'knowledge.used:*'").fetchall():
+        sessions = {}
+        try:
+            for entry, (version, at, session) in json.loads(value)["given"].items():
+                binding, generation = session.rsplit(":", 1)
+                sessions.setdefault((binding, int(generation)), {})[entry] = [int(version), float(at)]
+        except (ValueError, TypeError, KeyError, AttributeError):
+            sessions = {}
+        conn.executemany(
+            "INSERT OR IGNORE INTO binding_state(binding_id, generation, key, value_json, updated_at) VALUES(?,?,?,?,?)",
+            [(*session, "told:knowledge:" + key.split(":", 1)[1], json.dumps({"told": told}),
+              max(at for _version, at in told.values())) for session, told in sessions.items()])
+        conn.execute("DELETE FROM meta WHERE k=?", (key,))
+    conn.execute("DELETE FROM binding_state WHERE key IN ('documents', 'open_work', 'open_work_list', 'shared_tools')")
+
+
 def _schema_definitions_match(conn):
     """Require Office's columns and indexes. A column added by an upgrade sits in another place, so tables compare by column."""
     query = "SELECT name,type,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL"
@@ -914,6 +934,7 @@ class Storage:
                     conn.execute(definition)
                     if column == "manager":
                         _managers_from_grants(conn)
+            _told_per_session(conn)
             conn.commit()
             for definition in _DERIVED_INDEXES.values():
                 conn.execute(definition)
