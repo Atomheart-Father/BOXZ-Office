@@ -97,7 +97,7 @@ def _require_independent_review(conn, assignee, reviewer, pending=None, *, tempo
 
 def create(storage, conn, actor, *, project_ref, objective, assignee, review=None,
            acceptance=None, references=(), relations=(), scope=None, planned=False, act_key,
-           now_ts=None, can_manage, is_registered, temporary=False, recurrence=None, parent_work_ref=None):
+           now_ts=None, can_manage, is_registered, temporary=False, recurrence=None, parent_work_ref=None, outcome=None):
     """建一件 Work 并在**同一事务**里派工、定审核、归位、挂关系。返回可直接执行的结果。
 
     `parent_work_ref`：它为哪件大 Work 而做；不填或 `new` 就是一件新的大 Work。
@@ -118,6 +118,8 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
         params["parent_work_ref"] = parent_work_ref
     if planned:
         params["planned"] = True
+    if outcome:                                    # Delivered in the same call: `Core.work_create`.
+        params["result"] = outcome
     if temporary:
         params["temporary"] = True
     if recurrence is not None:

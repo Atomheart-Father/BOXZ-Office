@@ -6,6 +6,7 @@ import work_result
 import work_runnable
 from delivery import coord
 from delivery.selection import delivery_projection
+from lib import project_documents
 from lib.fields import FILLED, INTEGER, fields, optional
 from storage import PROJECT_ARCHIVE_PREFIX, read_workspace_map
 
@@ -407,9 +408,13 @@ class PositionOperations:
                         summary["workspace_refs"] = [row["ref"] for row in conn.execute(
                             "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'"
                             " ORDER BY ref", (ref,))]
+                    if project_ref and actor != operator and self._sees_documents(conn, actor, ref, project["visibility"]) and (
+                            documents := project_documents.load(conn, ref)):
+                        summary["documents"] = project_documents.shown(documents)
 
                     if roster:
                         if actor == operator:
+                            summary.update(project_documents.for_app(self, conn, ref))
                             summary["workspaces"] = [
                                 {"ref": name, "path": str(root or mapping.get(name) or ""),
                                  "missing": root is None or not root.is_dir(),

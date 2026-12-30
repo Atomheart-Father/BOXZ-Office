@@ -284,6 +284,32 @@ public struct Party: Sendable, Equatable, Identifiable {
     public var id: String { to + "/" + roles.joined(separator: ",") }
 }
 
+/// 项目文档名单上的一份：以后的活要照着做的文件。邮局只记名字、说明和位置。
+public struct ProjectDocument: Sendable, Equatable, Identifiable {
+    public let name: String
+    /// 它管什么；用户从 App 加的可以先空着。
+    public let about: String?
+    public let file: String
+    /// 文件已经不在原处。
+    public let missing: Bool
+    /// 谁加的（在名单上）或谁移出的（已移出），和时间。
+    public let by: String
+    public let at: String
+    public var id: String { name }
+
+    public init(name: String, about: String? = nil, file: String, missing: Bool = false, by: String = "", at: String = "") {
+        (self.name, self.about, self.file, self.missing, self.by, self.at) = (name, about, file, missing, by, at)
+    }
+
+    static func rows(_ raw: Any?, _ what: String) -> [ProjectDocument] {
+        (raw as? [[String: Any]] ?? []).compactMap { row in
+            guard let name = row["name"] as? String, let file = row["file"] as? String else { return nil }
+            return ProjectDocument(name: name, about: row["about"] as? String, file: file, missing: row["missing"] as? Bool ?? false,
+                                   by: row[what + "_by"] as? String ?? "", at: row[what + "_at"] as? String ?? "")
+        }
+    }
+}
+
 /// 项目登记的一个文件夹。`ref` 是邮局里的名字。
 public struct ProjectFolder: Sendable, Equatable, Identifiable {
     public let ref: String
@@ -311,6 +337,9 @@ public struct ProjectDetail: Sendable, Equatable, Identifiable {
     public internal(set) var workVisibility: WorkVisibility = .full
     /// 只有老板读得到；没返回 = nil。
     public internal(set) var folders: [ProjectFolder]? = nil
+    /// 项目文档，和最近移出的。邮局版本旧、没返回 = nil。
+    public internal(set) var documents: [ProjectDocument]? = nil
+    public internal(set) var removedDocuments: [ProjectDocument] = []
     public var id: String { ref }
 
     public enum WorkVisibility: String, Sendable {
@@ -616,7 +645,9 @@ public struct OfficeReads: Sendable {
                                          guard let ref = row["ref"] as? String, let path = row["path"] as? String else { return nil }
                                          return ProjectFolder(ref: ref, path: path, missing: row["missing"] as? Bool ?? false,
                                                               shared: row["shared"] as? Bool ?? false)
-                                     })
+                                     },
+                                     documents: p["documents"].map { ProjectDocument.rows($0, "added") },
+                                     removedDocuments: ProjectDocument.rows(p["documents_removed"], "removed"))
             }
             return projects.count == rows.count ? projects : nil
         }

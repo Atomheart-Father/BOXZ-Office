@@ -9,8 +9,11 @@ export async function reportCodexUsage(core, {session_id: session, transcript_pa
   const rollout = basename(path).replace(/_[\da-f-]{36}\.jsonl$/i, '.jsonl');
   if (!rollout.endsWith(`-${session}.jsonl`)) return;
   const entries = [], receipts = new Map(), models = new Map();
-  let turn;
+  let turn, compacted;
   for (const line of tail(path)) {
+    // The row that replaces the history can be megabytes long; its time is at the start.
+    const at = /^\{"timestamp":"([^"]+)".{0,40}"type":"compacted"/.exec(line.slice(0, 200))?.[1];
+    if (at) { compacted = Date.parse(at) / 1000; continue; }
     if (!/"(?:turn_context|item_completed|token_usage_record)"/.test(line.slice(0, 300))) continue;
     let row; try { row = JSON.parse(line); } catch { continue; }
     const p = row?.payload, u = p?.usage;
@@ -29,6 +32,7 @@ export async function reportCodexUsage(core, {session_id: session, transcript_pa
     entries.push(entry);
     receipts.set(entry, new Set());
   }
+  if (compacted) await core.handle({op: 'host.event', kind: 'compacted', ts: compacted, act_key: `codex:compacted:${session}:${compacted}`});
   for (const [entry, refs] of receipts) if (refs.size === 1) [entry.ref] = refs;
   if (entries.length) {
     const recent = entries.slice(-200);

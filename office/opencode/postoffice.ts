@@ -268,6 +268,8 @@ async function bind(ctx: any, home: string, endpoint: any, expectedSession?: str
                 {turn_id:turn, process_pid:process.pid, act_key:`oc2:turn_start:${event.id}`}]);
             }
           }
+          if (event.type === 'session.compaction.ended' && event.data?.sessionID === sessionID && await ownsSession())
+            await client.hostEvent('compacted', event.created / 1000, {act_key:`oc2:compacted:${event.id}`});
           const step = stepUsage.get(event.data?.assistantMessageID);
           let ownsDelta: boolean | undefined;
           if (event.type === 'session.text.delta' && event.data?.sessionID === sessionID

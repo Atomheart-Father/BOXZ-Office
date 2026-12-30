@@ -140,6 +140,7 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
     await observe('turn_start', {turnId:currentTurnId, ts:Number.isFinite(event?.timestamp) ? event.timestamp / 1000 : Date.now() / 1000,
       fields:{act_key:`pi:turn_start:${currentTurnId}`, process_pid:process.pid}});
   });
+  on('session_compact', () => observe('compacted', {ts:Date.now() / 1000}));
   on('tool_execution_start', (event: any) => {
     const id = String(event?.toolCallId || '');
     if (!id || !currentTurnId || !hostEvents) return;

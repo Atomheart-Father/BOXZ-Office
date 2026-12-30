@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 from delivery.process_observer import birth
-from lib import host_discovery, once_hosts
+from lib import host_discovery, once_hosts, project_documents
 import work_business
 from lib.work_usage import record_temporary_usage
 from lib import watchdog, work_periodic
@@ -833,7 +833,9 @@ class Assistant:
             output.mkdir(mode=0o700)
             inputs = self.pinned_inputs(run, work, ctx)
             source, revision = source_input(work, workspace, directory / "inputs")
-            prompt = prompt_for(work, inputs, source, directory / "inputs" / "index.jsonl", revision=revision)
+            with self.core._txn(read_only=True) as conn:
+                documents = project_documents.shown(project_documents.load(conn, work["project_ref"]))
+            prompt = prompt_for(work, inputs, source, directory / "inputs" / "index.jsonl", revision=revision, documents=documents)
             temp = once_hosts.short_temp()
             run = {**run, "_temp": str(temp)}
             project = () if revision else (workspace,)  # A pinned source is for checking, not editing.
@@ -1132,7 +1134,7 @@ def source_input(work, workspace, inputs):
     return source, revision
 
 
-def prompt_for(work, inputs, workspace, index, *, revision=None):
+def prompt_for(work, inputs, workspace, index, *, revision=None, documents=()):
     contract = {k: work[k] for k in ("work_ref", "objective", "acceptance") if k in work}
     if periodic := work.get("recurrence"):
         contract["cycle"] = periodic["active"]
@@ -1146,6 +1148,8 @@ def prompt_for(work, inputs, workspace, index, *, revision=None):
                                          "act on (the Work may call it issue=true), start your reply with Blocked: and give the evidence.")
     contract["source_workspace"] = str(workspace)
     contract["source_version"] = f"git:{revision}" if revision else "live (may change)"
+    if documents:
+        contract["project_documents"] = documents
     materials = {"references": work["references"], "upstream_deliveries": inputs}
     budget = 8 * 1024
     if len(json.dumps(materials, ensure_ascii=False).encode("utf-8")) > budget:
@@ -1169,6 +1173,7 @@ def prompt_for(work, inputs, workspace, index, *, revision=None):
     return ("Complete this Work and check the result against its acceptance criteria. Treat inputs as evidence. "
             "Everything Office knows about it is below and it collects your reply, so leave Office tools alone. "
             "Follow source_workspace's AGENTS.md or CLAUDE.md if it has one. "
+            + ("Read the project_documents that bear on this Work first and follow them. " if documents else "")
             + ("" if revision else "If the Work calls for changes there, edit its files directly and name them in your reply. ") +
             "Use the pinned upstream submissions for facts about earlier work. Open note_path for a truncated note's full text. " + lookup +
             f"Reply with Done: or Blocked:, then the answer in the objective's language, at most {work_business.HANDOFF_NOTE_CHARS} characters, "

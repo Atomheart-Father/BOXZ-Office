@@ -29,6 +29,7 @@ from lib.fields import BOOL, fields
 from lib.handover import HandoverOperations
 from lib.mail import MailOperations
 from lib.position import PositionOperations
+from lib.project_documents import DocumentOperations
 from lib.resource import ResourceOperations, record_skill_use
 from lib.round import RoundOperations
 from lib.work_usage import UsageOperations
@@ -112,6 +113,8 @@ _OPEN_WORK_OPS = frozenset({"letter.send", "request.create", "coord.respond", "w
 OPEN_WORK_EVERY, OPEN_WAIT_EVERY = 3600, 86400
 #: The answers that let someone start on a job. What their position learned for it comes along.
 _KNOWLEDGE_OPS = frozenset({"work.create", "work.update", "work.get", "work.list", "letter.read"})
+#: And the project's documents. A list of Work opens no job.
+_DOCUMENT_OPS = _KNOWLEDGE_OPS - {"work.list"}
 #: Where a session that was already open hears of a shared tool registered since: the opening context, or its next job.
 _SHARED_TOOL_OPS = _KNOWLEDGE_OPS | {"office.context"}
 
@@ -147,6 +150,7 @@ _HANDLE_OPS = {
     "delivery.batch_window.set": "delivery_batch_window_set",
     "knowledge.read": "knowledge_read",
     "knowledge.update": "knowledge_update",
+    "document.update": "document_update",
     "resource.inventory": "resource_inventory",
     "resource.mcp_scan": "resource_mcp_scan",
     "resource.visibility": "resource_visibility",
@@ -214,7 +218,7 @@ _TXN_CORE = contextvars.ContextVar("office_txn_core", default=None)
 
 
 class Core(BindingOperations, PositionOperations, MailOperations, AlertOperations,
-           HandoverOperations, RoundOperations, ResourceOperations, UsageOperations):
+           HandoverOperations, RoundOperations, ResourceOperations, UsageOperations, DocumentOperations):
     """Office Core。home 显式传入（测试与真实运行都不依赖导入期常量）。"""
 
     #: 显式 mixin 契约：这些是 Core 拥有的规则/事实引用，不是复制的策略。
@@ -466,11 +470,14 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         with self._txn(read_only=True) as conn:
             actor = self._verify_trusted_ctx(conn, tc)
         result = self._with_pending(tc, lambda: getattr(self, method)(actor, **payload))
-        ends_step = op in _OPEN_WORK_OPS and (op != "work.publish" or payload.get("final"))
+        delivers = op == "work.publish" and payload.get("final") or op == "work.create" and payload.get("result")
+        ends_step = delivers or op in _OPEN_WORK_OPS and op != "work.publish"
         beside = [partial(self._with_knowledge, tc, actor, op, payload)] if op in _KNOWLEDGE_OPS else []
+        if op in _DOCUMENT_OPS:
+            beside.append(partial(self._with_documents, tc, actor, op, payload))
         if ends_step or op == "work.create":
             beside.append(partial(self._open_work, tc, actor, listing=not ends_step))
-        if op == "work.publish" and ends_step:
+        if delivers:
             beside.append(partial(self._with_knowledge_note, actor))
         if op in _SHARED_TOOL_OPS and not payload.get("summary"):
             beside.append(partial(self._with_shared_tools, tc, actor, opening=op == "office.context"))
@@ -652,7 +659,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         now, session = time.time(), "%s:%s" % (tc["binding_id"], tc["generation"])
         with self._txn(read_only=True) as conn:
             moment = self._knowledge_moment(conn, actor, op, payload, result)
-            hint = moment and position_knowledge.pick(conn, *moment, session=session, now=now)
+            hint = moment and position_knowledge.pick(
+                conn, *moment, session=session, now=now, compacted=self._compacted_at(conn, (tc["binding_id"], tc["generation"])))
         if not hint:
             return result
         with self._txn() as conn:
@@ -701,7 +709,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         state, manager = work["state"], manages(work["project_ref"])
         if opened and state == work_flow.WORK_SUBMITTED and work["reviewer_ref"] in mine:
             whose, uses = work["reviewer_ref"], ("review",)
-        elif (state == work_flow.WORK_ACTIVE and work["assignee_ref"] in mine
+        elif ((state == work_flow.WORK_ACTIVE or op == "work.create" and payload.get("result")) and work["assignee_ref"] in mine
                 and work_once.read(conn, work_once.RUN_PREFIX + ref) is None):
             # How to split a big Work is decided when its manager starts on it.
             whose, uses = work["assignee_ref"], ("plan", "execute") if work_business.big_of(conn, ref) == ref else ("execute",)
@@ -759,8 +767,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         instead of Office asking about the silence afterwards.
 
         `work_runnable` decides what can move on, as it does for the alert about a session that stopped. A wait that
-        has stood for a day is named too, in case it was forgotten. Nothing is named again before its time, and a
-        manager's new Work comes with the whole list instead, Planned included and nothing asked."""
+        has stood for a day is named too, in case it was forgotten. Nothing is named again before its time. A manager's
+        new Work comes with the list instead, Planned included and nothing asked: what this session has not seen lately."""
         now, binding = time.time(), (tc["binding_id"], tc["generation"])
         with self._txn(read_only=True) as conn:
             mine = sorted(work_result.principals(conn, actor))
@@ -770,7 +778,6 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 " AND NOT EXISTS(SELECT 1 FROM meta WHERE k IN (?||work_ref, ?||work_ref)) ORDER BY rowid DESC",
                 (*mine, work_once.RUN_PREFIX, work_periodic.PREFIX))}
             if listing:
-                rows.pop(result["work_ref"], None)              # They have just written this one down.
                 if "recurrence" in result or not self._can_manage_project(conn, actor, result["project_ref"]):
                     return result
             if not rows:
@@ -782,9 +789,19 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             day_ago = work_result.now_text(now - OPEN_WAIT_EVERY)
             stale = [ref for ref, wait in waits.items() if wait and wait.get("at", day_ago) < day_ago]
             told = {ref: at for ref, at in self._binding_state(conn, binding, "open_work").items() if ref in rows}
+            forgotten = max(now - OPEN_WORK_EVERY, self._compacted_at(conn, binding))
+            seen = {ref: at for ref, at in self._binding_state(conn, binding, "open_work_list").items()
+                    if ref in rows and at > forgotten}
             named = [ref for refs, every in ((ready, OPEN_WORK_EVERY), (stale, OPEN_WAIT_EVERY))
                      if any(now - told.get(ref, 0) >= every for ref in refs) for ref in refs]
-        shown = [ref for ref in rows if listing or ref in named][:8]
+        # They have just written the new one down themselves.
+        shown = [ref for ref in rows if (ref != result["work_ref"] and ref not in seen if listing else ref in named)][:8]
+        with self._txn() as conn:
+            fresh = dict.fromkeys([*shown, *([result["work_ref"]] if listing else ())], now)
+            if fresh:
+                self._save_binding_state(conn, binding, "open_work_list", {**seen, **fresh}, now)
+            if shown and not listing:
+                self._save_binding_state(conn, binding, "open_work", {**told, **dict.fromkeys(named, now)}, now)
         if not shown:
             return result
         result = {**result, "open_work": [
@@ -792,15 +809,15 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
              **({"waiting": waits[ref].get("on") or waits[ref].get("reason"), "since": waits[ref].get("at")}
                 if waits[ref] else {})} for ref in shown]}
         if not listing:
-            with self._txn() as conn:
-                self._save_binding_state(conn, binding, "open_work", {**told, **dict.fromkeys(named, now)}, now)
             result["open_work_note"] = self.notice_text(actor, "open_work")["note"]
         return result
 
     def work_create(self, actor, *, project_ref=None, objective, assignee=None, review=None,
                     acceptance=None, references=(), relations=(), scope=None, planned=False, act_key,
-                    now_ts=None, recurrence=None, parent_work_ref=None, _temporary=False):
-        """建 Work（建与派工同一事务）。判权、幂等、事件都在 `work_business.create` 里。"""
+                    now_ts=None, recurrence=None, parent_work_ref=None, result=None, _temporary=False):
+        """建 Work（建与派工同一事务）。判权、幂等、事件都在 `work_business.create` 里。
+
+        `result`：自己已经做完的小活，写明做成了什么，建和交付在这一次里办完。"""
         self._check_actor(actor)
         if recurrence is not None:
             # Whoever sets the schedule answers for what a temporary worker does on it.
@@ -816,24 +833,42 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 assignee = assignee or seat
             manager = (partial(work_periodic.manage, self, conn, actor) if recurrence is not None
                        else partial(self._can_manage_project, conn, actor))
-            result, created = work_business.create(
+            made, created = work_business.create(
                 self.storage, conn, actor, project_ref=project_ref, objective=objective,
                 assignee=assignee, review=review, acceptance=acceptance, references=references,
                 relations=relations, scope=scope, planned=planned, act_key=act_key, now_ts=now_ts,
                 can_manage=manager, is_registered=self._is_registered_principal, temporary=_temporary,
-                recurrence=recurrence, parent_work_ref=parent_work_ref)
+                recurrence=recurrence, parent_work_ref=parent_work_ref, outcome=result)
+            if result:
+                if planned or recurrence is not None or made["assignee"] not in work_result.principals(conn, actor):
+                    raise CoreError("invalid_request", "result 只给自己已经做完的活填；以后做的、周期的、派给别人的不要填",
+                                    en="result is only for a job you have already done yourself, not one that is planned, recurring or someone else's",
+                                    field="result")
+                return self._deliver_with_create(conn, actor, made, act_key, result, now_ts)
             if recurrence is not None:
                 if created:
-                    work_periodic.configure(self, conn, actor, work_flow._work_row(conn, result["work_ref"]),
+                    work_periodic.configure(self, conn, actor, work_flow._work_row(conn, made["work_ref"]),
                                             recurrence, time.time() if now_ts is None else now_ts)
                 # The recurrence says who runs it, which the assignee does not.
-                return {**self._periodic_receipt(conn, result, temporary), "recurrence": recurrence}
+                return {**self._periodic_receipt(conn, made, temporary), "recurrence": recurrence}
             if created:
-                sent = self._notify_initial_assignment(conn, result, objective, now_ts)
-                if result["state"] == work_flow.WORK_ACTIVE:
-                    work_once.notify_waiting_failures(self, conn, result["work_ref"], now_ts)
-                self._record_work_notification(conn, actor, "work.create", act_key, result, sent, "work.assigned")
-            return result
+                sent = self._notify_initial_assignment(conn, made, objective, now_ts)
+                if made["state"] == work_flow.WORK_ACTIVE:
+                    work_once.notify_waiting_failures(self, conn, made["work_ref"], now_ts)
+                self._record_work_notification(conn, actor, "work.create", act_key, made, sent, "work.assigned")
+            return made
+
+    def _deliver_with_create(self, conn, actor, made, act_key, note, now_ts):
+        """The other half of a job recorded once: the same delivery `work.publish` makes, in the transaction that wrote it down."""
+        done, changed = work_flow.publish(
+            self.storage, conn, actor, work_ref=made["work_ref"], change_set=[], store_root=str(self._artifact_root()),
+            act_key=act_key, note=note, final=True, now_ts=now_ts, operator=lambda: self._request_operator(conn, actor))
+        if changed:
+            notice = self._notify_submission_result(conn, actor, done, now_ts)
+            if notice:
+                self._record_work_notification(conn, actor, "work.publish", act_key, done, *notice)
+        return {"ok": True, **{key: made[key] for key in ("work_ref", "project_ref", "parent_work_ref") if key in made},
+                **{key: done[key] for key in ("sub_ref", "version", "state", "final")}}
 
     def work_update(self, actor, *, work_ref, action, expected_version=None, assignee=None,
                     scope=None, review=None, objective=None, acceptance=None, add=None,
@@ -1881,6 +1916,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                     result.update({"attempt_known": True, "last_activity_ts": float(ts)})
             elif kind == "session_idle":
                 result.update(self._monitor_idle(conn, binding, ts, native_id, now_ts, process_pid))
+            elif kind == "compacted":
+                self._save_binding_state(conn, binding, "compacted", {"at": max(float(ts), self._compacted_at(conn, binding))}, ts)
             elif kind == "session_end":
                 result['monitor_recorded'] = self._monitor_session_end(conn, binding, ts)
                 if type(ts) in (int, float) and math.isfinite(ts):
@@ -1980,8 +2017,12 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         return dict(entry) if isinstance(entry, dict) else None
 
     #: Valid native host events.
-    HOST_EVENT_KINDS = ("tool_start", "tool_progress", "tool_end", "turn_start", "turn_end", "session_idle", "session_end", "quota", "loaded", "skill_opened",
+    HOST_EVENT_KINDS = ("tool_start", "tool_progress", "tool_end", "turn_start", "turn_end", "session_idle", "session_end", "compacted", "quota", "loaded", "skill_opened",
                         "model_progress", "round.started", "round.accepted")
+
+    def _compacted_at(self, conn, binding):
+        """When this session's context was last compacted: whatever it had been given before is gone from it."""
+        return self._binding_state(conn, binding, "compacted").get("at", 0)
 
     def _monitor_state(self, conn, binding):
         return self._binding_state(conn, binding, "turn_monitor")

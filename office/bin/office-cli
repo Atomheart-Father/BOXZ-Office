@@ -29,6 +29,7 @@ const VERBS = {
 	"position update": { tool: "office_position_update", positional: ["position", "action"] },
 	"knowledge read": { tool: "office_position_knowledge_read", positional: ["position"] },
 	"knowledge update": { tool: "office_position_knowledge_update", positional: ["position", "action"] },
+	document: { tool: "office_project_document", positional: ["action", "name"] },
 	"identity join": { name: "identity join", op: "identity.join", positional: ["session_ref"],
 		parameters: { properties: { session_ref: { type: "string" }, surface: { type: "string" } },
 			required: ["session_ref"], additionalProperties: false } },

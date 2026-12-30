@@ -2,7 +2,7 @@
 
 [中文](TOOLS_REFERENCE.md) · [Back to README](../../README.md) · [User Guide](USER_GUIDE.en.md) · [Host Integration & Behavior](HOSTS.en.md)
 
-All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](../ext/office_tool_spec.mjs). `*` marks a required field; each field is described to the model with the tool.
+All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](../ext/office_tool_spec.mjs). `*` marks a required field; each field is described to the model with the tool.
 
 ## Common rules
 
@@ -38,7 +38,7 @@ All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](
 |---|---|---|
 | `office_work_list` | Find Work; with query, finished Work too. role=managed with a project adds its planning notes. | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | Open a Work: goal, materials and available actions. No need when a receipt already answers. For re-review, pass review_compare_to to office_work_read. | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | Add to the to-do list you share with the user. A new thing they want is a big Work; each step for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A small Work with assignee=temporary goes to a temporary worker, good for chores, checks and research; its receipt wakes you. | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
+| `office_work_create` | Add to the to-do list you share with the user. A new thing they want is a big Work; each step for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A small Work with assignee=temporary goes to a temporary worker, good for chores, checks and research; its receipt wakes you. A small job you have already finished takes result (what came of it) and is recorded as done. | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `result`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
 | `office_work_update` | Change an open Work, one action per call. Closed Work takes only parent_work_ref and references. | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
 | `office_work_publish` | Save a draft or deliver. final=true delivers, and Office sends your note to the reviewer or whoever assigned it; no letter needed. After a return, fix it on the same Work. | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_read` | Read the files in a submission. With compare_to, see what changed: omit path for the list, then pass one for detail. | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
@@ -61,6 +61,12 @@ All six hosts offer the same 28 public tools, defined in [office_tool_spec.mjs](
 | `office_position_update` | Change a position's duties, or give up one you hold. | `position*`, `action*`, `duties`, `expected_duties` |
 | `office_position_knowledge_read` | Read a position's knowledge. | `position*`, `version` |
 | `office_position_knowledge_update` | Maintain a position's knowledge. Read it before editing. | `position*`, `action*`, `id`, `text`, `section`, `why`, `use_for`, `when`, `expected_version`, `to_version` |
+
+### Project documents
+
+| Tool | Purpose | Fields |
+|---|---|---|
+| `office_project_document` | The project's documents: files that later work must follow. Everyone sees the list when they start on Work. Whether the user gave it, you wrote it or you came across it, add such a file without asking. Leave out reports and checklists for a single job; a rule of a sentence or two goes into position knowledge. | `action*`, `name*`, `file`, `about`, `project_ref` |
 
 ### Usage, version & resources
 

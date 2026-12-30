@@ -14,7 +14,7 @@ DEFAULT_SECTION = "Practice"
 OPS = ("add", "replace", "remove", "restore")
 HISTORY_SHOWN = 50           # 读口最多列几条快照索引
 USE_FOR = ("general", "plan", "execute", "review")
-GIVEN_EVERY = 600            # 同一个会话多少秒内不重复给同一条
+GIVEN_EVERY = 3600           # 同一个会话多少秒内不重复给同一条
 NOTE_EVERY = 86400           # 同一个岗位多久最多提醒一次；这段时间里改过经验的也不提
 NOTE_AFTER = 10              # 离上次改经验或提醒，又交付了这么多件
 _USE_MARKER = "OFFICE_KNOWLEDGE_USE:"
@@ -112,8 +112,8 @@ def _brief(entry):
     return {"id": entry["id"], "version": entry["version"], "text": entry["text"], **({"when": paths} if paths else {})}
 
 
-def pick(conn, position, uses, project_ref, *, session, now):
-    """这个时机要给的条目，按类分好；这个会话十分钟内看过的不再给。没有可给的就是 None。"""
+def pick(conn, position, uses, project_ref, *, session, now, compacted=0):
+    """这个时机要给的条目，按类分好；这个会话一小时内看过的不再给，除非 `compacted` 那一刻它的上下文压缩过。没有可给的就是 None。"""
     entries, given = _live(conn, position), _used(conn, position).get("given", {})
     out, omitted = {"position": position}, 0
     for use in uses:
@@ -121,7 +121,7 @@ def pick(conn, position, uses, project_ref, *, session, now):
         fresh = []
         for entry in fitting:
             version, at, seen_by = given.get(entry["id"], (None, 0, None))
-            if (version, seen_by) != (entry["version"], session) or now - at >= GIVEN_EVERY:
+            if (version, seen_by) != (entry["version"], session) or at <= max(now - GIVEN_EVERY, compacted):
                 fresh.append(_brief(entry))
         if fresh:
             out[use] = fresh

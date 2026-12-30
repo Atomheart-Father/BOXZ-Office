@@ -170,7 +170,7 @@ struct KV: View {
     }
 }
 
-private func shortTime(_ s: String) -> String {
+func shortTime(_ s: String) -> String {
     // "2026-11-21 02:11:12" → "11-21 02:11"
     let parts = s.split(separator: " ")
     guard parts.count >= 2, parts[0].count == 10, parts[1].count >= 5 else { return s }
@@ -482,6 +482,7 @@ private struct ProjectDetailView: View {
         Text(project.ref).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3)
         Text(project.name).font(Theme.Font.h3).tracking(-0.52).padding(.top, 4).padding(.bottom, 8).fixedSize(horizontal: false, vertical: true)
         if let folders = project.folders { ProjectFolders(desk: desk, project: project.ref, folders: folders) }
+        if let documents = project.documents { ProjectDocuments(desk: desk, project: project.ref, documents: documents, removed: project.removedDocuments) }
         if project.workVisibility == .none {
             Sec(title: "Work", note: project.workVisibility.note)
         } else {

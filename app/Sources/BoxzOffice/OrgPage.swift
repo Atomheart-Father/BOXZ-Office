@@ -203,6 +203,10 @@ private struct SeatRow: View {
                         Text(tr("进行中 Work \(active)", "Active Work \(active)"))
                         if let submitted = party.submittedWorkCount, submitted > 0 { Text(tr("待审 \(submitted)", "In review \(submitted)")) }
                     } else { Text(tr("进行中 Work 未知", "Active Work unknown")) }
+                    if let thread = threads.first {      // 上下两行都可能很长，只有这一行右边总有空
+                        Spacer(minLength: 0)
+                        SessionMenu(desk: desk, thread: thread, shown: [mailbox]).padding(.vertical, -4)
+                    }
                 }
                 HStack(spacing: 12) {
                     Text(pendingDeliveryText(desk.deliveryPending(mailbox) ?? party.deliveryPending))
@@ -210,6 +214,7 @@ private struct SeatRow: View {
                 }
             }
             .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+            if let thread = threads.first { PauseOutcome(desk: desk, thread: thread) }
             ForEach(personalMailboxes, id: \.self) { address in
                 if let pending = desk.deliveryPending(address), pending > 0 {
                     Button { desk.openSeat(address, mail: true) } label: {
@@ -262,9 +267,11 @@ private struct UnassignedBlock: View {
                                         Text(b.hostSessionRef ?? tr("会话 未知", "Session unknown")).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(1)
                                     }
                                     MailNote(binding: b)
+                                    if let thread = desk.session(at: b.mailbox) { PauseOutcome(desk: desk, thread: thread) }
                                 }
                                 Spacer(minLength: 0)
                                 BoxButton(title: tr("查看会话", "View session")) { desk.showOnHostPage(b.bindingID) }
+                                SessionMenu(desk: desk, thread: desk.session(at: b.mailbox), shown: [b.mailbox])
                             }
                             .padding(.vertical, 10).frame(maxWidth: 560, alignment: .leading)
                             .contentShape(Rectangle()).onTapGesture { desk.openSeat(b.actor) }       // 和宿主页卡片同一个抽屉：看信、写信

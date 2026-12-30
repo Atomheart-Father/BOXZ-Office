@@ -136,7 +136,7 @@ npx boxz-office
 | 主题 | 中文 | English | 内容说明 |
 |---|---|---|---|
 | 功能与日常流程 | [使用指南](office/tools/USER_GUIDE.md) | [User Guide](office/tools/USER_GUIDE.en.md) | 岗位、职责与知识、信件与唤醒、Work 生命周期、临时工与周期任务、审批、Telegram、Resources、用量、备份与排障 |
-| 工具与 CLI 参考 | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | 全部 28 个公开 Office 工具、字段说明、示例以及 `office-cli` / `office-agy` 命令 |
+| 工具与 CLI 参考 | [MCP 工具与 CLI 参考](office/tools/TOOLS_REFERENCE.md) | [MCP Tools & CLI Reference](office/tools/TOOLS_REFERENCE.en.md) | 全部 29 个公开 Office 工具、字段说明、示例以及 `office-cli` / `office-agy` 命令 |
 | 六宿主差异 | [宿主接入与行为差异](office/tools/HOSTS.md) | [Host Integration & Behavior](office/tools/HOSTS.en.md) | 各宿主安装、自动唤醒、忙时处理、权限模型、资源支持与已知限制 |
 | 打包与升级维护 | [统一发布与安装说明](office/tools/README_deploy_release.md) | 仅中文 | 固定提交暂存、安装、升级、回滚与 OpenCode 工作区配置 |
 

@@ -274,21 +274,29 @@ def attribute_usage(conn, actor=None, since=""):
 
     A delivery, wait or review claims its author's calls back to the previous step of that Work. When spells
     overlap, the one that ended first claims the call. A temporary worker reports its own usage, so a delivery
-    in its manager's name claims nothing.
+    in its manager's name claims nothing. A job recorded once, when done, has no step before its delivery: it claims
+    back to its author's last step on any Work.
     """
     for spell in conn.execute(
             "SELECT work_ref, actor, iif(op='work.review','reviewer','assignee') AS role,"
             " CAST(strftime('%s',acted_at,'utc') AS INTEGER) AS ended,"
             " (SELECT CAST(strftime('%s',p.acted_at,'utc') AS INTEGER) FROM work_events p WHERE p.work_ref=e.work_ref"
             " AND p.seq<e.seq AND p.op NOT IN ('work.edit','work.place','work.references','work.reviewer','work.schedule')"
-            " AND json_extract(p.payload_json,'$.for_assignee') IS NULL ORDER BY p.seq DESC LIMIT 1) AS began FROM work_events e"
+            " AND json_extract(p.payload_json,'$.for_assignee') IS NULL ORDER BY p.seq DESC LIMIT 1) AS began,"
+            " (SELECT c.seq FROM work_events c WHERE c.work_ref=e.work_ref AND c.op='work.create' AND c.act_key=e.act_key)"
+            " AS made FROM work_events e"
             " WHERE op IN ('work.publish','work.wait','work.review') AND (? IS NULL OR actor=?) AND acted_at>=?"
             " AND json_extract(payload_json,'$.for_assignee') IS NULL"
             " AND (op='work.review' OR NOT EXISTS (SELECT 1 FROM meta WHERE k='work.once:'||e.work_ref)) ORDER BY ended, seq",
             (actor, actor, since)).fetchall():
+        began = spell["began"]
+        if spell["made"] is not None:
+            last = conn.execute("SELECT CAST(strftime('%s',acted_at,'utc') AS INTEGER) FROM work_events"
+                                " WHERE actor=? AND seq<? ORDER BY seq DESC LIMIT 1", (spell["actor"], spell["made"])).fetchone()
+            began = last[0] if last else began
         conn.execute("UPDATE usage SET work_ref=?, role_in_work=?, attribution='estimated'"
                      " WHERE actor=? AND work_ref IS NULL AND at>? AND at<=?",
-                     (spell["work_ref"], spell["role"], spell["actor"], spell["began"], spell["ended"]))
+                     (spell["work_ref"], spell["role"], spell["actor"], began, spell["ended"]))
 
 
 def usage(conn, work_ref):

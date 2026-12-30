@@ -82,7 +82,7 @@ func groupedByHost<T>(_ all: [T], harness: (T) -> String?) -> [HostGroup<T>] {
     return order.map { HostGroup(name: $0, items: map[$0] ?? []) }
 }
 
-/// 会话的“…”菜单：宿主页的卡片和这个人的抽屉用同一份。没有在线的会话就置灰。`shown` 是已经摆在旁边的信箱，不用再列。
+/// 会话的“…”菜单：组织页、宿主页和这个人的抽屉用同一份。没有在线的会话就置灰。`shown` 是已经摆在旁边的信箱，不用再列。
 struct SessionMenu: View {
     @ObservedObject var desk: DeskModel
     let thread: HostThread?
@@ -133,6 +133,15 @@ struct SessionPause: View {
     let thread: HostThread
     var body: some View {
         MailNote(binding: thread.primary)
+        PauseOutcome(desk: desk, thread: thread)
+    }
+}
+
+/// 暂停或恢复还没成的时候说一声；成了，收信状态自己会变。
+struct PauseOutcome: View {
+    @ObservedObject var desk: DeskModel
+    let thread: HostThread
+    var body: some View {
         if case .done? = desk.actions[thread.pauseKey]?.phase {} else { ActionBox(desk: desk, key: thread.pauseKey) }
     }
 }

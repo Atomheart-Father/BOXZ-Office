@@ -199,6 +199,16 @@ public struct OfficeWrites: Sendable {
         return send("request.create", p)
     }
 
+    /// 项目文档名单加一份（同名或同一个文件就是换掉）、改名改说明，或移出。文件本身不动。
+    public func setDocument(_ name: String, in project: String, file: String? = nil, about: String? = nil,
+                            renamedFrom: String? = nil, remove: Bool = false, actKey: String) -> WriteOutcome {
+        var p: [String: Any] = ["action": remove ? "remove" : "add", "name": name, "project_ref": project, "act_key": actKey]
+        if let file { p["file"] = file }
+        if let about { p["about"] = about }
+        if let renamedFrom { p["renamed_from"] = renamedFrom }
+        return send("document.update", p)
+    }
+
     public func scanLocalMCP(actKey: String) -> WriteOutcome {
         send("resource.mcp_scan", ["act_key": actKey], timeout: resourceTimeout)
     }

@@ -2,7 +2,7 @@
 
 [English](TOOLS_REFERENCE.en.md) · [返回 README](../../README.zh-CN.md) · [使用指南](USER_GUIDE.md) · [宿主接入与行为差异](HOSTS.md)
 
-六个宿主使用同一套 28 个公开工具，定义在 [office_tool_spec.mjs](../ext/office_tool_spec.mjs)。下表的 `*` 表示必填，每个字段的说明随工具一起给到模型。
+六个宿主使用同一套 29 个公开工具，定义在 [office_tool_spec.mjs](../ext/office_tool_spec.mjs)。下表的 `*` 表示必填，每个字段的说明随工具一起给到模型。
 
 ## 通用规则
 
@@ -38,7 +38,7 @@
 |---|---|---|
 | `office_work_list` | 查 Work；填 query 时做完的也一起找。role=managed 加项目可看管理清单和统筹经验。 | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | 打开一件 Work，看目标、材料和可用动作。回执已经答了问题就不用再打开。复审时把 review_compare_to 交给 office_work_read 看改动。 | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | 在和用户共用的待办清单里记一件。用户要的新事是大 Work；为它做的每一步（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。小 Work 的 assignee 填 temporary，交给后台的临时工，适合杂活、核对和调研，回执会叫醒你。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
+| `office_work_create` | 在和用户共用的待办清单里记一件。用户要的新事是大 Work；为它做的每一步（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。小 Work 的 assignee 填 temporary，交给后台的临时工，适合杂活、核对和调研，回执会叫醒你。随手就做完的小活填 result（做成了什么），直接记成已完成。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `result`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
 | `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能改 parent_work_ref 和 references。 | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
 | `office_work_publish` | 存稿或交付成果。final=true 正式交付，邮局把说明送给审核人或派活的人，不用另写信。退回后在原 Work 改好再交。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
 | `office_work_read` | 读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。 | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
@@ -61,6 +61,12 @@
 | `office_position_update` | 改岗位职责，或交还自己的岗位。 | `position*`, `action*`, `duties`, `expected_duties` |
 | `office_position_knowledge_read` | 读岗位经验。 | `position*`, `version` |
 | `office_position_knowledge_update` | 维护岗位经验，改之前先读。 | `position*`, `action*`, `id`, `text`, `section`, `why`, `use_for`, `when`, `expected_version`, `to_version` |
+
+### 项目文档
+
+| 工具 | 用途 | 字段 |
+|---|---|---|
+| `office_project_document` | 项目文档的名单：以后的活要照着做的文件，开活时大家都会看到。用户交来的、你写出来的、干活时看到的，是这种就加，不用先问。只管一件活的报告和清单不加；一两句话的规矩记进岗位经验。 | `action*`, `name*`, `file`, `about`, `project_ref` |
 
 ### 用量、版本与资源
 

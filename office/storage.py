@@ -36,6 +36,11 @@ _ADDED_TABLES = (
   registered_by TEXT NOT NULL, registered_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1, off_json TEXT NOT NULL DEFAULT '[]', used_json TEXT NOT NULL DEFAULT '{}',
   removed_at TEXT)""",
+    # The files that later Work in a project must follow (`lib/project_documents.py`). One taken off keeps its row, so the
+    # App can show who did it and put it back.
+    """CREATE TABLE IF NOT EXISTS project_documents(
+  project_ref TEXT NOT NULL, name TEXT NOT NULL, about TEXT NOT NULL DEFAULT '', file TEXT NOT NULL,
+  added_by TEXT NOT NULL, added_at TEXT NOT NULL, removed_by TEXT, removed_at TEXT, PRIMARY KEY(project_ref, name))""",
 )
 PROJECT_ARCHIVE_PREFIX = "project.archived:"
 HOST_EVENT_RETENTION = 7 * 24 * 60 * 60

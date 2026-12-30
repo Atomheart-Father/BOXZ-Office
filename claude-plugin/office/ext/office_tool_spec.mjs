@@ -50,7 +50,7 @@ export const OFFICE_TOOLS = [
 
 	write("office_work_create", "work.create",
 		"在和用户共用的待办清单里记一件。用户要的新事是大 Work；为它做的每一步（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。",
-		"Add to the to-do list you share with the user. A new thing they want is a big Work; each step for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done.", {
+		"Add to the to-do list you share with the user: before you start, or once with result after a small job. A new thing they want is a big Work; each step for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done.", {
 			project_ref: S("管多个项目时填，如 prj-1。", "Needed only if you manage several projects, e.g. prj-1."),
 			parent_work_ref: S("这是为哪件大 Work 做的，填它的编号，做完的也行；不记得就先用 office_work_list(query) 找。用户要的新事和周期 Work 填 new。派给别人时，回执回到那里。",
 				"The big Work this is for, by ID, even a finished one; look it up with office_work_list(query) if unsure. new for a new thing they want or a recurring Work. If someone else does it, the receipt goes there."),
@@ -64,6 +64,8 @@ export const OFFICE_TOOLS = [
 			recurrence: loose(
 				"周期执行：{interval:秒} 或 {at:{time:'HH:mm',days:[0..6]},timezone:IANA 时区}，周一为 0。可加 report_every:完成轮数 或 report_at（写法同 at）定期汇报，都不填只报异常；recipient 默认项目经理岗位。",
 				"Run on a schedule: {interval:seconds} or {at:{time:'HH:mm',days:[0..6]},timezone:IANA zone}, Monday=0. Optional: report_every:runs or report_at (written like at) for regular reports, otherwise only problems; recipient, by default the project manager position."),
+			result: S("随手就做完的小活：写做成了什么、文件在哪，直接记成已完成，不用再交付。没做完的、派给别人的不填。",
+				"For a small job you have already finished: what came of it, and where any file is. It is recorded as done, with nothing left to deliver. Leave it out if the job is unfinished or someone else's."),
 			acceptance: S("怎样算做好。容易理解不一致时给个检查办法。", "What a usable result looks like, with a check if it could be read differently."),
 			references: A({ anyOf: [STRING, RESOURCE] }, "参考资料的位置，或 {resource, version?, sub?, note?}。",
 				"Materials: a location, or {resource, version?, sub?, note?}."),
@@ -84,8 +86,8 @@ export const OFFICE_TOOLS = [
 			sub_ref: S("withdraw：要撤回的提交编号，如 prj-1/W17/S2。", "withdraw: the submission, e.g. prj-1/W17/S2."),
 			assignee: S("assign、schedule：谁来做，写法同 office_work_create。assign 给 temporary 会马上开工。", "assign, schedule: who does it, as in office_work_create. Assigned to temporary, it starts at once."),
 			parent_work_ref: S("edit：它是为哪件大 Work 做的，做完的也行；new 让它自己成为大 Work。", "edit: the big Work it is for, even a finished one; new makes it a big Work itself."),
-			recurrence: loose("schedule：新设置，写法同 office_work_create，或 {paused:true/false}。确认助理已停后，用 {close_cycle:N} 结束逾期的一轮。",
-				"schedule: new settings, written as in office_work_create, or {paused:true|false}. {close_cycle:N} closes an overdue run once its assistant has stopped."),
+			recurrence: loose("schedule：新设置，写法同 office_work_create，或 {paused:true/false}，等人决定时可以先暂停。确认助理已停后，用 {close_cycle:N} 结束逾期的一轮。",
+				"schedule: new settings, written as in office_work_create, or {paused:true|false}; pause it while waiting for a decision. {close_cycle:N} closes an overdue run once its assistant has stopped."),
 			scope: S("assign：交付的工作区名字。", "assign: the workspace name to deliver to."),
 			reviewer: S("reviewer：审核人或 none。", "reviewer: a reviewer or none."),
 			objective: S("edit：新目标。", "edit: the new goal."),
@@ -275,6 +277,16 @@ export const OFFICE_TOOLS = [
 			to_version: I("restore：要恢复的版本。", "restore: the snapshot to restore.", { minimum: 1 }),
 		}, ["position", "action"]),
 
+	write("office_project_document", "document.update",
+		"项目文档的名单：以后的活要照着做的文件，开活时大家都会看到。用户交来的、你写出来的、干活时看到的，是这种就加，不用先问。只管一件活的报告和清单不加；一两句话的规矩记进岗位经验。",
+		"The project's documents: files that later work must follow. Everyone sees the list when they start on Work. Whether the user gave it, you wrote it or you came across it, add such a file without asking. Leave out reports and checklists for a single job; a rule of a sentence or two goes into position knowledge.", {
+			action: S("add 加进名单，同名就换成新的；remove 移出名单，不动文件。", "add puts it on the list, replacing one of the same name; remove takes it off and leaves the file.", { enum: ["add", "remove"] }),
+			name: S("名字，如“对账方案”。", "Its name, e.g. Refund plan."),
+			file: S("add：文件位置。", "add: where the file is."),
+			about: S("add：它管什么，做哪些事之前要看。一句话。", "add: what it governs and when to read it, in one sentence."),
+			project_ref: S("在多个项目任职时填，如 prj-1。", "Needed only if you hold positions in several projects, e.g. prj-1."),
+		}, ["action", "name"]),
+
 	read("office_usage_read", "usage.read",
 		"看自己或项目的模型用量。", "Model usage, yours or a project's.", {
 			project_ref: S("看这个项目，不填看自己。", "This project; omit for yourself."),
@@ -353,8 +365,8 @@ const IF_MANAGER = [
 	"If you are a manager in Office: record every task the user gives you, even a small fix, with office_work_create before you start on it.",
 ];
 const WORKFLOW = [
-	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、再跑一轮、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。2. 再动手。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。周期检查等人决定时可暂停。",
-	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So for every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, another run, a fix, or a change they ask for after seeing the result goes under the big Work it serves, even a finished one, so anyone can later see what each step was for. If it is not on the list, find it with office_work_list(query). Use new for a new thing they want. Use planned=true for what must wait. 2. Do the task. %h3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is now ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. A returned delivery is fixed on the same Work. Pause recurring checks while waiting for a decision.",
+	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、再跑一轮、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。只有接着来的随手小活（再回一条、再改一句）反过来：先做，做完带 result 记一次就行。2. 再动手。用户说以后都照这个来的方案、规矩：存成项目里的文件，再用 office_project_document 加进项目文档，接手的会话才看得到。你写出来的、看到的这类文件也加。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。",
+	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So record every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, another run, a fix, or a change they ask for after seeing the result goes under the big Work it serves, even a finished one, as a record of each step. If not on the list, find it with office_work_list(query). new is for a new thing they want, planned=true for what must wait. But a small follow-up (another reply or fix): do it, then record it once, with result. 2. Do the task. Save a plan or rules for all later work as a project file and list it with office_project_document, so later sessions see it. %h3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. A returned delivery is fixed on the same Work.",
 ];
 
 // Which jobs to hand to a temporary worker. Said only when the user has set one up: %m is its model.
@@ -372,7 +384,7 @@ const workflow = (idx, model, ownMail) => WORKFLOW[idx].replace("%h", () => mode
 
 // What other sessions made and this one can use. Named here, explained in the Skill. Claude keeps 2,048 characters of all this.
 const SHARED = ["\n这台 Mac 上还有共享工具：%s。要用它们，或用户想让别的会话、别的项目也能用你做的东西，先看 office-shared-tools 这个 Skill。", "\nThis Mac also has shared tools: %s. To use one, or when the user wants other sessions or projects to use something you made, read the office-shared-tools Skill first."];
-const NAMES_LIMIT = 150;
+const NAMES_LIMIT = 90;
 
 function sharedTools(idx, names) {
 	if (!names?.length) return "";

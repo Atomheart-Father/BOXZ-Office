@@ -361,6 +361,8 @@ export async function apply(ctx, config) {
       await item.observe(event);
     });
     else if (event.type === 'tool/call' || event.type === 'tool/result') item.enqueue(() => item.tool(event));
+    else if (event.type === 'compaction/end' && !event.data.error)
+      item.enqueue(() => item.client.hostEvent('compacted', event.time / 1000, {act_key:`dsh:${session.header.id}:${event.seq}`}));
     else if (event.type === 'user/message') item.enqueue(() => reportSkill(item.client, 'skill', typedSkill(event.data.content), event.time / 1000, {}));
   });
   function detach(agent) {

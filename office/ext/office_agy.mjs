@@ -62,6 +62,7 @@ function transcriptIndex(session) {
 				try { event = JSON.parse(line.toString("utf8")); } catch { continue; }
 				if (!Number.isInteger(event?.step_index)) continue;
 				index.step = Math.max(index.step, event.step_index);
+				if (event.type === "CHECKPOINT") index.compacted = Date.parse(event.created_at) / 1000;
 				if (event.type === "PLANNER_RESPONSE") index.answer = String(event.content ?? "").trim().slice(0, 100);
 				if (event.type !== "USER_INPUT") continue;
 				const hash = sha256Text(extractUserRequest(event.content));
@@ -330,6 +331,11 @@ export function createAgyAdapter({
 		const { turnId, refs } = entry;
 		const { aborted, ...end } = out;
 		await att.loop.reportMonitor(["turn_end", at, { turn_id: turnId, ...end, act_key: `agy:turn_end:${turnId}` }]);
+		const compacted = transcriptIndex(session)?.compacted;
+		if (compacted && compacted !== session.compacted) {
+			session.compacted = compacted;
+			await att.loop.reportMonitor(["compacted", compacted, { act_key: `agy:compacted:${session.id}:${compacted}` }]);
+		}
 		session.completedTurn = out.outcome === "completed" ? turnId : "";
 		const counts = rpcResponse?.result?.usage;
 		const usage = usageEntry({ id: turnId, at: Date.now() / 1000, model: entry.model ?? session.model, refs,

@@ -267,6 +267,11 @@ export async function handleSerialDelivery({event, mode, descriptorPath, clientF
       s.queueAttempted = true;
       return client.serialState('write', s);
     });
+    if (event.hook_event_name === 'SessionStart' && event.source === 'compact') {
+      // The waiter runs this again after an error; it is still the same compaction.
+      event.compacted_ts ??= Date.now() / 1000;
+      await client.hostEvent('compacted', event.compacted_ts);
+    }
     if (collectUsage && (event.hook_event_name === 'SessionStart' || event.hook_event_name === 'UserPromptSubmit' && mode !== 'wait')) await claude?.reportUsage(client, event);
     if (codexNative && mode === 'seen') return await locked(client, async () => {
       const s = (await client.serialState('read')).state;
