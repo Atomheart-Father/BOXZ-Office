@@ -2,6 +2,7 @@ import hashlib
 import json
 
 import position_knowledge
+import work_business
 import work_result
 import work_runnable
 from delivery import coord
@@ -431,15 +432,28 @@ class PositionOperations:
                             for role in ("assignee", "reviewer"):
                                 if name := work[f"{role}_ref"]:
                                     people.setdefault(name, set()).add(role)
+                        # Of the Active ones, those that wait: the App counts them apart, as it names them apart.
+                        seen = {(work["assignee_ref"], work["reviewer_ref"]) for work in works}
+                        active = [row for row in conn.execute(
+                            "SELECT work_ref, assignee_ref, reviewer_ref, waiting_json FROM work"
+                            " WHERE project_ref=? AND state='Active'", (ref,))
+                            if (row["assignee_ref"], row["reviewer_ref"]) in seen]
+                        held = work_business.on_hold(conn, active)
+                        totals["Waiting"] = len(held)
+                        for row in active:
+                            if row["work_ref"] in held:
+                                key = row["assignee_ref"], "Waiting"
+                                counts[key] = counts.get(key, 0) + 1
                         for contact in positions + summary["managers"]:
                             name = contact["to"].removeprefix("@")
-                            for state in ("Active", "Submitted"):
+                            for state in ("Active", "Waiting", "Submitted"):
                                 contact[state.lower() + "_work_count"] = None if restricted else counts.get((name, state), 0)
                             # A vacant position has no session to report its waiting mail.
                             if not restricted and contact["kind"] == "position" and not contact["holder"]:
                                 contact["delivery_pending"] = delivery_projection(conn, name)["pending"]
                         summary.update(work_visibility="none" if directory_only else ("limited" if restricted else "full"),
                                        active_work_count=None if directory_only else totals["Active"],
+                                       waiting_work_count=None if directory_only else totals["Waiting"],
                                        submitted_work_count=None if directory_only else totals["Submitted"],
                                        positions=positions, work_participants=[
                             dict(c, roles=sorted(people[name])) for name in sorted(people)

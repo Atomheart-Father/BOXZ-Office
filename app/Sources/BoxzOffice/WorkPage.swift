@@ -253,7 +253,7 @@ private struct GraphNode: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).onHover { hover = $0 }.focusRing()
-            .accessibilityLabel(Text(w.ref + " · " + w.objective + " · " + w.state.displayName))
+            .accessibilityLabel(Text(w.ref + " · " + w.objective + " · " + w.stateName))
             Button(action: toggle) {                                                              // 右上角：选中以便比较
                 Square(filled: picked, tone: Theme.ink).padding(7).contentShape(Rectangle())
             }

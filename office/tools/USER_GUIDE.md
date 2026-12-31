@@ -93,7 +93,7 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
 
 ### 等待与统筹交接
 - **等助理回交**。派发助理 Work 后，若主 Work 下一步必须用到其成果，在主 Work 用 `office_work_update(action: "wait", on: "助理 Work 编号")`。回读一次，已有回执就使用；仍在运行就结束本轮。全部前置交付后由邮局唤醒主 Work 的承办人。项目内临时工失败时，等待它的承办人收到一次异常通知，可重试、接手，或用 `action: "continue"` 不再等。
-- **等别的 Work**：`on` 以 Work 编号开头，可以写几件。那几件没全部完成前，这件不列入可办待办；正式交付（不用审的）或通过审核时，还在等的就不再等，回执的 `stopped_waiting` 写明是哪几件。全部完成后自动不再等，系统向已开工的承办人发一次通知。承办人和项目经理都能设，计划中的 Work 也能等；待审的不能等，也不能互相等。
+- **等别的 Work**：`on` 以 Work 编号开头，可以写几件。那几件没全部完成前，这件不列入可办待办；正式交付（不用审的）或通过审核时，还在等的就不再等，回执的 `stopped_waiting` 写明是哪几件。全部完成后自动不再等，系统向已开工的承办人发一次通知。等的那件被取消时也会通知已开工的承办人，由它改等别的（`action: "wait"`）或不再等（`action: "continue"`）。承办人和项目经理都能设，计划中的 Work 也能等；待审的不能等，也不能互相等。
 - **声明阻塞与统筹**：客观受阻时，当前承办人调用 `office_work_update(action="wait", note="...", on="...")` 声明等待，系统会在同一事务内通知一位经理，并暂停该 Work 的 `work_runnable` 待办。先找派这件活的经理，再找负责审它的经理，然后是项目的其他经理；项目没有经理时由管理员或老板代为安排。收到的人用 `office_coord_respond` 处理：
   - `continue`：交回给当前承办人/岗位接着做，向其发出一封可行动的 `work.delegated` 通知；
   - `pause`：Work 照旧在等，由经理解决；可加未来的 `deadline`（Unix 秒），到期仍未解除时再提醒一次。
@@ -187,7 +187,7 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 
 | App 位置 | 人类在 App 中的操作 | 对应的 Agent 工具 / CLI |
 |---|---|---|
-| **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；点开项目可以看到项目文件夹，并修改、移除和添加，也可以打开、添加和移出[项目文档](#项目文档)；空缺岗位会显示有几封信在等；会话暂停收信时标出「已暂停收信」，没额度停的标「已暂停收信（额度用完）」；打开岗位抽屉先看到它承办的 Work（进行中、待审核、已计划、已结束分开列，点开一件后可以返回），旁边是收件箱和归档，也可以查看和编辑职责、查看岗位经验、给席位发信；会话在线时，页面上每个人右边的「…」、抽屉顶部名字旁边的「…」都是「宿主」页的会话菜单（转到会话、个人信箱、复制会话编号、暂停 / 恢复收信、下线） | `office_lookup`、`office_position_profile`、`office_position_update`、`office_position_knowledge_read`、`office_letter_list`、`office_letter_send`、`office_request_create(kind="workspace")`、`office_project_document` |
+| **组织 / Studio** | 查看项目、经理、岗位、空缺与个人信箱；点开项目可以看到项目文件夹，并修改、移除和添加，也可以打开、添加和移出[项目文档](#项目文档)；空缺岗位会显示有几封信在等；会话暂停收信时标出「已暂停收信」，没额度停的标「已暂停收信（额度用完）」；每个岗位写着手上进行中和等待中的 Work 各几件；打开岗位抽屉先看到它承办的 Work（进行中、等待中、待审核、已计划、已结束分开列，点开一件后可以返回），旁边是收件箱和归档，也可以查看和编辑职责、查看岗位经验、给席位发信；会话在线时，页面上每个人右边的「…」、抽屉顶部名字旁边的「…」都是「宿主」页的会话菜单（转到会话、个人信箱、复制会话编号、暂停 / 恢复收信、下线） | `office_lookup`、`office_position_profile`、`office_position_update`、`office_position_knowledge_read`、`office_letter_list`、`office_letter_send`、`office_request_create(kind="workspace")`、`office_project_document` |
 | **宿主 / Hosts** | 查看全部已登记会话、宿主类型、承载岗位、加载版本、额度阻断与投递计数；在会话菜单里点**转到会话**，直接到它在桌面上的那个会话或终端标签（[各宿主能到哪一步](HOSTS.md#从-app-转到会话)）；执行会话下线（`unbind`，立即撤销当前绑定并从列表移除；岗位、岗位信箱、历史与 Work 保留；同一原会话可再次 `join`，但需管理员/Boss 审批，原岗位需另行任命；额度耗尽时无需下线）；在会话菜单里**暂停收信 / 恢复收信**（暂停时信照收、不叫醒，恢复后一起送到；额度用完时显示「已暂停收信（额度用完）」，同样可点「恢复收信」马上恢复）；用 `office-cli join` 加入的[其他 agent](HOSTS.md#其他-agent) 单独成组，标「自己收信」 | `office_release_status`、`office_whoami`、`office_request_create(kind="unbind" / "pause" / "resume")` |
 | **工作 / Work** | 按项目查看待审 Work 与 Work 关系图（`based_on` / `modifies`），打开时只看没结束的，可切到全部；按编号或内容搜索大小 Work；按模型筛选、并排比较审核轮次与用量；在等的 Work 标「等待中」，抽屉里写明在等什么；打开抽屉读提交并执行通过/退回审核；开始计划里的 Work；新建、修改和暂停周期 Work | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_update`、`office_work_create` |
 | **资源 / Resources** | 查看/开关本机 Skills、托管 MCP 与共享工具，能按名称或用途搜索；给[共享工具](#共享工具)换维护人、启动或停止服务、删除；一行一个资源、一列一个工具（只列装着而且有内容的），点名称在右侧看用途、各工具启用状态、使用情况、版本和文件位置；列表分「已启用」和「已停用」，都能收起，只能在某几个工具里用的 Skill 名字后面标「工具专属」，没用过的 Skill 在「已启用」内单独成组（记录从升级后开始，不满 14 天时叫「暂无使用记录」，之后叫「近 14 天未使用」）；在某个项目停用的标「在 某项目 停用」，点开可以给每个项目单独开关；只属于一个项目的标「仅 某项目」；在本页点右上角「刷新」扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office_resource_list`、`office_resource_set`、`office_shared_tool_call`、`office_shared_tool_register`、`office-cli resources list/set` |

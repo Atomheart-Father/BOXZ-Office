@@ -782,7 +782,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 recipient = holder[0] if holder else None
                 if recipient == retiring_position or self._archived_recipients(conn, (recipient,)):
                     recipient = None
-            if recipient:
+            if recipient and recipient not in work_result.principals(conn, actor):      # Whoever cancelled it knows.
                 self._notify_work(conn, result, "cancelled", reason, now_ts, recipient=recipient)
         elif action == "wait" and not for_person:
             if work_runnable._open_dependencies(conn, [work_ref]).get(work_ref):

@@ -657,6 +657,13 @@ def small_waits(conn, refs):
     return {big: [{"work": ref, "on": on} for ref, on in found.items()] for big, found in out.items()}
 
 
+def on_hold(conn, active):
+    """Of these Active Work rows, the ones the App calls waiting, whatever it is that keeps them waiting."""
+    held = {row["work_ref"] for row in active if row["waiting_json"]}
+    rest = [row["work_ref"] for row in active if row["work_ref"] not in held]
+    return {*held, *_open_dependencies(conn, rest), *small_waits(conn, rest)}
+
+
 def _sub_brief(conn, s, *, preview=False, file_match=None):
     """一份提交的摘要：**文件清单在这里**（`ref` / `op` / `exact_version`），正文仍由 `work.read` 给。
 
@@ -1507,9 +1514,7 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
               "version": row["version"]}
              for row, roles in page]
     if with_waits:
-        # The App shows one state per Work, whatever it is that keeps it waiting.
-        active = [item["work_ref"] for item in items if item["state"] == WORK_ACTIVE and not item["waiting"]]
-        held = {*_open_dependencies(conn, active), *small_waits(conn, active)}
+        held = on_hold(conn, [row for row, _ in page if row["state"] == WORK_ACTIVE])
         for item in items:
             item["waiting"] = item["waiting"] or item["work_ref"] in held
     if query is not None and page_refs:

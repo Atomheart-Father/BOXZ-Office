@@ -98,6 +98,9 @@ struct OrgPage: View {
                 Stat(value: "\(ps.reduce(0) { $0 + $1.positions.count })", label: tr("岗位", "Positions"))
                 let limited = ps.contains { $0.workVisibility != .full }
                 Stat(value: workCount(ps, \.activeWorkCount), label: limited ? tr("可见进行中", "Visible active") : tr("进行中", "Active"))
+                if ps.contains(where: { ($0.waitingWorkCount ?? 0) > 0 }) {
+                    Stat(value: workCount(ps, \.waitingWorkCount), label: limited ? tr("可见等待中", "Visible waiting") : tr("等待中", "Waiting"))
+                }
                 Stat(value: workCount(ps, \.submittedWorkCount), label: limited ? tr("可见待审", "Visible in review") : tr("待审", "In review"))
             } else {
                 Stat(value: tr("未知", "Unknown"), label: tr("项目", "Projects"))
@@ -201,6 +204,7 @@ private struct SeatRow: View {
                 HStack(spacing: 12) {
                     if let active = party.activeWorkCount {
                         Text(tr("进行中 Work \(active)", "Active Work \(active)"))
+                        if let waiting = party.waitingWorkCount, waiting > 0 { Text(tr("等待中 \(waiting)", "Waiting \(waiting)")) }
                         if let submitted = party.submittedWorkCount, submitted > 0 { Text(tr("待审 \(submitted)", "In review \(submitted)")) }
                     } else { Text(tr("进行中 Work 未知", "Active Work unknown")) }
                     if let thread = threads.first {      // 上下两行都可能很长，只有这一行右边总有空

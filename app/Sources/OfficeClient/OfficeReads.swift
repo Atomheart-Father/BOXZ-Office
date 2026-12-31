@@ -277,7 +277,9 @@ public struct Party: Sendable, Equatable, Identifiable {
     public let roles: [String]
     /// 只认后端明确返回的空岗位；没返回 holder 不等于空缺。
     public internal(set) var isVacant = false
+    /// 真在动的；在等的另数，和 Work 上写的“进行中”“等待中”一致。
     public internal(set) var activeWorkCount: Int? = nil
+    public internal(set) var waitingWorkCount: Int? = nil
     public internal(set) var submittedWorkCount: Int? = nil
     /// 空缺岗位没有会话，待投递数由项目明细给出。
     public internal(set) var deliveryPending: Int? = nil
@@ -332,6 +334,7 @@ public struct ProjectDetail: Sendable, Equatable, Identifiable {
     public let positions: [Party]
     public let participants: [Party]
     public internal(set) var activeWorkCount: Int? = nil
+    public internal(set) var waitingWorkCount: Int? = nil
     public internal(set) var submittedWorkCount: Int? = nil
     public internal(set) var isPrivate = false
     public internal(set) var workVisibility: WorkVisibility = .full
@@ -638,7 +641,7 @@ public struct OfficeReads: Sendable {
                 return ProjectDetail(ref: ref, name: name, managers: Self.parties(p["managers"]),
                                      positions: Self.parties(p["positions"]),
                                      participants: Self.parties(p["work_participants"]),
-                                     activeWorkCount: p["active_work_count"] as? Int,
+                                     activeWorkCount: Self.moving(p), waitingWorkCount: p["waiting_work_count"] as? Int,
                                      submittedWorkCount: p["submitted_work_count"] as? Int,
                                      isPrivate: isPrivate, workVisibility: visibility ?? (isPrivate ? .limited : .full),
                                      folders: (p["workspaces"] as? [[String: Any]])?.compactMap { row in
@@ -653,12 +656,17 @@ public struct OfficeReads: Sendable {
         }
     }
 
+    /// 后端的 `active_work_count` 连在等的一起数。
+    private static func moving(_ row: [String: Any]) -> Int? {
+        (row["active_work_count"] as? Int).map { $0 - (row["waiting_work_count"] as? Int ?? 0) }
+    }
+
     static func parties(_ raw: Any?) -> [Party] {
         (raw as? [[String: Any]] ?? []).map { p in
             Party(to: p["to"] as? String ?? "",
                   holder: p["holder"] as? String, roles: p["roles"] as? [String] ?? [],
                   isVacant: p["kind"] as? String == "position" && p["holder"] is NSNull,
-                  activeWorkCount: p["active_work_count"] as? Int,
+                  activeWorkCount: moving(p), waitingWorkCount: p["waiting_work_count"] as? Int,
                   submittedWorkCount: p["submitted_work_count"] as? Int,
                   deliveryPending: p["delivery_pending"] as? Int)
         }

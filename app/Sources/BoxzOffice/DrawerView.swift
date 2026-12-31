@@ -398,7 +398,7 @@ private struct MailboxContents: View {
     }
 }
 
-/// 这个地址承办的 Work：没做完的按状态分组排在前面，已结束的在后面翻页。
+/// 这个地址承办的 Work：没做完的按状态分组排在前面（真在动的最前，和组织页的数字一样分），已结束的在后面翻页。
 private struct SeatWork: View {
     @ObservedObject var desk: DeskModel
     let address: String
@@ -410,9 +410,11 @@ private struct SeatWork: View {
         VStack(alignment: .leading, spacing: 0) {
             PanelBody(panel: open) { list in
                 if list.items.isEmpty { Text(tr("没有未结束的 Work", "No open Work")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 10) }
-                ForEach([WorkState.active, .submitted, .planned], id: \.number) { state in
-                    let rows = list.items.filter { $0.state == state }
-                    if !rows.isEmpty { group(state.displayName, bounded(rows.count, atLeast: list.hasMore), rows) { $0.waiting ? $0.stateName : "" } }
+                let active = Dictionary(grouping: list.items.filter { $0.state == .active }, by: \.waiting)
+                unfinished(active[false] ?? [], of: list) { _ in "" }
+                unfinished(active[true] ?? [], of: list) { _ in "" }
+                ForEach([WorkState.submitted, .planned], id: \.number) { state in
+                    unfinished(list.items.filter { $0.state == state }, of: list, named: state.displayName) { $0.waiting ? $0.stateName : "" }
                 }
             }
             PanelBody(panel: ended) { list in
@@ -433,6 +435,10 @@ private struct SeatWork: View {
     private func read(ended: Bool, cursor: String?) async -> Outcome<WorkList> {
         let reads = desk.reads, address = address
         return await Task.detached { reads.assignedWork(address, ended: ended, cursor: cursor) }.value
+    }
+
+    @ViewBuilder private func unfinished(_ rows: [WorkRow], of list: WorkList, named: String? = nil, trailing: @escaping (WorkRow) -> String) -> some View {
+        if let first = rows.first { group(named ?? first.stateName, bounded(rows.count, atLeast: list.hasMore), rows, trailing: trailing) }
     }
 
     private func group(_ title: String, _ count: String, _ rows: [WorkRow], trailing: @escaping (WorkRow) -> String) -> some View {
