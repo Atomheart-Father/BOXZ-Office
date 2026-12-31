@@ -92,6 +92,7 @@ struct MenuList: View {
                     ForEach(focus.rows.indices, id: \.self) { i in row(focus.rows[i], i, checks: checks).id(i) }
                 }
             }
+            .scrollIndicators(.never)          // 一直显示的滚动条会占掉宽度，把名字挤成省略号；露出的半行已经说明还能往下滚
             .onAppear { if let i = focus.index { scroll.scrollTo(i) } }
             .onChange(of: focus.index) { _, i in if let i { scroll.scrollTo(i) } }
         }
