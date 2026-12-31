@@ -49,8 +49,8 @@ export const OFFICE_TOOLS = [
 		}),
 
 	write("office_work_create", "work.create",
-		"在和用户共用的待办清单里记一件。用户要的新事是大 Work；为它做的每一步（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。",
-		"Add to the to-do list you share with the user: before you start, or once with result after a small job. A new thing they want is a big Work; each step for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done.", {
+		"在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。",
+		"Add to the to-do list you share with the user a job that has several steps, hands something over, must wait, or is for someone else. A new thing they want is a big Work; what is done for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done.", {
 			project_ref: S("管多个项目时填，如 prj-1。", "Needed only if you manage several projects, e.g. prj-1."),
 			parent_work_ref: S("这是为哪件大 Work 做的，填它的编号，做完的也行；不记得就先用 office_work_list(query) 找。用户要的新事和周期 Work 填 new。派给别人时，回执回到那里。",
 				"The big Work this is for, by ID, even a finished one; look it up with office_work_list(query) if unsure. new for a new thing they want or a recurring Work. If someone else does it, the receipt goes there."),
@@ -64,8 +64,8 @@ export const OFFICE_TOOLS = [
 			recurrence: loose(
 				"周期执行：{interval:秒} 或 {at:{time:'HH:mm',days:[0..6]},timezone:IANA 时区}，周一为 0。可加 report_every:完成轮数 或 report_at（写法同 at）定期汇报，都不填只报异常；recipient 默认项目经理岗位。",
 				"Run on a schedule: {interval:seconds} or {at:{time:'HH:mm',days:[0..6]},timezone:IANA zone}, Monday=0. Optional: report_every:runs or report_at (written like at) for regular reports, otherwise only problems; recipient, by default the project manager position."),
-			result: S("随手就做完的小活：写做成了什么、文件在哪，直接记成已完成，不用再交付。没做完的、派给别人的不填。",
-				"For a small job you have already finished: what came of it, and where any file is. It is recorded as done, with nothing left to deliver. Leave it out if the job is unfinished or someone else's."),
+			result: S("已经做完才来记的：写做成了什么、文件在哪，直接记成已完成，不用再交付。没做完的、派给别人的不填。",
+				"For a job you have already finished: what came of it, and where any file is. It is recorded as done, with nothing left to deliver. Leave it out if the job is unfinished or someone else's."),
 			acceptance: S("怎样算做好。容易理解不一致时给个检查办法。", "What a usable result looks like, with a check if it could be read differently."),
 			references: A({ anyOf: [STRING, RESOURCE] }, "参考资料的位置，或 {resource, version?, sub?, note?}。",
 				"Materials: a location, or {resource, version?, sub?, note?}."),
@@ -361,29 +361,36 @@ export const toolSpecs = (locale = DEFAULT_LOCALE) => OFFICE_TOOLS.map((t) => lo
 const MANAGER = ["你是邮局里的经理 %s。", "You are a manager in Office: %s. "];
 // A host may open before anyone can tell whose session it is. Recording the first task brings the rest.
 const IF_MANAGER = [
-	"如果你是邮局里的经理：用户要改、要查、要做的每件事，哪怕很小，都先用 office_work_create 记下来，再动手。",
-	"If you are a manager in Office: record every task the user gives you, even a small fix, with office_work_create before you start on it.",
+	"如果你是邮局里的经理：有好几步的、要交出东西的、要等的、交给别人的事，先用 office_work_create 记下来，再动手。",
+	"If you are a manager in Office: record a job that has several steps, hands something over, must wait or is for someone else with office_work_create first.",
 ];
 const WORKFLOW = [
-	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以用户提了要改、要查、要做的事：1. 先用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、再跑一轮、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。只有接着来的随手小活（再回一条、再改一句）反过来：先做，做完带 result 记一次就行。2. 再动手。用户说以后都照这个来的方案、规矩：存成项目里的文件，再用 office_project_document 加进项目文档，接手的会话才看得到。你写出来的、看到的这类文件也加。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。",
-	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. So record every task they give you, even a small fix: 1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, another run, a fix, or a change they ask for after seeing the result goes under the big Work it serves, even a finished one, as a record of each step. If not on the list, find it with office_work_list(query). new is for a new thing they want, planned=true for what must wait. But a small follow-up (another reply or fix): do it, then record it once, with result. 2. Do the task. Save a plan or rules for all later work as a project file and list it with office_project_document, so later sessions see it. %h3. Finish with office_work_publish(work_ref, note, final=true), then pick up what is ready on the list. Keep design, code and judgement. Full regression goes to a standing assistant. A returned delivery is fixed on the same Work.",
+	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以这几种要记：有好几步的，要交出东西的（报告、脚本、改产品），要等的，交给别人的。提问、聊天、问你看法、回一条、改一句、顺手改一下，都不用记；接连很多条的，整串记一件就够。%k1. 动手前用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、再跑一轮、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。做完了才想到该记的，带 result 记一次就行。2. 再动手。用户说以后都照这个来的方案、规矩：存成项目里的文件，再用 office_project_document 加进项目文档，接手的会话才看得到。你写出来的、看到的这类文件也加。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。",
+	"Work is the to-do list you share with the user, who watches it in the App. Unrecorded work is invisible to them and lost to the next session. Questions, chat, opinions, a reply, a rewording and a quick touch need no Work, or one for the whole run. Every other job does: several steps, something to hand over (a report, a script, a product change), waiting, someone else's. %k1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, rerun, fix, or change they ask for later goes under the big Work it serves, even a finished one; office_work_list(query) finds it. new: a new thing they want; planned=true: what must wait. Already done: record it once, with result. 2. Do it. Save a plan or rules for all later work as a file and list it with office_project_document. %h3. Finish with office_work_publish(work_ref, note, final=true), then take what is ready. Keep design, code and judgement. Full regression goes to a standing assistant. Fix a returned delivery on the same Work.",
 ];
+
+// Rules come along with new Work, but what is done without one is held to them too. Said only when the position has any.
+const RULES = [
+	"每段对话先用 office_position_knowledge_read 看一遍你岗位的规矩，再做别的，一段对话只看这一次；不记 Work 的活也照着做。",
+	"In each conversation, call office_position_knowledge_read before anything else: your position's rules hold for unrecorded jobs too. ",
+];
+const hasRules = ({ knowledge }) => Boolean(knowledge?.general?.length || Object.keys(knowledge?.others ?? {}).length);
 
 // Which jobs to hand to a temporary worker. Said only when the user has set one up: %m is its model.
 const HELP = [
 	"帮手有两种。临时工（小 Work 的 assignee 填 temporary）用的是用户专门为这类活选的模型，现在是 %m，用户在 App 里也看得到进展。凡是写清楚就能单独做的活都交给它：调研、审查或独立评审、从很多文件或网页里收集事实、跑检查或反复跑。你自己的子代理花的是你自己的额度，留给要用到这段对话、要用你自己的工具（比如浏览器）、或者下一步马上要等结果的活。几分钟能做完的自己做。互不相干的一次派几件，派出去的不用自己再做，%r",
-	"Help comes in two kinds. A temporary worker (a small Work with assignee=temporary) runs on the model the user picked for such jobs, now %m, and the user can follow it in the App. Use it for any job you can describe on its own: research, an audit or independent review, collecting facts from many files or pages, running or repeating checks. Your own subagent spends the same quota as you. It is for a job that needs this conversation, your own tools such as the browser, or an answer before your next step. Do yourself what takes a few minutes. Send independent jobs together and leave that part to them. %r",
+	"A temporary worker (a small Work with assignee=temporary) runs on the model the user picked, now %m; they can follow it in the App. Use it for any job you can describe on its own: research, independent review, collecting facts from many pages, running checks. Your own subagent spends your quota: keep it for a job that needs this conversation, your own tools such as the browser, or an answer before your next step. Do yourself what takes a few minutes. Send independent jobs together and leave them to it. %r",
 ];
 
 const RESULT = ["没别的事就结束本轮，结果会叫醒你。", "With nothing else to do, end the turn; the result wakes you. "];
 // One that joined with `office-cli join` is never woken.
 const OWN_MAIL = ["邮局叫不醒你：没别的事就把 office-cli wait 放到后台，再结束本轮，结果来了它就结束。", "Office cannot wake you: with nothing else to do, run office-cli wait in the background and end the turn; it ends when the result comes. "];
 
-const workflow = (idx, model, ownMail) => WORKFLOW[idx].replace("%h", () => model
+const workflow = (idx, model, ownMail, rules) => WORKFLOW[idx].replace("%k", () => rules ? RULES[idx] : "").replace("%h", () => model
 	? HELP[idx].replace("%m", () => model).replace("%r", () => (ownMail ? OWN_MAIL : RESULT)[idx]) : "");
 
 // What other sessions made and this one can use. Named here, explained in the Skill. Claude keeps 2,048 characters of all this.
-const SHARED = ["\n这台 Mac 上还有共享工具：%s。要用它们，或用户想让别的会话、别的项目也能用你做的东西，先看 office-shared-tools 这个 Skill。", "\nThis Mac also has shared tools: %s. To use one, or when the user wants other sessions or projects to use something you made, read the office-shared-tools Skill first."];
+const SHARED = ["\n这台 Mac 上还有共享工具：%s。要用它们，或用户想让别的会话、别的项目也能用你做的东西，先看 office-shared-tools 这个 Skill。", "\nThis Mac also has shared tools: %s. To use one, or to let other sessions or projects use what you made, read the office-shared-tools Skill first."];
 const NAMES_LIMIT = 90;
 
 function sharedTools(idx, names) {
@@ -396,7 +403,7 @@ function sharedTools(idx, names) {
 export function managerInstructions(locale, context) {
 	const idx = index(locale);
 	const seats = context?.capabilities?.management ? context.positions.map((p) => "@" + p.role).join(", ") : "";
-	return seats && MANAGER[idx].replace("%s", seats) + workflow(idx, context.temporary_worker, context.checks_own_mail);
+	return seats && MANAGER[idx].replace("%s", seats) + workflow(idx, context.temporary_worker, context.checks_own_mail, context.positions.some(hasRules));
 }
 
 /** What a session Office knows is told in its prompt: how a manager works, and which shared tools there are. */

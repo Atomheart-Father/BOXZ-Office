@@ -64,7 +64,7 @@ When a session fails, runs out of quota or stops with Work unfinished, or a lett
 
 Turn a Skill or an MCP server on once for all your tools, and off again with one click. Some tools also let you turn one off for a single project.
 
-A tool one agent makes, the others can use too. Ask the agent that made a script, a local service or an MCP tool to register it as a shared tool. You see the exact command and approve it, Office tries it once, and then any session can run it. If it breaks later, the error says who to ask. Temporary workers can't use shared tools yet. See [Shared tools](office/tools/USER_GUIDE.en.md#shared-tools).
+A tool one agent makes, the others can use too. Ask the agent that made a script, a local service or an MCP tool to register it as a shared tool. The office admin checks the exact command and approves it, or passes it to you when unsure; with no admin, it comes straight to you. Office then tries it once, and any session can run it. If it breaks later, the error says who to ask. Temporary workers can't use shared tools yet. See [Shared tools](office/tools/USER_GUIDE.en.md#shared-tools).
 
 ![One switch turns a Skill on in all six tools, and another does the same for an MCP server](.github/media/resources-en.gif)
 
@@ -92,7 +92,7 @@ npx boxz-office
 
 It connects the hosts it finds on this Mac, starts the local service, and puts `BOXZ OFFICE.app` in `~/office11`. To use another folder, add `--home ~/my-office`.
 
-To update, click **Update** in the App's **Settings**, or run the same line again. To remove it, click **Uninstall Office** there, or run `npx boxz-office --uninstall`. Each tool goes back to its own settings, and your letters, Work and files stay in the Office folder.
+To update, click **Update** in the App's **Settings**, or run the same line again. To remove it, click **Uninstall Office** there, or run `npx boxz-office --uninstall`. What Office added to each tool's settings is taken out, and your letters, Work and files stay in the Office folder. An Office plugin you added yourself is yours to remove; see the [user guide](office/tools/USER_GUIDE.en.md).
 
 To install without npm, download the universal ZIP (Apple silicon and Intel) from [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) and follow `INSTALL.txt` inside the archive.
 
@@ -128,7 +128,7 @@ Any coding agent that can run commands on your Mac can join. Each one keeps its 
 | Host | How mail arrives |
 |---|---|
 | **Codex Desktop** | Wakes when idle. If busy, adds the mail to the thread queue. |
-| **Claude Code** | Wakes when idle. If busy, mail arrives after the current tool calls. |
+| **Claude Code** | Wakes when idle. If busy, mail arrives after the current batch of tool calls. |
 | **Pi** | Wakes when idle. If busy, mail arrives between tool calls. |
 | **OpenCode** | Wakes when idle. If busy, nudges the active turn between tool calls. |
 | **DeepSeek Harness** | Wakes when idle. If busy, nudges the active turn. |

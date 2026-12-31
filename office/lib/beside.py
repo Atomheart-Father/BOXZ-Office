@@ -43,7 +43,7 @@ class BesideOperations:
     def _with_beside(self, binding, actor, op, payload, result):
         delivers = op == "work.publish" and payload.get("final") or op == "work.create" and payload.get("result")
         ends_step = delivers or op in STEP_ENDS
-        moments = ((op == "letter.read" or op == "office.context" and payload.get("shown"), self._has_read),
+        moments = ((op in ("letter.read", "knowledge.read") or op == "office.context" and payload.get("shown"), self._has_read),
                    (op in KNOWLEDGE_OPS, self._with_knowledge),
                    (op in DOCUMENT_OPS, self._with_documents),
                    (ends_step, self._open_work),
@@ -126,14 +126,16 @@ class BesideOperations:
 
     # ------------------------------------------------------------ what a position learned
     def _has_read(self, binding, actor, op, payload, result):
-        """The general entries stand in who it is and in the letter that welcomes it to a position. Having read them there,
-        it need not get them with its first job as well."""
+        """The general entries stand in who it is and in the letter that welcomes it to a position, and all of them in what
+        its position learned. Having read them there, it need not get them with its first job as well."""
         letter = result.get("letter") or {}
-        if op != "office.context" and letter.get("system_kind") != "position.welcome":
+        if op == "letter.read" and letter.get("system_kind") != "position.welcome":
             return result
         now = time.time()
         with self._txn() as conn:
             read = ({seat["role"]: seat["knowledge"]["general"] for seat in result["positions"]} if op == "office.context" else
+                    {held: result["entries"] for held in self._positions_of(conn, actor) if held == result["position"]}
+                    if op == "knowledge.read" else
                     {position: [entry for entry in position_knowledge.general(conn, position)[0]
                                 if position_knowledge.line(entry) in letter["body"]] for position in self._positions_of(conn, actor)})
             for position, entries in read.items():

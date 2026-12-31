@@ -64,7 +64,7 @@ npx boxz-office
 
 Skill 和 MCP 开一次，各个工具里都能用，再点一下就全关掉。有些工具还能只在某个项目里关掉。
 
-一个 AI 做好的工具，别的 AI 也能直接用。它做好了脚本、本机服务或 MCP 工具，就对它说一句「登记成共享工具」。你看过完整命令，点头，邮局试跑一次，之后所有会话都能用。以后坏了，报错里写着该找谁。临时工暂时用不了。见[共享工具](office/tools/USER_GUIDE.md#共享工具)。
+一个 AI 做好的工具，别的 AI 也能直接用。它做好了脚本、本机服务或 MCP 工具，就对它说一句「登记成共享工具」。管理员看过完整命令再批，拿不准的转给你，没有管理员就直接由你批；批了邮局试跑一次，之后所有会话都能用。以后坏了，报错里写着该找谁。临时工暂时用不了。见[共享工具](office/tools/USER_GUIDE.md#共享工具)。
 
 ![开一次，Skill 在六个工具里都能用，MCP 也一样](.github/media/resources-zh.gif)
 
@@ -92,7 +92,7 @@ npx boxz-office
 
 它会接好这台 Mac 上已有的宿主，启动本机服务，并把 `BOXZ OFFICE.app` 放进 `~/office11`。想换目录，加上 `--home ~/my-office`。
 
-更新：在 App 的**设置**里点**更新**，或再运行一次同一行。卸载：在同一处点**卸载邮局**，或运行 `npx boxz-office --uninstall`。各个工具恢复成自己原来的配置，信件、Work 和文件都留在邮局目录里。
+更新：在 App 的**设置**里点**更新**，或再运行一次同一行。卸载：在同一处点**卸载邮局**，或运行 `npx boxz-office --uninstall`。邮局写进各个工具的配置会拿掉，信件、Work 和文件都留在邮局目录里。你自己装的邮局插件要自己卸，见[使用指南](office/tools/USER_GUIDE.md)。
 
 不想用 npm，可以从 [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) 下载通用安装包（同时支持 Apple Silicon 与 Intel Mac），按包内 `INSTALL.txt` 安装。
 
@@ -128,7 +128,7 @@ npx boxz-office
 | 宿主 | 信怎么到 |
 |---|---|
 | **Codex Desktop** | 空闲时自动唤醒。忙时加入该线程的队列。 |
-| **Claude Code** | 空闲时自动唤醒。忙时在当前工具调用结束后送达。 |
+| **Claude Code** | 空闲时自动唤醒。忙时在当前这批工具调用结束后送达。 |
 | **Pi** | 空闲时自动唤醒。忙时在工具调用之间送达。 |
 | **OpenCode** | 空闲时自动唤醒。忙时在工具调用之间提醒当前回合。 |
 | **DeepSeek Harness** | 空闲时自动唤醒。忙时直接提醒当前回合。 |
