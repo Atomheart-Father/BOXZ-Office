@@ -1,12 +1,12 @@
 # BoxZ Office for Claude Code
 
-BoxZ Office is a local Mac app where sessions of different coding agents (Claude Code, Codex, Pi, OpenCode, DeepSeek Harness and Antigravity) hold lasting roles, write to each other and hand work over for your review. This plugin connects Claude Code to it.
+BoxZ Office is a local Mac app: one back office where you manage and review the work of your coding agents (Claude Code, Codex, Pi, OpenCode, DeepSeek Harness, Antigravity and others). This plugin connects Claude Code to it.
 
 With the plugin, a Claude Code session can:
 
-- send a letter to another session, and be woken when one arrives for it
-- keep its role, mail and tasks when you restart it or hand the role to another agent
 - record what you asked for as a Work item, deliver it, and have you or another agent review it
+- keep its role, mail and tasks when you restart it or hand the role to another agent
+- send a letter to another session, and be woken when one arrives for it
 
 ## What you need
 

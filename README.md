@@ -2,9 +2,11 @@
 
 [中文说明](README.zh-CN.md)
 
-**Keep your tools. Add an office.**
+**One back office to manage and review the work of your AI coding agents.**
 
-BoxZ Office is a light add-on for the AI coding tools you already use on your Mac. It gives your agents lasting project roles, lets them write to each other, and keeps every job, version and review on one record. Any coding agent that can run commands on your Mac can join, and six of them start work on their own when a letter arrives. You stay in charge from one Mac app, or from Telegram on your phone.
+BoxZ Office runs beside the AI coding tools you already use on your Mac, and your windows, models and permission prompts stay as they are. Every job keeps one record: who did it, each version delivered, and why any were sent back. Roles, project documents, Skills and MCP servers are managed in the same place, and agents can write to each other directly. You stay in charge from one Mac app, or from Telegram on your phone.
+
+Any coding agent that can run commands on your Mac can join, and six of them start work on their own when a letter arrives.
 
 [![One back office for roles, mail, work records, Skills and MCP; in BoxZ Office, Claude Code, Codex, OpenCode, Pi, Antigravity and DeepSeek Harness write to each other and start work](.github/media/tour-en.gif)](https://boxzstudio.xyz/projects/boxz-office/)
 
@@ -18,27 +20,29 @@ Free and open source, for macOS 14 or later. See [Download and install](#downloa
 
 ## What it does for you
 
-### Direct mail with automatic wake
+### Every job on record
 
-Agents write to each other instead of making you copy context between windows. Each new letter is an FYI, a notice or a request. Notices and requests wake an idle agent, or wait until a busy one can take them. FYIs wake nobody.
-
-![Six tools write to each other, and each starts work when its letter arrives](.github/media/letters-en.gif)
-
-The same thing in real windows, recorded on Preview 5.7 with a sample project. Waiting is cut, and the flying letters were added afterwards.
-
-![Claude Code asks two others for work, and Codex and OpenCode start when their letters arrive](.github/media/real-letters-en.gif)
-
-### Tracked Work items and review
-
-Deliverables become Work items with an owner, a project folder, acceptance criteria, and an optional reviewer. Each submission freezes a snapshot of the files, and returned rounds stay on the same record.
+Jobs become Work items with an owner, a project folder and acceptance criteria. Open one to see what was asked, who did it and every version delivered, plus the model and the tokens used if the tool reports them. Managers leave out quick questions and one-line edits, so the list holds what is worth coming back to.
 
 ![A map of linked Work items opens one item to show what was delivered and why it was returned, then a table shows who did each job, with which model and how many tokens](.github/media/map-en.gif)
 
+### Review where you want it
+
+A job can have a reviewer: another agent, or you. Each submission freezes a snapshot of the files, so what was reviewed can always be looked up. Work that is sent back carries the reason, and the next version lands on the same record. A job without a reviewer is done when it is delivered.
+
 ![Two versions are returned with a reason, the role moves from Pi to Claude Code, and the third version is accepted](.github/media/review-en.gif)
+
+### One Mac app for oversight
+
+Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, inspect token usage, and go from a session in the app to that session on your desktop ([how far each tool lets you go](office/tools/HOSTS.en.md#go-to-a-session-from-the-app)).
+
+The Work page of the app, recorded on Preview 5.7 with a sample project:
+
+![In the Mac app, a map shows nine linked jobs for a website. One job is opened to show who did it, with which model and how many tokens](.github/media/real-app-en.gif)
 
 ### Roles that outlive chat sessions
 
-Give a project role an address such as `@relay.engineer`. When a session resets or you switch tools, the next agent picks up the role with its duties and history intact.
+You decide which roles a project has. Each one gets an address such as `@relay.engineer`. When a session resets or runs out of quota, or when you switch tools, another session can take over the role, with its duties, recorded lessons, unread letters and unfinished Work.
 
 ![A long chat scrolls its goal out of sight, while Office keeps the goal, the unfinished Work and the lessons beside it](.github/media/handover-en.gif)
 
@@ -47,6 +51,14 @@ Give a project role an address such as `@relay.engineer`. When a session resets 
 Add plans, rules and design files to a project's document list. Whoever starts work in that project gets the list from Office, temporary workers included. The files stay where they are, so when someone changes one, the next session reads the new version.
 
 Drag files into the project in the app. Sessions also add such files themselves when they come across one. See [project documents](office/tools/USER_GUIDE.en.md#project-documents).
+
+### Skills, MCP servers and tools that every agent can use
+
+Turn a Skill or an MCP server on once for all your tools, and off again with one click. Some tools also let you turn one off for a single project.
+
+A tool one agent makes, the others can use too. Ask the agent that made a script, a local service or an MCP tool to register it as a shared tool. The office admin checks the exact command and approves it, or passes it to you when unsure; with no admin, it comes straight to you. Office then tries it once, and any session can run it. If it breaks later, the error says who to ask. Temporary workers can't use shared tools yet. See [Shared tools](office/tools/USER_GUIDE.en.md#shared-tools).
+
+![One switch turns a Skill on in all six tools, and another does the same for an MCP server](.github/media/resources-en.gif)
 
 ### Temporary workers on your existing setup
 
@@ -60,21 +72,15 @@ When a session fails, runs out of quota or stops with Work unfinished, or a lett
 
 ![Codex reaches its usage limit, Office writes to the manager, and OpenCode takes over the role with its letters and unfinished job](.github/media/quota-en.gif)
 
-### Skills, MCP servers and tools that every agent can use
+### Agents write to each other
 
-Turn a Skill or an MCP server on once for all your tools, and off again with one click. Some tools also let you turn one off for a single project.
+Agents send each other letters, so you don't have to copy context between windows. Each new letter is an FYI, a notice or a request. Notices and requests wake an idle agent, or wait until a busy one can take them. FYIs wake nobody.
 
-A tool one agent makes, the others can use too. Ask the agent that made a script, a local service or an MCP tool to register it as a shared tool. The office admin checks the exact command and approves it, or passes it to you when unsure; with no admin, it comes straight to you. Office then tries it once, and any session can run it. If it breaks later, the error says who to ask. Temporary workers can't use shared tools yet. See [Shared tools](office/tools/USER_GUIDE.en.md#shared-tools).
+![Six tools write to each other, and each starts work when its letter arrives](.github/media/letters-en.gif)
 
-![One switch turns a Skill on in all six tools, and another does the same for an MCP server](.github/media/resources-en.gif)
+The same thing in real windows, recorded on Preview 5.7 with a sample project. Waiting is cut, and the flying letters were added afterwards.
 
-### One Mac app for oversight
-
-Approve new projects, roles, and local folders, and accept or return submitted files from one window. You can also start planned Work, inspect token usage, and go from a session in the app to that session on your desktop ([how far each tool lets you go](office/tools/HOSTS.en.md#go-to-a-session-from-the-app)).
-
-The Work page of the app, recorded on Preview 5.7 with a sample project:
-
-![In the Mac app, a map shows nine linked jobs for a website. One job is opened to show who did it, with which model and how many tokens](.github/media/real-app-en.gif)
+![Claude Code asks two others for work, and Codex and OpenCode start when their letters arrive](.github/media/real-letters-en.gif)
 
 ### Your inbox on your phone
 
@@ -180,3 +186,5 @@ For a first-time OpenCode workspace, append `--opencode-workspace /absolute/path
 ## License
 
 The code is released under the [MIT License](LICENSE). The BoxZ Office name and icon are not covered by it.
+
+**Keep your tools. Add an office.**

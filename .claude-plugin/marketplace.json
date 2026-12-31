@@ -1,6 +1,6 @@
 {
   "name": "boxz-office",
-  "description": "Plugins that connect coding agents to the BoxZ Office Mac app.",
+  "description": "Plugins that connect coding agents to BoxZ Office, one back office to manage and review their work on your Mac.",
   "owner": {
     "name": "BoxZ Office",
     "url": "https://github.com/Atomheart-Father/BOXZ-Office"
@@ -9,7 +9,7 @@
     {
       "name": "boxz-office",
       "source": "./claude-plugin",
-      "description": "Connects Claude Code to BoxZ Office, a local Mac app where sessions of different coding agents write to each other, wake each other up and hand work over for your review."
+      "description": "Connects Claude Code to BoxZ Office, a local Mac app that gives your coding agents one back office, where you manage and review their work: roles, work records, Skills, MCP and messages."
     }
   ]
 }
