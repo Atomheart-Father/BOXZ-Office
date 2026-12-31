@@ -59,7 +59,7 @@ BOXZ OFFICE 将所有协作事实保存在同一个本机 Office home（默认 `
   - `notify`：叫醒对方来看，读到即完成，不欠回信。
   - `request`：叫醒，对方要办事或答复；`need` 可用一行写清要对方做什么，不填也可以。
 - 主送（`to`）的 `notify` 和 `request` 进入自动合批队列，到期后在支持自动唤醒的宿主上唤醒对应会话；`fyi` 与抄送在下次合批时随同展示，或由收件人主动查收。
-- **合并投递时间（合批窗口）**：默认 **90 秒**，由 Boss 在 App「设置」页调整；设为 `0` 会跳过合批等待立即触发投递。
+- **合并投递时间（合批窗口）**：默认 **30 秒**，由 Boss 在 App「设置」页调整；设为 `0` 会跳过合批等待立即触发投递。
 - **查信、读信与回信**：
   - `office_letter_list` 默认列个人信箱，查岗位箱需传 `target: "@岗位"`，个人信箱的结果里 `other_inboxes` 写明哪个岗位箱还有几封没看；翻页沿用同一 `target` 与 `next_cursor`；`include_archived: true` 可含历史归档信。
   - `office_letter_read` 传完整 `letter_id` 读正文；在 AI 宿主工具中读取收件箱信件会记录已受理（`accepted`），长正文用返回的 `body_page.cursor` 续读。
@@ -192,7 +192,7 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 | **工作 / Work** | 按项目查看待审 Work 与 Work 关系图（`based_on` / `modifies`），打开时只看没结束的，可切到全部；按编号或内容搜索大小 Work；按模型筛选、并排比较审核轮次与用量；在等的 Work 标「等待中」，抽屉里写明在等什么；打开抽屉读提交并执行通过/退回审核；开始计划里的 Work；新建、修改和暂停周期 Work | `office_work_list`、`office_work_get`、`office_work_read`、`office_work_review`、`office_work_update`、`office_work_create` |
 | **资源 / Resources** | 查看/开关本机 Skills、托管 MCP 与共享工具，能按名称或用途搜索；给[共享工具](#共享工具)换维护人、启动或停止服务、删除；一行一个资源、一列一个工具（只列装着而且有内容的），点名称在右侧看用途、各工具启用状态、使用情况、版本和文件位置；列表分「已启用」和「已停用」，都能收起，只能在某几个工具里用的 Skill 名字后面标「工具专属」，没用过的 Skill 在「已启用」内单独成组（记录从升级后开始，不满 14 天时叫「暂无使用记录」，之后叫「近 14 天未使用」）；在某个项目停用的标「在 某项目 停用」，点开可以给每个项目单独开关；只属于一个项目的标「仅 某项目」；在本页点右上角「刷新」扫描本机 MCP 并刷新清单（无独立扫描按钮） | `office_resource_list`、`office_resource_set`、`office_shared_tool_call`、`office_shared_tool_register`、`office-cli resources list/set` |
 | **用量 / Usage** | 查看按会话绑定汇总的线程 token 用量（输入、输出、缓存读取、未绑定记录，以及合并为一行的「临时工」合计） | `office_usage_read`（`group_by: "binding"` 或按 `project_ref` 查询） |
-| **设置 / Settings** | 切换管理员审批「启用 / 停用」、调整合并投递时间（默认 90 秒，0 跳过等待）、选择临时工默认的宿主、模型和思考强度、切换 App 界面语言与浅/深色主题；连接、暂停或关闭 [Telegram](#手机上的-telegram)；查看当前版本与 npm 最新版、更新或卸载邮局；语言切换会同步写入后端 `panel.locale`，各宿主在下次安全点或重载后按新语言输出 | `office.locale.set`（App 写后端语言；合批窗口、安装与界面偏好仅在 App 设置） |
+| **设置 / Settings** | 切换管理员审批「启用 / 停用」、调整合并投递时间（默认 30 秒，0 跳过等待）、选择临时工默认的宿主、模型和思考强度、切换 App 界面语言与浅/深色主题；连接、暂停或关闭 [Telegram](#手机上的-telegram)；查看当前版本与 npm 最新版、更新或卸载邮局；语言切换会同步写入后端 `panel.locale`，各宿主在下次安全点或重载后按新语言输出 | `office.locale.set`（App 写后端语言；合批窗口、安装与界面偏好仅在 App 设置） |
 | **右上角待办抽屉（信件 / 待批申请）** | 查看老板收件箱与未决计数，读信（长信打开后，「收起」一直停在底部，点标题那一行也能收）、回信、归档（红方块 = 等老板回复、处理或审核；人员抽屉里空心方块 = 对方尚未收到，虚线方块 = 送达未确认）；批准或拒绝待批申请（要交给上一级，由会话用工具办）；接手没送到的信；答复说会话出事的提醒（继续执行 / 暂停相关 Work）；从邮局的信直接打开它说的 Work。写新信在组织页点开收信的人 | `office_letter_list`、`office_letter_read`、`office_letter_send`、`office_letter_archive`、`office_request_list`、`office_request_decide`、`office_coord_respond` |
 
 ### 手机上的 Telegram
@@ -221,7 +221,7 @@ macOS App（老板值班台）是邮局的受控可视化客户端，前台每 3
 |---|---|
 | **App 提示「邮局后台服务未运行」** | 点提示右侧的「启动」。仍未启动时，会显示日志的位置。显示「上次安装未完成」或「尚未安装」时，运行 `npx boxz-office` 重新安装。 |
 | **工具提示未绑定 / 未登记** | 在目标宿主会话先调用 `office_request_create({ "kind": "join", "reason": "..." })`，再用 `office_whoami({})` 确认个人地址。 |
-| **信发出后对方没有被叫醒** | ① 看发信回执里的 `wakes`，里面是这封信叫醒了谁；`fyi` 和 `cc` 不叫醒，`request` 和 `notify` 才叫醒；② 检查合批窗口是否尚未到期（默认 90 秒）；③ 在 App「宿主」页或 `office_release_status` 核对对方是否在线、是否处于额度阻断、岗位是否空缺，以及宿主是否属于支持自动唤醒的入口（普通 `agy` 终端不支持自动唤醒，须用 `office-agy`；用 `office-cli join` 加入的 agent 自己收信，跟它说一声就行）；④ 读原信或 Work 现状，不要靠反复发信催促。 |
+| **信发出后对方没有被叫醒** | ① 看发信回执里的 `wakes`，里面是这封信叫醒了谁；`fyi` 和 `cc` 不叫醒，`request` 和 `notify` 才叫醒；② 检查合批窗口是否尚未到期（默认 30 秒）；③ 在 App「宿主」页或 `office_release_status` 核对对方是否在线、是否处于额度阻断、岗位是否空缺，以及宿主是否属于支持自动唤醒的入口（普通 `agy` 终端不支持自动唤醒，须用 `office-agy`；用 `office-cli join` 加入的 agent 自己收信，跟它说一声就行）；④ 读原信或 Work 现状，不要靠反复发信催促。 |
 | **交付或编辑被拒** | 看返回 `reason_code`：`stale` 请先 `office_work_get` 取最新 `version`；`submitted_contract_frozen` 说明 Work 正在待审，请先退回或撤回再改；`not_submitter` 说明待审提交属于前任，须由原提交人撤回或审核人退回；`out_of_scope` 请核对 App「组织」页项目详情里的项目文件夹与 Work `scope`。 |
 | **升级后旧会话仍是旧版本** | 刷新 App 不会重载宿主会话。请按各宿主原生方式重载/重连（详见[六宿主行为差异](HOSTS.md)），再用 `office_whoami` 核对 `loaded.version`。运行中的 MCP 客户端因协议 `listChanged=false` 不会自动推送新工具说明；**说明文字在重连或重载后更新，工具返回与系统信即时生效**。 |
 | **点「下线 / 全部下线」后会话消失，如何恢复上线** | 「下线」执行 `unbind`，立即撤销当前绑定并从「宿主」页移除；**岗位、岗位信箱、历史信件与 Work 全部保留**。同一原会话再次调用 `office_request_create({ "kind": "join", "reason": "..." })` 时，不再自动通过，而是进入管理员/Boss 审批；批准后以新代次恢复原个人信箱，原岗位需另行任命。若是模型额度耗尽，**无需点下线**——邮局会自动暂停唤醒并将审批按顺位流转，额度恢复后在原会话完成一轮对话即自动解封并补送积压来信，也可以在 App「宿主」页点「恢复收信」马上恢复。 |

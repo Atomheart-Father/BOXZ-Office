@@ -23,6 +23,7 @@ from functools import partial
 from pathlib import Path
 
 from lib import host_discovery, managed_skills, shared_runs, work_result
+from lib.log import log
 from lib.managed_mcp import bare_launcher, looks_private
 from lib.shared_services import Services
 from storage import PROJECT_ARCHIVE_PREFIX, StorageError, _atomic_config_write
@@ -549,7 +550,7 @@ class SharedTools:
         except StorageError as exc:
             run.error = self.core.CoreError(exc.code, exc.message, en=exc.message_en)
         except Exception as exc:                    # noqa: BLE001  Whoever waits must get an answer.
-            traceback.print_exc()
+            log(traceback.format_exc())
             run.error = self.core.CoreError("internal", f"{type(exc).__name__}: {exc}")
         run.stop.set()                              # Whoever watches its time limit need not wait any longer.
         with self.lock:

@@ -30,6 +30,7 @@ for _p in (str(_HERE), str(_HERE / "lib")):
 import office_core as core_mod
 from delivery import dispatch as dispatch_mod, due as due_mod, selection as selection_mod, worker as worker_mod
 from lib import backups, host_discovery, shared_tools, telegram, work_once, work_periodic
+from lib.log import log
 from lib.watchdog import shell_tool
 from lib.work_history import attribute_usage
 from r import endpoint as endpoint_mod
@@ -269,6 +270,7 @@ class Officed:
 
     def _prepare(self):
         items = read_bindings(self.bindings_path)
+        ended = []
         tokens = {it["token"] for it in items if "token" in it}
         for it in items:
             bid = it["binding_id"]
@@ -287,7 +289,7 @@ class Officed:
                         or (current["host_session_ref"] or None) != (host or None)
                         or (current["channel_lifetime_ref"] and current["channel_lifetime_ref"] !=
                             (it.get("channel_lifetime_ref") or "ch-" + bid))))):
-                    self._log("ignoring revoked or expired binding supply: %s" % bid)
+                    ended.append(bid)
                     continue
                 ctx = self.ep.bind_and_open(bid, actor, gen, inst,
                                            host_session_ref=host,
@@ -301,6 +303,8 @@ class Officed:
                         ctx=ctx, token=token, scope=it.get("scope"), host_session_ref=host)
             self._bindings.append(b)
             self._by_digest[_digest(token)] = b
+        if ended:
+            self._log("ignoring %d revoked or expired binding supplies: %s" % (len(ended), " ".join(ended)))
         with self.core._txn() as conn:
             self.core._upgrade_mcp_pending(conn)
             # Older releases left the count out when DeepSeek Harness had cached nothing.
@@ -1327,9 +1331,7 @@ class Officed:
                     return row
                 return due_mod.push_back(conn, "batch", unit, plan["hold_until"] or time.time())
         return None
-    def _log(self, message):
-        """daemon 的诊断行：一律 stderr，不进业务库、不进信件。"""
-        print("officed: %s" % message, file=sys.stderr, flush=True)
+    _log = staticmethod(log)
 
     def box_dir_for(self, unit):
         """Resolve the private wake directory from a validated logical mailbox."""
@@ -1701,8 +1703,8 @@ def main(argv=None):
                                      warn=daemon.core._warn_blocked)
     daemon.dispatch = dispatch_mod.wake_host(box_dir_for=daemon.box_dir_for)
 
-    print("officed: home=%s socket=%s bindings=%d descriptors=%s"
-          % (home, daemon.socket_path, len(daemon._bindings),
+    print("officed: home=%s started=%s socket=%s bindings=%d descriptors=%s"
+          % (home, time.strftime("%Y-%m-%dT%H:%M:%S"), daemon.socket_path, len(daemon._bindings),
              ",".join(str(daemon.descriptor_path_for(b)) for b in daemon._bindings)),
           flush=True)
     try:

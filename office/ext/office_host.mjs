@@ -54,7 +54,8 @@ export function reportSkill(client, tool, input, at, ids) {
 	if (skill) void Promise.resolve(client.hostEvent("skill_opened", at, { ...ids, skill })).catch(() => {});
 }
 
-const RECEIPT_FIELDS = { office_work_publish: "sub_ref", office_work_review: "review_ref" };
+// A finished job recorded once is delivered by the same call that creates it.
+const RECEIPT_FIELDS = { office_work_publish: "sub_ref", office_work_create: "sub_ref", office_work_review: "review_ref" };
 
 /** The submission or review a finished tool call made, from its result as an object or as text; "" for anything else. */
 export function receiptRef(tool, result) {

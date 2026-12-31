@@ -7,6 +7,9 @@ import {reportCodexUsage} from './office_codex_usage.mjs';
 import {hostError} from './office_host.mjs';
 import {wakeMarker, wakeTokens} from './office_round.mjs';
 
+// Into the daemon's log, with the time in the same form as its own lines.
+const note = (...words) => console.error(new Date().toLocaleString('sv-SE'), 'office codex delivery:', ...words);
+
 async function reportTurn(core, turn) {
   const report = (kind, ts, fields = {}) => core.handle({op:'host.event', kind, ts, turn_id:turn.id,
     act_key:'codex:observation:' + kind + ':' + turn.id, ...fields});
@@ -53,8 +56,8 @@ try {
     const child = spawn('codex', ['app-server'], {stdio: ['pipe', 'pipe', 'ignore']});
     const rl = createInterface({input: child.stdout});
     let finished = false, timedOut = false;
-    child.on('error', e => { console.error('office codex delivery: app-server', e.message); rl.close(); });
-    child.stdin.on('error', e => console.error('office codex delivery: input', e.message));
+    child.on('error', e => { note('app-server', e.message); rl.close(); });
+    child.stdin.on('error', e => note('input', e.message));
     const timer = setTimeout(() => { timedOut = true; child.kill(); rl.close(); }, 10000);
     const call = (id, method, params) => child.stdin.write(JSON.stringify({id, method, params}) + '\n');
     async function enqueue() {
@@ -102,7 +105,7 @@ try {
         else call(6, 'thread/turns/list', {threadId: ref, limit: wanted.size ? 20 : 1, sortDirection: 'desc', itemsView: needsPayload ? 'full' : 'notLoaded'});
       }
       if (msg.error) {
-        console.error('office codex delivery: RPC', JSON.stringify(msg.error));
+        note('RPC', JSON.stringify(msg.error));
         // A native error reply does not universally prove the queue write rolled back.
         if (msg.id === 2) finished = true;
         break;
@@ -128,7 +131,7 @@ try {
           const processes = spawnSync('/bin/ps', ['-axo', 'comm='], {encoding: 'utf8', timeout: 1000});
           if (processes.stdout?.split('\n').some(path => path.trim() === '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT')) {
             const opened = spawnSync('open', ['-g', `codex://threads/${ref}`], {timeout: 10000});
-            if (opened.status !== 0) console.error('office codex delivery: open failed', opened.error?.message || opened.status);
+            if (opened.status !== 0) note('open failed', opened.error?.message || opened.status);
           }
         }
         finished = true; break;
@@ -158,7 +161,7 @@ try {
             // Keep the monitor eligible until the native facts commit; a generic Stop would close it.
             try {
               if (!await reportTurn(bound.core, currentTurn))
-                console.error('office codex delivery: native terminal not confirmed', currentTurn.id);
+                note('native terminal not confirmed', currentTurn.id);
             } finally { await bound.core.close(); }
           }
         }
@@ -234,10 +237,10 @@ try {
         try {
           await handleSerialDelivery({...options, mode:'abandon', attempted,
             expectedOffer:result.state?.offer || result.offer});
-        } catch (e) { console.error('office codex delivery: abandon', e.message); }
+        } catch (e) { note('abandon', e.message); }
       }
-      console.error('office codex delivery:', timedOut ? 'app-server timed out' : 'queue outcome unknown');
+      note(timedOut ? 'app-server timed out' : 'queue outcome unknown');
     }
     } finally { if (unsent && !nativeWrite) recordCodexUnsent(descriptorPath, unsent); }
   }
-} catch (e) { console.error('office codex delivery: unknown', e.message); }
+} catch (e) { note('unknown', e.message); }

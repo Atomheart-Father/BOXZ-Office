@@ -99,6 +99,9 @@ WORK_CANCELLED = "Cancelled"
 #: 交付状态里"这一份算数"的那个值（有效交付）。
 SUB_EFFECTIVE = "effective"
 
+#: How many of the Work it freed a delivery or review names in its receipt; a letter tells of the rest.
+UNBLOCKED_SHOWN = 20
+
 #: 读 op：act_key 被 pop（读不写动作账本）。
 _HANDLE_READ_OPS = frozenset({"office.context", "office.lookup", "letter.read", "work.runnable", "work.read",
                               "work.list", "work.get", "knowledge.read", "letter.pending",
@@ -1093,7 +1096,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             result = {**result, "open_steps": steps[:10], "open_steps_count": len(steps)}
         visible = [item["work_ref"] for item in result["unblocked"] if readable(item["work_ref"])]
         receipt = {**result, "unblocked_count": len(visible),
-                   "unblocked": [{"work_ref": ref} for ref in visible[:10]]}
+                   "unblocked": [{"work_ref": ref} for ref in visible[:UNBLOCKED_SHOWN]]}
         if "stopped_waiting" in receipt:
             # Delivered or accepted before these were done: it no longer waits for them.
             receipt["stopped_waiting"] = [ref for ref in receipt["stopped_waiting"] if readable(ref)]
@@ -1107,10 +1110,12 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                            unverified_count=len(unverified), content_unverified=unverified[:10])
         return receipt
 
-    def _notify_unblocked(self, conn, unblocked, *, upstream_ref, sub_ref=None, now_ts=None):
+    def _notify_unblocked(self, conn, unblocked, *, upstream_ref, by=None, sub_ref=None, now_ts=None):
         """解锁时：**同一事务**里给刚解锁的下游写**唯一一封**系统信。两种来路一封信 ——
         上游交付完成（`publish`/`review` 的 `unblocked`）、别人替承办人结束了等待（`continue`，
         那项带 `because="dependency_withdrawn"`）——只差一句人话。
+
+        `by` 是刚把上游做完或审过的人：回执里已经写着放开了哪几件，轮到自己的就不再写信给自己。
         """
         items = [item for item in (unblocked or ())
                  if isinstance(item, dict) and item.get("work_ref")]
@@ -1118,9 +1123,15 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             return
         now = float(now_ts) if now_ts is not None else time.time()
         upstream_epoch = None
+        done_by = work_result.principals(conn, by) if by else ()
+        named = {item["work_ref"] for item in items[:UNBLOCKED_SHOWN]}
         for item in sorted(items, key=lambda it: it["work_ref"]):
             unit, work_ref = item.get("assignee"), item["work_ref"]
             if not (isinstance(unit, str) and unit.strip()) or work_periodic.read(conn, work_ref):
+                continue
+            # 上一次放开时的信还没送出，它又去等了别的：那封过时了，不能等它再放开时跟着一起送。
+            self._archive_work_notices(conn, work_ref, "work.unblocked", include_read=False, unaccepted_only=True)
+            if unit in done_by and work_ref in named:
                 continue
             why = item.get("because") == "dependency_withdrawn"
             up_ref = upstream_ref
@@ -1249,7 +1260,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 if changed and final:
                     if result["state"] == self.WORK_DONE and (periodic := work_periodic.read(conn, work_ref)):
                         work_periodic.end(self, conn, work_ref, periodic, time.time() if now_ts is None else now_ts)
-                    notice = self._notify_submission_result(conn, actor, result, now_ts)
+                    notice = self._notify_submission_result(conn, actor, result, now_ts, once=_once)
                     if notice:
                         self._record_work_notification(conn, actor, "work.publish", act_key, result, *notice)
                     self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
@@ -1270,8 +1281,9 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
             return self._work_action_receipt(conn, actor, result, now_ts)
 
-    def _notify_submission_result(self, conn, actor, result, now_ts, *, reason=None):
-        self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=result["work_ref"],
+    def _notify_submission_result(self, conn, actor, result, now_ts, *, reason=None, once=False):
+        # A temporary worker delivers in its manager's name; the manager has seen no receipt.
+        self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=result["work_ref"], by=None if once else actor,
                                sub_ref=result["sub_ref"], now_ts=now_ts)
         if result["state"] == work_flow.WORK_SUBMITTED:
             return self._notify_work(conn, result, "review_requested", None, now_ts), "work.review_requested"

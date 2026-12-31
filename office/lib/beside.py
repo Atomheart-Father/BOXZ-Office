@@ -14,6 +14,7 @@ import work_flow
 import work_result
 import work_runnable
 from lib import project_documents, shared_tools, work_once, work_periodic, work_usage
+from lib.log import log
 from lib.mail import letter_meta
 
 HOUR, DAY = 3600, 86400
@@ -57,7 +58,7 @@ class BesideOperations:
             try:
                 result = add(binding, actor, op, payload, result)
             except Exception:                   # noqa: BLE001  The operation itself has already committed.
-                traceback.print_exc()
+                log(traceback.format_exc())
         return result
 
     # ------------------------------------------------------------ what this session was told

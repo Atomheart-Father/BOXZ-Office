@@ -1,6 +1,6 @@
 """Defaults and validation for the two current delivery settings."""
 
-DEFAULT_TIMING = {"normal_window": 90, "max_formal_batch": 20}
+DEFAULT_TIMING = {"normal_window": 30, "max_formal_batch": 20}
 
 
 def resolve_timing(timing):

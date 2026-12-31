@@ -7,6 +7,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+from lib.log import log
 from storage import StorageError, read_workspace_map, workspace_folder
 
 
@@ -360,7 +361,7 @@ class Endpoints:
                 if not getattr(exc, "code", None):
                     exc.code = "invalid_request"
                 return self.refused(exc)
-            traceback.print_exc()           # 细节进邮局日志，不进回复
+            log(traceback.format_exc())     # 细节进邮局日志，不进回复
             return self.refused(self.mod.CoreError("internal", "内部错误：%s" % type(exc).__name__,
                                                    en="internal error: %s" % type(exc).__name__))
         return {"ok": True, "result": result}

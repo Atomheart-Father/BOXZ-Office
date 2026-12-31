@@ -111,6 +111,9 @@ export function injectOfficeMcp(mcpServers, { home, nodePath = process.execPath,
 	return list;
 }
 
+/** The tool that ran. AGY reaches some through its own `call_mcp_tool`, which names the real one in its arguments. */
+const toolName = (update) => String((update?.name === "call_mcp_tool" && update.rawInput?.ToolName) || update?.name || update?.title || "");
+
 function parseWorkReceiptRef(update) {
 	if (update?.status === "failed" || update?.status === "error") return "";
 	const candidates = [];
@@ -121,7 +124,7 @@ function parseWorkReceiptRef(update) {
 			if (typeof text === "string") candidates.push(text);
 		}
 	}
-	return candidates.map((text) => receiptRef(update?.name || update?.title, text)).find(Boolean) ?? "";
+	return candidates.map((text) => receiptRef(toolName(update), text)).find(Boolean) ?? "";
 }
 
 function readReceiptStore(path) {
@@ -658,7 +661,7 @@ export function createAgyAdapter({
 				const active = activePrompt(session);
 				if (kind === "usage_update" && session.last) session.last.counted = true;
 				if ((kind === "tool_call" || kind === "tool_call_update")
-					&& !session.attached && String(update.name || update.title || "").includes("office_request_create")) {
+					&& !session.attached && toolName(update).includes("office_request_create")) {
 					enqueue(session, () => { attach(session.id); });
 				}
 				if (active && (kind === "agent_message_chunk" || kind === "agent_thought_chunk"
