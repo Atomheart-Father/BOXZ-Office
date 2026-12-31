@@ -248,8 +248,6 @@ final class DeskModel: ObservableObject {
         while !Task.isCancelled { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     }
 
-    func folders(of project: String) -> [ProjectFolder] { (projects.value ?? []).first { $0.ref == project }?.folders ?? [] }
-
     /// 首轮之后先读好 Usage 和 Resources，第一次点开就有数。
     private func prefetch() async {
         let reads = self.reads

@@ -19,7 +19,7 @@ struct RecurringWorkSection: View {
             }.font(Theme.Font.small)
         }
         .sheet(item: $form) {
-            RecurringWorkEditor(project: project, folders: desk.folders(of: project), draft: $0.draft) { operation in
+            RecurringWorkEditor(project: project, projects: desk.projects.value ?? [], draft: $0.draft) { operation in
                 desk.submitPeriodic(actionKey + ":" + UUID().uuidString, operation)
             }
         }
@@ -169,10 +169,49 @@ struct RecurringWorkDetails: View {
             }
         }
         VStack {}.sheet(item: $form) {
-            RecurringWorkEditor(project: row.projectRef, folders: desk.folders(of: row.projectRef), row: row, draft: $0.draft) { operation in
+            RecurringWorkEditor(project: row.projectRef, projects: desk.projects.value ?? [], row: row, draft: $0.draft) { operation in
                 desk.submitPeriodic(key, operation)
             }
         }
+    }
+}
+
+/// 周期 Work 表单里能选的人。现在填的那个不在名单里（个人身份、已撤销的岗位）时也列出来，不然方框是空的。
+enum PeriodicPeople {
+    typealias Option = (value: String, title: String)
+
+    /// 承办：这个项目的岗位在前，别的项目的在后、写上项目名。还没选时头一行是“请选择”。
+    static func assignees(_ projects: [ProjectDetail], project: String, current: String) -> [Option] {
+        let own = projects.filter { $0.ref == project }, others = projects.filter { $0.ref != project }
+        let listed = own.flatMap { ProjectSeats.entries($0).map { option($0.party) } }
+            + others.flatMap { other in ProjectSeats.entries(other).map { option($0.party, in: other.name) } }
+        return keeping(current, in: listed, projects, blank: tr("请选择", "Choose"))
+    }
+
+    /// 汇报：只能是这个项目的经理。留空由邮局选现任经理。
+    static func recipients(_ projects: [ProjectDetail], project: String, current: String) -> [Option] {
+        let managers = projects.first { $0.ref == project }?.managers ?? []
+        let blank = tr("项目经理（默认）", "Project manager (default)")
+        return keeping(current, in: (managers.count > 1 ? [("", blank)] : []) + managers.map { option($0) }, projects, blank: blank)
+    }
+
+    /// 后台记的地址不带 @。
+    static func address(_ text: String) -> String {
+        let name = text.trimmingCharacters(in: .whitespaces)
+        return name.hasPrefix("@") ? String(name.dropFirst()) : name
+    }
+
+    private static func option(_ party: Party, in project: String? = nil) -> Option {
+        let notes = [project, party.isVacant ? tr("空缺", "vacant") : nil].compactMap { $0 }
+        return (address(party.to), "@" + address(party.to) + (notes.isEmpty ? "" : " · " + notes.joined(separator: " · ")))
+    }
+
+    private static func keeping(_ current: String, in listed: [Option], _ projects: [ProjectDetail], blank: String) -> [Option] {
+        if listed.contains(where: { $0.value == current }) { return listed }
+        if current.isEmpty { return [("", blank)] + listed }
+        if projects.contains(where: { ProjectSeats.entries($0).contains { address($0.party.to) == current } }) { return [(current, "@" + current)] + listed }
+        let label = PersonLabel.resolve(current, holders: PersonLabel.holders(projects), context: .person)
+        return [(current, [label.title, label.shortID].compactMap { $0 }.joined(separator: " · "))] + listed
     }
 }
 
@@ -180,8 +219,9 @@ private struct RecurringWorkEditor: View {
     private enum Cadence: String, CaseIterable { case daily, weekdays, weekly, interval, existing }
     private enum Reporting: String, CaseIterable { case count, clock, exceptions }
     let project: String
-    let folders: [ProjectFolder]
-    let row: WorkRow?
+    let projects: [ProjectDetail]
+    /// 打开那一刻的。开着时别人改过，保存会被拒，不盖掉别人的改动。
+    @State private var row: WorkRow?
     let save: (PeriodicMutation) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var objective: String
@@ -201,10 +241,10 @@ private struct RecurringWorkEditor: View {
     @State private var recipient: String
 
     /// `draft` 是刚被拒的那一次填的内容：接着改，不用从头填。
-    init(project: String, folders: [ProjectFolder], row: WorkRow? = nil, draft: PeriodicMutation? = nil, save: @escaping (PeriodicMutation) -> Void) {
+    init(project: String, projects: [ProjectDetail], row: WorkRow? = nil, draft: PeriodicMutation? = nil, save: @escaping (PeriodicMutation) -> Void) {
         self.project = project
-        self.folders = folders
-        self.row = row
+        self.projects = projects
+        _row = State(initialValue: row)
         self.save = save
         var settings = row?.recurrence?.settings
         var objective = row?.objective ?? "", assignee = row?.assignee ?? ""
@@ -215,7 +255,8 @@ private struct RecurringWorkEditor: View {
         default: break
         }
         _objective = State(initialValue: objective)
-        _assignee = State(initialValue: assignee)
+        // 派给临时工的，记的承办人是设定它的那个人；改成常驻助理时要重新选。
+        _assignee = State(initialValue: settings?.temporary == true ? "" : PeriodicPeople.address(assignee))
         _temporary = State(initialValue: settings?.temporary == true)
         _temporaryHost = State(initialValue: settings?.temporaryHost ?? "")
         _scope = State(initialValue: scope)
@@ -236,7 +277,9 @@ private struct RecurringWorkEditor: View {
         let digestDays = settings?.reportAt?.days ?? Array(0...6)
         _reportDay = State(initialValue: digestDays.count == 1 ? digestDays[0] : digestDays == Array(0...6) ? 7 : 8)
         _count = State(initialValue: String(settings?.reportEvery ?? 5))
-        _recipient = State(initialValue: settings?.recipient ?? "")
+        // 只有一位经理时直接写上是谁。
+        let managers = projects.first { $0.ref == project }?.managers ?? []
+        _recipient = State(initialValue: PeriodicPeople.address(settings?.recipient ?? (managers.count == 1 ? managers[0].to : "")))
     }
 
     var body: some View {
@@ -251,7 +294,7 @@ private struct RecurringWorkEditor: View {
                 picker(tr("承办", "Assignee"), $temporary,
                        [(false, tr("常驻助理", "Standing assistant")), (true, tr("临时工", "Temporary worker"))])
                 if !temporary {
-                    TextField(tr("岗位地址", "Position address"), text: $assignee, prompt: Text("@team.assist"))
+                    picker(tr("岗位", "Position"), $assignee, PeriodicPeople.assignees(projects, project: project, current: assignee))
                 } else {
                     TextField(tr("宿主和模型（留空则使用默认）", "Host and model (leave blank for the default)"), text: $temporaryHost,
                               prompt: Text("codex gpt-5.5 high"))
@@ -276,7 +319,7 @@ private struct RecurringWorkEditor: View {
                 if cadence != .interval || reporting == .clock {
                     TextField(tr("时区", "Time zone"), text: $timezone)
                 }
-                TextField(tr("汇报收件人（默认项目经理）", "Report recipient (defaults to the project manager)"), text: $recipient)
+                picker(tr("汇报收件人", "Report recipient"), $recipient, PeriodicPeople.recipients(projects, project: project, current: recipient))
             }.formStyle(.grouped)
             HStack {
                 Spacer()
@@ -287,6 +330,8 @@ private struct RecurringWorkEditor: View {
             }
         }.padding(22).frame(width: 550, height: 520)
     }
+
+    private var folders: [ProjectFolder] { projects.first { $0.ref == project }?.folders ?? [] }
 
     private var cadences: [(value: Cadence, title: String)] {
         var all: [(value: Cadence, title: String)] = [(.daily, tr("每天", "Daily")), (.weekdays, tr("工作日", "Weekdays")),
@@ -323,7 +368,7 @@ private struct RecurringWorkEditor: View {
 
     private var operation: PeriodicMutation? {
         guard !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              temporary || !assignee.trimmingCharacters(in: .whitespaces).isEmpty,
+              temporary || !assignee.isEmpty,
               !temporary || folders.count < 2 || !scope.isEmpty,
               TimeZone(identifier: timezone) != nil else { return nil }
         let allDays = Array(0...6), host = temporaryHost.trimmingCharacters(in: .whitespaces)

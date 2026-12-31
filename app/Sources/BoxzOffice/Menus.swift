@@ -12,7 +12,7 @@ struct MenuRow {
     let action: () -> Void
 }
 
-/// 点开一张直角纸面菜单。系统菜单改不了字体、圆角和底色，所以自己画；↑↓ 回车 Esc 照常可用。
+/// 点开一张直角纸面菜单。系统菜单改不了字体、圆角和底色，所以自己画；↑↓ 回车 Esc 和打字查找照常可用。
 struct BoxMenu<Trigger: View>: View {
     let title: String                            // 读屏念的名字
     let rows: () -> [MenuRow]                    // 点开时才算
@@ -41,7 +41,7 @@ struct BoxPicker<Value: Hashable>: View {
             MenuRow(title: option.title, checked: option.value == selection) { selection = option.value }
         } }) { active in
             HStack(spacing: 10) {
-                Text(current).font(Theme.Font.small).lineLimit(1)
+                Text(current).font(Theme.Font.small).lineLimit(1).truncationMode(.middle)
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
             }
             .padding(.horizontal, 12).frame(minHeight: 32)
@@ -49,7 +49,7 @@ struct BoxPicker<Value: Hashable>: View {
             .background(active ? Theme.ink : .clear, ignoresSafeAreaEdges: [])
             .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))
         }
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -58,6 +58,7 @@ struct BoxPicker<Value: Hashable>: View {
 @MainActor final class MenuFocus: ObservableObject {
     let rows: [MenuRow]
     @Published var index: Int?
+    private var typed = "", typedAt = Date.distantPast
     init(_ rows: [MenuRow]) { self.rows = rows; index = rows.firstIndex { $0.checked == true } }
 
     /// 往下 / 往上找下一个能选的行，到头绕回去。
@@ -66,6 +67,15 @@ struct BoxPicker<Value: Hashable>: View {
         var next = index ?? (step > 0 ? -1 : rows.count)
         repeat { next = (next + step + rows.count) % rows.count } while rows[next].disabled
         index = next
+    }
+
+    /// 打几个字，跳到有哪个词以它开头的第一行；停一秒再打就重新找。和系统菜单一样。
+    func find(_ text: String, at now: Date = .now) {
+        typed = now.timeIntervalSince(typedAt) < 1 ? typed + text : text
+        typedAt = now
+        let word = "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: typed)
+        let hit = rows.firstIndex { !$0.disabled && $0.title.range(of: word, options: [.regularExpression, .caseInsensitive]) != nil }
+        if let hit { index = hit }
     }
 }
 
@@ -150,7 +160,10 @@ private final class MenuPanel: NSPanel {
             case 126: focus.move(-1)
             case 36, 49, 76: if let i = focus.index, !rows[i].disabled { choose(rows[i]) }
             case 53: self?.close()
-            default: return false
+            default:
+                guard event.modifierFlags.isDisjoint(with: [.command, .control, .function]), let text = event.characters,
+                      !text.isEmpty, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
+                focus.find(text)
             }
             return true
         }
