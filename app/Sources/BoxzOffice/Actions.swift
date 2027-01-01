@@ -3,7 +3,10 @@ import OfficeClient
 
 enum InboxTab: Equatable { case letters, requests }
 
-extension WorkRow { var cancelKey: String { "cancel:" + ref } }
+extension WorkRow {
+    var cancelKey: String { "cancel:" + ref }
+    var cancelIntent: Intent { .cancelWork(workRef: ref, version: version, round: round) }
+}
 
 extension DeskModel {
     var actions: [String: ActionState] {
@@ -59,7 +62,7 @@ extension DeskModel {
     func cancelAction(_ key: String) { book.cancel(key) }
     /// 取消一件 Work：先开确认框，写明是哪一件。
     func askCancel(_ work: WorkRow) {
-        beginAction(work.cancelKey, .cancelWork(workRef: work.ref, version: work.version), subject: work.ref + " · " + work.objective)
+        beginAction(work.cancelKey, work.cancelIntent, subject: work.ref + " · " + work.objective)
     }
     func reeditAction(_ key: String) { book.reedit(key, newKey: DeskModel.newActKey) }
 
@@ -127,7 +130,7 @@ extension DeskModel {
                                              actKey: snapshot.actKey, need: snapshot.kind == .request ? snapshot.need : nil, kind: snapshot.kind)
                     case .startWork(let work, let version):
                         return writes.startWork(work, expectedVersion: version, actKey: snapshot.actKey)
-                    case .cancelWork(let work, let version):
+                    case .cancelWork(let work, let version, _):
                         return writes.cancelWork(work, reason: snapshot.text, expectedVersion: version, actKey: snapshot.actKey)
                     case .periodic(let operation):
                         return writes.periodic(operation, actKey: snapshot.actKey)
@@ -250,8 +253,8 @@ extension Intent {
             return paused ? tr("已暂停收信", "Mail paused") : tr("已恢复收信", "Mail resumed")
         case .startWork:
             return tr("已开始 Work", "Work started")
-        case .cancelWork:
-            return tr("已取消 Work", "Work cancelled")
+        case .cancelWork(_, _, let round):
+            return round.map { tr("已取消第 \($0) 轮", "Round \($0) cancelled") } ?? tr("已取消 Work", "Work cancelled")
         case .periodic:
             return tr("周期 Work 已保存", "Recurring Work saved") + (d.facts["work_ref"].map { " · \($0)" } ?? "")
         case .review(_, _, let dec):

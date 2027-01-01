@@ -1,13 +1,16 @@
 """Work 的完整履历：事件流水、已决定的审核轮次、材料与关系的每一次变化。"""
 import json
 
-from work_result import _chunks
+from bisect import bisect_left
+
+from work_result import _chunks, change_set_of, round_result
 
 #: 事件 op → 履历里的一句话（不解析 payload 的措辞，只按 op 选词）。
 #: 词表以外的一律 `work.event`：宁可少描述一句，也不为未知 op 编一个说法。
 EVENT_ZH = {
     "work.create": "创建并指派 Work",
     "work.start": "开始 Work",
+    "work.again": "再来一轮",
     "work.assign": "改派",
     "work.reviewer": "改审核安排",
     "work.edit": "改约定",
@@ -26,6 +29,7 @@ EVENT_ZH = {
 EVENT_EN = {
     "work.create": "created and assigned this Work",
     "work.start": "started this Work",
+    "work.again": "started another round",
     "work.assign": "reassigned",
     "work.reviewer": "changed the review arrangement",
     "work.edit": "edited the goal",
@@ -73,6 +77,10 @@ def events(conn, work_ref, *, loc="zh", may_read=None):
                 step["what"] = "登记计划" if loc == "zh" else "recorded a plan"
             step["assignee"] = p.get("assignee")
             step["reviewer"] = p.get("reviewer")
+        elif op == "work.again":
+            step["round"], step["ask"] = p.get("round"), p.get("ask")
+            if p.get("to"):
+                step["to"] = p["to"]
         elif op == "work.assign":
             step["from"], step["to"] = p.get("from"), p.get("to")
             if p.get("scope"):
@@ -110,6 +118,9 @@ def events(conn, work_ref, *, loc="zh", may_read=None):
             step["removed"] = p.get("removed") or []
         elif op == "work.cancel":
             step["reason"] = p.get("reason") or ""
+            if p.get("round"):
+                step["round"] = p["round"]
+                step["what"] = f"取消第 {p['round']} 轮" if loc == "zh" else f"called off round {p['round']}"
         elif op == "work.schedule" and (cycle := (p.get("recurrence") or {}).get("close_cycle")):
             step["cycle"] = cycle
             step["what"] = f"结束逾期未交付的第 {cycle} 轮" if loc == "zh" else f"closed overdue run {cycle} without a submission"
@@ -287,7 +298,8 @@ def attribute_usage(conn, actor=None, since=""):
             " AS made FROM work_events e"
             " WHERE op IN ('work.publish','work.wait','work.review') AND (? IS NULL OR actor=?) AND acted_at>=?"
             " AND json_extract(payload_json,'$.for_assignee') IS NULL"
-            " AND (op='work.review' OR NOT EXISTS (SELECT 1 FROM meta WHERE k='work.once:'||e.work_ref)) ORDER BY ended, seq",
+            " AND (op!='work.publish' OR NOT EXISTS (SELECT 1 FROM meta"
+            " WHERE k='work.submission.source:'||json_extract(e.payload_json,'$.sub_ref'))) ORDER BY ended, seq",
             (actor, actor, since)).fetchall():
         began = spell["began"]
         if spell["made"] is not None:
@@ -307,25 +319,58 @@ def usage(conn, work_ref):
 def usage_many(conn, work_refs):
     """按当前页批量归拢承办/审核/未归因用量，保持缺失格与单件语义一致。"""
     refs = list(dict.fromkeys(work_refs))
+    rows = (row for chunk in _chunks(refs) for row in conn.execute(
+        "SELECT work_ref, role_in_work, model, actor, harness, attribution, tokens_in, tokens_out, tokens_cache"
+        " FROM usage WHERE work_ref IN (" + ",".join("?" for _ in chunk) + ") ORDER BY work_ref, at, entry_id", chunk))
+    return {ref: {"work_ref": ref, **card} for ref, card in _usage_cards(refs, ((row["work_ref"], row) for row in rows)).items()}
+
+
+def rounds(conn, work_ref):
+    """A Work done more than once, round by round: what each was to do, what it delivered and what it took."""
+    opened = conn.execute("SELECT payload_json, acted_at, CAST(strftime('%s',acted_at,'utc') AS INTEGER) AS at FROM work_events"
+                          " WHERE work_ref=? AND op='work.again' ORDER BY seq", (work_ref,)).fetchall()
+    if not opened:
+        return []
+    starts = [row["at"] for row in opened]
+    numbers = range(1, len(opened) + 2)
+    used = _usage_cards(numbers, ((1 + bisect_left(starts, row["at"]), row) for row in conn.execute(
+        "SELECT at, role_in_work, model, actor, harness, attribution, tokens_in, tokens_out, tokens_cache"
+        " FROM usage WHERE work_ref=? ORDER BY at, entry_id", (work_ref,))))
+    called_off = {row[0] for row in conn.execute(
+        "SELECT json_extract(payload_json,'$.round') FROM work_events WHERE work_ref=? AND op='work.cancel'", (work_ref,))}
+    out = []
+    for number in numbers:
+        item = {"round": number, "usage": used[number]}
+        if number > 1:
+            item.update(ask=_payload(opened[number - 2]["payload_json"]).get("ask"), at=opened[number - 2]["acted_at"])
+        if number in called_off:
+            item["cancelled"] = True
+        elif sub := round_result(conn, work_ref, number, exactly=True):
+            files = [{"ref": change["ref"], "op": change.get("op") or "write", "exact_version": change.get("exact_version")}
+                     for change in change_set_of(sub["change_set_json"] or "[]")]
+            note = sub["note"] or ""
+            item.update(sub_ref=sub["sub_ref"], note=note if len(note) <= 600 else note[:600] + "…", files=files[:4],
+                        **({"omitted_files": len(files) - 4} if len(files) > 4 else {}))
+        out.append(item)
+    return out
+
+
+def _usage_cards(refs, rows):
+    """{ref: card} of these usage rows, each given with what it counts for."""
     by = {ref: {"assignee": {}, "reviewer": {}} for ref in refs}
     unattributable = {ref: [] for ref in refs}
-    for chunk in _chunks(refs):
-        marks = ",".join("?" for _ in chunk)
-        for row in conn.execute(
-                "SELECT work_ref, role_in_work, model, actor, harness, attribution, tokens_in, tokens_out, tokens_cache"
-                " FROM usage WHERE work_ref IN (" + marks + ") ORDER BY work_ref, at, entry_id", chunk):
-            ref = row["work_ref"]
-            role, model = row["role_in_work"], row["model"] or None
-            models = by[ref].get(role)
-            if models is None:
-                totals = UsageSum()
-            else:
-                if model not in models:
-                    models[model] = UsageSum()
-                totals = models[model]
-            totals.step(row["harness"], row["attribution"], row["tokens_in"], row["tokens_out"], row["tokens_cache"])
-            if models is None:
-                unattributable[ref].append({**totals.result(), "actor": row["actor"], "role_in_work": role})
+    for ref, row in rows:
+        role, model = row["role_in_work"], row["model"] or None
+        models = by[ref].get(role)
+        if models is None:
+            totals = UsageSum()
+        else:
+            if model not in models:
+                models[model] = UsageSum()
+            totals = models[model]
+        totals.step(row["harness"], row["attribution"], row["tokens_in"], row["tokens_out"], row["tokens_cache"])
+        if models is None:
+            unattributable[ref].append({**totals.result(), "actor": row["actor"], "role_in_work": role})
 
     result = {}
     for ref in refs:
@@ -334,7 +379,7 @@ def usage_many(conn, work_refs):
             model_usage = [{"model": model, **totals.result()} for model, totals in models.items()]
             roles[role] = {**combine_usage(model_usage), "by_model": model_usage} if model_usage else None
         groups = [item for item in roles.values() if item is not None] + unattributable[ref]
-        result[ref] = {"work_ref": ref, "covered": bool(groups), **roles,
+        result[ref] = {"covered": bool(groups), **roles,
                        "unattributable": unattributable[ref],
                        "total": combine_usage(groups) if groups else None}
     return result
@@ -346,7 +391,8 @@ def history(conn, work_ref, *, loc="zh", may_read=None):
     每一块各自按自己的表取一次，不做交叉推导（"事件里有几条 review"不等于"审了几轮"——
     撤回、替换、改派也会写事件；判"审了几轮"只有 `reviews` 算数）。
     """
-    return {"events": events(conn, work_ref, loc=loc, may_read=may_read),
+    each = rounds(conn, work_ref)
+    return {"events": events(conn, work_ref, loc=loc, may_read=may_read), **({"rounds": each} if each else {}),
             "reviews": review_rounds(conn, work_ref),
             "materials": material_changes(conn, work_ref),
             "relations": relation_changes(conn, work_ref, may_read=may_read),

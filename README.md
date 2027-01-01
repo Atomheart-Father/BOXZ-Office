@@ -22,7 +22,7 @@ Free and open source, for macOS 14 or later. See [Download and install](#downloa
 
 ### Every job on record
 
-Jobs become Work items with an owner, a project folder and acceptance criteria. Open one to see what was asked, who did it and every version delivered, plus the model and the tokens used if the tool reports them. Managers leave out quick questions and one-line edits, so the list holds what is worth coming back to.
+Jobs become Work items with an owner, a project folder and acceptance criteria. Open one to see what was asked, who did it and every version delivered, plus the model and the tokens used if the tool reports them. Managers leave out quick questions and one-line edits, so the list holds what is worth coming back to. A job that repeats stays one item and goes round after round, each with its own request, result and usage.
 
 ![A map of linked Work items opens one item to show what was delivered and why it was returned, then a table shows who did each job, with which model and how many tokens](.github/media/map-en.gif)
 

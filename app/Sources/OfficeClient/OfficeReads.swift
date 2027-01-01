@@ -399,6 +399,8 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     public internal(set) var scope: [String] = []
     /// 搜索结果里：它属于哪件大 Work。
     public internal(set) var parent: String? = nil
+    /// 做过不止一轮的才有：现在是第几轮。
+    public internal(set) var round: Int? = nil
     public var id: String { ref }
     /// 全 App 只用这一个说法：在等，就不写“进行中”。
     public var stateName: String { waiting ? tr("等待中", "Waiting") : state.displayName }
@@ -480,10 +482,36 @@ public struct WorkDetail: Sendable, Equatable {
     public let reviewRounds: Int?
     /// 用量卡。nil = 后端没给（未知）。
     public let usage: WorkUsageCard?
+    /// 做过不止一轮的才有：这一轮要做什么、每一轮各是怎么回事。
+    public var roundTask = ""
+    public var rounds: [WorkRound] = []
 
     /// 审核入口只在这时出现：后端对当前身份说 available_actions 含 review、Work 在待审、且有当前提交。
     public var reviewable: SubmissionSummary? {
         availableActions?.contains("review") == true && row.state.canReview ? current : nil
+    }
+}
+
+/// 一件 Work 的一轮：要做什么、交了什么、用了多少。没交就取消的没有 `sub`。
+public struct WorkRound: Sendable, Equatable, Identifiable {
+    public let number: Int
+    public let ask: String
+    public let sub: String?
+    public let note: String
+    public let files: [SubmissionFile]
+    public let cancelled: Bool
+    public let usage: WorkUsageCard?
+    public var id: Int { number }
+
+    init?(_ raw: [String: Any]) {
+        guard let number = raw["round"] as? Int else { return nil }
+        self.number = number
+        ask = raw["ask"] as? String ?? ""
+        sub = raw["sub_ref"] as? String
+        note = raw["note"] as? String ?? ""
+        files = OfficeReads.files(raw["files"])
+        cancelled = raw["cancelled"] as? Bool ?? false
+        usage = (raw["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse)
     }
 }
 
@@ -799,7 +827,9 @@ public struct OfficeReads: Sendable {
                               reversedComplete: ((r["relations"] as? [String: Any])?["reversed_complete"] as? Bool)
                                   ?? (Self.relations(r["relations"], "reversed") != nil),
                               reviewRounds: summary?["review_count"] as? Int ?? (history?["reviews"] as? [String: Any])?["count"] as? Int,
-                              usage: ((summary ?? history)?["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse))
+                              usage: ((summary ?? history)?["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse),
+                              roundTask: r["round_task"] as? String ?? "",
+                              rounds: ((summary ?? history)?["rounds"] as? [[String: Any]] ?? []).compactMap(WorkRound.init))
         }
     }
 
@@ -822,7 +852,8 @@ public struct OfficeReads: Sendable {
                        state: WorkState(state), assignee: w["assignee"] as? String ?? "", temporaryWorker: w["temporary_worker"] as? Bool == true || w["one_shot"] != nil,
                        reviewer: w["reviewer"] as? String ?? "",
                        waiting: (w["waiting"] as? Bool) ?? (w["waiting"] != nil && !(w["waiting"] is NSNull)),
-                       version: w["version"] as? Int ?? 0, recurrence: WorkRecurrence(w["recurrence"]), scope: w["scope"] as? [String] ?? [], parent: w["parent_work_ref"] as? String)
+                       version: w["version"] as? Int ?? 0, recurrence: WorkRecurrence(w["recurrence"]), scope: w["scope"] as? [String] ?? [], parent: w["parent_work_ref"] as? String,
+                       round: w["round"] as? Int)
     }
 
     static func submission(_ raw: Any?) -> SubmissionSummary? {
@@ -830,10 +861,12 @@ public struct OfficeReads: Sendable {
         return SubmissionSummary(ref: ref, state: s["state"] as? String ?? "", note: s["note"] as? String ?? "",
                                  sourceVersion: s["source_version"] as? String,
                                  createdAt: s["created_at"] as? String ?? "", final: s["final"] as? Bool,
-                                 files: (s["files"] as? [[String: Any]] ?? []).compactMap { f in
-                                     guard let ref = f["ref"] as? String else { return nil }
-                                     return SubmissionFile(ref: ref, op: f["op"] as? String ?? "write", version: f["exact_version"] as? String)
-                                 })
+                                 files: files(s["files"]))
+    }
+    static func files(_ raw: Any?) -> [SubmissionFile] {
+        (raw as? [[String: Any]] ?? []).compactMap { f in
+            (f["ref"] as? String).map { SubmissionFile(ref: $0, op: f["op"] as? String ?? "write", version: f["exact_version"] as? String) }
+        }
     }
 
     public func artifactPage(subRef: String, path: String, cursor: String? = nil) -> Outcome<ArtifactPage> {

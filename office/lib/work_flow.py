@@ -28,7 +28,7 @@ def _review_ref(work_ref, n):
 
 
 def _bump(conn, row, op, payload, actor, now, act_key, sets):
-    """版本 +1、写事件、返回新版本号。`epoch` 只在"换了评审期"时动，这里不动。
+    """版本 +1、写事件、返回新版本号。`epoch` 是第几轮，只有 `next_round` 动它。
 
     `sets` 可以空：`references` 的变化在 `inputs`/`work_relations` 的行上，不在 `work` 的列上。
     """
@@ -42,7 +42,7 @@ def _bump(conn, row, op, payload, actor, now, act_key, sets):
         " acted_at, act_key) VALUES(?,?,?,?,?,?,?,?)",
         (row["work_ref"], op, json.dumps(payload, ensure_ascii=False, sort_keys=True,
                                          separators=(",", ":")),
-         version, row["epoch"], actor, now, act_key))
+         version, cols.get("epoch", row["epoch"]), actor, now, act_key))
     attribute_usage(conn, actor, now)
     return version
 
@@ -50,10 +50,12 @@ def _bump(conn, row, op, payload, actor, now, act_key, sets):
 def _require_open(row, work_ref, what):
     """终结态那道门（`publish` 与 `update` 共用）：Done/Cancelled 不再改，只有 `references` 豁免。"""
     if row["state"] not in (*WORK_OPEN, WORK_PLANNED):
-        raise ResultRefused("conflict", "%s 已%s，不能再%s；后续要做的另建一件小 Work，挂在它下面"
-                            % (work_ref, row["state"], what),
-                            en="%s is already %s and cannot be changed any more; record what comes next as "
-                               "a small Work under it" % (work_ref, row["state"]),
+        done = row["state"] == WORK_DONE
+        raise ResultRefused("conflict", "%s 已%s，不能再%s；%s后续要做的另建一件小 Work，挂在它下面"
+                            % (work_ref, row["state"], what, "同样的事再做一次用 office_work_update action=again，别的" if done else ""),
+                            en="%s is already %s and cannot be changed any more; %srecord what comes next as "
+                               "a small Work under it" % (work_ref, row["state"],
+                                                          "to do the same job again use office_work_update action=again, otherwise " if done else ""),
                             work_ref=work_ref, state=row["state"], reason_code="work_closed")
 
 
@@ -78,6 +80,59 @@ def release_dependents(conn, work_ref):
     return [{"work_ref": row["work_ref"], "assignee": row["assignee"],
              "reviewer": row["reviewer"], "objective": row["objective"]}
             for row in candidates if assignee_ready(row["state"], row["waiting_json"], row["work_ref"] in blocked)]
+
+
+# --------------------------------------------------------------------------- rounds
+
+def waiting_on(conn, work_ref):
+    """Every open Work that waits for this one, directly or through others."""
+    # The index is target_work_ref, so the reverse walk is one recursive query.
+    return {row["ref"] for row in conn.execute(
+        "WITH RECURSIVE pred(ref) AS ("
+        " SELECT r.work_ref FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
+        "  WHERE r.target_work_ref=? AND r.relation='waits_for' AND r.removed_at IS NULL"
+        "  AND w.state NOT IN ('Done','Cancelled')"
+        " UNION"
+        " SELECT r.work_ref FROM work_relations r JOIN pred p ON r.target_work_ref=p.ref"
+        "  JOIN work w ON w.work_ref=r.work_ref"
+        "  WHERE r.relation='waits_for' AND r.removed_at IS NULL"
+        "  AND w.state NOT IN ('Done','Cancelled'))"
+        " SELECT ref FROM pred", (work_ref,))}
+
+
+def next_round(conn, row, ask, actor, now, act_key, **sets):
+    """Do a finished Work once more. What its earlier rounds were asked for and delivered stays as it was.
+
+    Whoever else waited for it has the result they waited for: that wait becomes a link to it. Whoever goes again
+    is not through with it, so their own Work that waited keeps waiting, and this one keeps its waits for Work that
+    went again as well, unless the two would wait for each other. Returns what the receipt says of the new round."""
+    ref, number, mine, held = row["work_ref"], row["epoch"] + 1, principals(conn, actor), []
+    for edge in conn.execute(
+            "SELECT r.id, w.work_ref, w.assignee_ref, w.state FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
+            " WHERE r.target_work_ref=? AND r.relation='waits_for' AND r.removed_at IS NULL ORDER BY r.id", (ref,)).fetchall():
+        if edge["assignee_ref"] not in mine:
+            conn.execute("UPDATE work_relations SET relation='based_on' WHERE id=?", (edge["id"],))
+        elif edge["state"] in (WORK_PLANNED, WORK_ACTIVE):
+            held.append(edge["work_ref"])
+    waits = _open_dependencies(conn, [ref]).get(ref) or []
+    circle = waiting_on(conn, ref).intersection(waits)
+    for other in circle:
+        conn.execute("UPDATE work_relations SET removed_at=? WHERE work_ref=? AND target_work_ref=? AND relation='waits_for'"
+                     " AND removed_at IS NULL", (now, ref, other))
+    conn.execute("DELETE FROM meta WHERE k=?", ("work.once:" + ref,))       # Of the worker that did an earlier round.
+    version = _bump(conn, row, "work.again", {"round": number, "ask": ask, **({"to": sets["assignee_ref"]} if "assignee_ref" in sets else {})},
+                    actor, now, act_key, {"state": WORK_ACTIVE, "waiting_json": None, "epoch": number, **sets})
+    waits = [other for other in waits if other not in circle]
+    return {"version": version, "state": WORK_ACTIVE, "round": number,
+            **({"waiting": {"on": "、".join(waits)}} if waits else {}),
+            **({"still_waiting_for_this": held} if held else {})}
+
+
+def round_ask(conn, work_ref):
+    """What the round under way, or the last one, is to do. None for a Work done only once: its goal says it."""
+    row = conn.execute("SELECT json_extract(payload_json,'$.ask') FROM work_events WHERE work_ref=? AND op='work.again'"
+                       " ORDER BY seq DESC LIMIT 1", (work_ref,)).fetchone()
+    return row[0] if row else None
 
 
 # --------------------------------------------------------------------------- publish
@@ -169,8 +224,8 @@ def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=N
 
 def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, note="",
             replaces=None, expected_version=None, final=False, now_ts=None,
-            operator=None, commit_snapshot=None, once=False, request_digest=None, cycle=None, issue=False):
-    """交付一件 Work 的成果。返回这次提交的事实（含哪些下游因此被解开）。
+            operator=None, commit_snapshot=None, once=False, request_digest=None, cycle=None, issue=False, then=None):
+    """交付一件 Work 的成果。返回这次提交的事实（含哪些下游因此被解开）。`then` 是接着做的下一轮：这一轮算数了就开。
 
     在调用方的事务里执行。返回结果和本次是否写入，重放无需发信。
     """
@@ -178,7 +233,7 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
     note = note or ""
     replay, digest = storage.action_replay(conn, actor, "work.publish", act_key,
                                           {"work_ref": work_ref, "change_set": change_set, "note": note,
-                                           "replaces": replaces, "final": final})
+                                           "replaces": replaces, "final": final, **({"next_round": then} if then else {})})
     if replay is not None:
         return replay, False
 
@@ -207,9 +262,9 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
         sets = {"state": WORK_SUBMITTED, "waiting_json": None}
     else:
         sets = {"state": row["state"]}
-    stopped = stop_waiting(conn, work_ref, now) if final else []
+    stopped = stop_waiting(conn, work_ref, now) if final and not (then and completed) else []
     payload = {"sub_ref": recorded["sub_ref"], "submitted_person": person, "change_set": recorded["change_set"],
-               "note": note, "final": bool(final), "replaces": replaces}
+               "note": note, "final": bool(final), "replaces": replaces, **({"next_round": then} if then else {})}
     if stopped:
         payload["stopped_waiting"] = stopped
     if cycle is not None:
@@ -225,8 +280,18 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
         result["stopped_waiting"] = stopped
     if cycle is not None and once and issue:
         result["cycle_blocked"] = True
+    if then and completed:
+        _go_on(conn, row, result, then, actor, now, act_key)
     storage.record_action(conn, actor, "work.publish", act_key, request_digest or digest, result, now_ts)
     return result, True
+
+
+def _go_on(conn, row, result, ask, submitter, now, act_key):
+    """This round counts: open the one its delivery asked for. Work that goes on waiting for it is not ready after all."""
+    opened = next_round(conn, {**dict(row), "version": result["version"]}, ask, submitter, now, act_key)
+    held = set(opened.get("still_waiting_for_this", ()))
+    result.update(opened, completion_basis=None,
+                  unblocked=[item for item in result["unblocked"] if item["work_ref"] not in held])
 
 
 # --------------------------------------------------------------------------- review
@@ -314,5 +379,10 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
               "unblocked": release_dependents(conn, work_ref) if closes else []}
     if stopped:
         result["stopped_waiting"] = stopped
+    asked = closes and conn.execute(
+        "SELECT json_extract(payload_json,'$.next_round') FROM work_events WHERE work_ref=? AND op='work.publish'"
+        " AND json_extract(payload_json,'$.sub_ref')=? ORDER BY seq DESC LIMIT 1", (work_ref, sub_ref)).fetchone()
+    if asked and asked[0]:
+        _go_on(conn, row, result, asked[0], current["submitted_by"], now, act_key)
     storage.record_action(conn, actor, "work.review", act_key, digest, result, now_ts)
     return result, True

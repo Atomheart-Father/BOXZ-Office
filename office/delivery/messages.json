@@ -16,6 +16,16 @@
       "body": "你被派了一件 Work：{work_ref}\n目标：{detail}\n验收和岗位经验（如有）随读信结果的 work 一起返回，直接开工，完成后按要求提交。交付说明会自动送给派活的人，不用另写信汇报。要材料或历史再用 office_work_get；要等外部输入就用 Work 的 wait 状态。",
       "need": "开始并提交这件 Work"
     },
+    "work_again": {
+      "subject": "第 {round} 轮：{work_ref}",
+      "body": "{work_ref} 再做一轮，这是第 {round} 轮。\n这一轮要做：{detail}\n这件 Work 的目标：{objective}\n验收和岗位经验（如有）随读信结果的 work 一起返回，直接开工，做完在这件 Work 上照常交付。前几轮交了什么用 office_work_get 看。",
+      "need": "完成并提交这一轮"
+    },
+    "work_again_accepted": {
+      "subject": "已通过，接着做第 {round} 轮：{work_ref}",
+      "body": "{work_ref} 的提交 {sub_ref} 已通过审核，接着做第 {round} 轮。\n这一轮要做：{detail}\n这件 Work 的目标：{objective}\n做完在这件 Work 上照常交付。",
+      "need": "完成并提交这一轮"
+    },
     "work_unblocked": {
       "subject": "可以开始了：{work_ref}",
       "body": "{work_ref} 的前置条件都已满足，现在可以开工。\n先用 office_work_get 读取现状，再按承办人职责完成并提交。",
@@ -35,6 +45,11 @@
       "subject": "Work 已取消：{work_ref}",
       "body": "Work {work_ref} 已取消，原责任已解除。\n说明：{detail}\n请停止按原责任继续。",
       "need": "停止按原责任继续"
+    },
+    "work_round_cancelled": {
+      "subject": "这一轮已取消：{work_ref}",
+      "body": "{work_ref} 正在做的这一轮已取消，前几轮的结果不变。\n说明：{detail}\n请停止做这一轮。",
+      "need": "停止做这一轮"
     },
     "work_returned": {
       "subject": "Work 已退回：{work_ref}",
@@ -103,8 +118,12 @@
       "none": "无"
     },
     "open_work": {
-      "note": "这些活还记在你名下。能接着做的先接着做。结束这一轮之前，其余的说清楚：做完的用 office_work_publish 交付（final=true）；在等的用 office_work_update 标 action=wait，on 写等谁，或 Work 编号；不要的就取消，或告诉派活的人。",
-      "alert": "能做的活没说清就停下，15 分钟后邮局会发停工提醒。"
+      "note": "这些活还记在你名下。能接着做的先接着做。结束这一轮之前，其余的说清楚：做完的用 office_work_publish 交付（final=true）；在等的用 office_work_update 标一次 action=wait，on 写等谁，或 Work 编号，等的没变就不用再标；不要的就取消，或告诉派活的人。",
+      "alert": "能做的活没说清就停下，15 分钟后邮局会发停工提醒。",
+      "background": "等的是你自己放在后台、还在跑的程序，不用标，邮局知道你没停。"
+    },
+    "own_round": {
+      "note": "这一轮做完还要接着做下一轮，交付时就把下一轮做什么填进 next_round，不用再调 again。"
     },
     "session_continue": {
       "subject": "请继续执行",
@@ -281,6 +300,16 @@
       "body": "You have been assigned {work_ref}.\nObjective: {detail}\nReading this letter also returns the acceptance and position knowledge, if any, under work: start right away and submit when done. Your delivery note goes to whoever assigned it, so no separate report letter is needed. Use office_work_get for materials or history. Record a wait if blocked.",
       "need": "Start and submit the work"
     },
+    "work_again": {
+      "subject": "Round {round}: {work_ref}",
+      "body": "{work_ref} is to be done once more. This is round {round}.\nThis round: {detail}\nThe goal of the Work: {objective}\nReading this letter also returns the acceptance and position knowledge, if any, under work: start right away and deliver on this same Work. office_work_get shows what the earlier rounds delivered.",
+      "need": "Finish and submit this round"
+    },
+    "work_again_accepted": {
+      "subject": "Accepted, now round {round}: {work_ref}",
+      "body": "The submission {sub_ref} for {work_ref} was accepted. Go on with round {round}.\nThis round: {detail}\nThe goal of the Work: {objective}\nDeliver on this same Work.",
+      "need": "Finish and submit this round"
+    },
     "work_unblocked": {
       "subject": "Ready to start: {work_ref}",
       "body": "The prerequisites for {work_ref} are satisfied.\nUse office_work_get to read the current requirements, then complete and submit the work.",
@@ -300,6 +329,11 @@
       "subject": "Work cancelled: {work_ref}",
       "body": "{work_ref} has been cancelled.\nReason: {detail}\nStop work under the previous assignment.",
       "need": "Stop work under the previous assignment"
+    },
+    "work_round_cancelled": {
+      "subject": "This round is cancelled: {work_ref}",
+      "body": "The round of {work_ref} under way has been cancelled. What the earlier rounds delivered stands.\nReason: {detail}\nStop working on this round.",
+      "need": "Stop working on this round"
     },
     "work_returned": {
       "subject": "Work returned: {work_ref}",
@@ -368,8 +402,12 @@
       "none": "none"
     },
     "open_work": {
-      "note": "Still open in your name. If one can move on now, carry on with it. Before you end the turn, settle the rest: done, deliver it with office_work_publish final=true; waiting, office_work_update action=wait with on=the person or Work ID; no longer needed, cancel it or tell whoever assigned it.",
-      "alert": " Stop with unsettled Work you could be doing and an alert goes out after 15 minutes."
+      "note": "Still open in your name. If one can move on now, carry on with it. Before you end the turn, settle the rest: done, deliver it with office_work_publish final=true; waiting, office_work_update action=wait once, with on=the person or Work ID, and not again while that stays the same; no longer needed, cancel it or tell whoever assigned it.",
+      "alert": " Stop with unsettled Work you could be doing and an alert goes out after 15 minutes.",
+      "background": " Waiting for a program of your own that still runs in the background needs no mark: Office knows you have not stopped."
+    },
+    "own_round": {
+      "note": "If another round follows this one, say what it is to do in next_round when you deliver, instead of calling again once more."
     },
     "session_continue": {
       "subject": "Please continue",

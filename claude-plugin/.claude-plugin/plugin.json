@@ -1,7 +1,7 @@
 {
   "name": "boxz-office",
   "displayName": "BoxZ Office",
-  "version": "1.1.9",
+  "version": "1.1.10",
   "description": "Connects Claude Code to BoxZ Office, a local Mac app that gives your coding agents one back office, where you manage and review their work: roles, work records, Skills, MCP and messages. Requires the BoxZ Office app.",
   "author": {
     "name": "BoxZ Office",

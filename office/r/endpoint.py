@@ -124,7 +124,7 @@ class Endpoints:
         "letter.send": {"op", "act_key", "to", "cc", "subject", "intent", "need", "body",
                         "reply_to", "keep_open"},
         "letter.archive": {"op", "act_key", "letter_id", "target"},
-        "work.publish": {"op", "act_key", "work_ref", "files", "note", "replaces", "expected_version", "final", "cycle", "issue"},
+        "work.publish": {"op", "act_key", "work_ref", "files", "note", "replaces", "expected_version", "final", "cycle", "issue", "next_round"},
         # 分页和搜索参数留在端点给 `stream_view`，Core 只收 work_ref/sub_ref/path 并判读权。
         "work.read": {"op", "work_ref", "sub_ref", "compare_to", "path", "lines", "search", "cursor", "limit"},
     }

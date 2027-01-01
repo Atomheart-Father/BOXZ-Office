@@ -393,14 +393,36 @@ def _latest_with_state(conn, work_ref, state):
 
 
 def final_submission(conn, work):
-    """Follow the completion decision; keep the old fallback for unmarked history."""
+    """Follow the completion decision; keep the old fallback for unmarked history.
+
+    A round called off leaves the Work with what the one before it delivered."""
     ref = work["work_ref"]
     state = {"review_accept": "accepted", "final_unaudited": "effective"}.get(work["completion_basis"])
-    if state is not None:
+    if work["epoch"] > 1:
+        found = round_result(conn, ref, work["epoch"])
+        if found is not None:
+            return found
+    elif state is not None:
         return conn.execute(
             "SELECT * FROM subs WHERE work_ref=? AND state=? AND final=1 AND epoch_at_submit=?"
             " ORDER BY seq DESC LIMIT 1", (ref, state, work["epoch"])).fetchone()
-    return _latest_with_state(conn, ref, "accepted") or _latest_with_state(conn, ref, "effective")
+    return (_latest_with_state(conn, ref, "accepted") or _latest_with_state(conn, ref, "effective"))
+
+
+def round_result(conn, work_ref, upto, *, exactly=False):
+    """What the last finished round up to this one delivered, or this very one. Only for rounds that are over: in the one
+    under way, a delivery that waits for its review looks the same."""
+    return conn.execute(
+        "SELECT * FROM subs WHERE work_ref=? AND final=1 AND state IN ('accepted','effective')"
+        " AND epoch_at_submit%s? ORDER BY epoch_at_submit DESC, seq DESC LIMIT 1" % ("=" if exactly else "<="),
+        (work_ref, upto)).fetchone()
+
+
+def latest_result(conn, work):
+    """What this Work has to show for itself: its final delivery once done, that of the round before while another is under way."""
+    if work["state"] == "Done":
+        return final_submission(conn, work)
+    return round_result(conn, work["work_ref"], work["epoch"] - 1) if work["epoch"] > 1 else None
 
 
 def _match_path(changes, path):
@@ -465,7 +487,8 @@ def _readable_submission(conn, actor, work_ref, sub_ref, management, holders):
         if row["state"] == "Done":
             sub = final_submission(conn, row)
         else:
-            sub = current_submission(conn, work_ref) or _latest_with_state(conn, work_ref, "accepted")
+            sub = (current_submission(conn, work_ref) or latest_result(conn, row)
+                   or _latest_with_state(conn, work_ref, "accepted"))
         if sub is None:
             raise ResultRefused("not_found",
                                 "%s 还没有待审或最终的提交（要读历史提交请给 sub_ref）" % work_ref,

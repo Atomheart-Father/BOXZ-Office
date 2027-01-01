@@ -11,15 +11,15 @@ from lib.fields import BOOL, TEXT, between, fields, one_of, optional
 from storage import PROJECT_ARCHIVE_PREFIX
 
 from work_history import (history as _history, material_changes as _material_changes,
-                          relation_changes_many as _relation_changes_many, review_view as _review_view,
+                          relation_changes_many as _relation_changes_many, review_view as _review_view, rounds as _rounds,
                           usage_many as _usage_many)
 from work_result import (ResultRefused, WRITE, change_set_of, may_read_work,
-                         now_text, final_submission, require_actor, require_text,
+                         now_text, final_submission, latest_result, require_actor, require_text,
                          require_version, _project_row, _scope_list, _scopes, _work_row, _chunks,
                          current_submission, current_submissions, responsible_people)
 from work_flow import (WORK_ACTIVE, WORK_SUBMITTED, WORK_DONE, WORK_CANCELLED,
                        _require_current_sub,
-                       _require_open, _bump, _is_holder)
+                       _require_open, _bump, _is_holder, next_round, release_dependents, round_ask, waiting_on)
 from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_dependencies, principals,
                            assignee_ready, can_replace_submission, can_review_submission,
                            runnable_work, same_submitter, same_submitter_many, small_under_way)
@@ -441,7 +441,8 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         "waiting": _waiting(row),
         "current_submission": _sub_brief(conn, current),
         "final_submission": _sub_brief(conn, final),
-        "completion_basis": row["completion_basis"],
+        "completion_basis": row["completion_basis"] if row["state"] == WORK_DONE else None,
+        **_round_view(conn, row),
         "latest_feedback": feedback,
         "relations": _relations(conn, work_ref, include_reverse=True,
                                  may_read=_other_readable(conn, actor, can_manage)),
@@ -489,6 +490,8 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         out["history"] = out_history
     elif summary:
         out["summary"] = _summary_many(conn, [work_ref])[work_ref]
+        if row["epoch"] > 1:
+            out["summary"]["rounds"] = _rounds(conn, work_ref)
         edges = out["relations"]["relations"] + out["relations"]["reversed"]        # the App shows what each link is
         if row["state"] == WORK_ACTIVE:
             readable = _other_readable(conn, actor, can_manage)
@@ -504,6 +507,15 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         out["todo"] = runnable_work(
             conn, actor, now_ts=now_ts, person=person, preview_limit=TODO_PREVIEW_LIMIT)
     return out
+
+
+def _round_view(conn, row):
+    """For a Work done more than once: which round this is, what it is to do, and what the one before delivered."""
+    if row["epoch"] == 1:
+        return {}
+    last = latest_result(conn, row) if row["state"] != WORK_DONE else None
+    return {"round": row["epoch"], "round_task": round_ask(conn, row["work_ref"]),
+            **({"last_round": _sub_brief(conn, last, preview=True)} if last is not None else {})}
 
 
 def compact_materials(work, *, full_note=None, cursor=None):
@@ -605,7 +617,7 @@ def _material_view(conn, work, material, source, cursor):
                      if source == ref.casefold() or source.rpartition("/")[0] == ref.casefold()}
         for upstream in _completed_inputs(conn, edges):
             ref = upstream["work_ref"]
-            submission = final_submission(conn, upstream)
+            submission = latest_result(conn, upstream)
             if not submission or source not in (None, ref.casefold(), submission["sub_ref"].casefold()):
                 continue
             if browse and source:
@@ -707,18 +719,18 @@ def _completed_inputs(conn, edges, *, recent=False):
              " AND a.op=CASE WHEN r.act_key IS NULL THEN 'work.publish' ELSE 'work.review' END"
              " AND a.act_key=coalesce(r.act_key,s.act_key)"
              " WHERE s.work_ref=w.work_ref AND s.state IN ('accepted','effective')) DESC" if recent else "")
-    return conn.execute("SELECT w.work_ref,w.epoch,w.completion_basis FROM work w WHERE w.state=?"
+    return conn.execute("SELECT w.work_ref,w.state,w.epoch,w.completion_basis FROM work w WHERE (w.state=? OR w.epoch>1)"
                         " AND w.work_ref IN (SELECT value FROM json_each(?))" + order,
                         (WORK_DONE, json.dumps(list(edges)))).fetchall()
 
 
 def _add_handoffs(conn, relations):
     """Default details show the latest hard inputs first, keeping all readable links."""
-    edges = _input_edges(relations)
+    edges = {ref: edge for ref, edge in _input_edges(relations).items() if not edge.get("dependency_pending")}
     completed = _completed_inputs(conn, edges, recent=True)
     completed.sort(key=lambda w: edges[w["work_ref"]]["relation"] != "waits_for")
     for work in completed[:HANDOFF_PREVIEW_LIMIT]:
-        if delivery := _sub_brief(conn, final_submission(conn, work), preview=True):
+        if delivery := _sub_brief(conn, latest_result(conn, work), preview=True):
             edges[work["work_ref"]]["final_submission"] = delivery
     return max(0, len(completed) - HANDOFF_PREVIEW_LIMIT)
 
@@ -766,8 +778,8 @@ def _relations_many(conn, work_refs, *, include_reverse=False, may_read=None):
 
 
 def _latest_return(conn, work_ref):
-    last = conn.execute("SELECT * FROM reviews WHERE work_ref=? ORDER BY rowid DESC LIMIT 1",
-                        (work_ref,)).fetchone()
+    last = conn.execute("SELECT r.* FROM reviews r JOIN work w ON w.work_ref=r.work_ref WHERE r.work_ref=?"
+                        " AND r.epoch=w.epoch ORDER BY r.rowid DESC LIMIT 1", (work_ref,)).fetchone()
     return _review_view(last) if last is not None and last["decision"] == "return" else None
 
 
@@ -858,10 +870,10 @@ def collaboration(conn, actor, parent, can_manage, *, run_prefix, preview_limit=
         child, state = row["work_ref"], row["state"]
         handoff = handoffs.get(child)
         include_preview = state != WORK_DONE or child not in input_edges
-        final = final_submission(conn, row) if state == WORK_DONE and include_preview else None
-        item = {"work_ref": child, "state": state}
+        final = latest_result(conn, row) if include_preview else None
+        item = {"work_ref": child, "state": state, **({"round": row["epoch"]} if row["epoch"] > 1 else {})}
         if include_preview:
-            if final:
+            if final and not feedback:
                 preview = submission_handoff(final["note"] or "", limit=RESULT_PREVIEW_CHARS,
                                              source=submission_source(conn, final["sub_ref"]))
                 item["result_preview"] = preview.pop("note_preview")
@@ -913,6 +925,9 @@ def _available_actions(conn, row, roles, current, person):
         acts.append("review")
     if planned and {"manager", "assignee"}.intersection(roles):
         acts.append("update:start")
+    if (row["state"] == WORK_DONE and {"manager", "assignee"}.intersection(roles)
+            and work_periodic.read(conn, row["work_ref"]) is None):
+        acts.append("update:again")
     if "manager" in roles and (open_ or terminal):
         mgr_acts = ("update:assign", "update:reviewer", "update:cancel", "update:references")
         if planned or row["state"] == WORK_ACTIVE:
@@ -982,20 +997,7 @@ def _refuse_wait_cycle(conn, work_ref, added):
     if work_ref in added:
         raise ResultRefused("conflict", "Work 不能等自己", en="a Work cannot wait for itself",
                             work_ref=work_ref, reason_code="dependency_cycle")
-    # Who (still open) waits for this Work, transitively? The index is target_work_ref,
-    # so the reverse walk is one recursive query. Finished nodes cannot be part of a live cycle.
-    rows = conn.execute(
-        "WITH RECURSIVE pred(ref) AS ("
-        " SELECT r.work_ref FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
-        "  WHERE r.target_work_ref=? AND r.relation='waits_for' AND r.removed_at IS NULL"
-        "  AND w.state NOT IN ('Done','Cancelled')"
-        " UNION"
-        " SELECT r.work_ref FROM work_relations r JOIN pred p ON r.target_work_ref=p.ref"
-        "  JOIN work w ON w.work_ref=r.work_ref"
-        "  WHERE r.relation='waits_for' AND r.removed_at IS NULL"
-        "  AND w.state NOT IN ('Done','Cancelled'))"
-        " SELECT ref FROM pred", (work_ref,)).fetchall()
-    predecessors = {r["ref"] for r in rows}
+    predecessors = waiting_on(conn, work_ref)
     for ref in added:
         if ref in predecessors:
             raise ResultRefused("conflict", "%s 正直接或间接地在等 %s，不能互相等" % (ref, work_ref),
@@ -1005,9 +1007,29 @@ def _refuse_wait_cycle(conn, work_ref, added):
 
 # --------------------------------------------------------------------------- update
 
+def _require_finished(conn, row):
+    """Only what is done can be done again. What is under way takes more as it is."""
+    ref = row["work_ref"]
+    if work_periodic.read(conn, ref):
+        raise ResultRefused("conflict", "%s 是周期 Work，按自己的时间来；要改时间用 action=schedule" % ref,
+                            en="%s is a recurring Work and runs on its own schedule; change that with action=schedule" % ref,
+                            work_ref=ref, reason_code="recurring_work")
+    if row["state"] == WORK_CANCELLED:
+        raise ResultRefused("conflict", "%s 已取消，不能再来一轮；另建一件" % ref,
+                            en="%s was cancelled and cannot be done again; record a new one" % ref,
+                            work_ref=ref, state=row["state"], reason_code="work_closed")
+    if row["state"] != WORK_DONE:
+        raise ResultRefused("conflict", "%s 这一轮还没做完（%s），做完才能再来一轮。要加的直接在这一轮里做；"
+                            "交付时用 next_round 写下一轮，就接着开" % (ref, row["state"]),
+                            en="%s is still %s: it can be done again once this round is finished. Do what is to be added in this "
+                               "round; deliver with next_round to go straight on to another" % (ref, row["state"]),
+                            work_ref=ref, state=row["state"], reason_code="round_under_way")
+
+
 UPDATE_ACTIONS = {
     "assign": ("assignee", "scope"),
     "start": (),
+    "again": ("note", "assignee"),
     "reviewer": ("review",),
     "edit": ("objective", "acceptance", "parent_work_ref"),
     "references": ("add", "remove"),
@@ -1048,7 +1070,9 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
     prow = _project_row(conn, row["project_ref"])
     # What a finished Work was agreed to be stays. Where it sits and what it used can still be put right.
     placing = action == "edit" and given.keys() == {"parent_work_ref"}
-    if action != "references" and not placing:
+    if action == "again":
+        _require_finished(conn, row)
+    elif action != "references" and not placing:
         _require_open(row, work_ref, "修改")
     require_version(row, expected_version, work_ref)
     manage = _given(can_manage, work_ref)
@@ -1086,6 +1110,21 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                                 en="only Planned Work can start", work_ref=work_ref, reason_code="not_planned")
         changed = row["state"] == WORK_PLANNED
         sets = {"state": WORK_ACTIVE, **({"waiting_json": None} if changed else {})}
+    elif action == "again":
+        if not manage(row["project_ref"]):
+            _require_holder(conn, actor, row, "再来一轮", work_ref,
+                            en="only the assignee or project manager may have this Work done again")
+        require_text(note.strip() if isinstance(note, str) else note, "note")
+        who = _resolve_person(conn, assignee, "assignee", is_registered) if assignee is not None else row["assignee_ref"]
+        if who != row["assignee_ref"]:
+            _require_manage(manage, row["project_ref"], "改派", "reassign", work_ref)
+            _require_independent_review(conn, who, row["reviewer_ref"])
+        opened = next_round(conn, row, note.strip(), actor, now, act_key,
+                            **({"assignee_ref": who} if who != row["assignee_ref"] else {}))
+        result = {"ok": True, "work_ref": work_ref, "action": action, **opened, "assignee": who,
+                  "reviewer": row["reviewer_ref"], **ignored}
+        storage.record_action(conn, actor, "work.update", act_key, digest, result, now_ts)
+        return result, row
     elif action == "reviewer":
         _require_manage(manage, row["project_ref"], "改审核安排", "change the reviewer", work_ref)
         mode, reviewer = _review_mode(conn, review, is_registered)
@@ -1279,6 +1318,11 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         _require_manage(manage, row["project_ref"], "取消", "cancel", work_ref)
         sets = {"state": WORK_CANCELLED, "waiting_json": None}
         payload.update(reason=reason or "")
+        if row["epoch"] > 1:        # Only this round is called off. What the earlier ones delivered stands.
+            sets["state"] = WORK_DONE
+            payload["round"] = row["epoch"]
+            conn.execute("UPDATE subs SET state='withdrawn' WHERE work_ref=? AND epoch_at_submit=? AND state='effective'",
+                         (work_ref, row["epoch"]))
 
     if not sets and action not in ("references", "schedule") and not placing:
         raise ResultRefused("invalid_request", "action=%s 没有可应用的变化" % action,
@@ -1304,6 +1348,8 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         result["removed"] = payload["removed"]
         result["added_relations"] = payload["relations_added"]
         result["removed_relations"] = [rel if readable(rel["work"]) else {"relation_id": rid} for rid, rel in rm_rels]
+    if action == "cancel" and "round" in payload:
+        result.update(cancelled_round=payload["round"], unblocked=release_dependents(conn, work_ref))
     if "parent_work_ref" in payload:
         result["parent_work_ref"] = payload["parent_work_ref"] or NEW_WORK
     if payload.get("unblocked"):
@@ -1499,9 +1545,9 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         page, more = picked[start:start + limit], start + limit < total
     page_refs = [row["work_ref"] for row, _ in page]
     # Authorization, totals and cursor order use the lightweight rows. Only the page needs the text.
-    objectives = dict(conn.execute(
-        "SELECT work_ref, objective FROM work WHERE work_ref IN (SELECT value FROM json_each(?))",
-        (json.dumps(page_refs),))) if page_refs else {}
+    texts = conn.execute("SELECT work_ref, objective, epoch FROM work WHERE work_ref IN (SELECT value FROM json_each(?))",
+                         (json.dumps(page_refs),)).fetchall() if page_refs else []
+    objectives, rounds = {row["work_ref"]: row["objective"] for row in texts}, {row["work_ref"]: row["epoch"] for row in texts}
     if not reviewable:
         current_of = current_submissions(conn, page_refs)
     items = [{"work_ref": row["work_ref"], "project_ref": row["project_ref"],
@@ -1513,6 +1559,10 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
                                      if row["work_ref"] in current_of else None),
               "version": row["version"]}
              for row, roles in page]
+    for item in items:
+        # What it is doing this time, where the goal alone reads the same every time.
+        if rounds.get(item["work_ref"], 1) > 1 and item["state"] not in (WORK_DONE, WORK_CANCELLED):
+            item.update(round=rounds[item["work_ref"]], round_task=(round_ask(conn, item["work_ref"]) or "")[:200])
     if with_waits:
         held = on_hold(conn, [row for row, _ in page if row["state"] == WORK_ACTIVE])
         for item in items:

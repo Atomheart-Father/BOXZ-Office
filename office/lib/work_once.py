@@ -175,12 +175,15 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
 
 
 def _delivered_work(conn, sub):
-    """The Work this submission completed, or None once something newer replaced it."""
-    submission = conn.execute("SELECT work_ref FROM subs WHERE sub_ref=?", (sub,)).fetchone()
+    """The Work this submission completed, be it one round of it, or None once something newer replaced it."""
+    submission = conn.execute("SELECT work_ref, epoch_at_submit FROM subs WHERE sub_ref=?", (sub,)).fetchone()
     child = submission and work_flow._work_row(conn, submission["work_ref"])
-    if not child or child["state"] != work_business.WORK_DONE:
+    if child and submission["epoch_at_submit"] < child["epoch"]:
+        final = work_result.round_result(conn, child["work_ref"], submission["epoch_at_submit"], exactly=True)
+    elif child and child["state"] == work_business.WORK_DONE:
+        final = work_business.final_submission(conn, child)
+    else:
         return None
-    final = work_business.final_submission(conn, child)
     return child if final is not None and final["sub_ref"] == sub else None
 
 
@@ -193,9 +196,10 @@ def _did_it(conn, child, sub):
     return {child["assignee_ref"]} | work_result.principals(conn, submitter)
 
 
-def _by_worker(conn, ref):
-    # After a failed run somebody did the Work themselves.
-    return (read(conn, RUN_PREFIX + ref) or {"status": "blocked"})["status"] != "blocked"
+def _by_worker(conn, ref, sub):
+    # After a failed or returned run, or in a later round, somebody may have done the Work themselves.
+    run = read(conn, RUN_PREFIX + ref) or {}
+    return run.get("status") == "running" or run.get("sub_ref") == sub
 
 
 def delivery_routes(core, conn, sub, now_ts=None):
@@ -206,7 +210,7 @@ def delivery_routes(core, conn, sub, now_ts=None):
     routes = {}
     for edge, ref, unit, _, _, assignment in parent_links(conn, child["work_ref"], waits=False):
         # Whoever did this step already knows, whether the Work it is for names them or a position they hold.
-        if unit in _did_it(conn, child, sub) and not _by_worker(conn, child["work_ref"]):
+        if unit in _did_it(conn, child, sub) and not _by_worker(conn, child["work_ref"], sub):
             continue
         if receipt_readable(core, conn, unit, child, managers):
             routes[ref] = (unit, f"{DELIVERY_PREFIX}{ref}:{sub}:{edge}:{assignment}")
@@ -226,7 +230,7 @@ def _assigner_route(core, conn, sub):
     # On a Work of its own a temporary worker answers to whoever sent it, who holds the Work meanwhile and
     # hears of a review anyway. Under a big Work it answers to that.
     sent_out = (child["review_mode"] == "none" and work_business.big_of(conn, ref) == ref
-                and _by_worker(conn, ref) and not work_periodic.read(conn, ref))
+                and _by_worker(conn, ref, sub) and not work_periodic.read(conn, ref))
     creator = child["assignee_ref"] if sent_out else child["created_by"]
     managers = set(core._project_managers(conn, child["project_ref"]))
     if creator != core._request_user() and not conn.execute(
@@ -249,11 +253,14 @@ def _assigner_route(core, conn, sub):
 
 def _delivery_content(conn, parent, sub, submission, zh):
     child = submission["work_ref"]
+    objective, number, goes_on = conn.execute(
+        "SELECT substr(w.objective,1,120), s.epoch_at_submit, w.epoch>s.epoch_at_submit FROM work w JOIN subs s"
+        " ON s.work_ref=w.work_ref WHERE s.sub_ref=?", (sub,)).fetchone()
+    what = child + ((f" 第 {number} 轮" if zh else f" round {number}") if number > 1 or goes_on else "")
     if direct := parent == child:
-        objective = conn.execute("SELECT substr(objective,1,120) FROM work WHERE work_ref=?", (child,)).fetchone()[0]
-        header = f"{child} 已完成：{objective}" if zh else f"{child} is done: {objective}"
+        header = f"{what} 已完成：{objective}" if zh else f"{what} is done: {objective}"
     else:
-        header = f"{child} 已为 {parent} 交付 {sub}。" if zh else f"{child} delivered {sub} for {parent}."
+        header = f"{what} 已为 {parent} 交付 {sub}。" if zh else f"{what} delivered {sub} for {parent}."
     source = work_business.submission_source(conn, sub)
     handoff = work_business.submission_handoff((submission["note"] or "").strip(), source=source)
     note = handoff["note_preview"]
@@ -475,7 +482,7 @@ class Assistant:
             fields, action = {
                 "office.assistant.set": ({"host", "model"}, self.configure),
                 "work.create": ({"project_ref", "objective", "assignee"}, self.create),
-                "work.update": ({"action", "work_ref", "assignee"}, self.start),
+                "work.update": ({"action", "work_ref", "assignee", *(("note",) if req.get("action") == "again" else ())}, self.start),
             }[op]
             fields = fields | {"op", "act_key"}
             optional = {"work.create": {"acceptance", "scope", "review", "references", "relations", "parent_work_ref"},
@@ -626,6 +633,19 @@ class Assistant:
             row = work_flow._work_row(conn, ref)
         return row
 
+    def same_worker(self, work_ref):
+        """How the temporary worker on this Work was named when it was sent out; None where a person delivered last.
+
+        A round of its own that broke down and was called off leaves it the one who delivered last."""
+        with self.core._txn(read_only=True) as conn:
+            run = isinstance(work_ref, str) and work_periodic.read(conn, work_ref) is None and read(conn, RUN_PREFIX + work_ref)
+            if not run:
+                return None
+            work = work_flow._work_row(conn, work_ref)
+            last = work["state"] == work_business.WORK_DONE and work_result.latest_result(conn, work)
+            return (None if last and work_business.submission_source(conn, last["sub_ref"]) is None
+                    else " ".join(["temporary", *run.get("worker", ())]))
+
     def start(self, req, ctx, *, cycle=None):
         ref, version, actor, key = req["work_ref"], req.get("expected_version"), ctx["actor"], req["act_key"]
         worker = req.get("worker") or work_periodic.temporary_worker(req.get("assignee"))
@@ -636,7 +656,9 @@ class Assistant:
             if self.stopping:
                 raise self.error("busy", "邮局正在停止", "Office is stopping")
             work = self.core.work_get(actor, work_ref=ref, compact=False)
-            params = {"work_ref": ref, "expected_version": version, **({"worker": worker} if worker else {})}
+            ask = req.get("note") if req.get("action") == "again" else None
+            params = {"work_ref": ref, "expected_version": version, **({"worker": worker} if worker else {}),
+                      **({"again": ask} if req.get("action") == "again" else {})}
             version = version or work["version"]
             if ((cycle is not None or "update:assign=temporary" in work["available_actions"]) and work["version"] == version
                     and (work.get("one_shot") or {}).get("reason") == "host_cleanup_pending"
@@ -661,6 +683,12 @@ class Assistant:
                         raise self.error("invalid_request", "周期 Work 用 action=schedule 换承办",
                                          "Use action=schedule to change who does a recurring Work")
                     if ref not in self.running and "action" in req:
+                        if req["action"] == "again":
+                            self.core._work_update_in_txn(conn, actor, work_ref=ref, action="again", note=ask,
+                                                          assignee=actor if not work_flow._is_holder(conn, actor, row) else None,
+                                                          act_key=key + ":again")
+                            row = work_flow._work_row(conn, ref)
+                            work.update(work_business._round_view(conn, row))
                         row = self.take_over(conn, actor, row, req.get("scope"), key)
                         version = row["version"]
                         work.update(version=version, state=row["state"], assignee=row["assignee_ref"],
@@ -681,8 +709,8 @@ class Assistant:
                         return {}  # The reserved deadline will retry after the previous process settles.
                     raise self.error("conflict", "这件 Work 的临时工还在运行",
                                      "A temporary worker is already running for this Work")
-                run = {**profile, "run_id": uuid.uuid4().hex, "status": "running", "expected_version": version,
-                       "work_ref": ref, "sent_seq": _last_event(conn)}
+                run = {**profile, **({"worker": worker} if worker else {}), "run_id": uuid.uuid4().hex, "status": "running",
+                       "expected_version": version, "work_ref": ref, "sent_seq": _last_event(conn)}
                 if cycle is not None:
                     periodic = work_periodic.read(conn, ref)
                     if (periodic["paused"] or not periodic["active"].get("launch") or row["waiting_json"]
@@ -970,7 +998,9 @@ class Assistant:
         with self.core._txn(read_only=True) as conn:
             self.core._verify_trusted_ctx(conn, ctx)
             manage = lambda project: self.core._can_manage_project(conn, actor, project)
-            if run.get("cycle") and (previous := work_periodic.previous_success(conn, work["work_ref"])):
+            previous = (work_periodic.previous_success(conn, work["work_ref"]) if run.get("cycle") else
+                        work_result.latest_result(conn, work_flow._work_row(conn, work["work_ref"])))
+            if previous:
                 prior = work_business._sub_brief(conn, _sub_row(conn, previous["sub_ref"]))
                 if prior:
                     prior_ref = prior["sub_ref"]
@@ -989,10 +1019,10 @@ class Assistant:
             for target in targets:
                 if not work_business.may_read_work(conn, actor, target, management=manage):
                     raise RunError("upstream_unavailable")
-                if target["state"] == work_business.WORK_DONE:
-                    final = work_business._sub_brief(conn, work_business.final_submission(conn, target))
-                    if not final:
-                        raise RunError("upstream_unavailable")
+                final = work_business._sub_brief(conn, work_result.latest_result(conn, target))
+                if target["state"] == work_business.WORK_DONE and not final:
+                    raise RunError("upstream_unavailable")
+                if final:
                     sources[final["sub_ref"]] = (final["note"], final.get("source_version"),
                                                 {item["ref"]: item["exact_version"] for item in final["files"]
                                                  if item["op"] != "delete"})
@@ -1041,7 +1071,7 @@ class Assistant:
                 files.append({"ref": exact["ref"], "version": exact["exact_version"], "path": str(target)})
             receipt = {"sub_ref": sub_ref, **handoff, "files": files}
             if sub_ref == prior_ref:
-                receipt["periodic_previous"] = True
+                receipt["previous_round"] = True
             receipts.append(receipt)
         return receipts
 
@@ -1137,11 +1167,11 @@ def source_input(work, workspace, inputs):
 
 
 def prompt_for(work, inputs, workspace, index, *, revision=None, documents=()):
-    contract = {k: work[k] for k in ("work_ref", "objective", "acceptance") if k in work}
+    contract = {k: work[k] for k in ("work_ref", "objective", "acceptance", "round", "round_task") if k in work}
+    if inputs and inputs[0].get("previous_round"):
+        contract["previous_result"] = {"sub_ref": inputs[0]["sub_ref"]}
     if periodic := work.get("recurrence"):
         contract["cycle"] = periodic["active"]
-        if inputs and inputs[0].get("periodic_previous"):
-            contract["previous_result"] = {"sub_ref": inputs[0]["sub_ref"]}
         # After an issue the manager is already acting. Their restart or fix is not a second issue.
         told = ("Your previous run already reported a problem and the manager has been told. A restart or change the "
                 "manager made since then is expected: report again only if the problem is still there or a new one "
@@ -1176,6 +1206,7 @@ def prompt_for(work, inputs, workspace, index, *, revision=None, documents=()):
             "Everything Office knows about it is below and it collects your reply, so leave Office tools alone. "
             "Follow source_workspace's AGENTS.md or CLAUDE.md if it has one. "
             + ("Read the project_documents that bear on this Work first and follow them. " if documents else "")
+            + ("This Work was done before. This time do round_task; previous_result is what the last round delivered. " if "round" in work else "")
             + ("" if revision else "If the Work calls for changes there, edit its files directly and name them in your reply. ") +
             "Use the pinned upstream submissions for facts about earlier work. Open note_path for a truncated note's full text. " + lookup +
             f"Reply with Done: or Blocked:, then the answer in the objective's language, at most {work_business.HANDOFF_NOTE_CHARS} characters, "

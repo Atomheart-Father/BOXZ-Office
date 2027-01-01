@@ -600,6 +600,11 @@ struct WorkDetailView: View {
         Labelled(label: tr("状态", "State")) {
             HStack(spacing: 8) { WorkMark(state: w.state); Text(w.stateName).font(Theme.Font.status) }
         }
+        if let round = w.round, detail.rounds.last?.cancelled != true {
+            Labelled(label: tr("第 \(round) 轮", "Round \(round)")) {
+                Text(named(detail.roundTask)).font(Theme.Font.f14).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
         if let wait = detail.waitsFor {
             Labelled(label: tr("在等", "Waiting for")) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -632,7 +637,7 @@ struct WorkDetailView: View {
                 }
                 if canCancel {
                     ActionStart(desk: desk, key: w.cancelKey) {
-                        BoxButton(title: tr("取消 Work", "Cancel Work")) { desk.askCancel(w) }
+                        BoxButton(title: w.cancelIntent.title) { desk.askCancel(w) }
                     }
                 }
             }
@@ -656,8 +661,38 @@ struct WorkDetailView: View {
         }
         review
         submission(tr("最终提交", "Final submission"), detail.final)
+        roundsSection
         relationsSection
         usageSection
+    }
+
+    /// 做过不止一轮的：前面每一轮要做什么、交了什么、用了多少。正在做的那一轮和最终提交的那一轮，页上已经有了。
+    @ViewBuilder private var roundsSection: some View {
+        let earlier = detail.rounds.filter { ($0.sub != nil || $0.cancelled) && ($0.sub == nil || $0.sub != detail.final?.ref) }.reversed()
+        if !earlier.isEmpty {
+            DisclosureGroup(tr("前面几轮（\(earlier.count)）", "Earlier rounds (\(earlier.count))")) {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(Array(earlier)) { round in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(tr("第 \(round.number) 轮", "Round \(round.number)")).font(Theme.Font.status)
+                                Text(round.cancelled ? tr("已取消", "Cancelled") : round.sub.map { WorkRefButton.short($0, in: detail.row.projectRef) } ?? "")
+                                    .font(Theme.Font.mono).foregroundStyle(Theme.ink2).textSelection(.enabled)
+                                Spacer(minLength: 0)
+                                if let spent = round.usage?.spent?.inOut {
+                                    Text(TokenFmt.short(spent) + tr(" token", " " + pl(spent, "token"))).font(Theme.Font.meta).monospacedDigit().foregroundStyle(Theme.ink3)
+                                }
+                            }
+                            if !round.ask.isEmpty { Text(named(round.ask)).font(Theme.Font.f14).lineSpacing(2).foregroundStyle(Theme.ink2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                            if !round.note.isEmpty { FoldingText(text: round.note) }
+                            if let sub = round.sub { ForEach(round.files) { SubmissionFileView(reads: desk.reads, subRef: sub, file: $0) } }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+            }
+            .font(Theme.Font.small).padding(.top, 14)
+        }
     }
 
     private func assistantStatus(_ status: String, reason: String?) -> String {

@@ -40,7 +40,8 @@ public enum Intent: Equatable, Sendable, Codable {
     case answerStop(letterID: String, pause: Bool)
     case positionDuties(position: String, expected: [String])
     case startWork(workRef: String, version: Int)
-    case cancelWork(workRef: String, version: Int)
+    /// 做过不止一轮的，只取消现在这一轮。
+    case cancelWork(workRef: String, version: Int, round: Int? = nil)
     case periodic(PeriodicMutation)
     // Retained to decode pending launches from older App builds.
     case review(workRef: String, subRef: String, decision: ReviewDecision)
@@ -91,7 +92,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .unbind: tr("下线", "Take offline")
         case .pauseMail(_, let paused): paused ? tr("暂停收信", "Pause mail") : tr("恢复收信", "Resume mail")
         case .startWork: tr("开始 Work", "Start Work")
-        case .cancelWork: tr("取消 Work", "Cancel Work")
+        case .cancelWork(_, _, let round): round.map { tr("取消第 \($0) 轮", "Cancel round \($0)") } ?? tr("取消 Work", "Cancel Work")
         case .periodic: tr("保存周期 Work", "Save recurring Work")
         case .review(_, _, let d): d == .accept ? tr("通过", "Accept") : tr("退回", "Return")
         }

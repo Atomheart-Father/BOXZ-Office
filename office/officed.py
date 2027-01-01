@@ -878,9 +878,12 @@ class Officed:
                 from delivery.process_observer import birth
                 ctx['observed_process_birth'] = birth(pid)
         # `assignee: "temporary"` is a run on this computer now. On a schedule it is a setting Core keeps.
+        if (req.get("op") == "work.update" and req.get("action") == "again" and req.get("assignee") is None
+                and (worker := self.assistant.same_worker(req.get("work_ref")))):
+            req["assignee"] = worker        # The worker that did it goes again; a person's Work stays theirs.
         if (req.get("op") == "office.assistant.set" or work_periodic.temporary_worker(req.get("assignee")) is not None and (
                 req.get("op") == "work.create" and req.get("recurrence") is None
-                or req.get("op") == "work.update" and req.get("action") == "assign")):
+                or req.get("op") == "work.update" and req.get("action") in ("assign", "again"))):
             frame = self.assistant.request(req, ctx)
         else:
             frame = self.ep.dispatch(req, ctx)

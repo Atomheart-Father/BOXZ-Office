@@ -38,9 +38,9 @@
 |---|---|---|
 | `office_work_list` | 查 Work；填 query 时做完的也一起找。role=managed 加项目可看管理清单和统筹经验。 | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | 打开一件 Work，看目标、材料和可用动作。回执已经答了问题就不用再打开。复审时把 review_compare_to 交给 office_work_read 看改动。 | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | 在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。小 Work 的 assignee 填 temporary，交给后台的临时工，适合杂活、核对和调研，回执会叫醒你。已经做完才来记的填 result（做成了什么），直接记成已完成。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `result`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | 改一件没结束的 Work，一次一个 action。已结束的只能改 parent_work_ref 和 references。 | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
-| `office_work_publish` | 存稿或交付成果。final=true 正式交付，邮局把说明送给审核人或派活的人，不用另写信。退回后在原 Work 改好再交。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `cycle`, `issue` |
+| `office_work_create` | 在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。同样的活再做一次不新建：在原来那件上再来一轮。小 Work 的 assignee 填 temporary，交给后台的临时工，适合杂活、核对和调研，回执会叫醒你。已经做完才来记的填 result（做成了什么），直接记成已完成。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `result`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
+| `office_work_update` | 改一件没结束的 Work，一次一个 action。做完的可以用 again 再来一轮；已结束的别的只能改 parent_work_ref 和 references。 | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
+| `office_work_publish` | 存稿或交付成果。final=true 正式交付，邮局把说明送给审核人或派活的人，不用另写信。退回后在原 Work 改好再交。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `next_round`, `cycle`, `issue` |
 | `office_work_read` | 读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。 | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | 按 Work 的要求判断这份提交。已有的证据直接用，重点查实质风险。复审先看上次的问题和这次的改动。只为影响交付的问题退回，并写清怎么复查。 | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |
 | `office_coord_respond` | 答复 Work 卡住的通知，或说某个会话出事的提醒。 | `item*`, `choice*`, `reason`, `deadline` |
@@ -103,6 +103,13 @@ office_work_publish({ work_ref: "prj-1/W1", files: ["export.py"], final: true })
 office_work_review({ work_ref: "prj-1/W1", sub_ref: "prj-1/W1/S1", decision: "return", reason: "空报告会报错" })
 office_work_publish({ work_ref: "prj-1/W1", files: ["export.py"], final: true })
 office_work_review({ work_ref: "prj-1/W1", sub_ref: "prj-1/W1/S2", decision: "accept" })
+```
+
+同样的活再来一轮：
+
+```js
+office_work_publish({ work_ref: "prj-1/W3", note: "第 1 局 412 分，开局没侦察", final: true, next_round: "第 2 局：先派一个侦察" })   // 自己接着做
+office_work_update({ work_ref: "prj-1/W4", action: "again", note: "换成折线图" })   // 原来做的人或临时工再做一轮
 ```
 
 等待与解除：

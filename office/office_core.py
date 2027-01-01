@@ -24,7 +24,7 @@ from lib import backups, managed_skills, watchdog
 from lib.alerts import AlertOperations
 from lib.beside import BesideOperations
 from lib.binding import BindingOperations
-from lib.fields import BOOL, fields
+from lib.fields import BOOL, TEXT, fields, optional
 from lib.handover import HandoverOperations
 from lib.mail import MailOperations
 from lib.position import PositionOperations
@@ -766,6 +766,9 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         if action == "start":
             sent = self._notify_initial_assignment(conn, result, None, now_ts)
             notice_kind = "work.assigned"
+        elif action == "again":
+            sent = self._notify_round(conn, result, fields["note"], now_ts)
+            notice_kind = "work.assigned"
         elif action == "assign":
             if before["state"] == "Active" and before["assignee_ref"] != result["assignee"]:
                 self._notify_work(conn, result, "unassigned", reason, now_ts, recipient=before["assignee_ref"])
@@ -786,7 +789,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 if recipient == retiring_position or self._archived_recipients(conn, (recipient,)):
                     recipient = None
             if recipient and recipient not in work_result.principals(conn, actor):      # Whoever cancelled it knows.
-                self._notify_work(conn, result, "cancelled", reason, now_ts, recipient=recipient)
+                self._notify_work(conn, result, "cancelled", reason, now_ts, recipient=recipient,
+                                  template="work_round_cancelled" if "cancelled_round" in result else None)
         elif action == "wait" and not for_person:
             if work_runnable._open_dependencies(conn, [work_ref]).get(work_ref):
                 self._archive_work_notices(conn, work_ref, "work.assigned",
@@ -813,8 +817,12 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         if action in ("assign", "wait", "edit", "start", "cancel"):
             work_once.notify_waiting_failures(self, conn, work_ref, now_ts,
                                               by=actor if action in ("edit", "cancel") else None)
-        self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=work_ref, now_ts=now_ts)
+        self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=work_ref, now_ts=now_ts,
+                               by=actor if action == "cancel" else None)
         self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
+        if action == "again" and result["assignee"] in work_result.principals(conn, actor):
+            # It is about to do the round itself: the next one costs no call of its own if it is named on delivery.
+            return {**result, "next_round": self.notice_text(actor, "own_round")["note"]}
         return result
 
     def _clear_wait_due_if_ended(self, conn, work_ref, now_ts=None):
@@ -898,7 +906,16 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
 
             return self.storage.once(conn, actor, "coord.respond", act_key, params, now_ts, act)
 
-    def _notify_initial_assignment(self, conn, result, objective, now_ts):
+    def _notify_round(self, conn, result, ask, now_ts, *, accepted=None):
+        """Tell whoever does this Work what the new round is for, unless they opened it themselves."""
+        self._archive_work_notices(conn, result["work_ref"], *work_runnable.ASSIGNEE_NOTICE_KINDS)
+        row = work_flow._work_row(conn, result["work_ref"])
+        goal = row["objective"]
+        return self._notify_initial_assignment(
+            conn, {**result, "assignee": row["assignee_ref"]}, ask, now_ts, template="work_again_accepted" if accepted else "work_again",
+            more={"round": result["round"], "sub_ref": accepted, "objective": goal if len(goal) <= 300 else goal[:300] + "…"})
+
+    def _notify_initial_assignment(self, conn, result, objective, now_ts, **wording):
         if result["state"] != work_flow.WORK_ACTIVE:
             return
         binding, _ = self._current_binding()
@@ -909,9 +926,9 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             " WHERE target.actor=? AND target.state='active' AND target.revoked_at IS NULL",
             (binding, result["assignee"])).fetchall()
         if len(sessions) != 1 or not (sessions[0][0] and sessions[0][1]):
-            return self._notify_work(conn, result, "assigned", objective, now_ts)
+            return self._notify_work(conn, result, "assigned", objective, now_ts, **wording)
 
-    def _notify_work(self, conn, result, event, detail, now_ts, *, recipient=None, handover=None):
+    def _notify_work(self, conn, result, event, detail, now_ts, *, recipient=None, handover=None, template=None, more=None):
         work_ref = result["work_ref"]
         if event == "assigned" and work_periodic.read(conn, work_ref):
             return
@@ -927,8 +944,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         if handover is not None:
             fact += ":handover:%s" % handover
         return self.notice_letter(
-            "work_" + event, [who],
-            {"work_ref": work_ref, "version": result["version"], "detail": detail or row["objective"]},
+            template or "work_" + event, [who],
+            {"work_ref": work_ref, "version": result["version"], "detail": detail or row["objective"], **(more or {})},
             letter_id="work-" + hashlib.sha256((fact + ":" + who).encode("utf-8")).hexdigest()[:16],
             kind="work." + event, fact_key=fact, work_ref=work_ref, sub_ref=result.get("sub_ref") if event == "review_requested" else None, conn=conn, now_ts=now_ts)
 
@@ -1091,7 +1108,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             return result
         readable = work_business._other_readable(
             conn, actor, partial(self._can_manage_project, conn, actor))
-        if result.get("final") and "decision" not in result and (
+        if result.get("final") and "decision" not in result and "round" not in result and (
                 steps := work_business.open_steps(conn, result["work_ref"], readable)):
             result = {**result, "open_steps": steps[:10], "open_steps_count": len(steps)}
         visible = [item["work_ref"] for item in result["unblocked"] if readable(item["work_ref"])]
@@ -1145,9 +1162,10 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 fact = "work-unblocked:%s:%s:w:%d:%d" % (work_ref, up_ref,
                                                          item["relation_id"], item["version"])
             else:                                            # 上游完成
-                if upstream_epoch is None:
-                    upstream = conn.execute("SELECT epoch FROM work WHERE work_ref=?", (up_ref,)).fetchone()
-                    upstream_epoch = int(upstream["epoch"] or 0) if upstream else 0
+                if upstream_epoch is None:      # The round that was finished: the next one may already be open.
+                    upstream = conn.execute("SELECT epoch_at_submit FROM subs WHERE sub_ref=?" if sub_ref else
+                                            "SELECT epoch FROM work WHERE work_ref=?", (sub_ref or up_ref,)).fetchone()
+                    upstream_epoch = int(upstream[0] or 0) if upstream else 0
                 fact = "work-unblocked:%s:%s:%d" % (work_ref, up_ref, upstream_epoch)
             self.notice_letter(
                 "work_unblocked", [unit], {"work_ref": work_ref},
@@ -1155,12 +1173,14 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 kind="work.unblocked", fact_key=fact, work_ref=work_ref,
                 sub_ref=None if why else sub_ref, conn=conn, now_ts=now)
 
-    @fields(final=BOOL)
+    @fields(final=BOOL, next_round=optional(TEXT))
     def work_publish(self, actor, *, work_ref, change_set=None, act_key, note="", replaces=None,
                      expected_version=None, final=False, now_ts=None, prepare=None, files=None,
-                     cycle=None, issue=False, _once=False, _once_source=None):
+                     cycle=None, issue=False, next_round=None, _once=False, _once_source=None):
         """Replay a recorded request or authorize and snapshot a new publication."""
         self._check_actor(actor)
+        if next_round := (next_round or "").strip() or None:
+            final = True            # Only a round that was delivered is followed by another.
         final = final and cycle is None  # A run's result never ends the recurring Work.
         request_digest = None
         if prepare is not None and not _once:
@@ -1168,6 +1188,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                       "expected_version": expected_version, "final": final}
             if cycle is not None or issue is not False:
                 inputs.update(cycle=cycle, issue=issue)
+            if next_round:
+                inputs["next_round"] = next_round
             request_digest = "files:" + hashlib.sha256(storage.canonical_json(inputs).encode("utf-8")).hexdigest()
 
         def prior_publication(conn):
@@ -1194,6 +1216,9 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         def checked_version(conn):
             row = work_flow._work_row(conn, work_ref)
             work_periodic.check_result(conn, row, cycle, temporary=_once, final=final, issue=issue)
+            if next_round and work_periodic.read(conn, work_ref):
+                raise CoreError("invalid_request", "周期 Work 到点自己开下一轮，不用填 next_round",
+                                en="A recurring Work opens its next run on schedule. Leave next_round out", field="next_round")
             if _once and work_periodic.compatible_version(conn, row, expected_version):
                 return row["version"]
             return expected_version
@@ -1248,7 +1273,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                     store_root=str(self._artifact_root()), act_key=act_key, note=note, replaces=replaces,
                     expected_version=checked_version(conn), final=final, commit_snapshot=commit,
                     now_ts=now_ts, operator=lambda: self._request_operator(conn, actor), once=_once,
-                    request_digest=request_digest, cycle=cycle, issue=issue)
+                    request_digest=request_digest, cycle=cycle, issue=issue, then=next_round)
                 if changed and _once and _once_source:
                     conn.execute("INSERT INTO meta(k,v) VALUES(?,?)",
                                  (work_business.ASSIST_SOURCE_PREFIX + result["sub_ref"], _once_source))
@@ -1293,15 +1318,20 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             if periodic := work_periodic.read(conn, ref):
                 work_periodic.schedule(conn, ref, periodic, time.time() if now_ts is None else now_ts)
             return sent, "work.returned"
-        elif result["state"] == self.WORK_DONE:
+        elif result["state"] == self.WORK_DONE or "round" in result:
             ref = result["work_ref"]
             if periodic := work_periodic.read(conn, ref):
                 work_periodic.end(self, conn, ref, periodic, time.time() if now_ts is None else now_ts)
             delivery = work_once.notify_delivery(self, conn, result["sub_ref"], now_ts)
             # A temporary worker's delivery letter already tells its manager.
-            accepted = (result.get("decision") == "accept"
-                        and not (delivery and work_once.read(conn, work_once.RUN_PREFIX + ref))
+            accepted = (result.get("decision") == "accept" and "round" not in result
+                        and not (delivery and work_once._by_worker(conn, ref, result["sub_ref"]))
                         and self._notify_work(conn, result, "accepted", result["sub_ref"], now_ts))
+            if result.get("decision") == "accept" and "round" in result:
+                accepted = self._notify_round(conn, result, work_flow.round_ask(conn, ref), now_ts, accepted=result["sub_ref"])
+                return accepted and (accepted, "work.assigned")
+            if "round" in result:       # What they were told of the round before is settled.
+                self._archive_work_notices(conn, ref, *work_runnable.ASSIGNEE_NOTICE_KINDS)
             if delivery:
                 parent, sent = delivery
                 readable = work_business._other_readable(

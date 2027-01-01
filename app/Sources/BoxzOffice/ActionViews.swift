@@ -60,10 +60,13 @@ struct ActionBox: View {
         if case .decide(let ref, let version, _) = a.intent, request?.ref != ref || request?.version != version {
             Text(tr("申请版本已变化，请重新读取", "The request changed; reload it")).font(Theme.Font.small)
         }
-        let cancelsWork = if case .cancelWork = a.intent { true } else { false }
-        if cancelsWork {
+        let keep = if case .cancelWork(_, _, let round) = a.intent {
+            round == nil ? tr("保留 Work", "Keep Work") : tr("保留这一轮", "Keep this round")
+        } else { tr("取消", "Cancel") }
+        if case .cancelWork(_, _, let round) = a.intent {
             Text(a.subject).font(Theme.Font.f14).lineLimit(6).fixedSize(horizontal: false, vertical: true)
-            Text(tr("取消后无法恢复，承办人将收到通知。", "This cannot be undone. The assignee will be notified."))
+            Text(round == nil ? tr("取消后无法恢复，承办人将收到通知。", "This cannot be undone. The assignee will be notified.")
+                 : tr("只取消这一轮，前面几轮的结果不变。承办人将收到通知。", "Only this round is cancelled. What the earlier ones delivered stays. The assignee will be notified."))
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3)
         }
         if let to = a.intent.recipient {
@@ -95,7 +98,7 @@ struct ActionBox: View {
         }
         HStack(spacing: 8) {
             BoxButton(title: a.intent.confirmTitle, primary: true, disabled: !desk.book.canSend(key)) { desk.confirmAction(key) }
-            BoxButton(title: cancelsWork ? tr("保留 Work", "Keep Work") : tr("取消", "Cancel")) { desk.cancelAction(key) }
+            BoxButton(title: keep) { desk.cancelAction(key) }
         }
     }
 

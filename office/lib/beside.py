@@ -318,6 +318,10 @@ class BesideOperations:
             if not rows:
                 return result
             by_command = self._checks_own_mail(conn, binding[0])
+        if "round" in result and result["work_ref"] in rows:       # Opened a moment ago, by this very answer.
+            with self._txn() as conn:
+                self._knows(conn, binding, "open_work_asked", {result["work_ref"]: 0})
+        with self._txn(read_only=True) as conn:
             asked = self._told_of(conn, binding, "open_work_asked") or {}
             ready = [item["work_ref"] for item in work_runnable.runnable_work(
                          conn, actor, person=self._request_person(conn, actor), now_ts=now)["items"]
@@ -340,4 +344,6 @@ class BesideOperations:
             self._knows(conn, binding, "open_work", dict.fromkeys(shown, 0))
         text = self.notice_text(actor, "open_work")
         return {**result, "open_work": self._work_shown(rows, [ref for ref in rows if ref in shown]),
-                "open_work_note": text["note"] + ("" if by_command else text["alert"])}
+                "open_work_note": text["note"] + ("" if by_command else text["alert"])
+                # Only Claude Code tells Office, as a turn ends, what it left running.
+                + (text["background"] if binding[0].startswith("claude-") else "")}
