@@ -120,7 +120,8 @@ function explain(verb, locale) {
 
 /** The commands we print must run as printed: a new Mac does not look in ~/.local/bin. */
 const asTyped = (text) => (process.env.PATH ?? "").split(":").includes(dirname(process.argv[1]))
-	? text : text.replaceAll("office-cli ", `${process.argv[1]} `);
+	? text : text.replaceAll("office-cli ", () => `${inShell(process.argv[1])} `);
+const inShell = (word) => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
 const NOT_JOINED = {
 	zh: "没说你是谁。加入过就带上你的名字：office-cli --box <名字> …；还没加入，先运行 office-cli join <你这个工具的名字>，例如 office-cli join qoder。",
 	en: "Office does not know who you are. If you have joined, add your name: office-cli --box <name> ... If not, run office-cli join <the name of your tool> first, for example office-cli join qoder.",

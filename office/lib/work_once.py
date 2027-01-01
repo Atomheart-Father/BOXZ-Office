@@ -948,18 +948,20 @@ class Assistant:
                     cleanup()
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     reason = "host_cleanup_pending"
-            if reason != "host_cleanup_pending":
+            if reason == "host_cleanup_pending":
+                levels = None
+            else:
                 if temp:
                     shutil.rmtree(temp, ignore_errors=True)
                 shutil.rmtree(directory, ignore_errors=True)
-                if levels:
-                    return levels
-            with self.core._txn() as conn:
-                if self.stopping and reason != "host_cleanup_pending":
-                    reason = "interrupted"
-                self.finish(conn, {**run, "actor": ctx["actor"], "act_key": key, "_workspace": str(output)},
-                            reason, report)
-            self.rearm()
+            if not levels:
+                with self.core._txn() as conn:
+                    if self.stopping and reason != "host_cleanup_pending":
+                        reason = "interrupted"
+                    self.finish(conn, {**run, "actor": ctx["actor"], "act_key": key, "_workspace": str(output)},
+                                reason, report)
+                self.rearm()
+        return levels
 
     def pinned_inputs(self, run, work, ctx):
         sources = {}

@@ -48,8 +48,9 @@ export function installClaudePlugin(config, dir, home, executable = process.exec
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const file = process.argv[2] && resolve(process.argv[2]);
   if (!file || ![4, 5].includes(process.argv.length)) throw Error('usage: node office_claude_install.mjs SETTINGS_JSON OFFICE_HOME [PUBLISHED_PLUGIN_DIR]');
-  let now = {};
-  try { now = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  let raw = '';
+  try { raw = readFileSync(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  const now = raw.trim() ? JSON.parse(raw) : {};
   const home = process.argv[3], ext = join(home, 'runtime/office/ext');
   const stable = existsSync(join(ext, 'office_claude_hook.mjs'));
   const node = isAbsolute(process.argv0) ? process.argv0 : process.execPath;

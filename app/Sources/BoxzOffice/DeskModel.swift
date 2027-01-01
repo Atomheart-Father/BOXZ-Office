@@ -230,12 +230,12 @@ final class DeskModel: ObservableObject {
             pollTask = Task { @MainActor in
                 Prefs.applyAppearance()
                 isForeground = currentlyForeground()
-                var hook = afterFirstRound, prefetched = false
+                var hook = afterFirstRound, first = true
                 while !Task.isCancelled {
-                    if isForeground {
+                    if isForeground || first {      // 在后台打开也先读一轮，不让窗口停在“读取中”
                         await refresh()
                         if let h = hook { hook = nil; await h(self) }
-                        if !prefetched { prefetched = true; await prefetch() }
+                        if first { first = false; await prefetch() }
                     }
                     if !Task.isCancelled { await sleepOrWake(isForeground ? 30 : nil) }
                 }

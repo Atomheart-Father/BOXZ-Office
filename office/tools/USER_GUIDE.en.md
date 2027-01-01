@@ -183,7 +183,7 @@ A script, local service or MCP tool that one session made can be registered once
 
 ## 7. macOS App ↔ Agent Tool Mapping
 
-The macOS App performs read-only foreground polling every 30 seconds (pausing when inactive or occluded); pressing `⌘R` or clicking top-right **Refresh** refreshes immediately (and on the **Resources** page scans local MCP servers before refreshing the inventory). Approvals, reviews, letters, taking a session offline and the Admin approval switch ask you to confirm first, and so do removing a project folder and changing a shared folder. Resource switches, pausing and other settings apply at once. If a step gets no answer you can retry it, and it will not run twice:
+The macOS App performs read-only foreground polling every 30 seconds (pausing when inactive or occluded; opened in the background, it reads once); pressing `⌘R` or clicking top-right **Refresh** refreshes immediately (and on the **Resources** page scans local MCP servers before refreshing the inventory). Approvals, reviews, letters, taking a session offline and the Admin approval switch ask you to confirm first, and so do removing a project folder and changing a shared folder. Resource switches, pausing and other settings apply at once. If a step gets no answer you can retry it, and it will not run twice:
 
 | App Surface | Human Actions in App | Corresponding Agent Tools / CLI |
 |---|---|---|
@@ -219,6 +219,7 @@ Mail passes through Telegram's servers. The key stays on this Mac. While the Mac
 ### Troubleshooting
 | Symptom | What to Check |
 |---|---|
+| **The installer ends with `Not connected` for a tool** | That tool's own settings file has a mistake and Office could not read it, so Office left it alone and connected the rest. Correct the file at the line shown, then run `npx boxz-office` again. Claude Code's `settings.json` cannot hold comments. |
 | **App says "The Office service is not running"** | Click **Start** next to the message. If the service still does not start, the App shows where the log is. If it says that the last installation did not finish or that the service is not installed, run `npx boxz-office` to install Office again. |
 | **Tool reports unbound / unregistered** | Call `office_request_create({ "kind": "join", "reason": "..." })` in that session, then confirm identity with `office_whoami({})`. |
 | **A letter did not wake its recipient** | (1) Check `wakes` in the send receipt, which lists who the letter woke; `request` and `notify` wake, `fyi` and `cc` do not; (2) check whether the batch window (default 30s) is still counting; (3) inspect App **Hosts** or `office_release_status` for offline session, quota block, vacant seat, or host entry (plain `agy` terminals do not auto-wake—use `office-agy`; an agent that joined with `office-cli join` checks its own mail, so ask it to); (4) inspect actual mail/Work state instead of sending duplicate nudges. |

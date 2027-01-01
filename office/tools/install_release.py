@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from storage import StorageError, _atomic_config_write, prune_backups
 from lib import mcp_native
 from lib.backups import before_upgrade
 from tools import uninstall_release
+from tools.uninstall_release import read_json, read_jsonc
 
 
 _INSTALL_LOCK_FD = None
@@ -33,6 +35,8 @@ STOP_TIMEOUT = 15.0
 READY_STEP_TIMEOUT = 5.0
 READY_TOTAL_TIMEOUT = 20.0
 TERMINATE_GRACE = 1.0
+SOCKET_PATH_LIMIT = 103          # bytes, on macOS
+TOOLS = {"codex": "Codex", "claude": "Claude Code", "pi": "Pi", "opencode": "OpenCode", "agy": "Antigravity", "dsh": "DeepSeek Harness"}
 
 
 def _lock_inheritance():
@@ -220,20 +224,25 @@ def _dsh_managed_plugin(text, runtime, home):
     return updated
 
 
+def _agy_settings(path):
+    data = read_jsonc(path)
+    if not isinstance(data.setdefault("mcpServers", {}), dict):
+        raise RuntimeError(f"Office cannot read {path}: mcpServers does not hold an object")
+    return data
+
+
 def install_agy(node, runtime, home, agy_mcp):
     """Point the Office entry at this release and keep everything else in the file."""
     raw = agy_mcp.read_text(encoding="utf-8") if agy_mcp.exists() else ""
-    data = json.loads(raw) if raw.strip() else {}
-    servers = data.setdefault("mcpServers", {}) if isinstance(data, dict) else None
-    if not isinstance(servers, dict):
-        raise RuntimeError(f"Antigravity MCP config must hold an mcpServers object: {agy_mcp}")
+    data = _agy_settings(agy_mcp)
+    servers = data["mcpServers"]
     current = servers.get("office")
     kept = {k: v for k, v in current.items() if k not in ("url", "serverUrl")} if isinstance(current, dict) else {}
     servers["office"] = {**kept, "command": node, "args": [
         str(runtime / "ext/office-mcp-server.mjs"), "--agy-native", "--home", str(home)]}
     if servers["office"] != current:
         agy_mcp.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_config_write(agy_mcp, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
+        _atomic_config_write(agy_mcp, (mcp_native._jsonc_edit(raw, data).rstrip("\n") + "\n").encode())
 
 
 def copy(src, dst):
@@ -400,6 +409,39 @@ def _opencode_keep_awake(target, source):
         source.write_text(updated, encoding="utf-8")
 
 
+def _lasting(path):
+    """fnm gives each shell its own link to Node and puts that link on PATH. The link goes, so follow it."""
+    parts = Path(path).parts
+    if "fnm_multishells" not in parts[:-1]:
+        return path
+    at = parts.index("fnm_multishells") + 2
+    link = Path(*parts[:at])
+    try:
+        return str((link.parent / os.readlink(link)).joinpath(*parts[at:]))
+    except OSError:
+        return path
+
+
+def _lasting_python():
+    """The Python a virtual environment was made from: the environment may be deleted any day."""
+    if sys.prefix == sys.base_prefix:
+        return sys.executable
+    try:
+        lines = [line.partition("=") for line in (Path(sys.prefix) / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()]
+        made_from = Path(next(value.strip() for key, _, value in lines if key.strip() == "home"), "python%d.%d" % sys.version_info[:2])
+        return str(made_from) if os.access(made_from, os.X_OK) else sys._base_executable
+    except (OSError, StopIteration):
+        return sys._base_executable
+
+
+def _last_line(log, start):
+    """What the service said last, of what it wrote since `start`."""
+    with log.open("rb") as f:
+        f.seek(start)
+        lines = [line.strip() for line in f.read().decode("utf-8", errors="replace").splitlines() if line.strip()]
+    return f"The last line of {log}: {lines[-1]}" if lines else f"{log} says nothing about it."
+
+
 def _install(package, home, journal, opencode_workspace=None):
     user = Path.home()
     label = "com.agent-postoffice.officed"
@@ -412,8 +454,9 @@ def _install(package, home, journal, opencode_workspace=None):
     previous_launch = launch.read_bytes() if launch.exists() else None
     previous = plistlib.loads(previous_launch) if previous_launch is not None else {}
     previous_env = previous.get("EnvironmentVariables", {})
-    paths = [previous_env.get("PATH", ""), os.environ.get("PATH", "")]
-    node = shutil.which("node", path=os.pathsep.join(filter(None, paths)))
+    current_path, previous_path = (
+        os.pathsep.join(map(_lasting, filter(None, env.get("PATH", "").split(os.pathsep)))) for env in (os.environ, previous_env))
+    node = shutil.which("node", path=os.pathsep.join(filter(None, (previous_path, current_path))))
     if not node:
         raise RuntimeError("Node is required")
     hosts = {}
@@ -455,6 +498,19 @@ def _install(package, home, journal, opencode_workspace=None):
     pi_dir = Path(host_env.get("PI_CODING_AGENT_DIR") or user / ".pi/agent")
     oc_dir = Path(host_env.get("XDG_CONFIG_HOME") or user / ".config") / "opencode"
     agy_mcp = mcp_native.path("agy")
+    # A tool whose own settings cannot be read is left as it is, and the rest go in.
+    skipped = {}
+    for host, read, file in (
+            ("codex", lambda path: read_json(path, tomllib.loads), codex_dir / "config.toml"),
+            ("codex", read_json, codex_dir / "hooks.json"), ("claude", read_json, claude_dir / "settings.json"),
+            ("opencode", read_jsonc, opencode_config), ("agy", _agy_settings, agy_mcp)):
+        try:
+            if hosts[host] and file:
+                read(file)
+        except RuntimeError as exc:
+            skipped.setdefault(host, str(exc))
+    codex, claude, opencode, agy = (None if host in skipped else hosts[host] for host in ("codex", "claude", "opencode", "agy"))
+    opencode_config = opencode_config if opencode else None
     runtime, cli = home / "runtime/office", user / ".local/bin/office-cli"
     agy_cli = user / ".local/bin/office-agy"
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -540,13 +596,13 @@ def _install(package, home, journal, opencode_workspace=None):
         (home / "logs").mkdir(exist_ok=True)
         staged(launch).parent.mkdir(parents=True, exist_ok=True)
         cfg = plistlib.loads((runtime / "docs/launchd" / f"{label}.plist").read_bytes())
-        cfg["ProgramArguments"] = [sys.executable, str(runtime / "officed.py"), "--home", str(home), "--bindings", str(home / "bindings.json")]
+        cfg["ProgramArguments"] = [_lasting_python(), str(runtime / "officed.py"), "--home", str(home), "--bindings", str(home / "bindings.json")]
         launch_paths = [str(Path(node).parent)]
         for binary in hosts.values():
             if binary:
-                launch_paths.append(str(Path(binary).expanduser().absolute().parent))
+                launch_paths.append(_lasting(str(Path(binary).expanduser().absolute().parent)))
         cfg["EnvironmentVariables"] = {**host_env, "POSTOFFICE_HOME": str(home), "PATH": os.pathsep.join(
-            dict.fromkeys([*launch_paths, *os.environ["PATH"].split(os.pathsep)]))}
+            dict.fromkeys([*launch_paths, *current_path.split(os.pathsep)]))}
         cfg["StandardOutPath"] = cfg["StandardErrorPath"] = str(home / "logs/officed.log")
         staged(launch).write_bytes(plistlib.dumps(cfg))
         cli.parent.mkdir(parents=True, exist_ok=True)
@@ -576,6 +632,9 @@ def _install(package, home, journal, opencode_workspace=None):
         shutil.rmtree(stage)
         shutil.rmtree(home / app, ignore_errors=True)
         copy(source_app, home / app)
+        log = home / "logs/officed.log"
+        log.touch()
+        said = log.stat().st_size
         run("launchctl", "bootstrap", domain, str(launch), timeout=STOP_TIMEOUT)
         deadline = time.monotonic() + READY_TOTAL_TIMEOUT
         for _ in range(40):
@@ -600,14 +659,14 @@ def _install(package, home, journal, opencode_workspace=None):
                 break
             time.sleep(.25)
         else:
-            raise RuntimeError("Installed Office did not answer whoami")
+            raise RuntimeError("The Office service did not start. " + _last_line(log, said))
     except BaseException:
         _recover_install(journal)
         raise
     retained = prune_backups(backup, pattern=r"install-[a-z0-9_]{8}", marker="paths.json")
     if retained["retention_errors"]:
         print("Office could not prune older install backups:", ', '.join(retained["retention_errors"]), file=sys.stderr)
-    return backup
+    return backup, [host for host in TOOLS if hosts[host] and host not in skipped], skipped
 
 
 def _check_test_path(target, label="to modify path"):
@@ -646,6 +705,9 @@ def install(package, home, opencode_workspace=None):
     if not os.environ.get("OFFICE_TEST_ROOT") and any(
             package.is_relative_to(Path(temp).resolve()) for temp in ("/tmp", "/var/tmp", tempfile.gettempdir())):
         raise RuntimeError(f"Office runs from the package itself, and macOS empties {package.parent}. Move the package somewhere permanent and install again.")
+    extra = len(os.fsencode(home / "sock/officed.sock")) - SOCKET_PATH_LIMIT
+    if extra > 0:
+        raise RuntimeError(f"The path of the Office folder is too long for macOS: {home}. Choose one that is at least {extra} bytes shorter.")
     with _install_lock(home) as journal:
         return _install(package, home, journal, opencode_workspace)
 
@@ -654,6 +716,13 @@ def uninstall(home):
     home = Path(home).resolve()
     with _install_lock(home):
         return uninstall_release.uninstall(home, _stop_service, _dsh_take_out, _check_test_path)
+
+
+def connections(connected, skipped):
+    """Which tools this install reached, and why it left one out."""
+    text = "Connected: " + ", ".join(TOOLS[host] for host in connected) if connected else (
+        "No tool is connected yet." if skipped else f"Connected: none. This Mac has no {', '.join(TOOLS.values())}. Install one, then run this again.")
+    return "\n".join([text, *(f"Not connected: {TOOLS[host]}. {why}\n  Correct that file, then run this again." for host, why in skipped.items())])
 
 
 def next_steps():
@@ -681,6 +750,10 @@ if __name__ == "__main__":
         if workspace:
             print(f"OpenCode still stays awake when idle in {workspace}. To undo that, delete experimental.location_idle_timeout from its OpenCode settings there.")
     else:
-        backup = install(Path(__file__).resolve().parents[2], home, args.opencode_workspace)
+        try:
+            backup, connected, skipped = install(Path(__file__).resolve().parents[2], home, args.opencode_workspace)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            sys.exit(f"Office was not installed: {exc}")
         print(f"Installed. Open {home / 'BOXZ OFFICE.app'}\nBackup: {backup}")
+        print(connections(connected, skipped))
         print(next_steps())

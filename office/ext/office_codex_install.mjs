@@ -21,7 +21,7 @@ export function installCodexMonitor(home) {
   const path = join(dir, 'hooks.json');
   let original = '';
   try { original = readFileSync(path, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  const config = original ? JSON.parse(original) : {};
+  const config = original.trim() ? JSON.parse(original) : {};
   const hooks = config.hooks ?? {};
   for (const event of [...observed.keys(), 'PostModelRequest']) {
     const groups = Array.isArray(hooks[event]) ? hooks[event] : [];

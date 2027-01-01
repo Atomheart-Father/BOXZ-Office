@@ -82,7 +82,8 @@ struct ResourcesPage: View {
         let sections = ResourceSections(rows, since: list.usedSince, now: Date().timeIntervalSince1970, held: model.held), confined = confinedSkills(list.items)
         if rows.isEmpty {
             Text(searching ? tr("无匹配结果", "No matches")
-                 : model.kind == "mcp" ? tr("未发现本机 MCP", "No local MCP servers found")
+                 : model.kind == "mcp" ? (model.scanReport == nil ? tr("点右上角的“刷新”，查找本机 MCP", "Click Refresh at the top right to look for local MCP servers")
+                                          : tr("未发现本机 MCP", "No local MCP servers found"))
                  : tr("未发现 Skill", "No Skills found"))
                 .font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 20)
         } else {

@@ -17,8 +17,21 @@ from storage import _atomic_config_write
 SERVER = "/ext/office-mcp-server.mjs"
 
 
-def _json(path):
-    return json.loads(path.read_text(encoding="utf-8") or "{}") if path.exists() else {}
+def read_json(path, parse=json.loads):
+    """A settings file as its tool reads it. Empty counts as not set up. The error names the file and the line."""
+    try:
+        raw = path.read_text(encoding="utf-8") if path.exists() else ""
+        data = parse(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            raise ValueError("it does not hold an object")
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Office cannot read {path}: {exc}") from exc
+    return data
+
+
+def read_jsonc(path):
+    """OpenCode and Antigravity take comments in their settings. Claude Code does not."""
+    return read_json(path, lambda raw: json.loads(mcp_native._jsonc_mask(raw)))
 
 
 def _dump(data):
@@ -46,7 +59,7 @@ def _without_hooks(data, ours):
 
 def _claude(folder):
     settings, plugin = folder / "settings.json", folder / "office-plugin"
-    data = _json(settings)
+    data = read_json(settings)
     if data:
         cleaned = _without_hooks(data, lambda hook: any(
             str(arg).endswith("/office/ext/office_claude_hook.mjs") for arg in hook.get("args") or ()))
@@ -65,8 +78,8 @@ def _claude(folder):
 
 def _codex(folder):
     config, hooks = folder / "config.toml", folder / "hooks.json"
+    data = read_json(config, tomllib.loads)
     text = config.read_text(encoding="utf-8") if config.exists() else ""
-    data = tomllib.loads(text)
     if _runs_server(data.get("mcp_servers", {}).get("office")):
         kept, ours = [], False
         for line in text.splitlines(keepends=True):
@@ -81,7 +94,7 @@ def _codex(folder):
         if tomllib.loads(cleaned) != data:
             raise RuntimeError(f"Could not take only the office entry out of {config}. Remove [mcp_servers.office] by hand, then run this again.")
         yield config, cleaned
-    data = _json(hooks)
+    data = read_json(hooks)
     cleaned = _without_hooks(data, lambda hook: "/office/ext/office_codex_delivery.mjs" in str(hook.get("command")))
     if cleaned != data:
         yield hooks, _dump(cleaned)
@@ -100,10 +113,10 @@ def _opencode(folder):
 
 
 def _agy(config):
-    data = _json(config)
+    data = read_jsonc(config)
     if _runs_server((data.get("mcpServers") or {}).get("office")):
         del data["mcpServers"]["office"]
-        yield config, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        yield config, mcp_native._jsonc_edit(config.read_text(encoding="utf-8"), data)
 
 
 def _dsh(patch, take_out):
@@ -125,7 +138,7 @@ def _dsh(patch, take_out):
 def _keep_skills(home):
     """A shared Skill can live inside the Office home. Put the real folder where its link was."""
     manifest = home / "shared-resources" / MANIFEST
-    data = _json(manifest)
+    data = read_json(manifest)
     for scope in (data.get("links") or {}).values():
         for links in scope.values():
             for name in [name for name in links if Path(name).is_symlink()]:
