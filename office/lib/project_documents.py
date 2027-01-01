@@ -106,15 +106,17 @@ class DocumentOperations:
         said = Path(file.strip()).expanduser()
         places = [said] if said.is_absolute() else [root / said for ref, _name, root in self._resource_workspaces(conn) if ref == project and root]
         found = list(dict.fromkeys(path for place in places if not _gone(path := os.path.abspath(place))))
+        if not found and any(os.path.isdir(place) for place in places):
+            # A folder counts as gone above, so a real file in another of the project's folders
+            # still wins; only when there is no file anywhere is the folder itself the answer.
+            raise self.CoreError("invalid_request", f"{file} 是文件夹。请填一个文件，比如里面的目录或总稿", field="file",
+                                 en=f"{file} is a folder. Give one file, such as its index or main document")
         if not found:
             raise self.CoreError("invalid_request", f"没找到文件 {file}。先存好文件，再填它的完整路径", field="file",
                                  en=f"No file at {file}. Save the file first, then give its full path")
         if len(found) > 1:
             raise self.CoreError("invalid_request", "这个项目有几个文件夹都有它，请写完整路径：" + "、".join(found), field="file",
                                  en="Several folders of this project have it. Give the full path: " + ", ".join(found))
-        if os.path.isdir(found[0]):
-            raise self.CoreError("invalid_request", f"{file} 是文件夹。请填一个文件，比如里面的目录或总稿", field="file",
-                                 en=f"{file} is a folder. Give one file, such as its index or main document")
         return found[0]
 
     def _document_text(self, field, value, limit):
