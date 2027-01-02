@@ -241,26 +241,29 @@ public struct LetterRow: Sendable, Equatable, Identifiable {
     public let deliveryTakeover: Bool?
     /// Core 现算的“这封说会话出事的提醒还有效”：出事的会话和它没做完的 Work。只有它不为 nil 才出现“让它继续 / 暂停”。
     public let stopped: StopAlert?
-    /// 邮局这封信说的是哪件 Work。
+    /// 邮局这封信说的是哪件 Work，和它叫什么。
     public let work: String?
+    public let workObjective: String?
     /// 这一箱看到的正文版本；修订会递增。展开正文用它做身份，刷新不改则不重读。
     public let contentVersion: Int
 
     public init(id: String, from: String, subject: String, createdAt: String, state: String,
                 letterClass: String, needsReply: Bool, accepted: Bool?, terminal: Bool?,
                 system: Bool, systemKind: String?, deliveryUnresolved: Bool? = nil,
-                deliveryTakeover: Bool? = nil, stopped: StopAlert? = nil, work: String? = nil, contentVersion: Int = 1) {
+                deliveryTakeover: Bool? = nil, stopped: StopAlert? = nil, work: String? = nil, workObjective: String? = nil, contentVersion: Int = 1) {
         self.id = id; self.from = from; self.subject = subject; self.createdAt = createdAt
         self.state = state; self.letterClass = letterClass; self.needsReply = needsReply
         self.accepted = accepted; self.terminal = terminal; self.system = system
         self.systemKind = systemKind; self.deliveryUnresolved = deliveryUnresolved
-        self.deliveryTakeover = deliveryTakeover; self.stopped = stopped; self.work = work; self.contentVersion = contentVersion
+        self.deliveryTakeover = deliveryTakeover; self.stopped = stopped; self.work = work; self.workObjective = workObjective; self.contentVersion = contentVersion
     }
 
     /// 申请类的系统信只在"待批权限"里处理，信件列表不重复显示。批准 / 拒绝的回执照常留在信件页。
     public var isRequestNotice: Bool { ["request.pending", "request.to_user"].contains(systemKind) }
     /// 交付还等着这一箱的人通过或退回。
     public var awaitsReview: Bool { systemKind == "work.review_requested" && terminal == false }
+    /// 审过、撤回或取消了：信上写着“待审核”，其实已经不用管。
+    public var reviewSettled: Bool { systemKind == "work.review_requested" && terminal == true }
 }
 
 extension Inbox {
@@ -382,6 +385,8 @@ public enum WorkState: Sendable, Equatable {
         case .cancelled: tr("已取消", "Cancelled"); case .other(let s): s
         }
     }
+
+    public var ended: Bool { self == .done || self == .cancelled }
 }
 
 public struct WorkRow: Sendable, Equatable, Identifiable {
@@ -403,6 +408,8 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     public internal(set) var parent: String? = nil
     /// 做过不止一轮的才有：现在是第几轮。
     public internal(set) var round: Int? = nil
+    /// 做完以后又加的小 Work，还有几件没结束。
+    public internal(set) var openSteps = 0
     public var id: String { ref }
     /// 画在编号框里的状态：有人在做就是进行中。
     public var shown: WorkState { running ? .active : state }
@@ -414,6 +421,8 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
         if recurrence.paused { return recurrence.nextDay.map { tr("停到 \($0)", "Paused to \($0)") } ?? tr("已暂停", "Paused") }
         return recurrence.nextText.map { tr("下一轮 \($0)", "Next \($0)") } ?? state.displayName
     }
+    /// 做完以后又加了小 Work 的，说还剩几件。
+    public var stepsLeft: String? { openSteps == 0 ? nil : tr("剩 \(openSteps) 件小 Work", "\(openSteps) small left") }
     /// 会重复的，交过一轮之后要的是「不要这一轮」或「不再重复」，不是取消。
     public var canCallOff: Bool { recurrence == nil || round == nil }
     /// 要人管的那一处；停下来之后不再催。
@@ -533,7 +542,7 @@ public struct WorkRound: Sendable, Equatable, Identifiable {
     }
 }
 
-/// 接续关系：`kind` ∈ based_on / modifies / waits_for / related / belongs_to（后端原样）。
+/// 和别的 Work 的关系：`kind` ∈ based_on / waits_for / related / belongs_to（后端原样）。
 public struct WorkRelation: Sendable, Equatable, Hashable {
     public let target: String
     public let kind: String
@@ -541,17 +550,18 @@ public struct WorkRelation: Sendable, Equatable, Hashable {
     /// 后端说还在等。只对没结束的 Work 给。
     public var pending = false
     public var objective = ""
+    /// 两件大 Work 之间有几处用到（它自己写的，或下面的小 Work 写的）。
+    public var links = 1
 
-    public init(target: String, kind: String, note: String = "", pending: Bool = false, objective: String = "") {
-        (self.target, self.kind, self.note, self.pending, self.objective) = (target, kind, note, pending, objective)
+    public init(target: String, kind: String, note: String = "", pending: Bool = false, objective: String = "", links: Int = 1) {
+        (self.target, self.kind, self.note, self.pending, self.objective, self.links) = (target, kind, note, pending, objective, links)
     }
 
     public var forwardLabel: String {
         switch kind {
         case "waits_for": tr("等待", "Waiting for")
         case "belongs_to": tr("属于", "Belongs to")
-        case "based_on": tr("依据", "Based on")
-        case "modifies": tr("修改", "Modifies")
+        case "based_on": tr("来源", "Source")
         case "related": tr("相关", "Related")
         default: kind
         }
@@ -561,8 +571,7 @@ public struct WorkRelation: Sendable, Equatable, Hashable {
         switch kind {
         case "waits_for": tr("被等待", "Awaited by")
         case "belongs_to": tr("包含", "Includes")
-        case "modifies": tr("被修改", "Modified by")
-        case "based_on": tr("被依据", "Basis of")
+        case "based_on": tr("后续", "Follow-up")
         case "related": tr("相关", "Related")
         default: kind
         }
@@ -823,6 +832,7 @@ public struct OfficeReads: Sendable {
             let history = r["history"] as? [String: Any]
             let summary = r["summary"] as? [String: Any]
             let collaboration = (r["collaboration"] as? [[String: Any]])?.compactMap(Self.workRow)
+            if row.state.ended { row.openSteps = (collaboration ?? []).filter { !$0.state.ended }.count }
             return WorkDetail(row: row, waitsFor: wait.map { WorkWait(on: $0["on"] as? String ?? $0["raw"] as? String ?? "", reason: $0["reason"] as? String ?? "") }, waits: waits,
                               acceptance: r["acceptance"] as? String ?? "",
                               createdAt: r["created_at"] as? String ?? "",
@@ -858,7 +868,7 @@ public struct OfficeReads: Sendable {
             guard let t = r["work"] as? String, let k = r["relation"] as? String else { return nil }
             return WorkRelation(target: t, kind: k, note: r["note"] as? String ?? "",
                                 pending: r["dependency_pending"] as? Bool ?? false,
-                                objective: r["objective"] as? String ?? "")
+                                objective: r["objective"] as? String ?? "", links: r["links"] as? Int ?? 1)
         }
         return out.count == rows.count ? out : nil
     }
@@ -871,7 +881,7 @@ public struct OfficeReads: Sendable {
                        reviewer: w["reviewer"] as? String ?? "",
                        waiting: (w["waiting"] as? Bool) ?? (w["waiting"] != nil && !(w["waiting"] is NSNull)),
                        version: w["version"] as? Int ?? 0, recurrence: WorkRecurrence(w["recurrence"]), scope: w["scope"] as? [String] ?? [], parent: w["parent_work_ref"] as? String,
-                       round: w["round"] as? Int)
+                       round: w["round"] as? Int, openSteps: w["open_steps"] as? Int ?? 0)
     }
 
     static func submission(_ raw: Any?) -> SubmissionSummary? {
@@ -923,7 +933,7 @@ public struct OfficeReads: Sendable {
                                  stopped: (l["stopped"] as? [String: Any]).flatMap { s in
                                      (s["session"] as? String).map { StopAlert(session: $0, works: s["works"] as? [String] ?? [], reviews: s["reviews"] as? [String] ?? []) }
                                  },
-                                 work: l["work_ref"] as? String,
+                                 work: l["work_ref"] as? String, workObjective: l["work_objective"] as? String,
                                  contentVersion: l["content_version"] as? Int ?? 1)
             }
             // 有一封读不懂就是整页读不懂：宁可"未知"，也不把少了的行当成零。

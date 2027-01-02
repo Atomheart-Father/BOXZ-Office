@@ -1015,10 +1015,6 @@ class Assistant:
                 " WHERE r.work_ref=? AND r.removed_at IS NULL AND r.relation IN ('waits_for','based_on')"
                 " GROUP BY w.work_ref ORDER BY max(r.relation='waits_for') DESC, w.rowid DESC",
                 (work["work_ref"],)).fetchall()
-            # A step has no links of its own: it names the Work whose result it needs among its materials.
-            cited = {reference["resource"] for reference in work["references"] if not reference.get("sub")}
-            targets += conn.execute("SELECT * FROM work WHERE work_ref IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC",
-                                    (json.dumps(sorted(cited - {target["work_ref"] for target in targets})),)).fetchall()
             for target in targets:
                 if not work_business.may_read_work(conn, actor, target, management=manage):
                     raise RunError("upstream_unavailable")

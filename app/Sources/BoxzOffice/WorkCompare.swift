@@ -87,7 +87,7 @@ struct ComparePanel: View {
 
     /// 谁做的、谁审的、在等什么、第几轮、下面几件小 Work。没有的不写。
     private func facts(_ d: WorkDetail) -> String {
-        let small = d.collaboration ?? [], left = small.filter { $0.state != .done && $0.state != .cancelled }.count
+        let small = d.collaboration ?? [], left = small.filter { !$0.state.ended }.count
         let waits = d.waitsFor.map { [$0.on, $0.reason].filter { !$0.isEmpty }.map { PersonLabel.naming($0, holders: desk.holders) }.joined(separator: " · ") } ?? d.waits.map(\.target).joined(separator: tr("、", ", "))
         return [tr("承办 ", "Assignee ") + workAssigneeText(d, desk: desk),
                 d.row.reviewer.isEmpty ? nil : tr("审核 ", "Reviewer ") + workReviewerText(d, desk: desk),

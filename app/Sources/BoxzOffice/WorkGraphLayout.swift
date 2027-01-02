@@ -7,11 +7,8 @@ import OfficeClient
 
     func layout(_ rows: [WorkRow], _ view: CGSize) -> GraphLayout {
         if rows == self.rows, view == self.view { return last }
-        func links(_ side: (WorkSummary) -> [WorkRelation]?) -> [String: [WorkRelation]] {
-            Dictionary(uniqueKeysWithValues: rows.compactMap { row in row.summary.flatMap(side).map { (row.ref, $0) } })
-        }
-        let refs = rows.map(\.ref)
-        last = GraphLayout(graph: WorkGraph(refs: refs, relations: links(\.relations), reversed: links(\.reversed)), refs: refs, view: view)
+        let refs = rows.map(\.ref), links = Dictionary(uniqueKeysWithValues: rows.map { ($0.ref, $0.summary?.relations ?? []) })
+        last = GraphLayout(graph: WorkGraph(refs: refs, relations: links), refs: refs, view: view)
         (self.rows, self.view) = (rows, view)
         return last
     }
@@ -29,7 +26,7 @@ struct GraphLayout {
 
     private(set) var nodes: [String: CGRect] = [:]
     private(set) var routes: [Route] = []
-    private(set) var lines: [WorkEdge.Kind: [(CGPoint, CGPoint)]] = [:]      // 画出来的线：叠在一起的只画一次，实线盖过虚线
+    private(set) var lines: [(CGPoint, CGPoint)] = []      // 画出来的线：叠在一起的只画一次
     private(set) var size: CGSize = .zero
     let view: CGSize
 
@@ -60,35 +57,21 @@ struct GraphLayout {
         lines = Self.merged(routes)
     }
 
-    private static func merged(_ routes: [Route]) -> [WorkEdge.Kind: [(CGPoint, CGPoint)]] {
+    private static func merged(_ routes: [Route]) -> [(CGPoint, CGPoint)] {
         struct Track: Hashable { let across: Bool, at: CGFloat }
-        var parts: [WorkEdge.Kind: [Track: [ClosedRange<CGFloat>]]] = [:]
+        var parts: [Track: [ClosedRange<CGFloat>]] = [:]
         for r in routes {
             for (p, q) in zip(r.points, r.points.dropFirst()) where p != q {
                 let across = p.y == q.y
-                parts[r.edge.kind, default: [:]][Track(across: across, at: across ? p.y : p.x), default: []]
-                    .append(across ? min(p.x, q.x)...max(p.x, q.x) : min(p.y, q.y)...max(p.y, q.y))
+                parts[Track(across: across, at: across ? p.y : p.x), default: []].append(across ? min(p.x, q.x)...max(p.x, q.x) : min(p.y, q.y)...max(p.y, q.y))
             }
         }
-        func union(_ spans: [ClosedRange<CGFloat>]) -> [ClosedRange<CGFloat>] {
-            spans.sorted { $0.lowerBound < $1.lowerBound }.reduce(into: []) { out, s in
+        return parts.flatMap { t, spans in
+            spans.sorted { $0.lowerBound < $1.lowerBound }.reduce(into: [ClosedRange<CGFloat>]()) { out, s in
                 if let last = out.last, s.lowerBound <= last.upperBound { out[out.count - 1] = last.lowerBound...max(last.upperBound, s.upperBound) } else { out.append(s) }
             }
+            .map { s in t.across ? (CGPoint(x: s.lowerBound, y: t.at), CGPoint(x: s.upperBound, y: t.at)) : (CGPoint(x: t.at, y: s.lowerBound), CGPoint(x: t.at, y: s.upperBound)) }
         }
-        let solid = (parts[.basedOn] ?? [:]).mapValues(union)
-        let dashed = (parts[.modifies] ?? [:]).map { track, spans in
-            (track, (solid[track] ?? []).reduce(union(spans)) { left, cut in
-                left.flatMap { s in
-                    [(s.lowerBound, min(s.upperBound, cut.lowerBound)), (max(s.lowerBound, cut.upperBound), s.upperBound)].filter { $0.0 < $0.1 && $0.1 <= s.upperBound && $0.0 >= s.lowerBound }.map { $0.0...$0.1 }
-                }
-            })
-        }
-        func points(_ tracks: [(Track, [ClosedRange<CGFloat>])]) -> [(CGPoint, CGPoint)] {
-            tracks.flatMap { t, spans in spans.map { s in
-                t.across ? (CGPoint(x: s.lowerBound, y: t.at), CGPoint(x: s.upperBound, y: t.at)) : (CGPoint(x: t.at, y: s.lowerBound), CGPoint(x: t.at, y: s.upperBound))
-            } }
-        }
-        return [.basedOn: points(solid.map { ($0.key, $0.value) }), .modifies: points(dashed)]
     }
 
     /// 连在一起的归一块；各块保留原来的分层和上下次序。
@@ -119,10 +102,9 @@ struct GraphLayout {
 
         init(layers: [[String]], edges: [WorkEdge]) {
             let layerOf = Dictionary(uniqueKeysWithValues: layers.enumerated().flatMap { i, c in c.map { ($0, i) } })
-            let drawn = edges.enumerated().filter { (layerOf[$0.element.to] ?? 0) > (layerOf[$0.element.from] ?? 0) }   // 同层 / 倒挂（环）不画
 
             // 隔着列的线都走顶上同一根主干：来源在自己右边上去，到了目标左边下来。只有主干要过的块才让出这一条。
-            let long = drawn.map(\.element).filter { layerOf[$0.to]! > layerOf[$0.from]! + 1 }
+            let long = edges.filter { layerOf[$0.to]! > layerOf[$0.from]! + 1 }
             let top = long.isEmpty ? 0 : GraphLayout.trunkH, trunk = GraphLayout.trunkH / 4
             for (l, column) in layers.enumerated() {
                 for (i, ref) in column.enumerated() {
@@ -134,14 +116,14 @@ struct GraphLayout {
 
             // 每个空隙里的竖线：一个来源分几路就共用一根，几个来源去同一件也共用一根。
             enum Lane: Hashable { case up, from(String), to(String), down }
-            let fans = Dictionary(grouping: drawn.map(\.element).filter { layerOf[$0.to]! == layerOf[$0.from]! + 1 }, by: \.from)
+            let fans = Dictionary(grouping: edges.filter { layerOf[$0.to]! == layerOf[$0.from]! + 1 }, by: \.from)
             func lane(_ e: WorkEdge) -> Lane { fans[e.from]!.count > 1 ? .from(e.from) : .to(e.to) }
             var spans: [[Lane: ClosedRange<CGFloat>]] = Array(repeating: [:], count: layers.count)
             func span(_ gap: Int, _ lane: Lane, _ a: CGFloat, _ b: CGFloat) {
                 let old = spans[gap][lane]
                 spans[gap][lane] = min(a, b, old?.lowerBound ?? a)...max(a, b, old?.upperBound ?? a)
             }
-            for (_, e) in drawn {
+            for e in edges {
                 let a = layerOf[e.from]!, b = layerOf[e.to]!, from = nodes[e.from]!.midY, to = nodes[e.to]!.midY
                 if b == a + 1 { span(a, lane(e), from, to) } else { span(a, .up, trunk, from); span(b - 1, .down, trunk, to) }
             }
@@ -159,7 +141,7 @@ struct GraphLayout {
                 let step = min(9, room / CGFloat(max(1, up + ends.count)))
                 return order.mapValues { GraphLayout.laneStart + CGFloat($0) * step }
             }
-            for (_, e) in drawn {
+            for e in edges {
                 let a = layerOf[e.from]!, b = layerOf[e.to]!, from = nodes[e.from]!, to = nodes[e.to]!
                 let out = CGPoint(x: from.maxX, y: from.midY), end = CGPoint(x: to.minX, y: to.midY)
                 let x = from.maxX + at[a][b == a + 1 ? lane(e) : .up]!

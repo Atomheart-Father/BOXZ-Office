@@ -101,18 +101,35 @@ def waiting_on(conn, work_ref):
         " SELECT ref FROM pred", (work_ref,))}
 
 
-def not_done_after_all(conn, ref, actor):
+def end_waits(conn, ids, now):
+    """These waits are over. Work that was finished before has given its result to who waited for it: that wait becomes
+    a link to it, or goes where the two are linked already."""
+    conn.execute(
+        "UPDATE work_relations SET (relation, removed_at)=(SELECT CASE WHEN given THEN 'based_on' ELSE 'waits_for' END,"
+        "  CASE WHEN given THEN (SELECT max(said.acted_at) FROM work_relations said WHERE said.work_ref=work_relations.work_ref"
+        "   AND said.target_work_ref=work_relations.target_work_ref AND said.relation='based_on' AND said.removed_at IS NULL) ELSE ? END"
+        "  FROM (SELECT state=? OR epoch>1 AS given FROM work WHERE work_ref=work_relations.target_work_ref))"
+        " WHERE id IN (SELECT value FROM json_each(?))", (now, WORK_DONE, json.dumps(list(ids))))
+
+
+def _waits(conn, work_ref, on):
+    return [row[0] for row in conn.execute("SELECT id FROM work_relations WHERE work_ref=? AND relation='waits_for' AND removed_at IS NULL"
+                                           " AND target_work_ref IN (SELECT value FROM json_each(?))", (work_ref, json.dumps(list(on))))]
+
+
+def not_done_after_all(conn, ref, actor, now):
     """A finished Work is opened again, for another round or for a review. Whoever else waited for it has the result
     they waited for: that wait becomes a link to it. Whoever opens it is not through with it, so their own Work
-    that waited keeps waiting. Returns those."""
-    mine, held = principals(conn, actor) if actor else (), []
+    that waited keeps waiting, and one that is done waits for it again if it goes another round. Returns the open ones."""
+    mine, held, over = principals(conn, actor) if actor else (), [], []
     for edge in conn.execute(
             "SELECT r.id, w.work_ref, w.assignee_ref, w.state FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
             " WHERE r.target_work_ref=? AND r.relation='waits_for' AND r.removed_at IS NULL ORDER BY r.id", (ref,)).fetchall():
         if edge["assignee_ref"] not in mine:
-            conn.execute("UPDATE work_relations SET relation='based_on' WHERE id=?", (edge["id"],))
+            over.append(edge["id"])
         elif edge["state"] in (WORK_PLANNED, WORK_ACTIVE):
             held.append(edge["work_ref"])
+    end_waits(conn, over, now)
     return held
 
 
@@ -123,12 +140,10 @@ def next_round(conn, row, ask, actor, now, act_key, *, scheduled=False, **sets):
     A scheduled round is only put down: the clock opens it, so nobody is at it and nobody waits for it.
     Returns what the receipt says of the new round."""
     ref, number = row["work_ref"], row["epoch"] + 1
-    held = not_done_after_all(conn, ref, None if scheduled else actor)
+    held = not_done_after_all(conn, ref, None if scheduled else actor, now)
     waits = _open_dependencies(conn, [ref]).get(ref) or []
     circle = waiting_on(conn, ref).intersection(waits)
-    for other in circle:
-        conn.execute("UPDATE work_relations SET removed_at=? WHERE work_ref=? AND target_work_ref=? AND relation='waits_for'"
-                     " AND removed_at IS NULL", (now, ref, other))
+    end_waits(conn, _waits(conn, ref, circle), now)
     state = WORK_PLANNED if scheduled else WORK_ACTIVE
     if not scheduled:
         conn.execute("DELETE FROM meta WHERE k=?", ("work.once:" + ref,))       # Of the worker that did an earlier round.
@@ -153,10 +168,7 @@ def round_ask(conn, work_ref):
 def stop_waiting(conn, work_ref, now):
     """Delivered or accepted while still waiting for other Work: those waits are over. Returns what it waited for."""
     open_waits = _open_dependencies(conn, [work_ref]).get(work_ref) or []
-    if open_waits:      # Only the unfinished ones: a finished one stays on record as waited for.
-        conn.execute("UPDATE work_relations SET removed_at=? WHERE work_ref=? AND relation='waits_for'"
-                     " AND removed_at IS NULL AND target_work_ref IN (%s)" % ",".join("?" * len(open_waits)),
-                     (now, work_ref, *open_waits))
+    end_waits(conn, _waits(conn, work_ref, open_waits), now)        # Only the unfinished ones: a finished one stays on record as waited for.
     return open_waits
 
 

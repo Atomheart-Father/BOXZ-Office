@@ -660,9 +660,8 @@ class MailOperations:
                                                  if "accepted_channel" in r.keys() else None),
                             "system": r["from_actor"] == self.SYSTEM_MAIL_SENDER,
                             "system_kind": self._system_kind(r),
-                            # The App opens the Work from the letter. A session reads the ID in the subject.
-                            **({"work_ref": self._notice_work_ref(r["meta_json"])}
-                               if actor == operator and self._system_kind(r) else {})})
+                            # The App names the Work and opens it from the letter. A session reads the ID in the subject.
+                            **(self._notice_work(conn, actor, r["meta_json"]) if actor == operator and self._system_kind(r) else {})})
             result = {"ok": True, "box": box, "count": count if paged else len(rows), "letters": out}
             if with_waiting_count and not archived_only:
                 result["waiting_count"] = self._inbox_waiting_count(conn, box)
@@ -747,6 +746,14 @@ class MailOperations:
                      " updated_at=? WHERE letter_id=? AND box=?",
                      (bool(keep_open), bool(keep_open), now, reply_to, box))
         return {"reply_to": reply_to, "original": "kept_open" if keep_open else "filed"}
+
+    def _notice_work(self, conn, actor, raw):
+        """Which Work one of Office's letters is about and, where this person may read it, what it is called."""
+        ref = self._notice_work_ref(raw)
+        from work_business import _may_read
+        named = ref and _may_read(conn, actor, ref, lambda project: self._can_manage_project(conn, actor, project))
+        row = conn.execute("SELECT objective FROM work WHERE work_ref=?", (ref,)).fetchone() if named else None
+        return {"work_ref": ref, **({"work_objective": row[0][:300]} if row else {})}
 
     @staticmethod
     def _notice_work_ref(raw):

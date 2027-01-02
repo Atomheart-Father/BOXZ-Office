@@ -473,7 +473,7 @@ private struct SmallWork: View {
 
     var body: some View {
         let open = desk.endedSmallOpen == parent
-        let ended = rows.filter { $0.state == .done || $0.state == .cancelled }, left = rows.filter { $0.state != .done && $0.state != .cancelled }
+        let ended = rows.filter(\.state.ended), left = rows.filter { !$0.state.ended }
         VStack(alignment: .leading, spacing: 0) {
             ForEach(left) { row in WorkLine(row: row, trailing: row.stateName) { desk.openWork(row.ref) } }
             if !ended.isEmpty {
@@ -645,7 +645,8 @@ struct WorkDetailView: View {
     @ViewBuilder private var details: some View {
         let w = detail.row
         Labelled(label: tr("状态", "State")) {
-            HStack(spacing: 8) { WorkMark(state: w.shown); Text(w.stateName).font(Theme.Font.status).foregroundStyle(w.trouble == nil ? Theme.ink : Theme.bad) }
+            HStack(spacing: 8) { WorkMark(state: w.shown); Text(w.stateName).font(Theme.Font.status).foregroundStyle(w.trouble == nil ? Theme.ink : Theme.bad)
+                if let left = w.stepsLeft { Text(left).font(Theme.Font.f14).foregroundStyle(Theme.ink2) } }
         }
         if let round = w.round, !detail.roundTask.isEmpty, detail.rounds.last?.cancelled != true {
             Labelled(label: tr("第 \(round) 轮", "Round \(round)")) {
@@ -750,7 +751,7 @@ struct WorkDetailView: View {
         }
     }
 
-    /// 接续：我指向谁（等待 / 依据 / …）+ 谁指向我（谁在等我）。一条都没有就不占地方；后端没给 = 未知，要写出来。点一行打开那一件。
+    /// 我从哪件来的 + 后来有了哪件（大 Work 之间一对一条）+ 谁在等我。一条都没有就不占地方；后端没给 = 未知，要写出来。点一行打开那一件。
     @ViewBuilder private var relationsSection: some View {
         // 下属协作件已在「协作」页签里。
         // 等待：还在等的写在最上面了，等完了的不再列。
@@ -780,7 +781,8 @@ struct WorkDetailView: View {
                     Text(WorkRefButton.short(r.target, in: detail.row.projectRef)).font(Theme.Font.mono).foregroundStyle(Theme.ink2).fixedSize()
                     VStack(alignment: .leading, spacing: 3) {
                         Text(named(r.objective)).font(Theme.Font.f14).lineSpacing(2).lineLimit(2)
-                        if !r.note.isEmpty { Text(r.note).font(Theme.Font.meta).foregroundStyle(Theme.ink3) }
+                        let more = !r.note.isEmpty ? r.note : r.links > 1 ? tr("用到 \(r.links) 处", "Used in \(r.links) places") : ""
+                        if !more.isEmpty { Text(more).font(Theme.Font.meta).foregroundStyle(Theme.ink3) }
                     }
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 }
@@ -790,14 +792,14 @@ struct WorkDetailView: View {
         }
         .buttonStyle(.plain).focusRing().help(r.objective)
     }
-    /// 来历：依据 / 修改的那件，又依据 / 修改了谁，一层层缩进列在它下面（用页上已经读到的详情往上走；没读到的就停在那一件）。
+    /// 来历：来源的那件，又是从谁来的，一层层缩进列在它下面（用页上已经读到的详情往上走；没读到的就停在那一件）。
     private func sources(of relation: WorkRelation) -> [(depth: Int, relation: WorkRelation)] {
         var out: [(depth: Int, relation: WorkRelation)] = []
         var seen = Set([detail.row.ref] + (detail.relations ?? []).map(\.target))
         func walk(_ r: WorkRelation, _ depth: Int) {
-            guard WorkEdge.Kind(rawValue: r.kind) != nil else { return }
+            guard r.kind == WorkEdge.kind else { return }
             for up in desk.workDetails[r.target]?.value?.relations ?? []
-            where WorkEdge.Kind(rawValue: up.kind) != nil && seen.insert(up.target).inserted {
+            where up.kind == WorkEdge.kind && seen.insert(up.target).inserted {
                 out.append((depth, up))
                 walk(up, depth + 1)
             }

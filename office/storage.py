@@ -710,6 +710,23 @@ def _told_per_session(conn):
     conn.execute("DELETE FROM binding_state WHERE key IN ('documents', 'open_work', 'open_work_list', 'shared_tools')")
 
 
+def _one_kind_of_link(conn):
+    """That one Work uses another was written in three ways: as based_on, as modifies, and for a step as an ID among its
+    materials. Now it is based_on for all. Materials that only name a Work become that link and keep their note."""
+    conn.execute("UPDATE work_relations SET relation='based_on' WHERE relation='modifies'")
+    plain = (" FROM inputs i JOIN work w ON w.work_ref=i.ref WHERE i.removed_at IS NULL AND i.sub_ref IS NULL AND i.exact_version=''"
+             " AND i.ref<>i.work_ref")
+    conn.execute("INSERT INTO work_relations(work_ref, target_work_ref, relation, note, actor, acted_at, act_key)"
+                 " SELECT i.work_ref, i.ref, 'based_on', i.note, i.recorded_by, i.acted_at, 'link:' || i.seq" + plain +
+                 " AND NOT EXISTS (SELECT 1 FROM work_relations r WHERE r.work_ref=i.work_ref AND r.target_work_ref=i.ref"
+                 "  AND r.relation='based_on' AND r.removed_at IS NULL)")
+    conn.execute("UPDATE inputs SET removed_at=acted_at WHERE seq IN (SELECT i.seq" + plain + ")")
+    # Written down twice, in two of those ways or as two materials: the first one stays.
+    conn.execute("UPDATE work_relations SET removed_at=acted_at WHERE relation='based_on' AND removed_at IS NULL AND EXISTS (SELECT 1"
+                 " FROM work_relations r WHERE r.work_ref=work_relations.work_ref AND r.target_work_ref=work_relations.target_work_ref"
+                 "  AND r.relation='based_on' AND r.removed_at IS NULL AND r.id<work_relations.id)")
+
+
 def _schema_definitions_match(conn):
     """Require Office's columns and indexes. A column added by an upgrade sits in another place, so tables compare by column."""
     query = "SELECT name,type,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL"
@@ -935,6 +952,7 @@ class Storage:
                     if column == "manager":
                         _managers_from_grants(conn)
             _told_per_session(conn)
+            _one_kind_of_link(conn)
             conn.commit()
             for definition in _DERIVED_INDEXES.values():
                 conn.execute(definition)

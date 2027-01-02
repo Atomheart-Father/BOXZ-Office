@@ -97,7 +97,7 @@ struct WorkMap<Card: View>: View, Equatable {
                            focus: hovered ?? open, open: open, picked: picked, models: models)
                     .accessibilityChildren {
                         ForEach(scale < Self.cardFrom ? nodes : [], id: \.row.ref) { f in
-                            Button(f.row.ref + " · " + f.row.objective + " · " + f.row.stateName) { choose(f.row.ref) }
+                            Button([f.row.ref, f.row.objective, f.row.stateName, f.row.stepsLeft].compactMap(\.self).joined(separator: " · ")) { choose(f.row.ref) }
                         }
                     }
                 if scale >= Self.cardFrom {
@@ -170,8 +170,8 @@ struct WorkMap<Card: View>: View, Equatable {
     private func bar(_ scale: CGFloat) -> some View {
         HStack(alignment: .top, spacing: 22) {
             FlowLayout(spacing: 16, rowSpacing: 6) {                    // 窄了就换行
-                EdgeLegend()
-                if scale < Self.cardFrom { ChipLegend() }
+                if !layout.lines.isEmpty { EdgeLegend() }
+                if scale < Self.cardFrom { ChipLegend(more: nodes.contains { $0.row.openSteps > 0 }) }
             }
             .padding(.top, 5).frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: -Theme.Line.hair) {
@@ -186,7 +186,7 @@ struct WorkMap<Card: View>: View, Equatable {
 }
 
 /// 连线和缩小后的小块一次画完：几百件也只是一张画，缩放、拖动时不用逐件重排。
-/// 小块 = 编号，放得下再加标题。实心 = 进行中，红框 = 待审核，虚框 = 计划中，淡框 = 已结束。
+/// 小块 = 编号，放得下再加标题。实心 = 进行中，红框 = 待审核，虚框 = 计划中，淡框 = 已结束，淡框左边一道黑 = 做完后又加的小 Work 还没结束。
 /// 鼠标停在哪件上（或打开了哪件），它自己的来源和后续就加粗，合在一起的线也分得清。
 private struct MapDrawing: View {
     let layout: GraphLayout
@@ -211,15 +211,11 @@ private struct MapDrawing: View {
     private func at(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * scale - offset.x, y: p.y * scale - offset.y) }
 
     private func lines(_ ctx: GraphicsContext) {
-        func style(_ kind: WorkEdge.Kind, _ width: CGFloat) -> StrokeStyle {
-            StrokeStyle(lineWidth: width, lineJoin: .miter, dash: Self.dash(kind).map { max(2, $0 * min(1, scale * 1.5)) })
-        }
+        func style(_ width: CGFloat) -> StrokeStyle { StrokeStyle(lineWidth: width, lineJoin: .miter) }
         let color = scale < WorkMap<EmptyView>.titleFrom ? Theme.wire : Theme.ink2
-        for kind in [WorkEdge.Kind.basedOn, .modifies] {
-            ctx.stroke(Path { p in for (a, b) in layout.lines[kind] ?? [] { p.move(to: at(a)); p.addLine(to: at(b)) } }, with: .color(color), style: style(kind, Theme.Line.hair))
-            let near = layout.routes.filter { $0.edge.kind == kind && focus != nil && ($0.edge.from == focus || $0.edge.to == focus) }
-            if !near.isEmpty { ctx.stroke(Path { p in for r in near { p.addLines(r.points.map(at)) } }, with: .color(Theme.ink), style: style(kind, 2)) }
-        }
+        ctx.stroke(Path { p in for (a, b) in layout.lines { p.move(to: at(a)); p.addLine(to: at(b)) } }, with: .color(color), style: style(Theme.Line.hair))
+        let near = layout.routes.filter { focus != nil && ($0.edge.from == focus || $0.edge.to == focus) }
+        if !near.isEmpty { ctx.stroke(Path { p in for r in near { p.addLines(r.points.map(at)) } }, with: .color(Theme.ink), style: style(2)) }
         let a = max(3.5, 9 * scale)
         ctx.fill(Path { p in
             for ref in Set(layout.routes.map(\.edge.to)) {                // 同一件收几条线，箭头只画一个
@@ -228,7 +224,6 @@ private struct MapDrawing: View {
             }
         }, with: .color(Theme.ink2))
     }
-    static func dash(_ k: WorkEdge.Kind) -> [CGFloat] { k == .basedOn ? [] : [6, 4] }
 
     /// 同一种样子的小块一笔画完框和底，再逐件写字。
     private func chips(_ nodes: [NodeFacts], _ ctx: GraphicsContext) {
@@ -245,6 +240,7 @@ private struct MapDrawing: View {
             let look = ChipLook(same[0].row.state), boxes = same.map(box)
             ctx.fill(Path { $0.addRects(boxes) }, with: .color(look.fill))
             frames(boxes, look.border, look.line)
+            ctx.fill(Path { p in for (f, box) in zip(same, boxes) where f.row.openSteps > 0 { p.addRect(ChipLook.more(box)) } }, with: .color(Theme.ink))
             let color = look.text.resolve(in: ctx.environment).cgColor
             ctx.withCGContext { cg in
                 for (f, box) in zip(same, boxes) { name(f, box, color, cg) }
@@ -257,7 +253,7 @@ private struct MapDrawing: View {
     private func name(_ f: NodeFacts, _ box: CGRect, _ color: CGColor, _ cg: CGContext) {
         let label = String(f.row.ref[(f.row.ref.lastIndex(of: "/").map(f.row.ref.index(after:)) ?? f.row.ref.startIndex)...])
         if scale >= WorkMap<EmptyView>.titleFrom {
-            let inner = box.insetBy(dx: 5, dy: 3)
+            let inner = CGRect(x: box.minX + (f.row.openSteps > 0 ? 8 : 5), y: box.minY + 3, width: box.width - (f.row.openSteps > 0 ? 13 : 10), height: box.height - 6)
             cg.setFillColor(color.copy(alpha: color.alpha * 0.75) ?? color)
             text.label(label, size: 9, at: inner.origin, centered: false, in: cg)
             cg.setFillColor(color)
@@ -272,6 +268,7 @@ private struct MapDrawing: View {
 private struct ChipLook {
     var fill: Color = Theme.paper, text: Color = Theme.ink2, border: Color = Theme.wire, dash: [CGFloat] = [], thick = false
     var line: StrokeStyle { StrokeStyle(lineWidth: thick ? 1.5 : Theme.Line.hair, dash: dash) }
+    static func more(_ box: CGRect) -> CGRect { CGRect(x: box.minX, y: box.minY, width: 3, height: box.height) }
     init(_ state: WorkState) {
         switch state {
         case .active: fill = Theme.ink; text = Theme.paper; border = Theme.ink
@@ -284,6 +281,7 @@ private struct ChipLook {
 }
 
 private struct ChipLegend: View {
+    let more: Bool                                                  // 有这样的才列
     var body: some View {
         ForEach([WorkState.active, .submitted, .planned, .done, .cancelled], id: \.number) { state in
             let look = ChipLook(state)
@@ -291,6 +289,13 @@ private struct ChipLegend: View {
                 Rectangle().fill(look.fill).frame(width: 16, height: 10)
                     .overlay(Rectangle().strokeBorder(look.border, style: look.line))
                 Text(state.displayName).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+            }.fixedSize()
+        }
+        if more {
+            HStack(spacing: 6) {
+                Rectangle().fill(Theme.paper).frame(width: 16, height: 10).overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
+                    .overlay(alignment: .leading) { Rectangle().fill(Theme.ink).frame(width: 3) }
+                Text(tr("已交付，还剩小 Work", "Done, small Work left")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
             }.fixedSize()
         }
     }
@@ -301,7 +306,7 @@ private struct MapTip: View {
     let facts: NodeFacts
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(facts.row.ref + " · " + facts.row.stateName).font(Theme.Font.mark).foregroundStyle(Theme.ink3)
+            Text([facts.row.ref, facts.row.stateName, facts.row.stepsLeft].compactMap(\.self).joined(separator: " · ")).font(Theme.Font.mark).foregroundStyle(Theme.ink3)
             Text(facts.row.objective).font(Theme.Font.f14Bold).lineLimit(3).frame(width: 260, alignment: .leading).fixedSize(horizontal: false, vertical: true)
         }
         .tipBox()
@@ -344,12 +349,10 @@ private struct MapButton: View {
 
 private struct EdgeLegend: View {
     var body: some View {
-        ForEach([WorkEdge.Kind.basedOn, .modifies], id: \.rawValue) { k in
-            HStack(spacing: 9) {
-                Path { p in p.move(to: CGPoint(x: 0, y: 6)); p.addLine(to: CGPoint(x: 30, y: 6)) }
-                    .stroke(Theme.ink2, style: StrokeStyle(lineWidth: Theme.Line.outline, dash: MapDrawing.dash(k))).frame(width: 30, height: 12)
-                Text(k == .basedOn ? tr("依据（来源 → 后续）", "Based on (source → follow-up)") : tr("修改", "Modifies")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-            }.fixedSize()
-        }
+        HStack(spacing: 9) {
+            Path { p in p.move(to: CGPoint(x: 0, y: 6)); p.addLine(to: CGPoint(x: 30, y: 6)) }
+                .stroke(Theme.ink2, style: StrokeStyle(lineWidth: Theme.Line.outline)).frame(width: 30, height: 12)
+            Text(tr("来源 → 后续", "Source → follow-up")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+        }.fixedSize()
     }
 }

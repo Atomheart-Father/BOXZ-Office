@@ -23,7 +23,7 @@ class Node:
     end: int
     children: dict | list | None = None   # The nodes of a collection, by key or in order.
     column: int | None = None             # Where the keys of a block mapping stand; None inside { }.
-    after: int = 0                        # Right after the colon of its key.
+    after: int = 0                        # Right after the colon of its key, or after a key in { } that has none.
 
 
 def _shape(pattern, flags=0):
@@ -96,6 +96,8 @@ def put(text, node, keys, value):
     written = json.dumps(value, ensure_ascii=False)
     if old is not None:
         gap = text[old.after:old.start] or " "
+        if text[old.after - 1] != ":":  # `{name}`: a key that stands alone.
+            gap = ":" + gap
         if node.column is not None and "\n" in gap:  # It stood below its key; one value goes beside it.
             gap, written = " ", written + gap[:gap.rindex("\n")]
         return text[:old.after] + gap + written + text[old.end:]
@@ -187,8 +189,9 @@ class _Reader:
                 key = self.word(self.text[child.start:child.end])
                 if key in node.children or "\n" in key and self.text[child.start] not in "\"'":
                     raise self.error(at)
-                child, after = Node(None, child.end, child.end), at + 1
-                if self.text[at:after] == ":":
+                child, after = Node(None, child.end, child.end), child.end
+                if self.text[at:at + 1] == ":":
+                    after = at + 1
                     child, at = Node(None, after, after), self.skip(after)
                     if self.text[at:at + 1] not in (",", "}"):
                         child = self.flow(at) if self.text[at:at + 1] in ("{", "[") else self.scalar(at)

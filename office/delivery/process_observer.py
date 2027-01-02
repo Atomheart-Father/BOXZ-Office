@@ -13,12 +13,18 @@ QUIET_CPU = 0.0075
 START_SECONDS = 10.0
 
 
+def _ps(*args):
+    """What `ps` prints. Its dates follow the system language; here they are read and compared as English."""
+    return subprocess.run(['/bin/ps', *args], capture_output=True, text=True, timeout=3,
+                          env={**os.environ, 'LC_ALL': 'C'})
+
+
 def snapshot():
     try:
-        output = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,lstart=,time=,state=,comm='],
-                                capture_output=True, text=True, check=True, timeout=3).stdout
+        listed = _ps('-axo', 'pid=,ppid=,lstart=,time=,state=,comm=')
+        listed.check_returncode()
         result = {}
-        for line in output.splitlines():
+        for line in listed.stdout.splitlines():
             parts = line.split(None, 9)
             if len(parts) != 10:
                 return None
@@ -39,8 +45,7 @@ def births(pids):
     if not pids:
         return {}
     try:
-        lines = subprocess.run(['/bin/ps', '-p', ','.join(map(str, pids)), '-o', 'pid=,lstart='],
-                               capture_output=True, text=True, timeout=3).stdout.splitlines()
+        lines = _ps('-p', ','.join(map(str, pids)), '-o', 'pid=,lstart=').stdout.splitlines()
         return {int(line.split()[0]): ' '.join(line.split()[1:]) for line in lines if line.strip()}
     except (OSError, subprocess.SubprocessError, ValueError):
         return None

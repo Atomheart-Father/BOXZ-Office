@@ -29,8 +29,6 @@ const LIMIT = I("每页条数。", "Page size.", { minimum: 1, maximum: 200 });
 const OPERATION_REF = S("可选的唯一编号。没收到结果时，用同一编号重试不会办两次。",
 	"Optional unique ID. If the answer was lost, repeating the call with the same ID cannot act twice.");
 const RESOURCE = object({ resource: STRING, version: STRING, sub: STRING, note: STRING }, ["resource"]);
-const LINK = object({ work: STRING, note: STRING,
-	relation: { type: "string", enum: ["based_on", "modifies", "related"] } }, ["work"]);
 
 export const OFFICE_TOOLS = [
 	read("office_whoami", "office.context",
@@ -50,8 +48,8 @@ export const OFFICE_TOOLS = [
 		"在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。审核不另记一件，填 reviewer。同样的活再做一次不新建：在原来那件上再来一轮，要定时做就给它设 recurrence。",
 		"Add to the to-do list you share with the user a job that has several steps, hands something over, must wait, or is for someone else. A new thing they want is a big Work; what is done for it (a test, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A review is no Work of its own: name a reviewer. The same job done again is no new Work but another round of the one it has; for rounds by the clock, give that one a recurrence.", {
 			project_ref: S("管多个项目时填，如 prj-1。", "Needed only if you manage several projects, e.g. prj-1."),
-			parent_work_ref: S("这是为哪件大 Work 做的，填它的编号，做完的也行；不记得就先用 office_work_list(query) 找。用户要的新事填 new。派给别人时，回执回到那里。",
-				"The big Work this is for, by ID, even a finished one; look it up with office_work_list(query) if unsure. new for a new thing they want. If someone else does it, the receipt goes there."),
+			parent_work_ref: S("这是为哪件大 Work 做的，填它的编号，做完的也行；不记得就先用 office_work_list(query) 找。用户要的新事填 new，接着做过的哪件来的，把那件写进 references。派给别人时，回执回到那里。",
+				"The big Work this is for, by ID, even a finished one; look it up with office_work_list(query) if unsure. new for a new thing they want; if it follows from earlier Work, name that in references. If someone else does it, the receipt goes there."),
 			objective: S("用户的原话，让他一眼认出。派给助手时写要做的事。",
 				"The user's own words, so they recognise it. For a helper, the job to do."),
 			assignee: S("谁来做。不填就是自己；temporary 是临时工，用户在 App 里设了才有；要换别的宿主就写 temporary codex，后面可加模型和思考强度（查某个 Git 版本时加引用 git:<完整 SHA>）；交给别人填员工或只有一人在岗的岗位。",
@@ -65,8 +63,8 @@ export const OFFICE_TOOLS = [
 			result: S("已经做完才来记的：写做成了什么、文件在哪，直接记成已完成，填了 reviewer 就送审，不用再交付。没做完的、派给别人的不填。",
 				"For a job you have already finished: what came of it, and where any file is. It is recorded as done, or goes to the reviewer you name, with nothing left to deliver. Leave it out if the job is unfinished or someone else's."),
 			acceptance: S("怎样算做好。容易理解不一致时给个检查办法。", "What a usable result looks like, with a check if it could be read differently."),
-			references: A({ anyOf: [STRING, RESOURCE, LINK] }, "参考资料的位置，或 {resource, version?, sub?, note?}。大 Work 和别的大 Work 有关系写 {work, relation?}：用到它的成果填 based_on，改写它填 modifies，只是相关不填；小 Work 不写。",
-				"Materials: a location, or {resource, version?, sub?, note?}. A big Work also names another big Work it has to do with: {work, relation?}, based_on to use its result, modifies to change it, neither if only related."),
+			references: A({ anyOf: [STRING, RESOURCE] }, "用到的东西：文件或网址的位置，别的 Work 就写编号（如 prj-1/W3）：接着它做的、用到它成果的都写上，成果会一起给做的人，用户在图上看得到这件是从哪来的。要加说明写 {resource, note}。",
+				"What this builds on: where a file or page is, or another Work by its ID, e.g. prj-1/W3, if this follows from it or uses its result. Whoever does the job gets that result, and the user sees on the map where this came from. {resource, note} says more."),
 			project_folder: S("项目有多个项目文件夹时选一个，填名字，如 repo/app。", "Which project folder to deliver to if the project has several; a name such as repo/app."),
 			operation_ref: OPERATION_REF,
 		}, ["objective", "parent_work_ref"]),
@@ -89,11 +87,11 @@ export const OFFICE_TOOLS = [
 			reviewer: S("reviewer：审核人或 none。", "reviewer: a reviewer or none."),
 			objective: S("edit：新目标。", "edit: the new goal."),
 			acceptance: S("edit：新的验收要求。", "edit: the new acceptance."),
-			add: A({ anyOf: [STRING, RESOURCE, LINK] }, "references：要加的，写法同 office_work_create 的 references。",
+			add: A({ anyOf: [STRING, RESOURCE] }, "references：要加的，写法同 office_work_create 的 references。",
 				"references: what to add, written as references in office_work_create."),
-			remove: A({ anyOf: [RESOURCE, LINK, object({ relation_id: { type: "integer", minimum: 1 } }, ["relation_id"])] },
-				"references：按 office_work_get 给的值移除：{resource}、{work, relation} 或 {relation_id}。",
-				"references: remove by {resource}, {work, relation} or {relation_id}, as office_work_get shows them."),
+			remove: A({ anyOf: [STRING, RESOURCE, object({ relation_id: { type: "integer", minimum: 1 } }, ["relation_id"])] },
+				"references：要移除的，写法同 add；一段关系也可以写 {relation_id}。",
+				"references: what to remove, written as in add, or {relation_id} for one link."),
 			note: S("again：这一轮要做什么，必填。wait、continue、cancel：原因或说明。", "again: what to do this time, required. wait, continue, cancel: why."),
 			on: S("wait：现在在等什么：人、资料，或 Work 编号，如 prj-1/W17（它做完就自动不等了）。", "wait: what for: a person, a material, or a Work ID such as prj-1/W17 (ends by itself when that is done)."),
 		}, ["work_ref", "action"]),
@@ -363,8 +361,8 @@ const IF_MANAGER = [
 	"If you are a manager in Office: record a job that has several steps, hands something over, must wait or is for someone else with office_work_create first.",
 ];
 const WORKFLOW = [
-	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以这几种要记：有好几步的，要交出东西的（报告、脚本、改产品），要等的，交给别人的。提问、聊天、问你看法、回一条、改一句、顺手改一下，都不用记；接连很多条的，整串记一件就够。%k1. 动手前用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、安装、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。做完了才想到该记的，带 result 记一次就行。2. 再动手。用户说以后都照这个来的方案、规矩：存成项目里的文件，再用 office_project_document 加进项目文档，接手的会话才看得到。你写出来的、看到的这类文件也加。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。同样的活再做一次、只是这次内容不同（再跑一局、再改一版、下一批），不另建，在原来那件上再来一轮：自己接着做的，交付时用 next_round 写下一轮做什么；要别人再做的，用 office_work_update action=again。设计、代码、判断自己做，整套回归交常驻助理。要别人审的，在做它的那件上填 reviewer，不另建一件；退回的在原单上改。",
-	"Work is the to-do list you share with the user, who watches it in the App. What is not on it is lost to them and the next session. Questions, chat, opinions, a reply, a rewording and a quick touch need no Work, or one for the whole run. Every other job does: several steps, something to hand over (report, script, product change), waiting, someone else's. %k1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, install, fix or later change goes under the big Work it serves, even a finished one; office_work_list(query) finds it. new: a new thing they want; planned=true: what must wait. Already done: record it once, with result. 2. Do it. Save a plan or rules for all later work as a file and list it with office_project_document. %h3. Finish with office_work_publish(work_ref, note, final=true), then take what is ready. The same job again (next run, version, batch) is another round, not a new Work: your own, next_round in that call; someone else's, office_work_update action=again. Keep design, code and judgement. Full regression goes to a standing assistant. For review, name a reviewer on that Work.",
+	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以这几种要记：有好几步的，要交出东西的（报告、脚本、改产品），要等的，交给别人的。提问、聊天、问你看法、回一条、改一句、顺手改一下，都不用记；接连很多条的，整串记一件就够。%k1. 动手前用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、安装、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new，接着哪件来的就写进 references。要以后做的加 planned=true。做完了才想到该记的，带 result 记一次就行。2. 再动手。用户说以后都照这个来的方案、规矩：存成项目里的文件，再用 office_project_document 加进项目文档，接手的会话才看得到。你写出来的、看到的这类文件也加。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。同样的活再做一次、只是这次内容不同（再跑一局、再改一版、下一批），不另建，在原来那件上再来一轮：自己接着做的，交付时用 next_round 写下一轮做什么；要别人再做的，用 office_work_update action=again。设计、代码、判断自己做，整套回归交常驻助理。要别人审的，在做它的那件上填 reviewer，不另建一件；退回的在原单上改。",
+	"Work is the to-do list you share with the user, who watches it in the App. What is not on it is lost to them and the next session. Questions, chat, opinions, a reply, a rewording and a quick touch need no Work, or one for the whole run. Every other job does: several steps, something to hand over (report, script, product change), waiting, someone else's. %k1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, install, fix or later change goes under the big Work it serves, even a finished one; office_work_list(query) finds it. new: a new thing they want, its source Work in references. planned=true: what must wait. Already done: record it once, with result. 2. Do it. Save a plan or rules for all later work as a file and list it with office_project_document. %h3. Finish with office_work_publish(work_ref, note, final=true), then take what is ready. The same job again (next run, version, batch) is another round, not a new Work: your own, next_round in that call; someone else's, office_work_update action=again. Keep design, code and judgement. Full regression goes to a standing assistant. For review, name a reviewer on that Work.",
 ];
 
 // Rules come along with new Work, but what is done without one is held to them too. Said only when the position has any.
@@ -388,7 +386,7 @@ const workflow = (idx, model, ownMail, rules) => WORKFLOW[idx].replace("%k", () 
 	? HELP[idx].replace("%m", () => model).replace("%r", () => (ownMail ? OWN_MAIL : RESULT)[idx]) : "");
 
 // What other sessions made and this one can use. Named here, explained in the Skill. Claude keeps 2,048 characters of all this.
-const SHARED = ["\n这台 Mac 上还有共享工具：%s。要用它们，或用户想让别的会话、别的项目也能用你做的东西，先看 office-shared-tools 这个 Skill。", "\nThis Mac also has shared tools: %s. To use one, or to let other sessions or projects use yours, read the office-shared-tools Skill first."];
+const SHARED = ["\n这台 Mac 上还有共享工具：%s。要用它们，或用户想让别的会话、别的项目也能用你做的东西，先看 office-shared-tools 这个 Skill。", "\nThis Mac also has shared tools: %s. To use one or share yours, read the office-shared-tools Skill first."];
 const NAMES_LIMIT = 75;
 
 function sharedTools(idx, names) {

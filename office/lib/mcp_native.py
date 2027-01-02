@@ -664,9 +664,10 @@ def _dsh_patch_entry(target, name, updates):
         text += ("\n" if text and not text.endswith("\n") else "") + "- id: mcp-manager\n  config:\n    servers:\n"
         manager, _ = _dsh_manager(text)
     before = _object(_object(manager.value["config"]).get("servers"))
-    for keys, value in [([name, key], value) for key, value in updates.items()] if name in before else [([name], updates)]:
+    old = before.get(name)  # A name with nothing after it is a server still to be written.
+    for keys, value in [([name], updates)] if old is None else [([name, key], value) for key, value in updates.items()]:
         text = yaml_nodes.put(text, _dsh_manager(text)[0], ["config", "servers", *keys], value)
-    if _dsh_manager(text)[0].value["config"]["servers"] != {**before, name: {**before.get(name, {}), **updates}}:
+    if _dsh_manager(text)[0].value["config"]["servers"] != {**before, name: {**(old or {}), **updates}}:
         raise HostError("DSH configuration layout changed unexpectedly")
     target.parent.mkdir(parents=True, exist_ok=True)
     _atomic_config_write(target, text.encode())

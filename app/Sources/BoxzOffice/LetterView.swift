@@ -15,6 +15,10 @@ struct LetterLine: View {
     @State private var hover = false
     @State private var top = UUID()
     private var subject: String { letter.system ? PersonLabel.naming(letter.subject, holders: holders) : letter.subject }
+    /// 邮局说某件 Work 的信，第一行写那件叫什么，信上原来的标题（“待审核 Work：编号”）放到下一行。
+    private var work: String? {
+        letter.workObjective.map { let (title, rest) = WorkDetailView.headline($0); return PersonLabel.naming(title.isEmpty ? rest : title, holders: holders) }
+    }
 
     var body: some View {
         let status = status
@@ -22,7 +26,7 @@ struct LetterLine: View {
             HStack(alignment: .firstTextBaseline, spacing: 16) {
                 Button { expanded.toggle() } label: {
                     VStack(alignment: .leading, spacing: expanded ? 10 : 4) {
-                        Text(subject.isEmpty ? tr("无主题", "No subject") : subject)
+                        Text(work ?? (subject.isEmpty ? tr("无主题", "No subject") : subject))
                             .font(expanded ? Theme.Font.docTitle : Theme.Font.letterRow).tracking(expanded ? -0.3 : -0.1).lineSpacing(expanded ? 4 : 2)
                             .foregroundStyle(Theme.ink).lineLimit(expanded ? nil : 2).multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
@@ -71,6 +75,7 @@ struct LetterLine: View {
     }
 
     private var sender: String {
+        if work != nil { return letter.systemKind == "work.review_requested" ? letter.work ?? "" : subject }
         if letter.from == "postoffice" { return tr("邮局", "Office") }
         let label = PersonLabel.resolve(letter.from, holders: holders, context: .person)
         return holders[letter.from]?.isEmpty == false || label.fullID == nil ? label.title : label.title + " " + letter.from.suffix(4)
@@ -81,7 +86,7 @@ struct LetterLine: View {
         let asks = letter.system ? tr("待处理", "Needs action") : tr("待回复", "Needs reply")
         if canReply {
             if letter.awaitsReview { return (tr("待审核", "Awaiting review"), Square(tone: Theme.red)) }
-            guard letter.needsReply else { return (nil, nil) }
+            guard letter.needsReply else { return (letter.reviewSettled ? tr("已结清", "Settled") : nil, nil) }
             // Your own box: you are reading it. Only a trouble letter you took over needs saying.
             return (letter.accepted == true ? tr("已接手", "Taken over") : asks, Square(tone: Theme.red))
         }
@@ -104,6 +109,7 @@ struct LetterLine: View {
     private var replies: Bool { letter.needsReply && !letter.system }
 
     private func reply() {
+        expanded = true         // 回信时看得到对方问的是什么
         desk.beginAction("reply:" + letter.id, .reply(to: letter.from, replyTo: letter.id), subject: letter.subject.hasPrefix("Re: ") ? letter.subject : "Re: " + letter.subject)
     }
 

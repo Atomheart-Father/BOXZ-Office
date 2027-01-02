@@ -264,7 +264,9 @@ private struct GraphNode: View {
                         } else {
                             Text(workAssigneeName(w, desk: desk)).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
                         }
-                        if facts.collaboratorCount > 0 {
+                        if let left = w.stepsLeft {
+                            Text(left).foregroundStyle(Theme.ink).layoutPriority(1)
+                        } else if facts.collaboratorCount > 0 {
                             Text(tr("协作 \(facts.collaboratorCount)", "Team \(facts.collaboratorCount)"))
                         }
                     }.font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(1)
@@ -277,7 +279,7 @@ private struct GraphNode: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).onHover { hover = $0 }.focusRing()
-            .accessibilityLabel(Text(w.ref + " · " + w.objective + " · " + w.stateName)).accessibilityAddTraits(picked && desk.comparing ? .isSelected : [])
+            .accessibilityLabel(Text([w.ref, w.objective, w.stateName, w.stepsLeft].compactMap(\.self).joined(separator: " · "))).accessibilityAddTraits(picked && desk.comparing ? .isSelected : [])
             if desk.comparing { Square(filled: picked, tone: Theme.ink).padding(9).allowsHitTesting(false) }
         }
         .opacity(dim ? 0.26 : 1)

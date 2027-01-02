@@ -19,14 +19,14 @@ from work_result import (ResultRefused, WRITE, change_set_of, may_read_work,
                          current_submission, current_submissions, responsible_people)
 from work_flow import (WORK_ACTIVE, WORK_SUBMITTED, WORK_DONE, WORK_CANCELLED,
                        _require_current_sub,
-                       _require_open, _bump, _is_holder, next_round, not_done_after_all, release_dependents, round_ask, waiting_on)
+                       _require_open, _bump, _is_holder, end_waits, next_round, not_done_after_all, release_dependents, round_ask, waiting_on)
 from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_dependencies, principals,
                            assignee_ready, can_replace_submission, can_review_submission,
                            runnable_work, same_submitter, same_submitter_many, small_under_way)
 
-#: 大 Work 之间的关系。归属（`belongs_to`）和等待（`waits_for`）存在同一张表里，但各有自己的入口：
-#: 归属写 `parent_work_ref`，等待用 wait / continue。
-LINKS = ("based_on", "modifies", "related")
+#: 一件 Work 接着哪件做、用到哪件的成果：`based_on`，图上画成来源 → 后续。`related` 是以前记的“只是相关”，不画。
+#: 归属（`belongs_to`）和等待（`waits_for`）存在同一张表里，但各有自己的入口：归属写 `parent_work_ref`，等待用 wait / continue。
+LINKS = ("based_on", "related")
 #: `assignee` 填它就交给临时工，`parent_work_ref` 填它就是一件新的大 Work。
 NEW_WORK = "new"
 #: 列表能筛的角色。`all` 是"我能看到的每一件"，逐项判权。
@@ -140,7 +140,7 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
     scopes = _scope_list(conn, prow, scope)
     state = WORK_PLANNED if planned else WORK_ACTIVE
     parent = _parent(conn, actor, parent_work_ref, manage)
-    refs, rels = _check_additions(conn, actor, [*(references or ()), *(relations or ())], manage, small=parent)
+    refs, rels = _check_additions(conn, actor, [*(references or ()), *(relations or ())], manage)
 
     now = now_text(now_ts)
     seq = conn.execute("SELECT COUNT(*) AS n FROM work WHERE project_ref=?",
@@ -205,23 +205,22 @@ def added_after_delivery(conn, step, big):
 
 
 def _readable_big(conn, actor, ref, may_read, field):
-    """给了小 Work 的编号，就算它那件大 Work。不可读与不存在给同一个回答，不泄露存在性。"""
+    """给了小 Work 的编号，就算它那件大 Work。"""
+    big = big_of(conn, _readable_work(conn, actor, ref, may_read, field))
+    return _readable_work(conn, actor, big, may_read, field)
+
+
+def _readable_work(conn, actor, ref, may_read, field):
+    """不可读与不存在给同一个回答，不泄露存在性。"""
     row = conn.execute("SELECT * FROM work WHERE work_ref=?", (ref,)).fetchone() if isinstance(ref, str) else None
-    big = big_of(conn, ref) if row is not None else None
-    if big is None or not all(may_read_work(conn, actor, _work_row(conn, one), management=may_read) for one in {ref, big}):
+    if row is None or not may_read_work(conn, actor, row, management=may_read):
         raise ResultRefused("not_found", "Work %r 不存在或你无权读取" % (ref,),
                             en="Work %r does not exist or is not readable" % (ref,), field=field)
-    return big
+    return ref
 
 
 def _parent(conn, actor, ref, may_read):
     return None if ref in (None, NEW_WORK) else _readable_big(conn, actor, ref, may_read, "parent_work_ref")
-
-
-def _small_has_no_links():
-    return ResultRefused("invalid_request", "小 Work 归在大 Work 下面，不另记关系。要用别的成果，把那件 Work 的编号直接写进 references，如 \"prj-1/W3\"",
-                         en="A small Work sits under its big Work and has no links of its own. To use another result, put"
-                            " that Work's ID in references as it is, e.g. \"prj-1/W3\"", field="relations", reason_code="small_work_has_no_links")
 
 
 def _move(conn, row, parent, actor, now, act_key):
@@ -236,15 +235,16 @@ def _move(conn, row, parent, actor, now, act_key):
                         (ref, parent is not None, ref)).fetchall()
     if [edge["target_work_ref"] for edge in live if edge["work_ref"] == ref] == ([parent] if parent else []):
         return False
-    for moved in dict.fromkeys((ref, *(edge["work_ref"] for edge in live))):
+    moving = list(dict.fromkeys((ref, *(edge["work_ref"] for edge in live))))
+    for moved in moving:
         conn.execute("UPDATE work_relations SET removed_at=? WHERE work_ref=? AND relation='belongs_to'"
                      " AND removed_at IS NULL", (now, moved))
         if parent:
             _insert_relation(conn, moved, {"work": parent, "relation": "belongs_to", "note": ""}, actor, now, act_key)
-    # A Work and its own step need no link. What else the moved Work was linked to stays as a record.
+    # A big Work does not come from its own steps. What the moved ones used stays, the new parent's result too.
     conn.execute("UPDATE work_relations SET removed_at=? WHERE removed_at IS NULL AND relation IN (SELECT value FROM json_each(?))"
-                 " AND ((work_ref=? AND target_work_ref=?) OR (work_ref=? AND target_work_ref=?))",
-                 (now, json.dumps(list(LINKS)), ref, parent, parent, ref))
+                 " AND work_ref=? AND target_work_ref IN (SELECT value FROM json_each(?))",
+                 (now, json.dumps(list(LINKS)), parent, json.dumps(moving)))
     return True
 
 
@@ -264,21 +264,21 @@ def open_steps(conn, work_ref, readable):
             if readable(row["work_ref"])]
 
 
-def _check_additions(conn, actor, items, may_read, *, source=None, small=False):
-    """一批**新增**在写之前全验完：`(refs, rels)`。资料和关系写在同一个列表里，`{work, …}` 是关系。
+def _check_additions(conn, actor, items, may_read, *, source=None):
+    """一批**新增**在写之前全验完：`(refs, rels)`。资料和别的 Work 写在同一个列表里，写编号的就是关系。
 
     `create` 与 `update(action="references")` 的 `add` 那一半是同一件事，所以只有这一份；
     `update` 的 `remove` / 冲突判定 / 撤回 / 解锁事实不在这里 —— 它换的是已有事实，不是同一段。
     """
-    refs = [_check_reference(conn, it, actor) for it in items if not _is_relation(it)]
-    links, rels = [it for it in items if _is_relation(it)], {}
-    if links and small:
-        raise _small_has_no_links()
-    for it in links:
-        rel = _check_relation(conn, it, actor, may_read)
-        if rel["work"] == source:
-            raise ResultRefused("invalid_request", "%s 就是它自己，或是它自己的小 Work，不用记关系" % it["work"],
-                                en="%s is this Work or one of its own steps and needs no link" % it["work"], field="relations")
+    links = [(it, _link_of(it)) for it in items]
+    refs, rels = [_check_reference(conn, it, actor) for it, link in links if link is None], {}
+    for _, link in links:
+        if link is None:
+            continue
+        rel = _check_relation(conn, link, actor, may_read)
+        if source in (rel["work"], big_of(conn, rel["work"])):
+            raise ResultRefused("invalid_request", "%s 就是它自己，或是它自己的小 Work，不用记关系" % rel["work"],
+                                en="%s is this Work or one of its own steps and needs no link" % rel["work"], field="references")
         rels.setdefault((rel["work"], rel["relation"]), rel)
     return refs, list(rels.values())
 
@@ -354,9 +354,17 @@ def _rel_text(rel):
     return "%s %s" % (rel["relation"], rel["work"])
 
 
-def _is_relation(item):
-    """`add` / `remove` 里的一项是不是**关系**（`{work, …}`）而不是资料引用（`{resource, …}`）。"""
-    return isinstance(item, dict) and "work" in item
+_WORK_ID = re.compile(r"\s*(prj-\d+/W\d+)\s*", re.ASCII)
+
+
+def _link_of(item):
+    """A material that is another Work, as `{work, relation?, note?}`: its ID alone, `{resource: ID, note?}`, or that shape itself."""
+    if isinstance(item, dict) and "work" in item:
+        return {**item, **({"relation": "based_on"} if item.get("relation") == "modifies" else {})}      # It was a kind of its own before.
+    plain = item if isinstance(item, dict) else {"resource": item}
+    if set(plain) <= {"resource", "note"} and isinstance(plain.get("resource"), str) and (named := _WORK_ID.fullmatch(plain["resource"])):
+        return {"work": named[1], **({"note": plain["note"]} if plain.get("note") else {})}
+    return None
 
 
 _AWAITED = re.compile(r"\s*(prj-\d+/W\d+)(?:\s*(?:[,，、和&+]|and\b))?", re.ASCII)
@@ -386,18 +394,17 @@ def _insert_relation(conn, work_ref, rel, actor, now, act_key):
 
 
 def _check_relation(conn, item, actor, may_read):
-    """一条关系：`{work, relation?, note?}`，两头都是大 Work。"""
-    if not isinstance(item, dict) or set(item) - {"work", "relation", "note"}:
-        raise ResultRefused("invalid_request", 'relations 每项须为 {"work","relation","note"?}',
-                            en='each relations item must be {"work","relation","note"?}',
-                            field="relations")
-    rel = item.get("relation") or "related"
+    """一条关系：`{work, relation?, note?}`，不写哪种就是用到、接着那一件。"""
+    if set(item) - {"work", "relation", "note"}:
+        raise ResultRefused("invalid_request", 'references 里的 Work 写编号，要加说明写 {"resource": 编号, "note"}',
+                            en='name a Work in references by its ID, or as {"resource": ID, "note"} to say more',
+                            field="references")
+    rel = item.get("relation") or "based_on"
     if rel not in LINKS:
-        raise ResultRefused("invalid_request", "relation 只能是 %s。归在哪件下面写 parent_work_ref，等待用 action=wait。工具说明对不上的话，重启这个会话，换上新版邮局工具" % (list(LINKS),),
-                            en="relation must be one of %s. Where it sits is parent_work_ref; waiting is action=wait. If that is"
-                               " not what your tools say, restart this session to load the current Office tools"
-                               % (list(LINKS),), field="relations")
-    return {"work": _readable_big(conn, actor, item.get("work"), may_read, "relations"),
+        raise ResultRefused("invalid_request", "references 里只写编号就行。归在哪件下面写 parent_work_ref，等待用 action=wait",
+                            en="in references a Work needs only its ID. Where it sits is parent_work_ref; waiting is action=wait",
+                            field="references")
+    return {"work": _readable_work(conn, actor, item.get("work"), may_read, "references"),
             "relation": rel, "note": item.get("note") or ""}
 
 
@@ -492,6 +499,8 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         out["summary"] = _summary_many(conn, [work_ref])[work_ref]
         if row["epoch"] > 1:
             out["summary"]["rounds"] = _rounds(conn, work_ref)
+        if "parent_work_ref" not in out:
+            _between_big(conn, {work_ref: out["relations"]}, _other_readable(conn, actor, can_manage), both=True)
         edges = out["relations"]["relations"] + out["relations"]["reversed"]        # the App shows what each link is
         if row["state"] == WORK_ACTIVE:
             readable = _other_readable(conn, actor, can_manage)
@@ -758,6 +767,49 @@ def _other_readable(conn, actor, may_read):
     return lambda work_ref: _may_read(conn, actor, work_ref, may_read)
 
 
+_STEPS = "WITH step(ref, big) AS (SELECT work_ref, target_work_ref FROM work_relations WHERE relation='belongs_to' AND removed_at IS NULL)"
+
+
+def _came_from(conn, refs):
+    """Which other big Work each of these big ones came from, `{ref: {source: {links, note}}}`: what it names or waited for
+    itself, and what its steps used or waited for, as far as that began before it did and does not say that it came from here.
+    Writing one more down never takes another away."""
+    found = {ref: {} for ref in refs}
+    for row in conn.execute(
+            _STEPS + ", began(ref, at) AS (SELECT coalesce(step.big, w.work_ref), min(w.rowid) FROM work w LEFT JOIN step ON step.ref=w.work_ref GROUP BY 1),"
+            " used(work, source, place, own, note) AS (SELECT coalesce(mine.big, r.work_ref), coalesce(other.big, r.target_work_ref),"
+            "   r.work_ref || ' ' || r.target_work_ref,"
+            "   mine.big IS NULL, CASE WHEN mine.big IS NULL AND r.relation='based_on' THEN r.note ELSE '' END"
+            "  FROM work_relations r JOIN work w ON w.work_ref=r.target_work_ref JOIN work me ON me.work_ref=r.work_ref"
+            "  LEFT JOIN step mine ON mine.ref=r.work_ref LEFT JOIN step other ON other.ref=r.target_work_ref"
+            "  WHERE r.removed_at IS NULL AND (r.relation='based_on' OR r.relation='waits_for'"
+            # Received: it was done once, or the one that waited has delivered, which ends every other wait.
+            "   AND (w.state=? OR w.epoch>1 OR me.state IN (?,?))))"
+            " SELECT work, source, count(DISTINCT place) AS links, max(note) AS note FROM used JOIN began mine ON mine.ref=work JOIN began other ON other.ref=source"
+            " WHERE work<>source AND work IN (SELECT value FROM json_each(?)) GROUP BY work, source"
+            " HAVING max(own) OR other.at<mine.at AND NOT EXISTS (SELECT 1 FROM used said WHERE said.own AND said.work=used.source"
+            "  AND said.source=used.work)",
+            (WORK_DONE, WORK_SUBMITTED, WORK_DONE, json.dumps(list(found)))):
+        found[row["work"]][row["source"]] = {"links": row["links"], "note": row["note"]}
+    return found
+
+
+def _between_big(conn, views, readable, *, both=False):
+    """For the App, where people see big Work only: what each came from, and with `both` what came of it, one line to each."""
+    def put(view, side, links):
+        view[side] = [{"work": ref, "relation": "based_on", **link} for ref, link in links.items() if readable(ref)] + [
+            edge for edge in view[side] if edge["relation"] != "based_on"]
+    for ref, sources in _came_from(conn, views).items():
+        put(views[ref], "relations", sources)
+    if both:
+        for ref, view in views.items():
+            later = [row[0] for row in conn.execute(
+                _STEPS + " SELECT DISTINCT coalesce(mine.big, r.work_ref) FROM work_relations r LEFT JOIN step mine ON mine.ref=r.work_ref"
+                " LEFT JOIN step other ON other.ref=r.target_work_ref WHERE r.removed_at IS NULL AND coalesce(other.big, r.target_work_ref)=?"
+                " AND r.relation IN ('based_on','waits_for') ORDER BY r.id", (ref,)) if row[0] != ref]
+            put(view, "reversed", {work: {"links": by[ref]["links"]} for work, by in _came_from(conn, later).items() if ref in by})
+
+
 def _relations(conn, work_ref, *, include_reverse=False, may_read=None):
     return _relations_many(conn, [work_ref], include_reverse=include_reverse, may_read=may_read)[work_ref]
 
@@ -943,12 +995,12 @@ def _available_actions(conn, row, roles, current, person):
 
 
 def _links_named(conn, work_ref, item, readable):
-    """The live links an item to remove means: `{relation_id}` or `{work, relation?}`, as office_work_get shows them."""
+    """The live links an item to remove means: `{relation_id}`, or the other Work by its ID, as office_work_get shows them."""
     key, value = ("id", item["relation_id"]) if "relation_id" in item else ("target_work_ref", item["work"])
     wanted = item.get("relation")
     if type(value) is not (int if key == "id" else str) or key == "id" and value >> 63 or wanted is not None and not isinstance(wanted, str):
-        raise ResultRefused("invalid_request", 'remove 里的关系写 {"relation_id"} 或 {"work","relation"?}',
-                            en='a relation to remove is {"relation_id"} or {"work","relation"?}', field="remove")
+        raise ResultRefused("invalid_request", 'remove 里的 Work 写编号，或写 {"relation_id"}',
+                            en='name a Work to remove by its ID, or as {"relation_id"}', field="remove")
     def live(value):
         return conn.execute("SELECT id, target_work_ref AS work, relation FROM work_relations WHERE work_ref=?"
                             " AND removed_at IS NULL AND %s=? ORDER BY id" % key, (work_ref, value)).fetchall()
@@ -958,8 +1010,6 @@ def _links_named(conn, work_ref, item, readable):
                 and _work_row(conn, row["work"])["state"] == WORK_DONE)]
     rows = live(value) if key == "id" or readable(value) else []
     found = meant(rows)
-    if key != "id" and not found and readable(value):
-        found = meant(row for row in live(big_of(conn, value)) if readable(row["work"]))    # As when it was added.
     if found:
         return [(row["id"], {"work": row["work"], "relation": row["relation"]}) for row in found]
     kinds = {row["relation"] for row in rows} & ({wanted} if wanted else {"belongs_to", "waits_for"})
@@ -1171,7 +1221,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         payload.update(mode=mode, to=reviewer)
         if row["state"] == WORK_DONE:
             sets.update(state=WORK_SUBMITTED, completion_basis=None)
-            held = not_done_after_all(conn, work_ref, actor)
+            held = not_done_after_all(conn, work_ref, actor, now)
             ignored = {**ignored, **({"still_waiting_for_this": held} if held else {})}
     elif action == "edit":
         _require_manage(manage, row["project_ref"], "修改约定", "edit the goal", work_ref)
@@ -1218,12 +1268,11 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                             en="only the current assignee or a manager of this project may change "
                                "the references")
         # 整批先验后写。
-        add_refs, add_rels = _check_additions(conn, actor, add or (), manage, source=work_ref,
-                                              small=big_of(conn, work_ref) != work_ref)
+        add_refs, add_rels = _check_additions(conn, actor, add or (), manage, source=work_ref)
         rm_refs, rm_rels, readable = [], [], _other_readable(conn, actor, manage)
         for it in (remove or ()):
-            if isinstance(it, dict) and ("relation_id" in it or "work" in it):
-                rm_rels += _links_named(conn, work_ref, it, readable)
+            if link := it if isinstance(it, dict) and "relation_id" in it else _link_of(it):
+                rm_rels += _links_named(conn, work_ref, link, readable)
                 continue
             # 与 `add` 走同一个形状校验：这里原先自己 `it.get("resource")`，于是"加的时候
             # 去掉了空白、撤的时候没去掉" —— 同一份输入加得进、撤不掉（`not_found`）。
@@ -1235,10 +1284,12 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                                     en="the reference to remove does not exist or is already removed: %r"
                                        % ref, field="remove")
             rm_refs.append((cur["seq"], ref))
-        for rel in add_rels:                          # `update` 才有的那一条：不许重复加
-            if _live_relation(conn, work_ref, rel) is not None:
-                raise ResultRefused("conflict", "这段关系已经在：%s" % _rel_text(rel),
-                                    en="this relation is already there: %s" % _rel_text(rel), field="add")
+        there = {(rel["work"], rel["relation"]): live["id"] for rel in add_rels
+                 if (live := _live_relation(conn, work_ref, rel)) is not None}
+        if both := [rel for rid, rel in rm_rels if rid in there.values()]:
+            raise ResultRefused("conflict", "同一段关系不能又加又移除：%s" % _rel_text(both[0]),
+                                en="the same link cannot be both added and removed: %s" % _rel_text(both[0]), field="add")
+        add_rels = [rel for rel in add_rels if (rel["work"], rel["relation"]) not in there]        # Already said: nothing to add.
         _insert_inputs(conn, work_ref, add_refs, actor, now)
         for rel in add_rels:
             _insert_relation(conn, work_ref, rel, actor, now, act_key)
@@ -1281,8 +1332,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             awaited = _still_to_wait_for(conn, actor, work_ref, awaited, manage)
         dropped = [edge for edge in open_waits if edge["work"] not in awaited]
         added = [ref for ref in awaited if ref not in {edge["work"] for edge in open_waits}]
-        for edge in dropped:
-            conn.execute("UPDATE work_relations SET removed_at=? WHERE id=?", (now, edge["id"]))
+        end_waits(conn, [edge["id"] for edge in dropped], now)
         if added:
             _refuse_wait_cycle(conn, work_ref, added)
         for ref in added:
@@ -1411,7 +1461,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
 # --------------------------------------------------------------------------- list
 
 def _overview_roots(conn, visible, project_ref):
-    """The big Work among these, each standing for the small Work under it."""
+    """The big Work among these, each standing for the small Work under it: `{big: [small, …]}`."""
     allowed = set(visible)
     children = {}
     nested = set()
@@ -1429,19 +1479,21 @@ def _overview_roots(conn, visible, project_ref):
             children.setdefault(parent, set()).add(child)
             nested.add(child)
 
-    roots = set()
+    roots = {}
     seen = set()
     # Visit natural roots first. If an existing cycle leaves a group unreachable,
     # expose an entry point instead of dropping every Work in the group.
     for ref in sorted(visible, key=nested.__contains__):
         if ref in seen:
             continue
-        roots.add(ref)
+        under = roots[ref] = []
         pending = [ref]
         while pending:
             node = pending.pop()
             if node not in seen:
                 seen.add(node)
+                if node != ref:
+                    under.append(node)
                 pending.extend(children.get(node, ()))
     return roots
 
@@ -1497,7 +1549,7 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
     if where:
         sql += " WHERE " + " AND ".join(where)
 
-    picked = []
+    picked, left = [], {}
     for row in conn.execute(sql + " ORDER BY created_at, work_ref", args):
         mine = _roles_of(conn, actor, row, can_manage=manage, holders=holders)
         is_manager = "manager" in mine
@@ -1527,10 +1579,14 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
 
     if top_level and picked:
         roots = _overview_roots(conn, [row["work_ref"] for row, _ in picked], project_ref)
+        state_of = {row["work_ref"]: row["state"] for row, _ in picked}
         picked = [(row, roles) for row, roles in picked if row["work_ref"] in roots]
-    if top_level and states is not None:
-        # A visible parent still owns its children after leaving the selected states.
-        picked = [(row, roles) for row, roles in picked if row["state"] in states]
+        # Finished, and then given more to do: what goes on under it is found nowhere else on the map.
+        left = {row["work_ref"]: [state_of[ref] for ref in roots[row["work_ref"]] if state_of[ref] not in (WORK_DONE, WORK_CANCELLED)]
+                for row, _ in picked if row["state"] in (WORK_DONE, WORK_CANCELLED)}
+        if states is not None:
+            picked = [(row, roles) for row, roles in picked
+                      if row["state"] in states or any(state in states for state in left.get(row["work_ref"], ()))]
 
     # A search, or what someone has done, is for something recent more often than not.
     newest_first = top_level or query is not None or assignee is not None
@@ -1590,6 +1646,8 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
               "version": row["version"]}
              for row, roles in page]
     for item in items:
+        if left.get(item["work_ref"]):
+            item["open_steps"] = len(left[item["work_ref"]])
         # What it is doing this time, where the goal alone reads the same every time.
         if rounds.get(item["work_ref"], 1) > 1 and item["state"] not in (WORK_DONE, WORK_CANCELLED):
             ask = round_ask(conn, item["work_ref"])
@@ -1608,8 +1666,10 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
     if summary:
         refs = [item["work_ref"] for item in items]
         summaries = _summary_many(conn, refs)
-        relations = _relations_many(conn, refs, include_reverse=True,
-                                    may_read=_other_readable(conn, actor, manage))
+        readable = _other_readable(conn, actor, manage)
+        relations = _relations_many(conn, refs, include_reverse=True, may_read=readable)
+        if top_level:
+            _between_big(conn, relations, readable)
         for item in items:
             item["summary"] = summaries[item["work_ref"]]
             item["relations"] = relations[item["work_ref"]]
