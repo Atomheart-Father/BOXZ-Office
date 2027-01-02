@@ -13,6 +13,15 @@ QUIET_CPU = 0.0075
 START_SECONDS = 10.0
 
 
+def _cpu_seconds(value):
+    """`ps` CPU time as seconds: `mm:ss.ss`, `hh:mm:ss.ss`, or with a day prefix `d-hh:mm:ss.ss`."""
+    days, dash, clock = value.partition("-")
+    if not dash:
+        days, clock = "0", value
+    return int(days) * 86400 + sum(float(part) * 60 ** power
+                                   for power, part in enumerate(reversed(clock.split(":"))))
+
+
 def snapshot():
     try:
         output = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,lstart=,time=,state=,comm='],
@@ -25,8 +34,7 @@ def snapshot():
             pid, parent = int(parts[0]), int(parts[1])
             birth = ' '.join(parts[2:7])
             started = time.mktime(time.strptime(birth, '%a %b %d %H:%M:%S %Y'))
-            cpu = parts[7].split(':')
-            seconds = sum(float(part) * 60 ** power for power, part in enumerate(reversed(cpu)))
+            seconds = _cpu_seconds(parts[7])
             result[pid] = (parent, birth, started, seconds, parts[8], parts[9])
         return result
     except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
