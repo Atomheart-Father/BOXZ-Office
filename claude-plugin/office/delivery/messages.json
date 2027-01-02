@@ -26,6 +26,36 @@
       "body": "{work_ref} 的提交 {sub_ref} 已通过审核，接着做第 {round} 轮。\n这一轮要做：{detail}\n这件 Work 的目标：{objective}\n做完在这件 Work 上照常交付。",
       "need": "完成并提交这一轮"
     },
+    "work_due": {
+      "subject": "第 {round} 轮到点了：{work_ref}",
+      "body": "{work_ref} 该做第 {round} 轮了。\n要做的：{detail}\n验收和上一轮的编号随读信结果的 work 一起返回，直接开工，做完用 office_work_publish 交付（final=true）。发现要经理处理的问题就加 issue=true，经理马上会知道；一切正常不会打扰别人。下一轮到点会再叫你。",
+      "need": "完成并提交这一轮"
+    },
+    "work_digest": {
+      "subject": "{work_ref} 最近 {count} 轮",
+      "body": "{work_ref} 又完成了 {count} 轮，不用回信。全部记录在原 Work。\n{results}",
+      "need": "看一眼结论，有待办再处理"
+    },
+    "work_round_issue": {
+      "subject": "第 {round} 轮发现问题：{work_ref}",
+      "body": "{assignee} 做 {work_ref} 第 {round} 轮时，发现了要经理处理的问题。{report}\n下一轮：{next}。要先停一停：office_work_update action=schedule，recurrence 写 {{\"paused\":true}}。",
+      "need": "处理这个问题，不用回信"
+    },
+    "work_round_failed": {
+      "subject": "第 {round} 轮没做成：{work_ref}",
+      "body": "{work_ref} 第 {round} 轮没做成：{reason}{report}\n下次到点会自动再试：{next}。同样的原因不再提醒。要换人做用 office_work_update action=assign，要先停一停用 action=schedule，recurrence 写 {{\"paused\":true}}。",
+      "need": "看看要不要换人做或先停，不用回信"
+    },
+    "work_round_overdue": {
+      "subject": "又到点了，第 {round} 轮还没交：{work_ref}",
+      "body": "{work_ref} 又到点了，{assignee} 手上的第 {round} 轮还没交，这一次就没有再开。下次到点：{next}。\n可以催一下，或用 office_work_update action=assign 换人；不要这一轮、等下一次，用 action=schedule，recurrence 写 {{\"skip_round\":true}}。",
+      "need": "让这一轮交上，或不要它"
+    },
+    "work_round_unmanaged": {
+      "subject": "定时的 Work 需要经理：{project_ref}",
+      "body": "{project_ref} 有一件定时的 Work 需要经理处理，目前没有经理可以处理（岗位空缺、额度用尽、已暂停收信，或邮局叫不醒它）。请指定一位经理。",
+      "need": "为该项目指定可处理的经理"
+    },
     "work_unblocked": {
       "subject": "可以开始了：{work_ref}",
       "body": "{work_ref} 的前置条件都已满足，现在可以开工。\n先用 office_work_get 读取现状，再按承办人职责完成并提交。",
@@ -228,7 +258,7 @@
       "broadcast": "全员广播",
       "read_mail": "读取信箱中的指定信件",
       "join": "开通个人信箱",
-      "workspace": "登记工作区目录",
+      "workspace": "登记项目文件夹",
       "shared_tool": "登记或更新共享工具"
     },
     "position_duties": {
@@ -309,6 +339,36 @@
       "subject": "Accepted, now round {round}: {work_ref}",
       "body": "The submission {sub_ref} for {work_ref} was accepted. Go on with round {round}.\nThis round: {detail}\nThe goal of the Work: {objective}\nDeliver on this same Work.",
       "need": "Finish and submit this round"
+    },
+    "work_due": {
+      "subject": "Time for round {round}: {work_ref}",
+      "body": "It is time for round {round} of {work_ref}.\nWhat to do: {detail}\nReading this letter also returns the acceptance and the last round's submission under work: start right away and deliver with office_work_publish final=true. If you find a problem the manager must act on, add issue=true and the manager hears of it at once; when all is well nobody is disturbed. You are called again when the next round is due.",
+      "need": "Finish and submit this round"
+    },
+    "work_digest": {
+      "subject": "Last {count} rounds: {work_ref}",
+      "body": "{work_ref} finished {count} more rounds. No reply is needed. The Work holds the full record.\n{results}",
+      "need": "Read the results and act on any outstanding issue"
+    },
+    "work_round_issue": {
+      "subject": "Round {round} found a problem: {work_ref}",
+      "body": "{assignee} found a problem for the manager to handle while doing round {round} of {work_ref}.{report}\nNext round: {next}. To hold it meanwhile: office_work_update action=schedule, recurrence={{\"paused\":true}}.",
+      "need": "Handle the problem; no reply needed"
+    },
+    "work_round_failed": {
+      "subject": "Round {round} could not be done: {work_ref}",
+      "body": "Round {round} of {work_ref} could not be done: {reason}{report}\nIt is tried again when next due: {next}. The same reason is not reported twice. To give it to someone else use office_work_update action=assign; to hold it, action=schedule, recurrence={{\"paused\":true}}.",
+      "need": "See whether someone else should do it, or hold it; no reply needed"
+    },
+    "work_round_overdue": {
+      "subject": "Due again, round {round} not delivered: {work_ref}",
+      "body": "{work_ref} is due again, and {assignee} has not delivered round {round} yet, so no new one was opened. Next due: {next}.\nChase it, or give it to someone else with office_work_update action=assign. To drop this round and wait for the next time: action=schedule, recurrence={{\"skip_round\":true}}.",
+      "need": "Get this round delivered, or drop it"
+    },
+    "work_round_unmanaged": {
+      "subject": "Work on a schedule needs a manager: {project_ref}",
+      "body": "{project_ref} has Work on a schedule that needs a manager, and no manager is available to handle it (vacant, out of quota, mail paused, or one Office cannot wake). Appoint a manager.",
+      "need": "Appoint a manager for this project"
     },
     "work_unblocked": {
       "subject": "Ready to start: {work_ref}",
@@ -512,7 +572,7 @@
       "broadcast": "Broadcast to everyone",
       "read_mail": "Read specified letters in a mailbox",
       "join": "Open a personal mailbox",
-      "workspace": "Register a workspace folder",
+      "workspace": "Register a project folder",
       "shared_tool": "Register or update a shared tool"
     },
     "position_duties": {

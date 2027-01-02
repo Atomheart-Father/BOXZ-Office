@@ -1,5 +1,6 @@
 import hashlib
 import json
+import time
 
 import position_knowledge
 import work_business
@@ -237,14 +238,20 @@ class PositionOperations:
                                  en="Omit reports_to or use an @position from the directory", field="create.position.reports_to")
         return duties, up
 
+    def _require_new_position(self, conn, position):
+        """One name, one position: names that differ only in case would be taken for each other."""
+        taken = conn.execute("SELECT position FROM position_holders WHERE position=? COLLATE NOCASE", (position,)).fetchone()
+        if taken:
+            raise self.CoreError("conflict", "岗位 @%s 已经有了。要接手它，申请里不写 create；要新岗位，换一个名字" % taken[0],
+                                 en="Position @%s already exists. To take it up, leave out create; for a new one, choose another name" % taken[0],
+                                 field="position", position=taken[0], reason_code="position_exists")
+
     def _position_install(self, conn, actor, position, holder, create, now_ts):
         """申请里的 `create`：同一事务写岗位（职责 / 汇报岗 + 现任），再按需建项目。绑定与上岗信由调用方接着做。"""
         self._check_box_name(position, "position")
         spec, proj = create.get("position") or {}, create.get("project")
         duties, up = self._position_create_fields(conn, position, spec)
-        if self._is_position_address(conn, position):
-            raise self.CoreError("conflict", "岗位 %r 已存在，不能再创建" % position,
-                                 en="Position %r already exists" % position, position=position)
+        self._require_new_position(conn, position)
         if proj is not None and not proj.get("owner_ref"):      # 谁负责由申请写明，不替申请人默认
             raise self.CoreError("invalid_request", "create.project 要写明负责人 owner_ref",
                                  en="create.project needs owner_ref", field="create")
@@ -309,20 +316,16 @@ class PositionOperations:
     def _position_inherited_work(self, conn, position, who, generation, now_ts):
         runnable = work_runnable.runnable_work(conn, who, position, person=who, now_ts=now_ts)
         from delivery import coord
-        from lib import work_periodic
+        from lib import work_schedule
         from delivery.selection import candidates
-        at = work_periodic.due.now() if now_ts is None else now_ts
         seat = conn.execute("SELECT project_ref FROM position_holders WHERE position=?", (position,)).fetchone()
         if seat and seat["project_ref"]:
-            work_periodic.retarget_pending(self, conn, at, project=seat["project_ref"], handover=position)
+            work_schedule.reroute(self, conn, time.time() if now_ts is None else now_ts, project=seat["project_ref"], handover=position)
         notices = {(row["meta"].get("work_ref"), row["meta"].get("system"))
                    for row in candidates(conn, position)
                    if row["created_at"] is not None and row["wakes"]}
         for item in runnable["items"]:
             event = "review_requested" if item["action"] == "review" else "assigned"
-            if event == "assigned" and (periodic := work_periodic.read(conn, item["work_ref"])):
-                work_periodic.handover_cycle(self, conn, item, periodic, position, generation, at)
-                continue
             kinds = (("work.review_requested",) if event == "review_requested"
                      else work_runnable.ASSIGNEE_NOTICE_KINDS)
             if not any((item["work_ref"], kind) in notices for kind in kinds):
@@ -404,9 +407,9 @@ class PositionOperations:
                     managers = [] if directory_only else self._project_managers(conn, ref)
                     summary["managers"] = [c for name in managers
                                            if (c := self._directory_contact(conn, name, include_holder=roster))]
-                    # 定向查项目时，把登记的工作区名称给对它有管理权的人；只给名称，不给本机路径。
+                    # 定向查项目时，把项目文件夹的名字给对它有管理权的人；只给名字，不给本机路径。
                     if project_ref and ref in managed:
-                        summary["workspace_refs"] = [row["ref"] for row in conn.execute(
+                        summary["project_folders"] = [row["ref"] for row in conn.execute(
                             "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'"
                             " ORDER BY ref", (ref,))]
                     if project_ref and actor != operator and self._sees_documents(conn, actor, ref, project["visibility"]) and (

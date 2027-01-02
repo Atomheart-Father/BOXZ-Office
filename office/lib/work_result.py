@@ -78,16 +78,16 @@ def require_registered_scopes(conn, project_ref, scopes):
         if registered and s != project_ref and not scope_covers(registered, s):
             # Name what would work: a guess that fails otherwise turns into a request to register it.
             raise ResultRefused("out_of_scope",
-                                "工作区 %r 不属于项目 %s 的已登记范围；已登记：%s"
+                                "项目文件夹 %r 不属于项目 %s；已登记的有：%s"
                                 % (s, project_ref, "、".join(sorted(registered))),
-                                en="%r is not a registered workspace of %s; registered: %s"
+                                en="%r is not a project folder of %s; registered: %s"
                                    % (s, project_ref, ", ".join(sorted(registered))),
                                 project_ref=project_ref, scope=s,
                                 reason_code="workspace_not_registered")
 
 
 def _scope_list(conn, prow, scope):
-    """交付范围：没给就用这个项目**已登记的工作区**（`project_refs` 里 kind=workspace）。
+    """交付范围：没给就用这个项目**已登记的项目文件夹**（`project_refs` 里 kind=workspace）。
 
     不在这一层编一个目录名：范围是"能交付到哪"的判据，猜错会让正常交付被拒
     （`repo/app/r.md` 不在 `['prj-1']` 之下）。一个都没登记时退回项目引用本身。

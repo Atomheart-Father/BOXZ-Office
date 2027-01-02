@@ -20,7 +20,7 @@
 | 工具 | 用途 | 字段 |
 |---|---|---|
 | `office_whoami` | 查看身份、岗位、职责、权限、额度和收信状态。 | `include_todo` |
-| `office_lookup` | 查项目、经理和能写信的地址。给出项目可查它的岗位和 Work 参与人，你管理的项目还会给工作区名字。 | `query`, `project_ref`, `roster` |
+| `office_lookup` | 查项目、经理和能写信的地址。给出项目可查它的岗位和 Work 参与人，你管理的项目还会给项目文件夹的名字。 | `query`, `project_ref`, `roster` |
 
 ### 信件
 
@@ -29,7 +29,7 @@
 | `office_letter_list` | 列收件箱，新的在前，默认个人箱。delivery_unresolved 的信不要自己重发。 | `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_read` | 读一封信。 | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_send` | 写信。只说“收到”的不用发；Work 做完不用写信汇报，交付时邮局会通知。回执里的 wakes 是这封信叫醒了谁。 | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
-| `office_letter_revise` | 投递开始前，改或撤回自己发的信。 | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
+| `office_letter_revise` | 投递开始前，改或撤回自己发的信。 | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `intent`, `need`, `body` |
 | `office_letter_archive` | 归档来信，不通知任何人。请求信回信或归档就算办完，回信时会自动归档；通知和告知送到就算办完，不用归档。 | `letter_id*`, `target` |
 
 ### Work
@@ -38,9 +38,9 @@
 |---|---|---|
 | `office_work_list` | 查 Work；填 query 时做完的也一起找。role=managed 加项目可看管理清单和统筹经验。 | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | 打开一件 Work，看目标、材料和可用动作。回执已经答了问题就不用再打开。复审时把 review_compare_to 交给 office_work_read 看改动。 | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | 在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。审核不另记一件，填 `reviewer`。同样的活再做一次不新建：在原来那件上再来一轮。小 Work 的 assignee 填 temporary，交给后台的临时工，适合杂活、核对和调研，回执会叫醒你。已经做完才来记的填 result（做成了什么），直接记成已完成。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `result`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | 改一件没结束的 Work，一次一个 action。做完的可以用 again 再来一轮；已结束的别的只能改 parent_work_ref 和 references。 | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
-| `office_work_publish` | 存稿或交付成果。final=true 正式交付，邮局把说明送给审核人或派活的人，不用另写信。退回后在原 Work 改好再交。 | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `next_round`, `cycle`, `issue` |
+| `office_work_create` | 在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。审核不另记一件，填 reviewer。同样的活再做一次不新建：在原来那件上再来一轮，要定时做就给它设 recurrence。 | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `result`, `acceptance`, `references`, `project_folder`, `operation_ref` |
+| `office_work_update` | 改一件没结束的 Work，一次一个 action。做完的可以用 again 再来一轮；已结束的别的只能改 parent_work_ref 和 references。 | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `project_folder`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
+| `office_work_publish` | 存稿或交付成果。final=true 正式交付，邮局把说明送给审核人或派活的人，不用另写信。退回后在原 Work 改好再交。 | `work_ref*`, `expected_version`, `files`, `note`, `final`, `next_round`, `issue` |
 | `office_work_read` | 读提交里的文件。给 compare_to 看改了什么：先不填 path 看清单，要细看再填。 | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | 按 Work 的要求判断这份提交。已有的证据直接用，重点查实质风险。复审先看上次的问题和这次的改动。只为影响交付的问题退回，并写清怎么复查。 | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |
 | `office_coord_respond` | 答复 Work 卡住的通知，或说某个会话出事的提醒。 | `item*`, `choice*`, `reason`, `deadline` |
@@ -74,8 +74,8 @@
 |---|---|---|
 | `office_usage_read` | 看自己或项目的模型用量。 | `project_ref`, `group_by`, `limit`, `cursor` |
 | `office_release_status` | 看各窗口加载的邮局版本、额度和投递情况。outdated=true 的还在用旧版，要重开；running=false 的进程已退出，不用管。 | `project_ref` |
-| `office_resource_list` | 列本机 Skills 和 MCP。 | `project_ref`, `workspace_ref` |
-| `office_resource_set` | 开关一个本机 Skill 或 MCP。项目里只能关掉，或重新跟随全局；全局没开的，项目里不能开。若提示归档项目的文件夹找不到，接回后再关一次。 | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
+| `office_resource_list` | 列本机 Skills 和 MCP。 | `project_ref`, `project_folder` |
+| `office_resource_set` | 开关一个本机 Skill 或 MCP。项目里只能关掉，或重新跟随全局；全局没开的，项目里不能开。若提示归档项目的文件夹找不到，接回后再关一次。 | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `project_folder` |
 
 ### 共享工具
 
@@ -97,7 +97,7 @@
 
 ```js
 office_work_create({ project_ref: "prj-1", parent_work_ref: "new", objective: "导出报告", acceptance: "支持 TXT",
-  assignee: "@dev.seat", reviewer: "@qa.seat", scope: "promo" })
+  assignee: "@dev.seat", reviewer: "@qa.seat", project_folder: "promo" })
 office_work_get({ work_ref: "prj-1/W1" })
 office_work_publish({ work_ref: "prj-1/W1", files: ["export.py"], final: true })
 office_work_review({ work_ref: "prj-1/W1", sub_ref: "prj-1/W1/S1", decision: "return", reason: "空报告会报错" })

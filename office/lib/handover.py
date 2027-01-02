@@ -298,7 +298,7 @@ class HandoverOperations:
                    "params": rparams, "reason": reason}
         with self._authority_lock():
             with self._txn() as conn:
-                if appoint_self:
+                def this_session():
                     ctx = self._pending_ctx_ctx()
                     binding = ctx and conn.execute(
                         "SELECT host_session_ref FROM bindings WHERE binding_id=?", (ctx["binding_id"],)).fetchone()
@@ -307,11 +307,20 @@ class HandoverOperations:
                         raise self.CoreError("invalid_request", "申请本人上岗须从当前会话提交；指定接任人请填 target",
                                              en="Apply from your current session or use target to name a successor",
                                              reason_code="self_appointment_session_required")
-                    rparams["target_session_ref"] = session
+                    return session
+
+                if appoint_self:
+                    rparams["target_session_ref"] = this_session()
                 replay, digest = self.storage.action_replay(
                     conn, actor, "request.create", act_key, payload)
                 if replay is not None:
                     return replay
+                if kind == "project" and actor != self._request_user() and not self._is_position_address(conn, target):
+                    # The position that is to manage it is new as well: whoever asks takes it up, in the same request.
+                    project, project_ref = {k: v for k, v in rparams.items() if k != "quotes"} | {"owner_ref": target}, None
+                    create = {"position": {}, "project": project}
+                    rparams = {"quotes": rparams["quotes"], "create": create, "target_session_ref": this_session()}
+                    kind, position, target = "holder", target, actor
                 applicant_person = self._request_operator(conn, actor)
                 now = self._now(now_ts)
                 pos = ""
@@ -333,6 +342,8 @@ class HandoverOperations:
                     self.storage.record_action(conn, actor, "request.create", act_key, digest, result, now_ts)
                     return result
                 if kind == "holder":
+                    if create:
+                        self._require_new_position(conn, pos)
                     if not create:
                         self._require_appointment_position(conn, pos)
                     elif project:

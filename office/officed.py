@@ -29,7 +29,7 @@ for _p in (str(_HERE), str(_HERE / "lib")):
 
 import office_core as core_mod
 from delivery import dispatch as dispatch_mod, due as due_mod, selection as selection_mod, worker as worker_mod
-from lib import backups, host_discovery, shared_tools, telegram, work_once, work_periodic
+from lib import backups, host_discovery, shared_tools, telegram, work_once, work_schedule
 from lib.log import log
 from lib.watchdog import shell_tool
 from lib.work_history import attribute_usage
@@ -142,8 +142,7 @@ def build_handlers(core, *, notify=None, begin_round=None, warn=None):
     """Register each deadline's handler once for scheduling and settlement."""
     out = {"wait_deadline": worker_mod.WaitDeadlineHandler(core=core),
            "idle_work": worker_mod.IdleWorkHandler(core=core)}
-    periodic = work_periodic.Deadline(core)
-    out.update({work_periodic.RUN: periodic, work_periodic.DIGEST: periodic})
+    out.update(dict.fromkeys((work_schedule.ROUND, work_schedule.DIGEST), work_schedule.Deadline(core)))
     if begin_round is not None:
         out["batch"] = worker_mod.BatchHandler(
             consumers=core.due_consumers, begin_round=begin_round, warn=warn,
@@ -310,9 +309,8 @@ class Officed:
             # Older releases left the count out when DeepSeek Harness had cached nothing.
             conn.execute("UPDATE usage SET tokens_cache=0 WHERE harness='dsh' AND tokens_cache IS NULL AND tokens_in IS NOT NULL")
             attribute_usage(conn)
-            now = time.time()
-            work_periodic.restore_schedule(conn, now)
-            work_periodic.retarget_pending(self.core, conn, now)
+            conn.execute("UPDATE work_relations SET relation='related' WHERE relation='references'")      # Its name until 6.4.
+            work_schedule.upgrade(self.core, conn, time.time())
         self._write_descriptor()
         return self
 
@@ -878,10 +876,10 @@ class Officed:
                 from delivery.process_observer import birth
                 ctx['observed_process_birth'] = birth(pid)
         # `assignee: "temporary"` is a run on this computer now. On a schedule it is a setting Core keeps.
-        if (req.get("op") == "work.update" and req.get("action") == "again" and req.get("assignee") is None
+        if (req.get("op") == "work.update" and req.get("action") in ("again", "schedule") and req.get("assignee") is None
                 and (worker := self.assistant.same_worker(req.get("work_ref")))):
             req["assignee"] = worker        # The worker that did it goes again; a person's Work stays theirs.
-        if (req.get("op") == "office.assistant.set" or work_periodic.temporary_worker(req.get("assignee")) is not None and (
+        if (req.get("op") == "office.assistant.set" or work_schedule.temporary_worker(req.get("assignee")) is not None and (
                 req.get("op") == "work.create" and req.get("recurrence") is None
                 or req.get("op") == "work.update" and req.get("action") in ("assign", "again"))):
             frame = self.assistant.request(req, ctx)
@@ -1290,9 +1288,9 @@ class Officed:
         actions = outcome.get('actions', [])
         if actions:
             for action in actions:
-                if action.get("kind") == "work_cycle_start":
-                    self.assistant.scheduled(action["work_ref"], action["cycle"])
-            self._dispatch([action for action in actions if action.get("kind") != "work_cycle_start"])
+                if action.get("kind") == "work_round_start":
+                    self.assistant.scheduled(action["work_ref"])
+            self._dispatch([action for action in actions if action.get("kind") != "work_round_start"])
         return rows
 
     def _drain(self, rows, now_ts=None):

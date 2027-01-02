@@ -24,6 +24,11 @@ public struct ActionJournal {
             return a
         }
     }
+    /// An older App may have left an action this one no longer has: that one is let go, the others are kept.
+    private struct Known: Decodable {
+        let entry: Entry?
+        init(from decoder: Decoder) throws { entry = try? Entry(from: decoder) }
+    }
     private let directory: URL
     private let file: URL
     public init(home: URL, actor: String, endpointIdentity: String) {
@@ -58,7 +63,7 @@ public struct ActionJournal {
     private func read() throws -> [String: ActionState] {
         guard let fd = try openPrivate(file.path, O_RDONLY) else { return [:] }
         let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: true).readToEnd() ?? Data()
-        return try JSONDecoder().decode([String: Entry].self, from: data).mapValues(\.action)
+        return try JSONDecoder().decode([String: Known].self, from: data).compactMapValues(\.entry?.action)
     }
     public func load() throws -> [String: ActionState] { try locked { try read() } }
 

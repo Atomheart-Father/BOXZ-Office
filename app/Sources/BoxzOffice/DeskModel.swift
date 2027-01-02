@@ -54,7 +54,6 @@ private struct Needs {
 
 @MainActor
 final class DeskModel: ObservableObject {
-    @Published var periodicRevision = 0
     @Published var page: Page = .org {
         didSet {
             guard page != oldValue else { return }
@@ -468,7 +467,6 @@ final class DeskModel: ObservableObject {
         let read = await Task.detached { reads.mainWork(projectRef: project, currentOnly: currentOnly) }.value
         if current("mainWork", generation), currentWorkTab == project, workPageMode.currentOnly == currentOnly {
             mainWork = .done(read)
-            periodicRevision += 1
         }
     }
 

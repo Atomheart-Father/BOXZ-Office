@@ -4,7 +4,7 @@
 
 BOXZ OFFICE 在六个 AI 宿主上暴露同一套 `office_*` 工具，但各宿主的原生接入通道、空闲唤醒、忙时插入、授权边界与资源投影存在差异。所有宿主均通过 `office_request_create({ "kind": "join", "reason": "..." })` 开通个人信箱，身份由受控端点注入。
 
-> **工具说明刷新**：MCP 协议为 `listChanged=false`，运行中的客户端不会自动收到新工具说明；**说明文字在重连或重载后更新，工具返回与系统信即时生效**。工作区映射用 `office_request_create(kind="workspace")`：新增留空 `params.expected_path`（撞名拒绝），确认改指已有映射时传原路径 `params.expected_path`（并发改动以 `workspace_changed` 拒绝），移除传 `params={project_ref, remove:true}`（不删文件）。
+> **工具说明刷新**：MCP 协议为 `listChanged=false`，运行中的客户端不会自动收到新工具说明；**说明文字在重连或重载后更新，工具返回与系统信即时生效**。工作区映射用 `office_request_create(kind="project_folder")`：新增留空 `params.expected_path`（撞名拒绝），确认改指已有映射时传原路径 `params.expected_path`（并发改动以 `workspace_changed` 拒绝），移除传 `params={project_ref, remove:true}`（不删文件）。
 
 ---
 
@@ -111,7 +111,7 @@ App 里会话的「…」菜单第一项是「转到会话」：
 | 活没做完就停了、额度用完、出错 | 提醒经理 | 没有提醒，邮局看不到它在不在运行 |
 | 它在 Work 上写明在等什么 | 提醒经理 | 一样 |
 | 它交付以后 | 派活的人收到结果 | 一样 |
-| 周期 Work 到下一轮还没交 | 提醒经理 | 一样 |
+| 会重复的 Work 到下一轮还没交 | 提醒经理 | 一样 |
 | 它当经理时，别人卡住或停下的提醒、待批的申请 | 送到它这里 | 不等它，送给下一个能处理的人，没有就给你 |
 | 交给它的结果、等它审核的活 | 叫醒它 | 放在信箱里，等它自己收 |
 | 你在 App 里给它写信，看它的信箱和 Work，让它担任岗位 | 有 | 一样 |

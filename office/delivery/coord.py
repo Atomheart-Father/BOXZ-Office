@@ -155,8 +155,8 @@ def _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts):
 
 
 def reroute_blocked(core, conn, project_ref, now_ts):
-    from lib.work_periodic import retarget_pending
-    retarget_pending(core, conn, time.time() if now_ts is None else now_ts, project=project_ref)
+    from lib.work_schedule import reroute
+    reroute(core, conn, time.time() if now_ts is None else now_ts, project=project_ref)
     for row in conn.execute(
             "SELECT work_ref, project_ref, assignee_ref AS assignee, created_by, reviewer_ref,"
             " json_extract(waiting_json,'$.key') AS wait_key FROM work"
@@ -258,17 +258,16 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
     if facts["state"] != "Active" or waiting.get("key") != fact:
         return {"refused": "stale_block"}
     # The two answers every alert takes. Carry on hands it back to the assignee; on hold keeps the Work waiting
-    # and ends this notice, with a reminder at the deadline if one is given. The older words still work.
-    choice = {"continue": "delegate", "pause": "handle" if deadline is None else "wait"}.get(choice, choice)
-    if choice not in ("handle", "delegate", "wait"):
+    # and ends this notice, with a reminder at the deadline if one is given.
+    if choice not in ("continue", "pause"):
         return {"refused": "bad_choice"}
     who = facts["assignee"]
-    if choice == "delegate" and not (isinstance(who, str) and who.strip() and who != actor):
-        return {"refused": "no_delegate_target"}      # 没有可委派的责任人（零写入）
-    if choice != "wait":
+    if choice == "continue" and not (isinstance(who, str) and who.strip() and who != actor):
+        return {"refused": "no_delegate_target"}      # 没有别人可以接着做（零写入）
+    if choice == "continue" or deadline is None:
         cleared = due_mod.clear(conn, "wait_deadline", work_ref, now_ts=at)
         out = {"decision": choice, "work_ref": work_ref, "cleared_deadline": bool(cleared)}
-        if choice != "delegate":
+        if choice == "pause":
             return out
         return {**out, "sent": notify_delegated(core, conn, actor, facts, now_ts=at)}
     if not isinstance(deadline, (int, float)) or float(deadline) <= at:
@@ -276,5 +275,5 @@ def respond(core, conn, actor, *, letter_id, choice, reason=None, deadline=None,
     armed = due_mod.arm(conn, "wait_deadline", work_ref, float(deadline),
                         payload={"fact": fact, "letter": letter_id, "manager": actor},
                         now_ts=at)
-    return {"decision": "wait", "work_ref": work_ref, "fact_key": fact,
+    return {"decision": choice, "work_ref": work_ref, "fact_key": fact,
             "due": armed}

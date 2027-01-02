@@ -391,6 +391,8 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     public let state: WorkState
     public let assignee: String
     public internal(set) var temporaryWorker = false
+    /// 临时工这会儿正在做它。后台的状态还是已计划，交了才算这一轮做完。
+    public internal(set) var running = false
     public let reviewer: String
     public internal(set) var waiting: Bool
     public let version: Int
@@ -402,8 +404,22 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     /// 做过不止一轮的才有：现在是第几轮。
     public internal(set) var round: Int? = nil
     public var id: String { ref }
-    /// 全 App 只用这一个说法：在等，就不写“进行中”。
-    public var stateName: String { waiting ? tr("等待中", "Waiting") : state.displayName }
+    /// 画在编号框里的状态：有人在做就是进行中。
+    public var shown: WorkState { running ? .active : state }
+    /// 全 App 只用这一个说法：在等，就不写“进行中”；会重复的，写哪一轮出了事，或下一轮几点开始。
+    public var stateName: String {
+        if let trouble { return trouble.name }
+        if waiting { return tr("等待中", "Waiting") }
+        guard shown == .planned, let recurrence else { return shown.displayName }
+        if recurrence.paused { return recurrence.nextDay.map { tr("停到 \($0)", "Paused to \($0)") } ?? tr("已暂停", "Paused") }
+        return recurrence.nextText.map { tr("下一轮 \($0)", "Next \($0)") } ?? state.displayName
+    }
+    /// 会重复的，交过一轮之后要的是「不要这一轮」或「不再重复」，不是取消。
+    public var canCallOff: Bool { recurrence == nil || round == nil }
+    /// 要人管的那一处；停下来之后不再催。
+    public var trouble: WorkRecurrence.Trouble? { waiting || state == .planned && recurrence?.paused == true || retrying ? nil : recurrence?.trouble }
+    /// 没做成的那轮，临时工正在重做。
+    public var retrying: Bool { running && recurrence?.trouble?.kind == "failed" }
 }
 
 public struct WorkSummary: Sendable, Equatable {
@@ -420,7 +436,6 @@ public struct WorkList: Sendable, Equatable {
     public let hasMore: Bool
     public let items: [WorkRow]
     public let nextCursor: String?
-    public internal(set) var canSchedule = false
 }
 
 public struct SubmissionFile: Sendable, Equatable, Identifiable {
@@ -464,6 +479,7 @@ public struct WorkDetail: Sendable, Equatable {
     public let current: SubmissionSummary?
     public let final: SubmissionSummary?
     public let latestFeedback: String?
+    public var canCancel: Bool { row.version > 0 && availableActions?.contains("update:cancel") == true }
     /// 后端 work.get 的 available_actions（对当前身份）。nil = 没报（未知），不是"没有动作"。
     public let availableActions: [String]?
     public let assistantStatus: String?
@@ -517,7 +533,7 @@ public struct WorkRound: Sendable, Equatable, Identifiable {
     }
 }
 
-/// 接续关系：`kind` ∈ based_on / modifies / waits_for / references / belongs_to（后端原样）。
+/// 接续关系：`kind` ∈ based_on / modifies / waits_for / related / belongs_to（后端原样）。
 public struct WorkRelation: Sendable, Equatable, Hashable {
     public let target: String
     public let kind: String
@@ -536,7 +552,7 @@ public struct WorkRelation: Sendable, Equatable, Hashable {
         case "belongs_to": tr("属于", "Belongs to")
         case "based_on": tr("依据", "Based on")
         case "modifies": tr("修改", "Modifies")
-        case "references": tr("参考", "References")
+        case "related": tr("相关", "Related")
         default: kind
         }
     }
@@ -547,7 +563,7 @@ public struct WorkRelation: Sendable, Equatable, Hashable {
         case "belongs_to": tr("包含", "Includes")
         case "modifies": tr("被修改", "Modified by")
         case "based_on": tr("被依据", "Basis of")
-        case "references": tr("被参考", "Referenced by")
+        case "related": tr("相关", "Related")
         default: kind
         }
     }
@@ -703,7 +719,7 @@ public struct OfficeReads: Sendable {
     }
 
     /// 老板可读的全部 Work（role=all），一页 200；还有更多时 `hasMore` 为真，不装作读全了。
-    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, mainOnly: Bool = false, periodic: String? = nil, currentOnly: Bool = false, endedOnly: Bool = false, assignee: String? = nil, query: String? = nil) -> Outcome<WorkList> {
+    public func workList(role: String = "all", projectRef: String? = nil, state: String? = nil, cursor: String? = nil, limit: Int = 200, reviewable: Bool? = nil, summary: Bool = false, topLevel: Bool = false, currentOnly: Bool = false, endedOnly: Bool = false, assignee: String? = nil, query: String? = nil) -> Outcome<WorkList> {
         var params: [String: Any] = ["role": role, "limit": limit]
         if currentOnly { params["state"] = ["Planned", "Active", "Submitted"] }
         else if endedOnly { params["state"] = ["Done", "Cancelled"] }
@@ -714,9 +730,8 @@ public struct OfficeReads: Sendable {
         params["project_ref"] = projectRef
         params["cursor"] = cursor
         params["reviewable"] = reviewable
-        params["periodic"] = periodic
         if summary { params["summary"] = true }
-        if mainOnly { params["main_only"] = true }
+        if topLevel { params["top_level"] = true }
         return call(.workList, params) { r in
             guard let rows = r["items"] as? [[String: Any]] else { return nil }
             let items = rows.compactMap { fields -> WorkRow? in
@@ -738,8 +753,7 @@ public struct OfficeReads: Sendable {
             let more = r["has_more"] as? Bool ?? false
             let next = r["next_cursor"] as? String
             guard !more || (next != nil && next != cursor) else { return nil }
-            return WorkList(total: r["total"] as? Int ?? items.count, hasMore: more, items: items, nextCursor: next,
-                            canSchedule: r["can_schedule"] as? Bool == true)
+            return WorkList(total: r["total"] as? Int ?? items.count, hasMore: more, items: items, nextCursor: next)
         }
     }
 
@@ -758,11 +772,11 @@ public struct OfficeReads: Sendable {
         func all() -> Outcome<WorkList> {
             var items: [WorkRow] = [], seen = Set<String>(), cursor: String?
             while true {
-                let page = workList(projectRef: projectRef, cursor: cursor, summary: true, mainOnly: true, currentOnly: currentOnly)
+                let page = workList(projectRef: projectRef, cursor: cursor, summary: true, topLevel: true, currentOnly: currentOnly)
                 guard case .ok(let list) = page else { return page }
                 items += list.items.filter { seen.insert($0.ref).inserted }
                 guard let next = list.nextCursor else {
-                    return .ok(WorkList(total: items.count, hasMore: false, items: items, nextCursor: nil, canSchedule: list.canSchedule))
+                    return .ok(WorkList(total: items.count, hasMore: false, items: items, nextCursor: nil))
                 }
                 cursor = next
             }
@@ -853,6 +867,7 @@ public struct OfficeReads: Sendable {
         guard let ref = w["work_ref"] as? String, let state = w["state"] as? String else { return nil }
         return WorkRow(ref: ref, projectRef: w["project_ref"] as? String ?? "", objective: w["objective"] as? String ?? "",
                        state: WorkState(state), assignee: w["assignee"] as? String ?? "", temporaryWorker: w["temporary_worker"] as? Bool == true || w["one_shot"] != nil,
+                       running: w["running"] as? Bool == true || (w["one_shot"] as? [String: Any])?["status"] as? String == "running",
                        reviewer: w["reviewer"] as? String ?? "",
                        waiting: (w["waiting"] as? Bool) ?? (w["waiting"] != nil && !(w["waiting"] is NSNull)),
                        version: w["version"] as? Int ?? 0, recurrence: WorkRecurrence(w["recurrence"]), scope: w["scope"] as? [String] ?? [], parent: w["parent_work_ref"] as? String,

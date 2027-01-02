@@ -4,6 +4,7 @@ import OfficeClient
 enum InboxTab: Equatable { case letters, requests }
 
 extension WorkRow {
+    var repeatKey: String { "repeat:" + ref }
     var cancelKey: String { "cancel:" + ref }
     var cancelIntent: Intent { .cancelWork(workRef: ref, version: version, round: round) }
 }
@@ -19,7 +20,8 @@ extension DeskModel {
     }
     private static func newActKey() -> String { "boxz-" + UUID().uuidString.lowercased() }
 
-    func periodicKeys(_ prefix: String) -> [String] {
+    /// 同一个入口下的几笔，新建可以连着建几件。
+    func keys(under prefix: String) -> [String] {
         Set(actions.keys).union(book.held.keys)
             .filter { $0 == prefix || $0.hasPrefix(prefix + ":") }.sorted()
     }
@@ -37,7 +39,8 @@ extension DeskModel {
         }.keys.sorted()
     }
 
-    func periodicActionBlocks(_ key: String, workVersion: Int) -> Bool {
+    /// 点过了，页上读到的还是点之前的。
+    func settling(_ key: String, workVersion: Int) -> Bool {
         if book.isHeld(key) { return true }
         guard let action = actions[key] else { return false }
         if case .done(let receipt) = action.phase, let committed = receipt.version {
@@ -46,11 +49,14 @@ extension DeskModel {
         return true
     }
 
-    func openPeriodicAttempt(_ key: String) {
-        if let held = book.held[key] { beginAction(key, held.intent) }
+    /// 点过一次，等页上读到新的再给按钮。
+    func canSchedule(_ work: WorkDetail) -> Bool {
+        work.availableActions?.contains("update:schedule") == true && !settling(work.row.repeatKey, workVersion: work.row.version)
     }
 
-    func submitPeriodic(_ key: String, _ operation: PeriodicMutation) { submit(key, .periodic(operation)) }
+    func reopen(_ key: String) {
+        if let held = book.held[key] { beginAction(key, held.intent) }
+    }
 
     /// 点一下就发、没有表单的操作。同一入口还有结果未知的旧操作时只显示它，不发新的。
     func submit(_ key: String, _ intent: Intent) {
@@ -71,9 +77,10 @@ extension DeskModel {
         Task {
             await refresh()
             switch book.actions[key]?.intent {
-            case .review(let ref, _, _), .startWork(let ref, _),
-                 .periodic(.edit(let ref, _, _, _, _)), .periodic(.pause(let ref, _, _)), .periodic(.closeRun(let ref, _, _)):
+            case .review(let ref, _, _), .startWork(let ref, _, _):
                 guard workDetails[ref]?.value != nil else { return }
+            case .setUp(let operation):
+                if let ref = operation.work, workDetails[ref]?.value == nil { return }
             default: break
             }
             book.actions[key] = nil
@@ -128,12 +135,12 @@ extension DeskModel {
                     case .compose(let to):
                         return writes.letter(to: to, subject: snapshot.subject, body: snapshot.text,
                                              actKey: snapshot.actKey, need: snapshot.kind == .request ? snapshot.need : nil, kind: snapshot.kind)
-                    case .startWork(let work, let version):
+                    case .startWork(let work, let version, _):
                         return writes.startWork(work, expectedVersion: version, actKey: snapshot.actKey)
                     case .cancelWork(let work, let version, _):
                         return writes.cancelWork(work, reason: snapshot.text, expectedVersion: version, actKey: snapshot.actKey)
-                    case .periodic(let operation):
-                        return writes.periodic(operation, actKey: snapshot.actKey)
+                    case .setUp(let operation):
+                        return writes.setUp(operation, actKey: snapshot.actKey)
                     case .review(let w, let s, let d):
                         return writes.review(workRef: w, subRef: s, decision: d, reason: snapshot.text, actKey: snapshot.actKey)
                     case .unbind(let id, _, let generation):
@@ -251,12 +258,12 @@ extension Intent {
             }
         case .pauseMail(_, let paused):
             return paused ? tr("已暂停收信", "Mail paused") : tr("已恢复收信", "Mail resumed")
-        case .startWork:
-            return tr("已开始 Work", "Work started")
+        case .startWork(_, _, let round):
+            return round == true ? tr("这一轮已开始", "Round started") : tr("已开始 Work", "Work started")
         case .cancelWork(_, _, let round):
             return round.map { tr("已取消第 \($0) 轮", "Round \($0) cancelled") } ?? tr("已取消 Work", "Work cancelled")
-        case .periodic:
-            return tr("周期 Work 已保存", "Recurring Work saved") + (d.facts["work_ref"].map { " · \($0)" } ?? "")
+        case .setUp(let operation):
+            return operation.doneText(d.facts["work_ref"])
         case .review(_, _, let dec):
             let v = d.version.map { tr(" · 版本 \($0)", " · version \($0)") } ?? ""
             if dec == .return { return tr("已退回，Work 恢复为进行中", "Returned; Work is Active again") + v }

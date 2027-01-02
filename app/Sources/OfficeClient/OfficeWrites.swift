@@ -267,15 +267,15 @@ public struct OfficeWrites: Sendable {
         send("work.update", ["work_ref": workRef, "action": "cancel", "reason": reason, "expected_version": expectedVersion, "act_key": actKey])
     }
 
-    public func periodic(_ operation: PeriodicMutation, actKey: String) -> WriteOutcome {
+    public func setUp(_ operation: WorkSetup, actKey: String) -> WriteOutcome {
         switch operation {
-        case .create(let project, let objective, let assignee, let scope, let settings):
+        case .create(let project, let objective, let assignee, let scope, let repeats):
             var payload: [String: Any] = ["project_ref": project, "objective": objective,
-                                           "recurrence": settings.fields, "act_key": actKey]
-            payload["assignee"] = settings.worker ?? assignee
+                                           "assignee": repeats?.worker ?? assignee, "act_key": actKey]
+            payload["recurrence"] = repeats?.fields
             if !scope.trimmingCharacters(in: .whitespaces).isEmpty { payload["scope"] = scope }
             return send("work.create", payload)
-        case .edit(let work, let version, let assignee, let scope, let settings):
+        case .repeats(let work, let version, let assignee, let scope, let settings):
             var payload: [String: Any] = ["work_ref": work, "expected_version": version,
                                            "action": "schedule", "recurrence": settings.fields, "act_key": actKey]
             payload["assignee"] = settings.worker ?? assignee
@@ -284,9 +284,12 @@ public struct OfficeWrites: Sendable {
         case .pause(let work, let version, let paused):
             return send("work.update", ["work_ref": work, "expected_version": version, "action": "schedule",
                                         "recurrence": ["paused": paused], "act_key": actKey])
-        case .closeRun(let work, let version, let cycle):
+        case .skipRound(let work, let version):
             return send("work.update", ["work_ref": work, "expected_version": version, "action": "schedule",
-                                        "recurrence": ["close_cycle": cycle], "act_key": actKey])
+                                        "recurrence": ["skip_round": true], "act_key": actKey])
+        case .stop(let work, let version):
+            return send("work.update", ["work_ref": work, "expected_version": version, "action": "schedule",
+                                        "recurrence": ["stop": true], "act_key": actKey])
         }
     }
 

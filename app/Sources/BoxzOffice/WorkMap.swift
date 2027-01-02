@@ -97,7 +97,7 @@ struct WorkMap<Card: View>: View, Equatable {
                            focus: hovered ?? open, open: open, picked: picked, models: models)
                     .accessibilityChildren {
                         ForEach(scale < Self.cardFrom ? nodes : [], id: \.row.ref) { f in
-                            Button(f.row.ref + " · " + f.row.objective + " · " + f.row.state.displayName) { choose(f.row.ref) }
+                            Button(f.row.ref + " · " + f.row.objective + " · " + f.row.stateName) { choose(f.row.ref) }
                         }
                     }
                 if scale >= Self.cardFrom {
@@ -301,7 +301,7 @@ private struct MapTip: View {
     let facts: NodeFacts
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(facts.row.ref + " · " + facts.row.state.displayName).font(Theme.Font.mark).foregroundStyle(Theme.ink3)
+            Text(facts.row.ref + " · " + facts.row.stateName).font(Theme.Font.mark).foregroundStyle(Theme.ink3)
             Text(facts.row.objective).font(Theme.Font.f14Bold).lineLimit(3).frame(width: 260, alignment: .leading).fixedSize(horizontal: false, vertical: true)
         }
         .tipBox()

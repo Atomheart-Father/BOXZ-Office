@@ -15,7 +15,7 @@ from pathlib import Path
 import storage
 import work_business
 import work_flow
-from lib import work_once, work_periodic
+from lib import work_once, work_schedule
 import work_release
 import work_result
 import work_runnable
@@ -560,8 +560,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
     def _check_project_owner(self, conn, owner_ref):
         owner_ref = owner_ref.strip().removeprefix("@") if isinstance(owner_ref, str) else None
         if not self._is_position_address(conn, owner_ref):
-            raise CoreError("not_found", f"项目经理岗位 {owner_ref!r} 尚未建立。新岗位和新项目请用一份任职申请，填写 create.position 和 create.project。",
-                            en=f"Project manager position {owner_ref!r} does not exist. Submit a holder request with create.position and create.project to create both together.",
+            raise CoreError("not_found", f"项目经理岗位 {owner_ref!r} 还没有。由要当经理的人自己提 kind=project，岗位会一起建好。",
+                            en=f"Project manager position {owner_ref!r} does not exist. Have whoever is to manage the project request kind=project: the position is made with it.",
                             reason_code="project_owner_not_registered")
         if owner_ref in self._governance_positions() or self._position_project(conn, owner_ref) is not None:
             self._refuse_manager()
@@ -581,12 +581,12 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         for ref in refs:
             if not isinstance(ref, str) or ref not in mapped:
                 name = "" if ref is None else repr(ref)
-                raise CoreError("invalid_request", f"工作区{name}未登记。项目至少要有一个登记过的工作区，workspace_refs 填它的名字。"
-                                "还没登记就先申请：kind=workspace，target 填名字，params 填 {path}。",
-                                en=f"Workspace {name or 'missing'}: a project needs at least one registered workspace, by name, in "
-                                   "workspace_refs. To register a folder first, request kind=workspace with target as its name "
+                raise CoreError("invalid_request", f"项目文件夹{name}未登记。项目至少要有一个登记过的项目文件夹，project_folders 填它的名字。"
+                                "还没登记就先申请：kind=project_folder，target 填名字，params 填 {path}。",
+                                en=f"Project folder {name or 'missing'}: a project needs at least one registered folder, by name, in "
+                                   "project_folders. To register a folder first, request kind=project_folder with target as its name "
                                    "and params {path}.",
-                                kind="workspace", ref=ref, field="workspace_refs", reason_code="unverifiable_ref")
+                                ref=ref, field="project_folders", reason_code="unverifiable_ref")
         return visibility, list(dict.fromkeys(workspace_refs))
 
     def _project_insert(self, conn, actor, *, name, owner_ref, workspace_refs, description="",
@@ -633,38 +633,37 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
 
         `result`：自己已经做完的小活，写明做成了什么，建和交付在这一次里办完。"""
         self._check_actor(actor)
+        asked = assignee
         if recurrence is not None:
             # Whoever sets the schedule answers for what a temporary worker does on it.
-            temporary = work_periodic.temporary_worker(assignee) is not None
-            recurrence = work_periodic.requested(recurrence, temporary, assignee)
-            if planned or _temporary:
-                raise CoreError("invalid_request", "周期 Work 直接交由定时调度", en="Recurring Work starts on its schedule")
-            if temporary:
+            schedule = work_schedule.settings(recurrence, assignee=assignee)
+            planned, _temporary = True, schedule["temporary"]
+            if _temporary:
                 assignee = actor
         with self._txn() as conn:
             if project_ref is None or assignee is None:
                 project_ref, seat = self._work_seat(conn, actor, project_ref)
                 assignee = assignee or seat
-            manager = (partial(work_periodic.manage, self, conn, actor) if recurrence is not None
+            # The user, too, may put a Work on any project's list: the App does.
+            manager = (partial(work_schedule.manage, self, conn, actor) if recurrence is not None or actor == self._request_user()
                        else partial(self._can_manage_project, conn, actor))
             made, created = work_business.create(
                 self.storage, conn, actor, project_ref=project_ref, objective=objective,
                 assignee=assignee, review=review, acceptance=acceptance, references=references,
                 relations=relations, scope=scope, planned=planned, act_key=act_key, now_ts=now_ts,
                 can_manage=manager, is_registered=self._is_registered_principal, temporary=_temporary,
-                recurrence=recurrence, parent_work_ref=parent_work_ref, outcome=result)
+                recurrence=recurrence and schedule, parent_work_ref=parent_work_ref, outcome=result)
             if result:
-                if planned or recurrence is not None or made["assignee"] not in work_result.principals(conn, actor):
-                    raise CoreError("invalid_request", "result 只给自己已经做完的活填；以后做的、周期的、派给别人的不要填",
-                                    en="result is only for a job you have already done yourself, not one that is planned, recurring or someone else's",
+                if planned or made["assignee"] not in work_result.principals(conn, actor):
+                    raise CoreError("invalid_request", "result 只给自己已经做完的活填；以后做的、定时做的、派给别人的不要填",
+                                    en="result is only for a job you have already done yourself, not one that is planned, on a schedule or someone else's",
                                     field="result")
                 return self._deliver_with_create(conn, actor, made, act_key, result, now_ts)
             if recurrence is not None:
                 if created:
-                    work_periodic.configure(self, conn, actor, work_flow._work_row(conn, made["work_ref"]),
-                                            recurrence, time.time() if now_ts is None else now_ts)
-                # The recurrence says who runs it, which the assignee does not.
-                return {**self._periodic_receipt(conn, made, temporary), "recurrence": recurrence}
+                    work_schedule.configure(self, conn, actor, work_flow._work_row(conn, made["work_ref"]),
+                                            recurrence, time.time() if now_ts is None else now_ts, assignee=asked)
+                return self._schedule_receipt(conn, made)
             if created:
                 sent = self._notify_initial_assignment(conn, made, objective, now_ts)
                 if made["state"] == work_flow.WORK_ACTIVE:
@@ -714,12 +713,20 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
     def _work_update_in_txn(self, conn, actor, *, work_ref, action, reason=None, now_ts=None,
                             retiring_position=None, stands_in=False, **fields):
         manage = partial(self._can_manage_project, conn, actor)
-        periodic = work_periodic.read(conn, work_ref)
-        if periodic and action == "schedule":
-            manage = partial(work_periodic.manage, self, conn, actor)
+        if action == "schedule":
+            manage = partial(work_schedule.manage, self, conn, actor)
         # The retirement entry point already authorized its cancellation; the user may start or cancel any Work.
         if retiring_position or action in ("start", "cancel") and actor == self._request_user():
             manage = lambda _project: True
+        repeats = work_schedule.read(conn, work_ref)
+        if action == "start" and repeats and repeats["settings"]["temporary"]:
+            version = fields.get("expected_version")
+            return self.storage.once(
+                conn, actor, "work.update", fields["act_key"],
+                {"work_ref": work_ref, "action": action, "expected_version": version, "fields": {}}, now_ts,
+                lambda: self._start_scheduled(conn, actor, work_flow._work_row(conn, work_ref), version, repeats, manage, now_ts))
+        if action == "schedule":
+            fields["sender"] = work_schedule.sender(self, conn, work_flow._work_row(conn, work_ref), repeats, actor)
         result, before = work_business.update(self.storage, conn, actor, work_ref=work_ref, action=action,
                                     reason=reason, now_ts=now_ts, can_manage=manage,
                                     is_registered=self._is_registered_principal, stands_in=stands_in, **fields)
@@ -743,32 +750,26 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 elif notices:
                     result["notifications"] = notices
             return result
+        at = time.time() if now_ts is None else now_ts
+        if action == "assign" and repeats:
+            work_schedule.done_by(conn, work_ref, actor, None, at)
         if before is None:
             return result
         if action == "edit" and "parent_work_ref" in result:
             work_once.follow_move(self, conn, work_business.moved_with(conn, work_ref, actor, fields["act_key"]), now_ts, by=actor)
-        if periodic:
-            at = time.time() if now_ts is None else now_ts
-            if action == "schedule":
-                work = work_flow._work_row(conn, work_ref)
-                spec = fields["recurrence"]
-                if set(spec) not in ({"paused"}, {"close_cycle"}):
-                    spec = work_periodic.requested(
-                        spec, work_periodic.by_temporary(periodic, spec, fields.get("assignee")), fields.get("assignee"), periodic)
-                state = work_periodic.configure(self, conn, actor, work, spec, at)
-                if (state["settings"]["recipient"] != periodic["settings"]["recipient"] and
-                        work_periodic._recipient(self, conn, work, state, at) !=
-                        work_periodic._recipient(self, conn, work, periodic, at)):
-                    work_periodic.retarget_pending(self, conn, at, work_ref=work_ref)
-                return self._periodic_receipt(conn, result, state["settings"]["temporary"])
-            if action == "cancel":
-                work_periodic.end(self, conn, work_ref, periodic, at)
-            if action == "assign":
-                work_periodic.require_executor(self, conn, work_flow._work_row(conn, work_ref), periodic, at)
-                if before["assignee_ref"] != result["assignee"]:
-                    work_periodic.clear_active(self, conn, work_ref, periodic)
-                    work_periodic.save(conn, work_ref, periodic)
-                    return self._periodic_receipt(conn, result, periodic["settings"]["temporary"])
+        if action == "schedule":
+            spec = fields["recurrence"]
+            work_schedule.configure(self, conn, actor, work_flow._work_row(conn, work_ref), spec, at,
+                                    owner=fields["sender"], assignee=fields.get("assignee"))
+            if "skip_round" in spec:
+                self._archive_work_notices(conn, work_ref, *work_runnable.ASSIGNEE_NOTICE_KINDS)
+                if before["state"] == work_runnable.WORK_OPEN[0] and before["assignee_ref"] not in work_result.principals(conn, actor):
+                    self._notify_work(conn, result, "cancelled", reason, now_ts, template="work_round_cancelled")
+                self._clear_wait_due_if_ended(conn, work_ref, now_ts=now_ts)
+            self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=work_ref, by=actor, now_ts=now_ts)
+            return self._schedule_receipt(conn, result)
+        if action == "cancel":
+            work_schedule.end(self, conn, work_ref, at)
         if action == "assign" and before["assignee_ref"] != result["assignee"]:
             work_once.retarget_deliveries(self, conn, work_ref, before["assignee_ref"], now_ts)
         if result["state"] == work_runnable.WORK_PLANNED:
@@ -838,6 +839,18 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             return {**result, "next_round": self.notice_text(actor, "own_round")["note"]}
         return result
 
+    def _start_scheduled(self, conn, actor, row, version, repeats, manage, now_ts):
+        """Do the next round now, by the temporary worker who does them all."""
+        work_ref = row["work_ref"]
+        if not manage(row["project_ref"]):
+            work_business._require_holder(conn, actor, row, "开工", work_ref, en="only the assignee or project manager may start this Work")
+        work_flow.require_version(row, version, work_ref)
+        if row["state"] != work_runnable.WORK_PLANNED:
+            raise CoreError("conflict", "这一轮已经开工了", en="This round is already under way", work_ref=work_ref, reason_code="not_planned")
+        work_schedule.run_now(self, conn, row, repeats, time.time() if now_ts is None else now_ts)
+        return {"ok": True, "work_ref": work_ref, "action": "start", "version": row["version"], "state": row["state"],
+                "round": row["epoch"], "sent_to": "temporary"}
+
     def _clear_wait_due_if_ended(self, conn, work_ref, now_ts=None):
         """End the manager deadline in the same transaction when no Active wait remains."""
         row = conn.execute("SELECT waiting_json FROM work WHERE work_ref=?", (work_ref,)).fetchone()
@@ -854,9 +867,6 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 self.storage, conn, actor, work_ref=work_ref, sub_ref=sub_ref,
                 expected_version=expected_version, act_key=act_key, now_ts=now_ts,
                 person=person)
-            if before is not None:
-                work_periodic.withdrawn(self, conn, before, sub_ref, time.time() if now_ts is None else now_ts,
-                                        resumed=before["state"] == "Submitted")
             if before is not None and before["state"] == "Submitted":
                 assignee = before["assignee_ref"]
                 same_owner = assignee == actor or bool(
@@ -893,8 +903,9 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                              "It has no Work that can be put on hold (a review cannot be); have it carry on, or reassign the Work"),
         "stale_block": ("stale", "这条通知说的是之前的等待，已经结束", "This notice is about an earlier wait that has ended"),
         "not_project_manager": ("unauthorized_attempt", "只有本项目的经理可以处理阻塞通知", "Only a manager of this project can answer a blocked-Work notice"),
-        "no_delegate_target": ("invalid_request", "这件 Work 没有可委派的承办人", "This Work has no assignee to delegate to"),
-        "bad_choice": ("invalid_request", "choice 只能是 continue / pause", "choice must be continue or pause"),
+        "no_delegate_target": ("invalid_request", "这件 Work 就在你手上，没有别人可以接着做；直接用 action=continue", "This Work is yours, with nobody else to carry on; use action=continue on it"),
+        "bad_choice": ("invalid_request", "choice 只能是 continue / pause。工具说明里有别的选项的话，重启这个会话，换上新版邮局工具",
+                       "choice must be continue or pause. If your tools list others, restart this session to load the current Office tools"),
         "deadline_past": ("invalid_request", "提醒时间要在将来", "The reminder time must be in the future"),
         "stop_no_deadline": ("invalid_request", "暂停这类提醒时不能带提醒时间", "This kind of alert cannot be paused with a reminder time"),
     }
@@ -943,8 +954,6 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
 
     def _notify_work(self, conn, result, event, detail, now_ts, *, recipient=None, handover=None, template=None, more=None):
         work_ref = result["work_ref"]
-        if event == "assigned" and work_periodic.read(conn, work_ref):
-            return
         row = conn.execute("SELECT assignee_ref, reviewer_ref, objective, state, waiting_json"
                            " FROM work WHERE work_ref=?", (work_ref,)).fetchone()
         if event in work_runnable.ASSIGNEE_NOTICE_EVENTS and handover is None:
@@ -963,7 +972,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             kind="work." + event, fact_key=fact, work_ref=work_ref, sub_ref=result.get("sub_ref") if event == "review_requested" else None, conn=conn, now_ts=now_ts)
 
     def work_list(self, actor, *, project_ref=None, role=None, state=None, limit=None,
-                  cursor=None, top_level=False, reviewable=False, summary=False, main_only=False, periodic=None, query=None, assignee=None, with_waits=False, now_ts=None):
+                  cursor=None, top_level=False, reviewable=False, summary=False, query=None, assignee=None, with_waits=False, now_ts=None):
         """我相关的 Work（UI 的公共业务入口）：过滤、分页、逐项判权都在 `work_business.list_work`。
 
         `role=all` 仍是"这个项目里我能打开的每一件"（私密项目逐件判权），与 `work.get` 同一句话 ——
@@ -973,13 +982,10 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         with self._txn(read_only=True) as conn:
             result = work_business.list_work(conn, actor, project_ref=project_ref, role=role, state=state,
                                  limit=20 if limit is None else limit, cursor=cursor, top_level=top_level, query=query, assignee=assignee,
-                                 reviewable=reviewable, summary=summary is True, main_only=main_only, periodic=periodic, with_waits=with_waits,
+                                 reviewable=reviewable, summary=summary is True, with_waits=with_waits,
                                  person=self._request_person(conn, actor) if reviewable is True else actor,
                                  now_ts=now_ts, can_manage=partial(self._can_manage_project, conn, actor))
             self._mark_temporary_work(conn, result["items"])
-            if periodic:
-                result["can_schedule"] = bool(project_ref and work_periodic.manage(self, conn, actor, project_ref))
-                work_periodic.list_view(conn, result["items"])
             return result
 
     @staticmethod
@@ -987,11 +993,11 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         if not items:
             return
         refs = [work_once.RUN_PREFIX + item["work_ref"] for item in items]
-        temporary = {row["k"] for row in conn.execute(
-            "SELECT k FROM meta WHERE k IN (SELECT value FROM json_each(?))", (json.dumps(refs),))}
+        runs = dict(conn.execute("SELECT k, json_extract(v,'$.status') FROM meta WHERE k IN (SELECT value FROM json_each(?))",
+                                 (json.dumps(refs),)).fetchall())
         for item, ref in zip(items, refs):
-            if ref in temporary:
-                item["temporary_worker"] = True
+            if ref in runs:
+                item.update(temporary_worker=True, **({"running": True} if runs[ref] == "running" else {}))
 
     def work_get(self, actor, *, work_ref, now_ts=None, history=False, summary=False, todo=False, loc=None, compact=True, material=None, source=None, cursor=None):
         """单件 Work 的读面。`history`、`summary`、`todo` 都是可选段。
@@ -1002,7 +1008,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         """
         self._check_actor(actor)
         with self._txn(read_only=True) as conn:
-            periodic = work_periodic.read(conn, work_ref)
+            repeats = work_schedule.read(conn, work_ref)
             manage = partial(self._can_manage_project, conn, actor)
             result = work_business.get(conn, actor, work_ref=work_ref, now_ts=now_ts, person=self._request_person(conn, actor),
                            history=bool(history), summary=summary is True, todo=bool(todo), can_manage=manage,
@@ -1015,10 +1021,10 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 result["available_actions"] += [action for action, offered in (
                     ("update:start", planned), ("update:cancel", planned or result["state"] in work_runnable.WORK_OPEN))
                     if offered and action not in result["available_actions"]]
-            if periodic:
-                result["recurrence"] = work_periodic.view(conn, work_ref, periodic)
-                if result["state"] == "Active" and work_periodic.manage(self, conn, actor, result["project_ref"]):
-                    result["available_actions"].append("update:schedule")
+            if repeats:
+                result["recurrence"] = work_schedule.view(repeats)
+            if result["state"] != work_flow.WORK_CANCELLED and work_schedule.manage(self, conn, actor, result["project_ref"]):
+                result["available_actions"].append("update:schedule")
             result.update(self._work_folder(conn, result))
             detailed = summary is True or history
             if detailed or {"manager", "assignee"}.intersection(result["your_roles"]):
@@ -1039,13 +1045,13 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                     receipt.update(status="returned", reason="manager_takeover")
                     if detailed:
                         receipt["report"] = feedback["reason"]
-                elif not periodic and run["status"] == "blocked" and result["state"] == work_flow.WORK_ACTIVE:
+                elif run["status"] == "blocked" and result["state"] == work_flow.WORK_ACTIVE:
                     receipt.pop("status", None)
                     receipt.pop("reason", None)
                 elif run.get("report"):
                     receipt["report"] = run["report"] if detailed else run["report"][:1500]
             if ((result["state"] == work_runnable.WORK_PLANNED or result["state"] == work_flow.WORK_ACTIVE and not run)
-                    and "manager" in result["your_roles"] and not periodic
+                    and "manager" in result["your_roles"]
                     and len(result["scope"]) == 1
                     and (not run or run["status"] != "running")
                     and work_once.ready(conn)
@@ -1057,7 +1063,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
 
     def _work_notice_brief(self, conn, actor, work_ref, *, version_only=False):
         """读派工信时带上开工要用的验收和文件夹：与开 Work 同一份事实，按读信人此刻的权限取。
-        周期异常信只带当前版本：经理下一步多半是暂停或改排期。"""
+        定时出问题的信和退回信只带当前版本：读了信接着就会改或再交。"""
         try:
             work = work_business.get(conn, actor, work_ref=work_ref, person=self._request_person(conn, actor),
                                      can_manage=partial(self._can_manage_project, conn, actor))
@@ -1103,9 +1109,13 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         return {scope: max((root for root in roots if self.scope_covers((root,), scope)),
                            key=len, default=None) for scope in scopes}, roots
 
-    def _periodic_receipt(self, conn, result, temporary):
-        """Setting a schedule sends no letter, so say here when its runs will wake nobody."""
-        return result if temporary else {**result, **self._held_units(conn, [result["assignee"]])}
+    def _schedule_receipt(self, conn, result):
+        """Setting a schedule sends no letter: say when the next round starts, and if it will wake nobody."""
+        state = work_schedule.read(conn, result["work_ref"])
+        if state is None:
+            return result
+        return {**result, "recurrence": work_schedule.view(state),
+                **({} if state["settings"]["temporary"] else self._held_units(conn, [result["assignee"]]))}
 
     def _record_work_notification(self, conn, actor, op, act_key, result, sent, kind):
         # Keep the receipt with the operation so a lost reply can be fetched without sending again.
@@ -1157,7 +1167,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         named = {item["work_ref"] for item in items[:UNBLOCKED_SHOWN]}
         for item in sorted(items, key=lambda it: it["work_ref"]):
             unit, work_ref = item.get("assignee"), item["work_ref"]
-            if not (isinstance(unit, str) and unit.strip()) or work_periodic.read(conn, work_ref):
+            if not (isinstance(unit, str) and unit.strip()):
                 continue
             # 上一次放开时的信还没送出，它又去等了别的：那封过时了，不能等它再放开时跟着一起送。
             self._archive_work_notices(conn, work_ref, "work.unblocked", include_read=False, unaccepted_only=True)
@@ -1186,21 +1196,20 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 kind="work.unblocked", fact_key=fact, work_ref=work_ref,
                 sub_ref=None if why else sub_ref, conn=conn, now_ts=now)
 
-    @fields(final=BOOL, next_round=optional(TEXT))
-    def work_publish(self, actor, *, work_ref, change_set=None, act_key, note="", replaces=None,
+    @fields(final=BOOL, issue=BOOL, next_round=optional(TEXT))
+    def work_publish(self, actor, *, work_ref, change_set=None, act_key, note="",
                      expected_version=None, final=False, now_ts=None, prepare=None, files=None,
-                     cycle=None, issue=False, next_round=None, _once=False, _once_source=None):
+                     issue=False, next_round=None, _once=False, _once_source=None):
         """Replay a recorded request or authorize and snapshot a new publication."""
         self._check_actor(actor)
         if next_round := (next_round or "").strip() or None:
             final = True            # Only a round that was delivered is followed by another.
-        final = final and cycle is None  # A run's result never ends the recurring Work.
         request_digest = None
         if prepare is not None and not _once:
-            inputs = {"work_ref": work_ref, "files": files, "note": note or "", "replaces": replaces,
+            inputs = {"work_ref": work_ref, "files": files, "note": note or "",
                       "expected_version": expected_version, "final": final}
-            if cycle is not None or issue is not False:
-                inputs.update(cycle=cycle, issue=issue)
+            if issue:
+                inputs["issue"] = True
             if next_round:
                 inputs["next_round"] = next_round
             request_digest = "files:" + hashlib.sha256(storage.canonical_json(inputs).encode("utf-8")).hexdigest()
@@ -1228,11 +1237,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
 
         def checked_version(conn):
             row = work_flow._work_row(conn, work_ref)
-            work_periodic.check_result(conn, row, cycle, temporary=_once, final=final, issue=issue)
-            if next_round and work_periodic.read(conn, work_ref):
-                raise CoreError("invalid_request", "周期 Work 到点自己开下一轮，不用填 next_round",
-                                en="A recurring Work opens its next run on schedule. Leave next_round out", field="next_round")
-            if _once and work_periodic.compatible_version(conn, row, expected_version):
+            if _once and work_once.compatible_version(conn, row, expected_version):
                 return row["version"]
             return expected_version
 
@@ -1240,7 +1245,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             prior, by_request = prior_publication(conn)
             if prior is None:
                 work_flow.plan(conn, actor, work_ref=work_ref, change_set=refs, expected_version=checked_version(conn),
-                               replaces=replaces, now_ts=now_ts, final=final,
+                               now_ts=now_ts, final=final,
                                person=self._request_operator(conn, actor), once=_once)
             elif not by_request:
                 known = {(item["ref"], item["op"]) for item in prior["change_set"]}
@@ -1278,26 +1283,19 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                     prior, by_request = prior_publication(conn)
                     if by_request:
                         return self._work_action_receipt(conn, actor, prior, now_ts)
-                if _once and not work_once.can_run(self, conn, actor, work_flow._work_row(conn, work_ref), cycle=cycle):
+                if _once and not work_once.can_run(self, conn, actor, work_flow._work_row(conn, work_ref)):
                     raise CoreError("unauthorized_attempt", "临时工的承办或管理权限已变化",
                                     en="The temporary worker's assignment or management authority has changed")
                 result, changed = work_flow.publish(
                     self.storage, conn, actor, work_ref=work_ref, change_set=change_set,
-                    store_root=str(self._artifact_root()), act_key=act_key, note=note, replaces=replaces,
+                    store_root=str(self._artifact_root()), act_key=act_key, note=note,
                     expected_version=checked_version(conn), final=final, commit_snapshot=commit,
                     now_ts=now_ts, operator=lambda: self._request_operator(conn, actor), once=_once,
-                    request_digest=request_digest, cycle=cycle, issue=issue, then=next_round)
+                    request_digest=request_digest, issue=bool(issue), then=next_round)
                 if changed and _once and _once_source:
                     conn.execute("INSERT INTO meta(k,v) VALUES(?,?)",
                                  (work_business.ASSIST_SOURCE_PREFIX + result["sub_ref"], _once_source))
-                if changed and cycle is not None:
-                    sent = work_periodic.completed(self, conn, work_flow._work_row(conn, work_ref), cycle, result["sub_ref"],
-                                                   note, issue, time.time() if now_ts is None else now_ts, blocked=bool(_once and issue))
-                    if sent:
-                        self._record_work_notification(conn, actor, "work.publish", act_key, result, *sent)
                 if changed and final:
-                    if result["state"] == self.WORK_DONE and (periodic := work_periodic.read(conn, work_ref)):
-                        work_periodic.end(self, conn, work_ref, periodic, time.time() if now_ts is None else now_ts)
                     notice = self._notify_submission_result(conn, actor, result, now_ts, once=_once)
                     if notice:
                         self._record_work_notification(conn, actor, "work.publish", act_key, result, *notice)
@@ -1323,24 +1321,21 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         # A temporary worker delivers in its manager's name; the manager has seen no receipt.
         self._notify_unblocked(conn, result.get("unblocked"), upstream_ref=result["work_ref"], by=None if once else actor,
                                sub_ref=result["sub_ref"], now_ts=now_ts)
+        ref, counts = result["work_ref"], result["state"] == self.WORK_DONE or "round" in result
+        told = None if result.get("decision") == "return" else work_schedule.delivered(
+            self, conn, work_flow._work_row(conn, ref), result["sub_ref"], time.time() if now_ts is None else now_ts, counts=counts)
         if result["state"] == work_flow.WORK_SUBMITTED:
             return self._notify_work(conn, result, "review_requested", None, now_ts), "work.review_requested"
         elif result.get("decision") == "return":
-            sent = self._notify_work(conn, result, "returned", reason, now_ts)
-            ref = result["work_ref"]
-            if periodic := work_periodic.read(conn, ref):
-                work_periodic.schedule(conn, ref, periodic, time.time() if now_ts is None else now_ts)
-            return sent, "work.returned"
-        elif result["state"] == self.WORK_DONE or "round" in result:
-            ref = result["work_ref"]
-            if periodic := work_periodic.read(conn, ref):
-                work_periodic.end(self, conn, ref, periodic, time.time() if now_ts is None else now_ts)
-            delivery = work_once.notify_delivery(self, conn, result["sub_ref"], now_ts)
+            return self._notify_work(conn, result, "returned", reason, now_ts), "work.returned"
+        elif counts:
+            # On a schedule it is one of many, and nobody asked to hear of each that went well.
+            delivery = work_schedule.read(conn, ref) is None and work_once.notify_delivery(self, conn, result["sub_ref"], now_ts)
             # A temporary worker's delivery letter already tells its manager.
             accepted = (result.get("decision") == "accept" and "round" not in result
                         and not (delivery and work_once._by_worker(conn, ref, result["sub_ref"]))
                         and self._notify_work(conn, result, "accepted", result["sub_ref"], now_ts))
-            if result.get("decision") == "accept" and "round" in result:
+            if result.get("decision") == "accept" and "round" in result and not result.get("scheduled"):
                 accepted = self._notify_round(conn, result, work_flow.round_ask(conn, ref), now_ts, accepted=result["sub_ref"])
                 return accepted and (accepted, "work.assigned")
             if "round" in result:       # What they were told of the round before is settled.
@@ -1351,7 +1346,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                     conn, actor, partial(self._can_manage_project, conn, actor))
                 if readable(parent):
                     return sent, "work.once"
-            return accepted and (accepted, "work.accepted")
+            return accepted and (accepted, "work.accepted") or told
         elif result.get("decision") == "accept" and result["state"] == self.WORK_ACTIVE:
             return self._notify_work(conn, result, "stage_accepted", result["sub_ref"], now_ts), "work.stage_accepted"
 

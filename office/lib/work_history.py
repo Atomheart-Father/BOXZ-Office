@@ -20,8 +20,8 @@ EVENT_ZH = {
     "work.continue": "解除等待",
     "work.cancel": "取消",
     "work.publish": "交付",
-    "work.schedule": "调整周期设置",
-    "work.cycle_failed": "周期执行异常",
+    "work.schedule": "改定时设置",
+    "work.cycle_failed": "这一轮没做成",
     "work.submit": "交付",
     "work.withdraw": "撤回提交",
     "work.review": "审核决定",
@@ -39,8 +39,8 @@ EVENT_EN = {
     "work.continue": "cleared the wait",
     "work.cancel": "cancelled",
     "work.publish": "delivered",
-    "work.schedule": "updated the recurring schedule",
-    "work.cycle_failed": "scheduled run failed",
+    "work.schedule": "changed when it repeats",
+    "work.cycle_failed": "this round could not be done",
     "work.submit": "delivered",
     "work.withdraw": "withdrew a submission",
     "work.review": "decided a submission",
@@ -56,6 +56,15 @@ def _payload(raw):
     return got if isinstance(got, dict) else {}
 
 
+#: What a change to the schedule was, where it is not new settings.
+SCHEDULE = {"paused": ("暂停定时", "paused its schedule"), "until": ("定时停到 {until}", "paused its schedule until {until}"), "resumed": ("恢复定时", "resumed its schedule"),
+            "skip_round": ("不要第 {round} 轮了，等下一次", "dropped round {round} until the next time"),
+            "close_cycle": ("结束没交的第 {round} 轮", "closed round {round} without a submission"),
+            "stopped": ("不再重复", "no longer repeats"),
+            "opened": ("到点，开始第 {round} 轮", "round {round} started on time"),
+            "planned": ("排好第 {round} 轮", "round {round} is next")}
+
+
 def events(conn, work_ref, *, loc="zh", may_read=None):
     """这件 Work 的每一次受控动作，按发生顺序。
 
@@ -64,6 +73,7 @@ def events(conn, work_ref, *, loc="zh", may_read=None):
     那是它自己的受控读口）。少给一份副本，就少一处会漂的说法。
     """
     words = EVENT_ZH if loc == "zh" else EVENT_EN
+    clock = {key: pair[loc != "zh"] for key, pair in SCHEDULE.items()}
     out = []
     for e in conn.execute("SELECT seq, op, payload_json, version_after, epoch_after, actor, acted_at"
                           " FROM work_events WHERE work_ref=? ORDER BY seq", (work_ref,)).fetchall():
@@ -79,6 +89,8 @@ def events(conn, work_ref, *, loc="zh", may_read=None):
             step["reviewer"] = p.get("reviewer")
         elif op == "work.again":
             step["round"], step["ask"] = p.get("round"), p.get("ask")
+            if p.get("scheduled"):
+                step["what"] = clock["planned"].format(round=p["round"])
             if p.get("to"):
                 step["to"] = p["to"]
         elif op == "work.assign":
@@ -120,14 +132,19 @@ def events(conn, work_ref, *, loc="zh", may_read=None):
             step["reason"] = p.get("reason") or ""
             if p.get("round"):
                 step["round"] = p["round"]
-                step["what"] = f"取消第 {p['round']} 轮" if loc == "zh" else f"called off round {p['round']}"
-        elif op == "work.schedule" and (cycle := (p.get("recurrence") or {}).get("close_cycle")):
-            step["cycle"] = cycle
-            step["what"] = f"结束逾期未交付的第 {cycle} 轮" if loc == "zh" else f"closed overdue run {cycle} without a submission"
-        if "cycle" in p:
-            step["cycle"] = p["cycle"]
-        if op == "work.cycle_failed":
-            step["reason"] = p.get("reason")
+                step["what"] = clock["stopped"] if p.get("stopped") else (
+                    f"取消第 {p['round']} 轮" if loc == "zh" else f"called off round {p['round']}")
+        elif op == "work.start" and p.get("scheduled"):
+            step["round"], step["what"] = p["round"], clock["opened"].format(round=p["round"])
+        elif op == "work.schedule":
+            change = p.get("recurrence") or {}
+            number = change.get("close_cycle") or e["epoch_after"]
+            for key, said in (("paused", "until" if "until" in change else "paused" if change.get("paused") else "resumed"),
+                              ("skip_round", "skip_round"), ("stop", "stopped"), ("close_cycle", "close_cycle")):
+                if key in change:
+                    step.update(round=number, what=clock[said].format(round=number, until=change.get("until")))
+        elif op == "work.cycle_failed":
+            step["round"], step["reason"] = p.get("round") or p.get("cycle"), p.get("reason")
         out.append(step)
     return out
 
@@ -345,7 +362,15 @@ def rounds(conn, work_ref):
     for number in numbers:
         item = {"round": number, "usage": used[number]}
         if number > 1:
-            item.update(ask=_payload(opened[number - 2]["payload_json"]).get("ask"), at=opened[number - 2]["acted_at"])
+            start, asked = opened[number - 2], _payload(opened[number - 2]["payload_json"])
+            at = start["acted_at"]
+            if asked.get("scheduled"):      # Put down when the one before was done, and begun when its time came.
+                begun = conn.execute("SELECT min(acted_at) FROM work_events WHERE work_ref=? AND op='work.start' AND epoch_after=?",
+                                     (work_ref, number)).fetchone()[0]
+                if not begun and not used[number]["covered"] and not round_result(conn, work_ref, number, exactly=True):
+                    continue
+                at = begun or at
+            item.update(ask=asked.get("ask"), at=at)
         if number in called_off:
             item["cancelled"] = True
         elif sub := round_result(conn, work_ref, number, exactly=True):

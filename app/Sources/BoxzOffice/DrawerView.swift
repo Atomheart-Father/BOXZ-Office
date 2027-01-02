@@ -172,8 +172,11 @@ struct KV: View {
 
 @MainActor func workAssigneeText(_ detail: WorkDetail, desk: DeskModel) -> String {
     let w = detail.row
-    guard w.temporaryWorker || w.recurrence?.settings.temporary == true else { return desk.seatName(w.assignee) }
-    return [tr("临时工", "Temporary worker"), detail.assistantHost.map(hostName), detail.assistantModel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    guard w.temporaryWorker || w.recurrence?.settings?.temporary == true else { return desk.seatName(w.assignee) }
+    // 没在跑时写下一轮要派的那个；没指定的，写上一轮是谁做的。
+    let set = w.running ? [] : (w.recurrence?.settings?.temporaryHost ?? "").split(separator: " ").map(String.init)
+    let who: [String?] = set.isEmpty ? [detail.assistantHost.map(hostName), detail.assistantModel] : [hostName(set[0]), set.dropFirst().joined(separator: " ")]
+    return ([tr("临时工", "Temporary worker")] + who.compactMap { $0 }).filter { !$0.isEmpty }.joined(separator: " · ")
 }
 
 @MainActor func workReviewerText(_ detail: WorkDetail, desk: DeskModel) -> String {
@@ -422,10 +425,10 @@ private struct SeatWork: View {
             PanelBody(panel: open) { list in
                 if list.items.isEmpty { Text(tr("没有未结束的 Work", "No open Work")).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 10) }
                 let active = Dictionary(grouping: list.items.filter { $0.state == .active }, by: \.waiting)
-                unfinished(active[false] ?? [], of: list) { _ in "" }
-                unfinished(active[true] ?? [], of: list) { _ in "" }
+                unfinished(WorkState.active.displayName, active[false] ?? [], of: list)
+                unfinished(active[true]?.first?.stateName ?? "", active[true] ?? [], of: list)
                 ForEach([WorkState.submitted, .planned], id: \.number) { state in
-                    unfinished(list.items.filter { $0.state == state }, of: list, named: state.displayName) { $0.waiting ? $0.stateName : "" }
+                    unfinished(state.displayName, list.items.filter { $0.state == state }, of: list)
                 }
             }
             PanelBody(panel: ended) { list in
@@ -448,8 +451,8 @@ private struct SeatWork: View {
         return await Task.detached { reads.assignedWork(address, ended: ended, cursor: cursor) }.value
     }
 
-    @ViewBuilder private func unfinished(_ rows: [WorkRow], of list: WorkList, named: String? = nil, trailing: @escaping (WorkRow) -> String) -> some View {
-        if let first = rows.first { group(named ?? first.stateName, bounded(rows.count, atLeast: list.hasMore), rows, trailing: trailing) }
+    @ViewBuilder private func unfinished(_ title: String, _ rows: [WorkRow], of list: WorkList) -> some View {
+        if !rows.isEmpty { group(title, bounded(rows.count, atLeast: list.hasMore), rows) { $0.stateName == title ? "" : $0.stateName } }
     }
 
     private func group(_ title: String, _ count: String, _ rows: [WorkRow], trailing: @escaping (WorkRow) -> String) -> some View {
@@ -501,7 +504,7 @@ private struct SeatWorkLine: View {
     @State private var hover = false
 
     var body: some View {
-        let open = [.planned, .active, .submitted].contains(row.state) && row.version > 0
+        let open = [.planned, .active, .submitted].contains(row.state) && row.version > 0 && row.canCallOff
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 WorkLine(row: row, trailing: trailing) { desk.openWork(row.ref) }
@@ -549,7 +552,7 @@ private struct ProjectDetailView: View {
           ForEach(list.items) { w in
             Button { desk.openWork(w.ref) } label: {
                 HStack(spacing: 10) {
-                    WorkMark(state: w.state)
+                    WorkMark(state: w.shown)
                     Text(w.ref).font(Theme.Font.mono)
                     Text(w.stateName).font(Theme.Font.small).foregroundStyle(Theme.ink2)
                     Spacer()
@@ -587,6 +590,7 @@ private struct ProjectDetailView: View {
 }
 
 struct WorkDetailView: View {
+    @State private var repeatForm: WorkForm?
     @ObservedObject var desk: DeskModel
     let detail: WorkDetail
     var body: some View {
@@ -641,9 +645,9 @@ struct WorkDetailView: View {
     @ViewBuilder private var details: some View {
         let w = detail.row
         Labelled(label: tr("状态", "State")) {
-            HStack(spacing: 8) { WorkMark(state: w.state); Text(w.stateName).font(Theme.Font.status) }
+            HStack(spacing: 8) { WorkMark(state: w.shown); Text(w.stateName).font(Theme.Font.status).foregroundStyle(w.trouble == nil ? Theme.ink : Theme.bad) }
         }
-        if let round = w.round, detail.rounds.last?.cancelled != true {
+        if let round = w.round, !detail.roundTask.isEmpty, detail.rounds.last?.cancelled != true {
             Labelled(label: tr("第 \(round) 轮", "Round \(round)")) {
                 Text(named(detail.roundTask)).font(Theme.Font.f14).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
@@ -666,16 +670,15 @@ struct WorkDetailView: View {
         }
         let startKey = "start:" + w.ref
         let canStart = w.state == .planned && w.version > 0 && detail.availableActions?.contains("update:start") == true
-        let canCancel = w.version > 0 && detail.availableActions?.contains("update:cancel") == true
-        if canStart || canCancel {
+        let canCancel = detail.canCancel && w.canCallOff
+        let canRepeat = w.recurrence == nil && desk.canSchedule(detail)
+        if canStart || canCancel || canRepeat {
             HStack(spacing: 8) {
                 if canStart {
-                    ActionStart(desk: desk, key: startKey) {
-                        BoxButton(title: tr("开始 Work", "Start Work")) {
-                            desk.beginAction(startKey, .startWork(workRef: w.ref, version: w.version))
-                        }
-                    }
+                    let start = Intent.startWork(workRef: w.ref, version: w.version, round: w.recurrence == nil ? nil : true)
+                    ActionStart(desk: desk, key: startKey) { BoxButton(title: start.title) { desk.beginAction(startKey, start) } }
                 }
+                if canRepeat { BoxButton(title: tr("设为重复", "Repeat")) { repeatForm = WorkForm() } }
                 if canCancel {
                     ActionStart(desk: desk, key: w.cancelKey) {
                         BoxButton(title: w.cancelIntent.title) { desk.askCancel(w) }
@@ -686,11 +689,11 @@ struct WorkDetailView: View {
         }
         actionBox(startKey)
         actionBox(w.cancelKey)
+        WorkRepeats(desk: desk, detail: detail, form: $repeatForm)
         if !detail.acceptance.trimmingCharacters(in: .whitespaces).isEmpty {
             Sec(title: tr("验收", "Acceptance"))
             FoldingText(text: detail.acceptance)
         }
-        if let recurring = w.recurrence { RecurringWorkDetails(desk: desk, detail: detail, recurrence: recurring) }
         if let report = detail.assistantReport, let status = detail.assistantStatus, status != "returned" {
             Sec(title: tr("临时工报告", "Temporary worker report"))
             FoldingText(text: report)
@@ -862,7 +865,7 @@ struct WorkDetailView: View {
 
 private func executionSourceLabel(_ source: String) -> String {
     if source == "live workspace (unfrozen)" {
-        return tr("执行环境：实时工作区（未冻结）", "Execution source: live workspace (unfrozen)")
+        return tr("执行环境：项目文件夹，没有定住版本", "Execution source: the project folder, at no fixed version")
     }
     return tr("执行环境：\(source)", "Execution source: \(source)")
 }

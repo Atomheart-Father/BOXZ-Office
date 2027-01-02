@@ -23,7 +23,7 @@ _READ_ONLY_NOTICES = ("accepted", "cancelled", "unassigned", "review_unassigned"
 #: The same for what Office's letters are called, with the answer to a request. Left unread, they are nobody else's concern.
 _READ_ONLY_SYSTEMS = {"request.done", "request.refused", *("work." + notice for notice in _READ_ONLY_NOTICES)}
 #: Office's letters that wake their reader and leave nothing owed.
-_NOTIFY_SYSTEMS = _READ_ONLY_SYSTEMS | {"position.welcome", "position.duties_updated", "work.once", "work.cycle", "work.digest",
+_NOTIFY_SYSTEMS = _READ_ONLY_SYSTEMS | {"position.welcome", "position.duties_updated", "work.once", "work.digest",
                                         "session.continue", "shared_tool"}
 _APPROVAL_NOTICES = {"request.pending": "request-pending", "request.to_user": "request-to_user"}
 
@@ -439,7 +439,7 @@ class MailOperations:
                     yield row["letter_id"]
 
     def _assist_receipt_reader(self, conn, actor, now_ts):
-        from lib import work_periodic
+        from lib import work_schedule
         from lib.work_once import receipt_work_refs
         from work_business import _may_read
 
@@ -457,8 +457,8 @@ class MailOperations:
             if row["from_actor"] != self.SYSTEM_MAIL_SENDER:
                 return True
             meta = letter_meta(row["meta_json"])
-            if meta.get("system") in (work_periodic.TICK, work_periodic.REPORT, work_periodic.ISSUE):
-                if work_periodic.supervision_notice(meta.get("fact_key")):
+            if meta.get("system") in (work_schedule.REPORT, work_schedule.ISSUE):
+                if work_schedule.supervision_notice(meta.get("fact_key")):
                     return True  # The notice carries only project-level governance information.
                 return can_read(meta.get("work_ref"))
             return all(map(can_read, receipt_work_refs(conn, meta)))
@@ -565,8 +565,8 @@ class MailOperations:
                         prerequisite = prerequisite_result(self, conn, actor, box, meta, now_ts)
                     # One read is enough to start: no second call to open the Work.
                     prerequisite.update(self._work_notice_brief(conn, actor, meta.get("work_ref")))
-                elif kind == "work.cycle_issue":
-                    # The manager's usual next step is to pause or change the schedule: give the version it needs.
+                elif kind in ("work.cycle_issue", "work.returned"):
+                    # Whoever reads it changes the schedule or delivers again next: give the version that needs.
                     meta = letter_meta(row["meta_json"])
                     prerequisite = self._work_notice_brief(conn, actor, meta.get("work_ref"), version_only=True)
                 return {"ok": True, "box": box, "state": st["state"], "letter": {
@@ -592,13 +592,12 @@ class MailOperations:
             elif not include_archived:
                 where += " AND s.state IN ('delivered','read')"
             params = [box]
-            from lib import work_periodic
+            from lib import work_schedule
             hidden = [r["letter_id"] for r in conn.execute(
                 "SELECT l.letter_id,l.from_actor,l.meta_json" + where +
                 " AND l.from_actor=? AND CASE WHEN json_valid(l.meta_json)"
-                " THEN json_extract(l.meta_json,'$.system') END IN (?,?,?,?)",
-                (box, self.SYSTEM_MAIL_SENDER, "work.once", work_periodic.TICK,
-                 work_periodic.REPORT, work_periodic.ISSUE)) if not may_read_receipt(r)]
+                " THEN json_extract(l.meta_json,'$.system') END IN (?,?,?)",
+                (box, self.SYSTEM_MAIL_SENDER, "work.once", work_schedule.REPORT, work_schedule.ISSUE)) if not may_read_receipt(r)]
             if hidden:
                 where += " AND s.letter_id NOT IN (SELECT value FROM json_each(?))"
                 params.append(json.dumps(hidden))
@@ -768,7 +767,6 @@ class MailOperations:
         now = time.time() if now_ts is None else float(now_ts)
         alert_refs, origins, incidents = set(), {}, {}
         request_notices, dependency_routes, assist_routes = {}, {}, {}
-        schedule_states = {}
         review_refs, block_refs = set(), set()
 
         @cache
@@ -785,32 +783,16 @@ class MailOperations:
             if kind == "work.review_requested" and isinstance(meta.get("work_ref"), str):
                 review_refs.add(meta["work_ref"])
             if kind in ("work.digest", "work.cycle_issue") and isinstance(fact, str):
-                from lib import work_periodic
+                from lib import work_schedule
                 alert_refs.add(row["letter_id"])
                 ref = meta.get("work_ref")
                 project = ref.partition("/")[0] if isinstance(ref, str) else None
                 managers = {name for name, managed in chain(project).items() if managed} if project else ()
-                if kind == work_periodic.ISSUE and project:
-                    if ref not in schedule_states:
-                        schedule_states[ref] = work_periodic.read(conn, ref) or {}
-                    state = schedule_states[ref]
-                    current = ((state.get("active") or {}).get("overdue"), work_periodic._current_issue(conn, ref, state))
-                    if row["letter_id"] not in current:
-                        continue
-                    if work_periodic.supervision_notice(fact):
-                        if box is None or chain(project).get(box) is False:
-                            origins[row["letter_id"]] = ""
-                        continue
+                if project and work_schedule.supervision_notice(fact):
+                    if box is None or chain(project).get(box) is False:
+                        origins[row["letter_id"]] = ""
+                    continue
                 if managers and (box is None or box in managers):
-                    origins[row["letter_id"]] = ""
-                continue
-            if kind == "work.cycle" and isinstance(fact, str):
-                from lib.work_periodic import read
-                state = read(conn, meta["work_ref"]) if isinstance(meta.get("work_ref"), str) else None
-                active = (state or {}).get("active") or {}
-                alert_refs.add(row["letter_id"])
-                if (fact.rsplit(":", 1)[-1] == str(active.get("cycle"))
-                        and box in (None, active.get("assignee"))):
                     origins[row["letter_id"]] = ""
                 continue
             if kind == "work.once" and isinstance(fact, str) and fact.startswith("work-assist-delivery:"):
@@ -890,16 +872,14 @@ class MailOperations:
         out = {}
         if not refs:
             return out
-        from lib.work_periodic import PREFIX
         for chunk in _chunks(refs, size=500):                # SQLite 变量上限内分批
             q = ("SELECT work_ref, project_ref, state, assignee_ref, reviewer_ref, waiting_json,"
-                 " EXISTS (SELECT 1 FROM meta WHERE k=?||work_ref) AS periodic,"
                  " CASE WHEN json_valid(waiting_json) THEN json_extract(waiting_json,'$.key') END AS wait_key"
                  " FROM work WHERE work_ref IN (%s)" % ",".join("?" * len(chunk)))
             open_deps = _open_dependencies(conn, chunk)
-            for r in conn.execute(q, (PREFIX, *chunk)).fetchall():
+            for r in conn.execute(q, chunk).fetchall():
                 out[r["work_ref"]] = {"state": r["state"], "project_ref": r["project_ref"], "assignee": r["assignee_ref"],
-                                      "reviewer": r["reviewer_ref"], "sub": None, "periodic": r["periodic"],
+                                      "reviewer": r["reviewer_ref"], "sub": None,
                                       "waiting": bool(r["waiting_json"]), "wait_key": r["wait_key"],
                                       "dependency_open": bool(open_deps.get(r["work_ref"]))}
         if review_refs:
@@ -946,7 +926,7 @@ class MailOperations:
             return verdict(bool(accepted), "accepted_notice" if accepted else None)
         if f:
             state, assignee = f.get("state"), f.get("assignee")
-            if state in (cls.WORK_DONE, cls.WORK_CANCELLED) or notice in ("assigned", "unblocked") and f.get("periodic"):
+            if state in (cls.WORK_DONE, cls.WORK_CANCELLED):
                 return verdict(True, "work_obsolete")
             if system == "work.blocked":
                 from delivery.coord import answers_for, block_key
@@ -1093,14 +1073,14 @@ class MailOperations:
             raise self.CoreError("conflict", "内容版本已变，请重新查看", en="The content version changed; look again", reason_code="stale_version",
                                  letter_id=letter_id, current_version=cur)
         return row, st
-    def letter_revise(self, actor, *, letter_id, box, act_key, subject=None, need=None, body=None,
+    def letter_revise(self, actor, *, letter_id, box, act_key, subject=None, intent=None, need=None, body=None,
                       content_version=None, now_ts=None):
-        """C07 改信：只换这一箱主送项的 subject/need/body（原文与抄送不变），content_version+1。"""
+        """C07 改信：只换这一箱主送项的 subject/intent/need/body（原文与抄送不变），content_version+1。"""
         self._check_actor(actor)
-        fields = {"subject": subject, "need": need, "body": body}
+        fields = {"subject": subject, "intent": intent, "need": need, "body": body}
         given = {k: v for k, v in fields.items() if v is not None}
         if not given:
-            raise self.CoreError("invalid_request", "至少要改 subject / need / body 之一", en="Change at least one of subject / need / body")
+            raise self.CoreError("invalid_request", "至少要改 subject / intent / need / body 之一", en="Change at least one of subject / intent / need / body")
         for k, v in given.items():
             if not isinstance(v, str) or (k != "body" and "\n" in v):
                 raise self.CoreError("invalid_request", f"{k} 必须是{'' if k == 'body' else '单行'}字符串", en=f"{k} must be a {'' if k == 'body' else 'single-line '}string")
@@ -1118,9 +1098,11 @@ class MailOperations:
             except ValueError:
                 ov = {}
             ov.update(given)
-            if "need" in given:
-                sent = letter_intent(row, row)
-                ov["intent"] = ("fyi" if informational_need(need) else "request" if sent == "fyi" else sent)
+            if given.keys() & {"intent", "need"}:
+                asked, now_is = letter_fields(row, st, ("need",))["need"], letter_intent(row, st)
+                ov["need"], ov["intent"] = self._letter_send_need(
+                    intent or ("request" if now_is == "fyi" else now_is),       # Something to do makes an FYI a request.
+                    need if need is not None else "" if informational_need(asked) else asked)
             now = self._now(now_ts)
             ver = (st["content_version"] or 1) + 1
             conn.execute("UPDATE letter_states SET content_override_json=?, content_version=?, updated_at=?"

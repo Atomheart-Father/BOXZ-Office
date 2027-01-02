@@ -124,7 +124,7 @@ class Endpoints:
         "letter.send": {"op", "act_key", "to", "cc", "subject", "intent", "need", "body",
                         "reply_to", "keep_open"},
         "letter.archive": {"op", "act_key", "letter_id", "target"},
-        "work.publish": {"op", "act_key", "work_ref", "files", "note", "replaces", "expected_version", "final", "cycle", "issue", "next_round"},
+        "work.publish": {"op", "act_key", "work_ref", "files", "note", "expected_version", "final", "issue", "next_round"},
         # 分页和搜索参数留在端点给 `stream_view`，Core 只收 work_ref/sub_ref/path 并判读权。
         "work.read": {"op", "work_ref", "sub_ref", "compare_to", "path", "lines", "search", "cursor", "limit"},
     }
@@ -142,8 +142,8 @@ class Endpoints:
                 return self._groups_for(work_ref, files)
             scope, expected, output = workspace
             if self.work_directory(work_ref, scope, conn=None) != expected:
-                raise self.mod.CoreError("conflict", "工作目录已变更",
-                                         en="The workspace mapping changed")
+                raise self.mod.CoreError("conflict", "项目文件夹已改到别处",
+                                         en="The project folder was moved")
             groups = [(str(output), scope, [f"{scope}/{file}" for file in files])] if files else []
             groups.append((str(report.parent), scope, [report.name]))
             return groups
@@ -165,8 +165,8 @@ class Endpoints:
                 now = [(root, prefix) for root, prefix, _ in groups_for()]
                 if now != roots:
                     raise self._publisher.PublishRefused(
-                        "工作区映射在读取成果后已变化，请重新提交交付",
-                        en="The workspace mapping changed after the files were read; submit the publication again")
+                        "读取成果以后项目文件夹改到了别处，请重新交付",
+                        en="The project folder was moved after the files were read; deliver again")
                 return commit()
 
             return change_set, skipped, guarded_commit, close
@@ -239,8 +239,8 @@ class Endpoints:
             if not isinstance(path, str) or not path:
                 raise self.mod.CoreError("invalid_request", "每个文件必须提供路径", en="Each file must have a path")
             if path.startswith('/'):
-                raise self.mod.CoreError('invalid_request', '交付路径须使用工作区相对路径',
-                                         en='Publication paths must be workspace-relative')
+                raise self.mod.CoreError('invalid_request', 'files 里的路径要相对项目文件夹',
+                                         en='Paths in files must be relative to the project folder')
             rel = path.rstrip("/")
             scope = matching_prefix(rel, roots)
             if scope is None and (root_key := matching_prefix(rel, project_roots)) is not None:
@@ -261,18 +261,18 @@ class Endpoints:
             if mapped is None:
                 raise self.mod.CoreError(
                     "capability_missing",
-                    "这件 Work 的交付范围 %r 在宿主的 workspace 映射里没有登记；不会回落到信箱目录"
+                    "这件 Work 的项目文件夹 %r 在这台电脑上没有登记，不会改交到别处"
                     % root_key,
-                    en="this Work's delivery scope %r is not mapped in the host's workspace map; "
-                       "there is no fallback to the mailbox directory",
+                    en="this Work's project folder %r is not registered on this Mac, and "
+                       "nothing is delivered elsewhere instead",
                     reason_code="workspace_unmapped", scope=root_key)
             suffix = scope[len(root_key):].lstrip("/") if scope != root_key else ""
             root = str(Path(mapped))
             if not Path(root).is_dir():
                 raise self.mod.CoreError(
                     "capability_missing",
-                    "映射到的工作目录不在本机：%s" % root,
-                    en="the mapped working directory is not on this machine: %s" % root,
+                    "项目文件夹不在这台电脑上：%s" % root,
+                    en="the project folder is not on this Mac: %s" % root,
                     reason_code="workspace_missing", scope=root_key, root=root)
             if suffix:
                 listing = [{**item, "path": suffix + "/" + item["path"]} if isinstance(item, dict)
@@ -312,8 +312,9 @@ class Endpoints:
                 extra = sorted(set(req) - self._WIRE_ONLY[op])
                 if extra:
                     return self.refused(self.mod.CoreError(
-                        "invalid_request", "%s 不接受字段: %s" % (op, extra),
-                        en="%s does not accept fields: %s" % (op, extra)))
+                        "invalid_request", "%s 不接受字段: %s。工具说明里有这些字段的话，重启这个会话，换上新版邮局工具" % (op, extra),
+                        en="%s does not accept fields: %s. If your tools list them, restart this session to load the current"
+                           " Office tools" % (op, extra)))
                 req = dict(req)
                 if op == "letter.send":
                     if req.get("to") is None and req.get("reply_to"):

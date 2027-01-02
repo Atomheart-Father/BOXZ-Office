@@ -13,7 +13,7 @@ import work_business
 import work_flow
 import work_result
 import work_runnable
-from lib import project_documents, shared_tools, work_once, work_periodic, work_usage
+from lib import project_documents, shared_tools, work_once, work_schedule, work_usage
 from lib.log import log
 from lib.mail import letter_meta
 
@@ -277,13 +277,13 @@ class BesideOperations:
 
     # ------------------------------------------------------------ Work still in somebody's hands
     def _held_work(self, conn, actor):
-        """{ref: row} of the open Work of this person that they do themselves, newest first."""
+        """{ref: row} of the open Work of this person that they do themselves, newest first. What the clock will open is not theirs to start."""
         mine = sorted(work_result.principals(conn, actor))
         return {row["work_ref"]: row for row in conn.execute(
             "SELECT work_ref, state, waiting_json, substr(objective, 1, 80) AS objective FROM work"
             f" WHERE state IN ('Planned','Active') AND assignee_ref IN ({','.join('?' * len(mine))})"
-            " AND NOT EXISTS(SELECT 1 FROM meta WHERE k IN (?||work_ref, ?||work_ref)) ORDER BY rowid DESC",
-            (*mine, work_once.RUN_PREFIX, work_periodic.PREFIX))}
+            " AND NOT EXISTS(SELECT 1 FROM meta WHERE k=?||work_ref OR state='Planned' AND k=?||work_ref) ORDER BY rowid DESC",
+            (*mine, work_once.RUN_PREFIX, work_schedule.PREFIX))}
 
     @staticmethod
     def _work_shown(rows, refs):
@@ -294,8 +294,6 @@ class BesideOperations:
 
     def _work_so_far(self, binding, actor, op, payload, result):
         """With a manager's new Work, what else they hold, Planned included and nothing asked."""
-        if "recurrence" in result:
-            return result
         with self._txn(read_only=True) as conn:
             if not self._can_manage_project(conn, actor, result["project_ref"]):
                 return result

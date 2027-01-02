@@ -30,8 +30,6 @@ def _open_rows(conn, holders, *, preview=False):
         f"SELECT work_ref, {detail} state, assignee_ref, reviewer_ref, waiting_json"
         "  FROM work"
         " WHERE state IN (?, ?)"
-        "   AND (state='Submitted' OR NOT EXISTS(SELECT 1 FROM meta p WHERE p.k='work.periodic:'||work_ref"
-        "       AND (json_extract(p.v,'$.active') IS NULL OR json_extract(p.v,'$.active.temporary')=1)))"
         "   AND (assignee_ref IN (%s) OR reviewer_ref IN (%s))"
         " ORDER BY created_at, work_ref" % (marks, marks),
         (WORK_OPEN[0], WORK_OPEN[1]) + args + args).fetchall()
@@ -63,10 +61,9 @@ def small_under_way(conn, work_refs):
             "SELECT r.target_work_ref AS big, c.work_ref, c.state, c.waiting_json"
             "  FROM work_relations r JOIN work c ON c.work_ref = r.work_ref"
             " WHERE r.relation = 'belongs_to' AND r.removed_at IS NULL AND r.target_work_ref IN (%s)"
-            "   AND ((c.state IN (?, ?) AND NOT EXISTS(SELECT 1 FROM meta p WHERE p.k='work.periodic:'||c.work_ref"
-            "         AND json_extract(p.v,'$.paused')))"
+            "   AND (c.state IN (?, ?)"
             "     OR (c.state = ? AND EXISTS(SELECT 1 FROM meta m WHERE m.k='work.once:'||c.work_ref"
-            "         AND json_extract(m.v,'$.status')='running')))"
+            "         AND json_extract(m.v,'$.status')='running' OR m.k='work.schedule:'||c.work_ref AND (NOT json_extract(m.v,'$.paused') OR json_type(m.v,'$.until') IS NOT NULL))))"
             " ORDER BY r.id" % marks,
             (*chunk, *WORK_OPEN, WORK_PLANNED)).fetchall()
     return out

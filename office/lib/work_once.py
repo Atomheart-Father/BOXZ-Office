@@ -20,7 +20,7 @@ from delivery.process_observer import birth
 from lib import host_discovery, once_hosts, project_documents, work_history
 import work_business
 from lib.work_usage import record_temporary_usage
-from lib import watchdog, work_periodic
+from lib import watchdog, work_schedule
 import work_result
 from work_result import _sub_row
 import work_flow
@@ -125,7 +125,7 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
         return
     own = set().union(*(work_result.principals(conn, who) for who in (by, run.get("_told")) if who))
     waiters = dependency_waiters(core, conn, ref, cancelled=cancelled)
-    if not waiters and not cancelled and not work_periodic.read(conn, ref):
+    if not waiters and not cancelled and not (run.get("scheduled") and work_schedule.read(conn, ref)):
         waiters = _sender(conn, ref)
     for relation, (parent, unit, visible, assignment, kind) in waiters.items():
         if kind in ("belongs_to", "sent_out") and unit in own:
@@ -221,8 +221,7 @@ def _assigner_route(core, conn, sub):
     """Whoever handed this Work over, when no other notice would tell them it is done.
 
     Nobody for their own Work or one they just accepted, or when the next Work in line already belongs to
-    them or to the person delivering. The runs of a recurring Work report on their own schedule; only its
-    end comes here."""
+    them or to the person delivering."""
     child = _delivered_work(conn, sub)
     if child is None:
         return {}
@@ -230,7 +229,7 @@ def _assigner_route(core, conn, sub):
     # On a Work of its own a temporary worker answers to whoever sent it, who holds the Work meanwhile and
     # hears of a review anyway. Under a big Work it answers to that.
     sent_out = (child["review_mode"] == "none" and work_business.big_of(conn, ref) == ref
-                and _by_worker(conn, ref, sub) and not work_periodic.read(conn, ref))
+                and _by_worker(conn, ref, sub))
     creator = child["assignee_ref"] if sent_out else child["created_by"]
     managers = set(core._project_managers(conn, child["project_ref"]))
     if creator != core._request_user() and not conn.execute(
@@ -442,14 +441,27 @@ def notify_waiting_failures(core, conn, work_ref, now_ts=None, *, by=None):
         notify_failure(core, conn, run, now_ts, by=by)
 
 
-def can_run(core, conn, actor, work, *, cycle=None):
-    if cycle is not None:
-        state = work_periodic.read(conn, work["work_ref"])
-        active = (state or {}).get("active") or {}
-        return (active.get("cycle") == cycle and active.get("temporary") is True
-                and actor == state["owner"] and work_periodic.valid_executor(core, conn, work, actor))
-    return (work_flow._is_holder(conn, actor, work)
-            and core._can_manage_project(conn, actor, work["project_ref"]))
+def can_run(core, conn, actor, work):
+    # Whoever may set the schedule answers for the worker it sends out, and for the one still out when it ends.
+    ref = work["work_ref"]
+    run = read(conn, RUN_PREFIX + ref) or {}
+    scheduled = work_schedule.read(conn, ref) or run.get("status") == "running" and run.get("scheduled")
+    may = work_schedule.manage if scheduled else type(core)._can_manage_project
+    return work_flow._is_holder(conn, actor, work) and may(core, conn, actor, work["project_ref"])
+
+
+DROPPED = "(op='work.schedule' AND json_extract(payload_json,'$.recurrence.skip_round') IS NOT NULL)"
+
+
+def compatible_version(conn, work, initial):
+    """A run stays valid until its goal or owner changes, or its round is dropped.
+    Materials, reviewer, schedule and where the Work sits may change."""
+    if type(initial) is not int or not 1 <= initial <= work["version"]:
+        return False
+    return not conn.execute(
+        "SELECT 1 FROM work_events WHERE work_ref=? AND version_after>?"
+        " AND (op NOT IN ('work.schedule','work.references','work.reviewer','work.place') OR " + DROPPED + ") LIMIT 1",
+        (work["work_ref"], initial)).fetchone()
 
 
 def public_receipt(value):
@@ -542,13 +554,13 @@ class Assistant:
 
     def one_workspace(self, scopes):
         if len(scopes) != 1:
-            raise self.error("invalid_request", "临时工只在一个工作区里做；用 scope 选一个：%s" % "、".join(scopes),
-                             "A temporary worker works in one workspace; choose it with scope: %s" % ", ".join(scopes))
+            raise self.error("invalid_request", "临时工只在一个项目文件夹里做；用 project_folder 选一个：%s" % "、".join(scopes),
+                             "A temporary worker works in one project folder; choose it with project_folder: %s" % ", ".join(scopes))
         return scopes[0]
 
     def create(self, req, ctx):
         actor, key = ctx["actor"], req["act_key"]
-        worker = work_periodic.temporary_worker(req["assignee"])
+        worker = work_schedule.temporary_worker(req["assignee"])
         details = {k: v for k, v in req.items() if k not in ("op", "assignee", "act_key")}
         with self.core._txn(read_only=True) as conn:
             if not self.core._can_manage_project(conn, actor, req["project_ref"]):
@@ -582,13 +594,15 @@ class Assistant:
                     self.core.storage.record_action(conn, actor, ACTION, start_key, digest, started, None)
         return {**started, "version": version}
 
-    def scheduled(self, ref, cycle):
+    def scheduled(self, ref):
+        """Its time has come: send the worker out for the round that is down."""
         try:
             with self.core._txn(read_only=True) as conn:
-                state = work_periodic.read(conn, ref)
-                active = (state or {}).get("active") or {}
-                if active.get("cycle") != cycle or not active.get("launch") or state["paused"]:
+                state, work = work_schedule.read(conn, ref), work_flow._work_row(conn, ref)
+                if (not state or not state["settings"]["temporary"] or work["state"] != work_business.WORK_PLANNED
+                        or not work_schedule.still_due(conn, ref, time.time())):
                     return
+                work_schedule.require_executor(self.core, conn, work, state)
                 # This authorization is Work-scoped. Re-check the scheduling principal and
                 # a current binding on every launch; no saved socket credential is needed.
                 binding = conn.execute(
@@ -596,16 +610,15 @@ class Assistant:
                     " WHERE actor=? AND state='active' AND revoked_at IS NULL ORDER BY updated_at DESC LIMIT 1",
                     (state["owner"],)).fetchone()
                 if binding is None:
-                    raise self.error("forbidden", "周期 Work 设置人已离线或撤权", "The scheduler has no active binding")
+                    raise self.error("forbidden", "设定时的人已经不在邮局里了", "Whoever set the schedule is no longer in Office")
                 ctx = dict(binding)
-                version = work_flow._work_row(conn, ref)["version"]
                 worker = state["settings"].get("worker", "").split()
             self.core._with_pending(ctx, lambda: self.start(
-                {"work_ref": ref, "expected_version": version, "worker": worker, "act_key": f"periodic:{ref}:{cycle}"},
-                ctx, cycle=cycle))
+                {"work_ref": ref, "expected_version": work["version"], "worker": worker,
+                 "act_key": f"scheduled:{ref}:{work['epoch']}:{state['next_at']!r}"}, ctx, scheduled=True))
         except (self.core.CoreError, work_flow.ResultRefused) as exc:
             with self.core._txn() as conn:
-                work_periodic.failed(self.core, conn, ref, cycle, str(exc), time.time())
+                work_schedule.failed(self.core, conn, ref, str(exc), time.time())
 
     def take_over(self, conn, actor, row, scope, key):
         """Handing a Work over starts it afresh, and the manager answers for it."""
@@ -638,17 +651,18 @@ class Assistant:
 
         A round of its own that broke down and was called off leaves it the one who delivered last."""
         with self.core._txn(read_only=True) as conn:
-            run = isinstance(work_ref, str) and work_periodic.read(conn, work_ref) is None and read(conn, RUN_PREFIX + work_ref)
-            if not run:
+            run = isinstance(work_ref, str) and read(conn, RUN_PREFIX + work_ref)
+            work = run and work_flow._work_row(conn, work_ref)
+            if (not work or work["state"] not in (work_business.WORK_DONE, work_business.WORK_PLANNED)
+                    or work_schedule.read(conn, work_ref)):         # On a schedule already: that says who does it.
                 return None
-            work = work_flow._work_row(conn, work_ref)
-            last = work["state"] == work_business.WORK_DONE and work_result.latest_result(conn, work)
+            last = work_result.latest_result(conn, work)
             return (None if last and work_business.submission_source(conn, last["sub_ref"]) is None
                     else " ".join(["temporary", *run.get("worker", ())]))
 
-    def start(self, req, ctx, *, cycle=None):
+    def start(self, req, ctx, *, scheduled=False):
         ref, version, actor, key = req["work_ref"], req.get("expected_version"), ctx["actor"], req["act_key"]
-        worker = req.get("worker") or work_periodic.temporary_worker(req.get("assignee"))
+        worker = req.get("worker") or work_schedule.temporary_worker(req.get("assignee"))
         if not isinstance(ref, str) or version is not None and (type(version) is not int or version < 1):
             raise self.error("invalid_request", "需要 Work 编号，版本要填就填正整数",
                              "A Work reference is required, and the version, if given, must be a positive integer")
@@ -660,7 +674,7 @@ class Assistant:
             params = {"work_ref": ref, "expected_version": version, **({"worker": worker} if worker else {}),
                       **({"again": ask} if req.get("action") == "again" else {})}
             version = version or work["version"]
-            if ((cycle is not None or "update:assign=temporary" in work["available_actions"]) and work["version"] == version
+            if ((scheduled or "update:assign=temporary" in work["available_actions"]) and work["version"] == version
                     and (work.get("one_shot") or {}).get("reason") == "host_cleanup_pending"
                     and ref not in self.running):
                 with self.core._txn(read_only=True) as conn:
@@ -670,18 +684,15 @@ class Assistant:
                 self.recover(ref)
             with self.core._txn() as conn:
                 row = work_flow._work_row(conn, ref)
-                if not (can_run(self.core, conn, actor, row, cycle=cycle)
-                        or cycle is None and self.core._can_manage_project(conn, actor, row["project_ref"])):
+                if not (can_run(self.core, conn, actor, row)
+                        or not scheduled and self.core._can_manage_project(conn, actor, row["project_ref"])):
                     raise self.error("unauthorized_attempt", "只有这个项目的经理能把 Work 交给临时工",
                                      "Only a manager of this project can hand a Work to a temporary worker")
                 replay, digest = self.core.storage.action_replay(conn, actor, ACTION, key, params)
                 if replay is not None:
                     return replay
-                if cycle is None:
+                if not scheduled:
                     work_flow.require_version(row, version, ref)
-                    if work_periodic.read(conn, ref):
-                        raise self.error("invalid_request", "周期 Work 用 action=schedule 换承办",
-                                         "Use action=schedule to change who does a recurring Work")
                     if ref not in self.running and "action" in req:
                         if req["action"] == "again":
                             self.core._work_update_in_txn(conn, actor, work_ref=ref, action="again", note=ask,
@@ -694,30 +705,26 @@ class Assistant:
                         work.update(version=version, state=row["state"], assignee=row["assignee_ref"],
                                     scope=work_flow._scopes(row))
                 work_flow.plan(conn, actor, work_ref=ref, change_set=[], expected_version=version,
-                               final=cycle is None, once=True)
+                               final=True, once=True)
                 work_flow.require_version(work, version, ref)
                 profile, executable = self.profile(conn, worker)
                 scope = self.one_workspace(work_flow._scopes(row))
                 workspace = self.endpoint.work_directory(ref, scope, conn=conn)
                 if not workspace or not workspace.is_dir():
-                    raise self.error("invalid_request", "临时工需要一个已登记的本地工作目录",
-                                     "Temporary workers require one registered local workspace")
+                    raise self.error("invalid_request", "临时工需要一个在本机的项目文件夹",
+                                     "A temporary worker needs one project folder on this Mac")
                 if (read(conn, RUN_PREFIX + ref) or {}).get("reason") == "host_cleanup_pending":
                     raise self.error("busy", "请等临时会话清理完成", "The previous temporary session needs cleanup")
                 if ref in self.running:
-                    if cycle is not None:
-                        return {}  # The reserved deadline will retry after the previous process settles.
+                    if scheduled:
+                        return {}  # It comes round again once the previous process has settled.
                     raise self.error("conflict", "这件 Work 的临时工还在运行",
                                      "A temporary worker is already running for this Work")
                 run = {**profile, **({"worker": worker} if worker else {}), "run_id": uuid.uuid4().hex, "status": "running",
                        "expected_version": version, "work_ref": ref, "sent_seq": _last_event(conn)}
-                if cycle is not None:
-                    periodic = work_periodic.read(conn, ref)
-                    if (periodic["paused"] or not periodic["active"].get("launch") or row["waiting_json"]
-                            or work_flow._open_dependencies(conn, [ref]).get(ref)):
-                        raise self.error("conflict", "周期 Work 当前无法开始", "Recurring Work is unavailable to start")
-                    run["cycle"] = cycle
-                    work_periodic.started(conn, ref, periodic, time.time())
+                if repeats := work_schedule.read(conn, ref):
+                    run["scheduled"] = True
+                    work_schedule.done_by(conn, ref, repeats["owner"] if scheduled else actor, worker or [], time.time())
                 output = once_hosts.scratch(self.core.home, run) / "output"
                 save(conn, RUN_PREFIX + ref, {**run, "actor": actor, "act_key": key, "_workspace": str(output)})
                 self.core.storage.record_action(conn, actor, ACTION, key, digest, run, None)
@@ -764,13 +771,10 @@ class Assistant:
         result = {k: v for k, v in run.items() if k not in ("actor", "act_key") and not k.startswith("_")}
         if published:
             sub = json.loads(published["result_json"])
-            result.update(status="blocked" if sub.get("cycle_blocked") else "delivered",
-                          sub_ref=sub["sub_ref"], work_state=sub["state"])
-            if sub.get("cycle_blocked"):
-                result.update(reason="assistant_blocked", report=report)
+            result.update(status="delivered", sub_ref=sub["sub_ref"], work_state=sub["state"])
         else:
             if reason != "host_cleanup_pending":
-                if not work_periodic.compatible_version(conn, work_flow._work_row(conn, ref), run["expected_version"]):
+                if not compatible_version(conn, work_flow._work_row(conn, ref), run["expected_version"]):
                     reason = "work_changed"
                 elif work_flow.assist_parent_cancelled(conn, ref):
                     reason = "parent_cancelled"
@@ -783,15 +787,19 @@ class Assistant:
         conn.execute("UPDATE actions SET result_json=? WHERE actor=? AND op=? AND act_key=?",
                      (json.dumps(result), actor, ACTION, key))
         if result["status"] == "blocked" and run.get("status") == "running":
-            if run.get("cycle") is None:
+            repeats = work_schedule.read(conn, ref)
+            if not repeats or not run.get("scheduled"):
                 notify_failure(self.core, conn, result)
-            else:
-                work_periodic.failed(self.core, conn, ref, run["cycle"], result["reason"], time.time(), report=report)
+            elif result["reason"] != "work_changed":
+                work_schedule.failed(self.core, conn, ref, result["reason"], time.time(), report=report)
+            elif repeats["settings"]["temporary"] and not conn.execute(
+                    "SELECT 1 FROM work_events WHERE work_ref=? AND version_after>? AND " + DROPPED,
+                    (ref, run["expected_version"])).fetchone():
+                work_schedule.send(conn, ref, repeats, time.time())     # Its goal was changed under it: out again with the new one.
 
     def still_current(self, conn, actor, row, version):
-        cycle = (read(conn, RUN_PREFIX + row["work_ref"]) or {}).get("cycle")
-        return (work_periodic.compatible_version(conn, row, version)
-                and can_run(self.core, conn, actor, row, cycle=cycle)
+        return (compatible_version(conn, row, version)
+                and can_run(self.core, conn, actor, row)
                 and not work_flow.assist_parent_cancelled(conn, row["work_ref"]))
 
     def reconcile(self):
@@ -899,10 +907,6 @@ class Assistant:
                     started = birth(child.pid)
                     if not started:
                         raise RunError("host_identity_unavailable")
-                    cycle = run.get("cycle")
-                    if cycle is not None and not work_periodic.admit_host(conn, ref, cycle):
-                        reason = "work_changed"
-                        return
                     identity = {"_pid": child.pid, "_birth": started, "_temp": str(temp)}
                     run = {**run, **identity}
                     save(conn, RUN_PREFIX + ref, {**active, **identity, **({"effort": run["effort"]} if "effort" in run else {})})
@@ -934,8 +938,8 @@ class Assistant:
                 cleanup = None
             reason = "assistant_blocked"
             blocked = status != "done"
-            if blocked and (run.get("cycle") is None or not files):
-                return
+            if blocked and not run.get("scheduled"):
+                return                  # On a schedule the round is done and what it found goes to the manager.
             reason = "publication_failed"
             with self.lock:
                 if self.stopping:
@@ -998,8 +1002,7 @@ class Assistant:
         with self.core._txn(read_only=True) as conn:
             self.core._verify_trusted_ctx(conn, ctx)
             manage = lambda project: self.core._can_manage_project(conn, actor, project)
-            previous = (work_periodic.previous_success(conn, work["work_ref"]) if run.get("cycle") else
-                        work_result.latest_result(conn, work_flow._work_row(conn, work["work_ref"])))
+            previous = work_result.latest_result(conn, work_flow._work_row(conn, work["work_ref"]))
             if previous:
                 prior = work_business._sub_brief(conn, _sub_row(conn, previous["sub_ref"]))
                 if prior:
@@ -1088,9 +1091,9 @@ class Assistant:
         with path.open("x", encoding="utf-8") as handle:
             handle.write(f"Source: {source}\n\n{report}\n")
         response = self.endpoint.dispatch({
-            "op": "work.publish", "work_ref": run["work_ref"], "final": run.get("cycle") is None,
+            "op": "work.publish", "work_ref": run["work_ref"], "final": True,
             "expected_version": version, "act_key": self.publish_key(run), "files": files,
-            "note": report, **({"cycle": run["cycle"], "issue": blocked} if "cycle" in run else {}),
+            "note": report, **({"issue": True} if blocked else {}),
         }, ctx, one_shot=True, workspace=(scope, workspace, output), report=path, source_version=source)
         if not response.get("ok"):
             code = response.get("reason_code") or response.get("code")
@@ -1170,14 +1173,14 @@ def prompt_for(work, inputs, workspace, index, *, revision=None, documents=()):
     contract = {k: work[k] for k in ("work_ref", "objective", "acceptance", "round", "round_task") if k in work}
     if inputs and inputs[0].get("previous_round"):
         contract["previous_result"] = {"sub_ref": inputs[0]["sub_ref"]}
-    if periodic := work.get("recurrence"):
-        contract["cycle"] = periodic["active"]
+    if repeats := work.get("recurrence"):
         # After an issue the manager is already acting. Their restart or fix is not a second issue.
-        told = ("Your previous run already reported a problem and the manager has been told. A restart or change the "
+        told = ("The previous round already reported a problem and the manager has been told. A restart or change the "
                 "manager made since then is expected: report again only if the problem is still there or a new one "
-                "appeared. " if periodic.get("last_issue") else "")
-        contract["cycle_instruction"] = ("Continue from the previous result. " + told + "If this run found a problem the manager must "
-                                         "act on (the Work may call it issue=true), start your reply with Blocked: and give the evidence.")
+                "appeared. " if (repeats.get("trouble") or {}).get("kind") == work_schedule.FOUND else "")
+        contract["on_schedule"] = ("This Work is done again each time its clock says so. Continue from the previous result. " + told +
+                                   "If this round found a problem the manager must act on (the Work may call it issue=true), "
+                                   "start your reply with Blocked: and give the evidence.")
     contract["source_workspace"] = str(workspace)
     contract["source_version"] = f"git:{revision}" if revision else "live (may change)"
     if documents:
@@ -1206,7 +1209,7 @@ def prompt_for(work, inputs, workspace, index, *, revision=None, documents=()):
             "Everything Office knows about it is below and it collects your reply, so leave Office tools alone. "
             "Follow source_workspace's AGENTS.md or CLAUDE.md if it has one. "
             + ("Read the project_documents that bear on this Work first and follow them. " if documents else "")
-            + ("This Work was done before. This time do round_task; previous_result is what the last round delivered. " if "round" in work else "")
+            + ("This Work was done before. This time do round_task; previous_result is what the last round delivered. " if "round_task" in work else "")
             + ("" if revision else "If the Work calls for changes there, edit its files directly and name them in your reply. ") +
             "Use the pinned upstream submissions for facts about earlier work. Open note_path for a truncated note's full text. " + lookup +
             f"Reply with Done: or Blocked:, then the answer in the objective's language, at most {work_business.HANDOFF_NOTE_CHARS} characters, "

@@ -26,7 +26,7 @@ struct ActionBox: View {
                                 EmptyView()
                             } else if case .batchWindow = a.intent {
                                 EmptyView()
-                            } else if case .periodic = a.intent {
+                            } else if case .setUp = a.intent {
                                 if let editAgain { BoxButton(title: tr("修改并重发", "Edit and resend"), action: editAgain) }
                             } else if case .takeover = a.intent {
                                 EmptyView()

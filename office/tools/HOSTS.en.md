@@ -4,7 +4,7 @@
 
 BOXZ OFFICE exposes the exact same `office_*` tools across all six AI hosts, while native transport, idle auto-wake, busy-turn delivery, authorization prompts, and local resource projection differ by host. Every host joins via `office_request_create({ "kind": "join", "reason": "..." })`, and identity always comes from the controlled endpoint.
 
-> **Tool-description refresh**: MCP uses `listChanged=false`, so a running client is not pushed new tool descriptions; **description text updates after reconnect or reload, while tool results and system mail take effect immediately**. Map a workspace with `office_request_create(kind="workspace")`: leave `params.expected_path` empty when adding a new name (a collision is refused), and pass the current path as `params.expected_path` when repointing an existing mapping (a concurrent change is refused with `workspace_changed`). To remove one, pass `params={project_ref, remove:true}`; files stay.
+> **Tool-description refresh**: MCP uses `listChanged=false`, so a running client is not pushed new tool descriptions; **description text updates after reconnect or reload, while tool results and system mail take effect immediately**. Map a workspace with `office_request_create(kind="project_folder")`: leave `params.expected_path` empty when adding a new name (a collision is refused), and pass the current path as `params.expected_path` when repointing an existing mapping (a concurrent change is refused with `workspace_changed`). To remove one, pass `params={project_ref, remove:true}`; files stay.
 
 ---
 
@@ -111,7 +111,7 @@ Compared with a session in the six hosts:
 | Stopped with Work unfinished, out of quota, or an error | The manager is told | Nobody is told: Office cannot see whether it is running |
 | It says on the Work what it is waiting for | The manager is told | The same |
 | It delivers | Whoever assigned the Work gets the result | The same |
-| Recurring Work not delivered by the next run | The manager is told | The same |
+| A repeating Work whose round is not in by the next | The manager is told | The same |
 | It is the manager: alerts that someone is blocked or stopped, and requests to approve | Go to it | Do not wait for it: they go to the next person who can act, or to you |
 | Results sent to it, and Work waiting for its review | Wake it | Stay in its mailbox until it looks |
 | In the App, you write to it, open its mail and Work, and give it a position | Yes | The same |

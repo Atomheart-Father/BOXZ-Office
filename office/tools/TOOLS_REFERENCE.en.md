@@ -20,7 +20,7 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 | Tool | Purpose | Fields |
 |---|---|---|
 | `office_whoami` | Your identity, positions, duties, authority, quota and mail delivery. | `include_todo` |
-| `office_lookup` | Find projects, managers and mail addresses. Name a project for its positions and Work participants, plus its workspaces if you manage it. | `query`, `project_ref`, `roster` |
+| `office_lookup` | Find projects, managers and mail addresses. Name a project for its positions and Work participants, plus its project folders if you manage it. | `query`, `project_ref`, `roster` |
 
 ### Mail
 
@@ -29,7 +29,7 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 | `office_letter_list` | List an inbox, newest first; yours by default. Never resend delivery_unresolved letters yourself. | `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_read` | Read a letter. | `letter_id*`, `target`, `include_archived`, `cursor`, `limit` |
 | `office_letter_send` | Write a letter. Skip one that only acknowledges; finished Work needs no report, as delivering it tells them. wakes in the result is who it woke. | `to`, `subject*`, `intent`, `need`, `body*`, `reply_to`, `keep_open`, `cc`, `operation_ref` |
-| `office_letter_revise` | Change or retract a letter you sent, before delivery begins. | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `need`, `body` |
+| `office_letter_revise` | Change or retract a letter you sent, before delivery begins. | `letter_id*`, `to*`, `content_version*`, `retract`, `subject`, `intent`, `need`, `body` |
 | `office_letter_archive` | File a letter; nobody is told. A request is done once answered or filed, and answering files it; a notice or FYI is done once delivered. | `letter_id*`, `target` |
 
 ### Work
@@ -38,9 +38,9 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 |---|---|---|
 | `office_work_list` | Find Work; with query, finished Work too. role=managed with a project adds its planning notes. | `role`, `project_ref`, `top_level`, `state`, `query`, `cursor`, `limit` |
 | `office_work_get` | Open a Work: goal, materials and available actions. No need when a receipt already answers. For re-review, pass review_compare_to to office_work_read. | `work_ref*`, `history`, `material`, `source`, `cursor` |
-| `office_work_create` | Add to the to-do list you share with the user a job that has several steps, hands something over, must wait, or is for someone else. A new thing they want is a big Work; what is done for it (a test, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A review is no Work of its own: name a `reviewer`. The same job done again is no new Work but another round of the one it has. A small Work with assignee=temporary goes to a temporary worker, good for chores, checks and research; its receipt wakes you. A job you have already finished takes result (what came of it) and is recorded as done. | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `result`, `acceptance`, `references`, `relations`, `scope`, `operation_ref` |
-| `office_work_update` | Change an open Work, one action per call. A finished one can be done again with again; otherwise closed Work takes only parent_work_ref and references. | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `scope`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
-| `office_work_publish` | Save a draft or deliver. final=true delivers, and Office sends your note to the reviewer or whoever assigned it; no letter needed. After a return, fix it on the same Work. | `work_ref*`, `expected_version`, `files`, `note`, `replaces`, `final`, `next_round`, `cycle`, `issue` |
+| `office_work_create` | Add to the to-do list you share with the user a job that has several steps, hands something over, must wait, or is for someone else. A new thing they want is a big Work; what is done for it (a test, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A review is no Work of its own: name a reviewer. The same job done again is no new Work but another round of the one it has; for rounds by the clock, give that one a recurrence. | `project_ref`, `parent_work_ref*`, `objective*`, `assignee`, `reviewer`, `planned`, `recurrence`, `result`, `acceptance`, `references`, `project_folder`, `operation_ref` |
+| `office_work_update` | Change an open Work, one action per call. A finished one can be done again with again; otherwise closed Work takes only parent_work_ref and references. | `work_ref*`, `expected_version`, `action*`, `sub_ref`, `assignee`, `parent_work_ref`, `recurrence`, `project_folder`, `reviewer`, `objective`, `acceptance`, `add`, `remove`, `note`, `on` |
+| `office_work_publish` | Save a draft or deliver. final=true delivers, and Office sends your note to the reviewer or whoever assigned it; no letter needed. After a return, fix it on the same Work. | `work_ref*`, `expected_version`, `files`, `note`, `final`, `next_round`, `issue` |
 | `office_work_read` | Read the files in a submission. With compare_to, see what changed: omit path for the list, then pass one for detail. | `work_ref`, `sub_ref`, `compare_to`, `path`, `search`, `cursor`, `limit` |
 | `office_work_review` | Judge this submission against the Work's acceptance. Reuse existing evidence and check material risks. On re-review, start with the returned issues and the new changes. Return only for issues that block delivery, each with a concrete check. | `work_ref*`, `sub_ref*`, `decision*`, `reason`, `evidence` |
 | `office_coord_respond` | Answer a notice that a Work is stuck, or an alert about a session. | `item*`, `choice*`, `reason`, `deadline` |
@@ -74,8 +74,8 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 |---|---|---|
 | `office_usage_read` | Model usage, yours or a project's. | `project_ref`, `group_by`, `limit`, `cursor` |
 | `office_release_status` | Which Office version each window loaded, with quota and delivery state. outdated=true still runs an old version and needs reopening; running=false has exited and can be ignored. | `project_ref` |
-| `office_resource_list` | List local Skills and MCP servers. | `project_ref`, `workspace_ref` |
-| `office_resource_set` | Turn a local Skill or MCP server on or off. A project can only turn one off or follow the global setting again, not turn on what is off globally. If told the folder of an archived project was not found, reconnect it and turn it off again. | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `workspace_ref` |
+| `office_resource_list` | List local Skills and MCP servers. | `project_ref`, `project_folder` |
+| `office_resource_set` | Turn a local Skill or MCP server on or off. A project can only turn one off or follow the global setting again, not turn on what is off globally. If told the folder of an archived project was not found, reconnect it and turn it off again. | `resource_id*`, `host*`, `enabled*`, `expected_enabled*`, `project_ref`, `project_folder` |
 
 ### Shared tools
 
@@ -97,7 +97,7 @@ Deliver, return and deliver again:
 
 ```js
 office_work_create({ project_ref: "prj-1", parent_work_ref: "new", objective: "Export the report", acceptance: "TXT works",
-  assignee: "@dev.seat", reviewer: "@qa.seat", scope: "promo" })
+  assignee: "@dev.seat", reviewer: "@qa.seat", project_folder: "promo" })
 office_work_get({ work_ref: "prj-1/W1" })
 office_work_publish({ work_ref: "prj-1/W1", files: ["export.py"], final: true })
 office_work_review({ work_ref: "prj-1/W1", sub_ref: "prj-1/W1/S1", decision: "return", reason: "An empty report fails" })

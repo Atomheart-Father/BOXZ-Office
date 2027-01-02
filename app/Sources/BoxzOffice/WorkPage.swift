@@ -1,10 +1,11 @@
 import SwiftUI
 import OfficeClient
 
-/// 项目主线和周期 Work 共用一个工作台，协作子件留在主件抽屉。
+/// 一个项目的大 Work，会重复的也在里面；小 Work 留在大 Work 的抽屉里。
 struct WorkPage: View {
     @ObservedObject var desk: DeskModel
     @State private var reviewOpen = false
+    @State private var newWork: WorkForm?
     @State private var pageSize = CGSize(width: 1376, height: 836)
     @State private var plan = MapPlan()
     @State private var search = ""
@@ -35,6 +36,7 @@ struct WorkPage: View {
             if reviewOpen { reviewList.padding(.top, 12) }
             if let tab = desk.currentWorkTab {
                 ProjectTabs(desk: desk, current: tab).padding(.top, 18)
+                NewWork(desk: desk, project: tab, form: $newWork)
                 if workVisibility == .none {
                     Text(workVisibility.note ?? "").font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
                 } else {
@@ -55,9 +57,6 @@ struct WorkPage: View {
                     if case .done = desk.mainWork, desk.mainWork.fact != nil {
                         BoxButton(title: tr("重试", "Retry")) { Task { await desk.loadMainWork() } }
                     }
-                    RecurringWorkSection(desk: desk, project: tab)
-                        .id(tab + "/" + workVisibility.rawValue)
-                        .padding(.top, 24)
                 }
             } else {
                 PanelBody(panel: desk.projects) { _ in
@@ -73,6 +72,7 @@ struct WorkPage: View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(Page.work.title).font(Theme.Font.sectionTitle)
             Spacer()
+            if desk.currentWorkTab != nil, workVisibility == .full { BoxButton(title: tr("新建 Work", "New Work")) { newWork = WorkForm() } }
             let count = desk.reviews.text { "\($0.total)" }
             BoxButton(title: tr("待你审核 \(count)", "Awaiting your review · \(count)"), primary: reviewOpen) {
                 reviewOpen.toggle()
@@ -256,7 +256,8 @@ private struct GraphNode: View {
                     Text(w.ref).font(Theme.Font.mark.weight(.semibold)).foregroundStyle(Theme.ink3)
                     Text(w.objective).font(Theme.Font.f14Bold).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
-                        Text(w.stateName)
+                        Text(w.stateName).foregroundStyle(w.trouble == nil ? Theme.ink2 : Theme.bad).layoutPriority(1)
+                        if w.recurrence != nil { Image(systemName: "repeat").font(.system(size: 9, weight: .semibold)).accessibilityLabel(Text(tr("重复", "Repeats"))) }
                         if w.state == .submitted, !w.reviewer.isEmpty {
                             let reviewer = desk.seatName(w.reviewer)
                             Text(tr("审核 \(reviewer)", "Review · \(reviewer)")).lineLimit(1)
@@ -325,7 +326,7 @@ struct FlowLayout: Layout {
 
 @MainActor
 func workAssigneeName(_ work: WorkRow, desk: DeskModel) -> String {
-    work.temporaryWorker ? tr("临时工", "Temporary worker") : desk.seatName(work.assignee)
+    work.temporaryWorker ? tr("临时工", "Temporary") : desk.seatName(work.assignee)
 }
 
 /// One Work on one line: what it is, then who or when. Opens the Work.
@@ -337,11 +338,11 @@ struct WorkLine: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                WorkMark(state: row.state)
+                WorkMark(state: row.shown)
                 Text(row.ref).font(Theme.Font.mono)
                 Text(row.objective).font(Theme.Font.f14).lineLimit(1)
                 Spacer(minLength: 0)
-                Text(trailing).font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize()
+                Text(trailing).font(Theme.Font.small).foregroundStyle(row.trouble == nil ? Theme.ink3 : Theme.bad).fixedSize()
             }
             .padding(.vertical, 9).contentShape(Rectangle())
         }

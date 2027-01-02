@@ -51,8 +51,8 @@ class _Where:
         return rel
 
     def _tail(self):
-        zh = [f"允许的根：{self.root}（files[].path 相对这个工作目录）"]
-        en = [f"allowed root: {self.root} (files[].path is relative to this working directory)"]
+        zh = [f"允许的根：{self.root}（files 里的路径相对这个项目文件夹）"]
+        en = [f"allowed root: {self.root} (paths in files are relative to this project folder)"]
         if self.prefix:
             zh.append(f"本 Work 的交付根：{self.prefix}（提交里每个文件的 ref 是 {self.prefix}/<path>）")
             en.append(f"this Work's delivery root: {self.prefix} (every submission ref is {self.prefix}/<path>)")
@@ -77,13 +77,13 @@ class _Where:
             if _r and not _r.startswith("..") and not os.path.isabs(_r):
                 inside = self.strip_prefix(_r.replace(os.sep, "/"))
         if inside:
-            hint = (f"这个位置就在工作目录里，去掉前缀写成相对路径 `{inside}`",
-                    f"that location is inside the working directory: drop the prefix and write the relative path `{inside}`")
+            hint = (f"这个位置就在项目文件夹里，去掉前缀写成相对路径 `{inside}`",
+                    f"that location is inside the project folder: drop the prefix and write the relative path `{inside}`")
         else:
-            hint = ("只能写相对工作目录的路径，例如 `export.py`（不要以 / 开头、不要用 ..）",
-                    "write a path relative to the working directory, e.g. `export.py` (no leading /, no ..)")
-        return PublishRefused(self._join(f"路径不在工作目录内：{rel!r}", self._tail()[0], hint[0], "；"),
-                              en=self._join(f"path is outside the working directory: {rel!r}", self._tail()[1], hint[1], "; "))
+            hint = ("只能写相对项目文件夹的路径，例如 `export.py`（不要以 / 开头、不要用 ..）",
+                    "write a path relative to the project folder, e.g. `export.py` (no leading /, no ..)")
+        return PublishRefused(self._join(f"路径不在项目文件夹里：{rel!r}", self._tail()[0], hint[0], "；"),
+                              en=self._join(f"path is outside the project folder: {rel!r}", self._tail()[1], hint[1], "; "))
 
     def not_found(self, rel):
         """The named file is not under the working directory — say where it was looked for and what to write."""
@@ -109,13 +109,13 @@ class _Where:
         base = rel.rsplit("/", 1)[-1]
         root_has = os.path.join(self.root, base)
         if base != rel and os.path.lexists(root_has):           # same file already at the working-directory root
-            return (f"建议：工作目录下已有 `{base}`，写 `{base}` 就是 {p + '/' if p else ''}{base}",
-                    f"suggestion: the working directory already holds `{base}`; write `{base}` to submit it as "
+            return (f"建议：项目文件夹里已有 `{base}`，写 `{base}` 就是 {p + '/' if p else ''}{base}",
+                    f"suggestion: the project folder already holds `{base}`; write `{base}` to submit it as "
                     f"{p + '/' if p else ''}{base}")
         found = self._only_below(rel, base)
         if found:                                               # written from a subfolder the session works in
-            return (f"建议：工作目录里叫这个名字的文件只有 `{found}`，写 `{found}`",
-                    f"suggestion: the only file by that name in the working directory is `{found}`; write `{found}`")
+            return (f"建议：项目文件夹里叫这个名字的文件只有 `{found}`，写 `{found}`",
+                    f"suggestion: the only file by that name in the project folder is `{found}`; write `{found}`")
         return None
 
     def _only_below(self, rel, base, cap=20000):
@@ -336,7 +336,7 @@ def _snapshot_group(scope, prefix, where, items, store_fd, max_bytes):
             ref = f"{prefix}/{path}"
             if op == "delete":
                 if not _absent(scope_fd, path, where):
-                    raise PublishRefused(f"{path!r} 还在；先在你的工作区里删掉它", en=f"{path!r} still exists; delete it in your workspace first")
+                    raise PublishRefused(f"{path!r} 还在；先在项目文件夹里删掉它", en=f"{path!r} still exists; delete it in the project folder first")
                 out.append({"ref": ref, "exact_version": "tombstone", "op": "delete"})
                 continue
             if is_appledouble(path, _head(scope_fd, path, where)):

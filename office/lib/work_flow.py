@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from lib import work_schedule
 from work_history import attribute_usage
 from work_result import (ResultRefused, _work_row, record_result, now_text,
                          require_actor, require_version, is_position, principals, current_submission,
@@ -104,7 +105,7 @@ def not_done_after_all(conn, ref, actor):
     """A finished Work is opened again, for another round or for a review. Whoever else waited for it has the result
     they waited for: that wait becomes a link to it. Whoever opens it is not through with it, so their own Work
     that waited keeps waiting. Returns those."""
-    mine, held = principals(conn, actor), []
+    mine, held = principals(conn, actor) if actor else (), []
     for edge in conn.execute(
             "SELECT r.id, w.work_ref, w.assignee_ref, w.state FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
             " WHERE r.target_work_ref=? AND r.relation='waits_for' AND r.removed_at IS NULL ORDER BY r.id", (ref,)).fetchall():
@@ -115,22 +116,27 @@ def not_done_after_all(conn, ref, actor):
     return held
 
 
-def next_round(conn, row, ask, actor, now, act_key, **sets):
+def next_round(conn, row, ask, actor, now, act_key, *, scheduled=False, **sets):
     """Do a finished Work once more. What its earlier rounds were asked for and delivered stays as it was.
 
     This one keeps its waits for Work that went again as well, unless the two would wait for each other.
+    A scheduled round is only put down: the clock opens it, so nobody is at it and nobody waits for it.
     Returns what the receipt says of the new round."""
-    ref, number, held = row["work_ref"], row["epoch"] + 1, not_done_after_all(conn, row["work_ref"], actor)
+    ref, number = row["work_ref"], row["epoch"] + 1
+    held = not_done_after_all(conn, ref, None if scheduled else actor)
     waits = _open_dependencies(conn, [ref]).get(ref) or []
     circle = waiting_on(conn, ref).intersection(waits)
     for other in circle:
         conn.execute("UPDATE work_relations SET removed_at=? WHERE work_ref=? AND target_work_ref=? AND relation='waits_for'"
                      " AND removed_at IS NULL", (now, ref, other))
-    conn.execute("DELETE FROM meta WHERE k=?", ("work.once:" + ref,))       # Of the worker that did an earlier round.
-    version = _bump(conn, row, "work.again", {"round": number, "ask": ask, **({"to": sets["assignee_ref"]} if "assignee_ref" in sets else {})},
-                    actor, now, act_key, {"state": WORK_ACTIVE, "waiting_json": None, "epoch": number, **sets})
+    state = WORK_PLANNED if scheduled else WORK_ACTIVE
+    if not scheduled:
+        conn.execute("DELETE FROM meta WHERE k=?", ("work.once:" + ref,))       # Of the worker that did an earlier round.
+    version = _bump(conn, row, "work.again", {"round": number, "ask": ask, **({"scheduled": True} if scheduled else {}),
+                                              **({"to": sets["assignee_ref"]} if "assignee_ref" in sets else {})},
+                    actor, now, act_key, {"state": state, "waiting_json": None, "epoch": number, **sets})
     waits = [other for other in waits if other not in circle]
-    return {"version": version, "state": WORK_ACTIVE, "round": number,
+    return {"version": version, "state": state, "round": number, **({"scheduled": True} if scheduled else {}),
             **({"waiting": {"on": "、".join(waits)}} if waits else {}),
             **({"still_waiting_for_this": held} if held else {})}
 
@@ -168,7 +174,7 @@ def assist_parent_cancelled(conn, work_ref):
             and all(state in (WORK_DONE, WORK_CANCELLED) for state, _ in parents))
 
 
-def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=None,
+def plan(conn, actor, *, work_ref, change_set, expected_version=None,
          now_ts=None, person=None, final=False, once=False):
     """交付前的**业务预检**（承办/状态/范围/版本/在途）：`publish` 与 Core 的"落字节之前"共用它
     —— 同一个函数调两次，不是两套规则。返回 `(row, pending, now)`，不成立就抛 `ResultRefused`。"""
@@ -207,32 +213,19 @@ def plan(conn, actor, *, work_ref, change_set, expected_version=None, replaces=N
 
     now = now_text(now_ts)
     pending = current_submission(conn, row["work_ref"])
-    if pending is not None:
-        draft = is_draft_submission(row["state"], pending["final"])
-        auto_replace = draft and replaces is None and type(expected_version) is int
-        if not auto_replace and replaces != pending["sub_ref"]:
-            raise ResultRefused("conflict", "已有提交 %s；请用该提交号替换，或先撤回" % pending["sub_ref"],
-                                en="Submission %s is already current; pass its ref to replace it or withdraw it first"
-                                   % pending["sub_ref"],
-                                work_ref=work_ref, current_sub=pending["sub_ref"],
-                                reason_code="pending_submission")
-        if not draft and same_submitter(conn, work_ref, pending["sub_ref"], pending["submitted_by"], person) is not True:
-            raise ResultRefused("unauthorized_attempt", "只能替换本人的在途提交",
-                                en="You can only replace your own submission in flight",
-                                sub_ref=pending["sub_ref"], reason_code="not_submitter", needs="submitter")
-    elif replaces:
-        raise ResultRefused("conflict", "%s 不是当前待审提交（已被判定、撤回或替换）" % replaces,
-                            en="%s is not the current submission (already judged, withdrawn or replaced)"
-                               % replaces,
-                            work_ref=work_ref, replaces=replaces, reason_code="not_current")
-
+    if (pending is not None and not is_draft_submission(row["state"], pending["final"])
+            and same_submitter(conn, work_ref, pending["sub_ref"], pending["submitted_by"], person) is not True):
+        raise ResultRefused("unauthorized_attempt", "待审的 %s 是别人交的，只有交它的人能换掉" % pending["sub_ref"],
+                            en="%s is under review and somebody else's; only whoever delivered it can replace it" % pending["sub_ref"],
+                            sub_ref=pending["sub_ref"], reason_code="not_submitter", needs="submitter")
     return row, pending, now
 
 
 def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, note="",
-            replaces=None, expected_version=None, final=False, now_ts=None,
-            operator=None, commit_snapshot=None, once=False, request_digest=None, cycle=None, issue=False, then=None):
+            expected_version=None, final=False, now_ts=None,
+            operator=None, commit_snapshot=None, once=False, request_digest=None, issue=False, then=None):
     """交付一件 Work 的成果。返回这次提交的事实（含哪些下游因此被解开）。`then` 是接着做的下一轮：这一轮算数了就开。
+    `issue`：定时做的这一轮发现了要经理处理的问题。
 
     在调用方的事务里执行。返回结果和本次是否写入，重放无需发信。
     """
@@ -240,14 +233,13 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
     note = note or ""
     replay, digest = storage.action_replay(conn, actor, "work.publish", act_key,
                                           {"work_ref": work_ref, "change_set": change_set, "note": note,
-                                           "replaces": replaces, "final": final, **({"next_round": then} if then else {})})
+                                           "final": final, **({"next_round": then} if then else {})})
     if replay is not None:
         return replay, False
 
     person = operator() if operator else actor
     row, pending, now = plan(conn, actor, work_ref=work_ref, change_set=change_set,
-                             expected_version=expected_version, replaces=replaces,
-                             now_ts=now_ts, person=person, final=final, once=once)
+                             expected_version=expected_version, now_ts=now_ts, person=person, final=final, once=once)
     replaces = pending["sub_ref"] if pending is not None else None
     staged_bytes = commit_snapshot() if commit_snapshot is not None else None
     if replaces:                 # 预检只读，替换在这里落（一次）
@@ -271,11 +263,10 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
         sets = {"state": row["state"]}
     stopped = stop_waiting(conn, work_ref, now) if final and not (then and completed) else []
     payload = {"sub_ref": recorded["sub_ref"], "submitted_person": person, "change_set": recorded["change_set"],
-               "note": note, "final": bool(final), "replaces": replaces, **({"next_round": then} if then else {})}
+               "note": note, "final": bool(final), "replaces": replaces, **({"next_round": then} if then else {}),
+               **({"issue": True} if issue else {})}
     if stopped:
         payload["stopped_waiting"] = stopped
-    if cycle is not None:
-        payload.update(cycle=cycle, issue=issue, cycle_blocked=bool(once and issue))
     version = _bump(conn, row, "work.publish", payload, actor, now, act_key, sets)
     result = {"ok": True, "work_ref": work_ref, "sub_ref": recorded["sub_ref"],
               "sub_digest": recorded["sub_digest"], "change_set": recorded["change_set"],
@@ -285,17 +276,19 @@ def publish(storage, conn, actor, *, work_ref, change_set, store_root, act_key, 
               "unblocked": release_dependents(conn, work_ref) if completed else []}
     if stopped:
         result["stopped_waiting"] = stopped
-    if cycle is not None and once and issue:
-        result["cycle_blocked"] = True
-    if then and completed:
+    if completed:
         _go_on(conn, row, result, then, actor, now, act_key)
     storage.record_action(conn, actor, "work.publish", act_key, request_digest or digest, result, now_ts)
     return result, True
 
 
 def _go_on(conn, row, result, ask, submitter, now, act_key):
-    """This round counts: open the one its delivery asked for. Work that goes on waiting for it is not ready after all."""
-    opened = next_round(conn, {**dict(row), "version": result["version"]}, ask, submitter, now, act_key)
+    """This round counts: open the one its delivery asked for, or put down the one that is on the clock.
+    Work that goes on waiting for it is not ready after all."""
+    scheduled = not ask and work_schedule.read(conn, row["work_ref"]) is not None
+    if not (ask or scheduled):
+        return
+    opened = next_round(conn, {**dict(row), "version": result["version"]}, ask or None, submitter, now, act_key, scheduled=scheduled)
     held = set(opened.get("still_waiting_for_this", ()))
     result.update(opened, completion_basis=None,
                   unblocked=[item for item in result["unblocked"] if item["work_ref"] not in held])
@@ -386,10 +379,10 @@ def review(storage, conn, actor, *, work_ref, sub_ref, decision, reason=None, ev
               "unblocked": release_dependents(conn, work_ref) if closes else []}
     if stopped:
         result["stopped_waiting"] = stopped
-    asked = closes and conn.execute(
-        "SELECT json_extract(payload_json,'$.next_round') FROM work_events WHERE work_ref=? AND op='work.publish'"
-        " AND json_extract(payload_json,'$.sub_ref')=? ORDER BY seq DESC LIMIT 1", (work_ref, sub_ref)).fetchone()
-    if asked and asked[0]:
-        _go_on(conn, row, result, asked[0], current["submitted_by"], now, act_key)
+    if closes:
+        asked = conn.execute(
+            "SELECT json_extract(payload_json,'$.next_round') FROM work_events WHERE work_ref=? AND op='work.publish'"
+            " AND json_extract(payload_json,'$.sub_ref')=? ORDER BY seq DESC LIMIT 1", (work_ref, sub_ref)).fetchone()
+        _go_on(conn, row, result, asked and asked[0], current["submitted_by"], now, act_key)
     storage.record_action(conn, actor, "work.review", act_key, digest, result, now_ts)
     return result, True

@@ -125,6 +125,7 @@ export function buildBody(tool, args) {
 		delete body[from];
 	};
 	rename("reviewer", "review");
+	rename("project_folder", tool.op.startsWith("work.") ? "scope" : "workspace_ref");
 	body.op = tool.op;
 	switch (tool.op) {
 	case "letter.send":
@@ -135,6 +136,13 @@ export function buildBody(tool, args) {
 		body.box = body.box.replace(/^@/, "");
 		if (body.retract) body.op = "letter.retract";
 		delete body.retract;
+		break;
+	case "request.create":
+		if (body.kind === "project_folder") body.kind = "workspace";
+		if (body.params?.project_folders) {
+			const { project_folders: workspace_refs, ...params } = body.params;
+			body.params = { ...params, workspace_refs };
+		}
 		break;
 	case "request.decide":
 		if (body.decision === "withdraw" || body.decision === "revoke")
@@ -177,11 +185,9 @@ function clip(text) {
 	const chars = Array.from(text ?? "");
 	return chars.length > 80 ? chars.slice(0, 80).join("") + "…" : text;
 }
-const previewWork = (item) => ({ ...item, objective: clip(item.objective) });
-//: The latest run in full, the earlier ones by how they opened: office_work_read has the rest.
-const previewRuns = (recurrence) => !recurrence?.recent ? {} : { recurrence: { ...recurrence,
-	recent: recurrence.recent.map(({ files, omitted_files, ...run }, i) =>
-		i ? { ...run, note: clip(run.note?.split("\n", 1)[0]) } : recurrence.recent[0]) } };
+const previewWork = (item) => ({ ...named(item), objective: clip(item.objective) });
+//: A Work names its project folder the way the tools take it.
+const named = ({ scope, ...work }) => (scope === undefined ? work : { ...work, project_folder: scope });
 
 export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCALE } = {}) {
 	const trusted = trustedFrom(endpoint);
@@ -238,9 +244,10 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 			for (const [key, saved] of unresolved) if (saved.act_key === body.act_key) unresolved.delete(key);
 		}
 		// One step past what this session read is its own change. Further on, someone else changed the Work too.
-		if (res.ok !== false && (tool.op === "work.create" || body.expected_version !== undefined
+		// A new round is what this session just asked for.
+		if (res.ok !== false && (tool.op === "work.create" || body.action === "again" || body.expected_version !== undefined
 			|| (tool.op === "work.update" && res.version <= versions.get(res.work_ref) + 1))) observe(res);
-		return res;
+		return tool.op.startsWith("work.") ? named(res) : res;
 	}
 
 	async function callTool(name, given) {
@@ -257,9 +264,9 @@ export function createOfficeTools({ endpoint, core, locale = () => DEFAULT_LOCAL
 		if (res?.ok === false) return res;
 		if (tool.op === "work.get") {
 			observe(res);
-			if (Number.isInteger(res?.version)) return { ...res, ...previewRuns(res.recurrence), work_version: res.version };
+			if (Number.isInteger(res?.version)) return { ...named(res), work_version: res.version };
 		}
-		// An assignment or issue letter carries the Work it is about: no second read before writing to it.
+		// A letter that starts or returns a round carries the Work it is about: no second read before writing to it.
 		if (tool.op === "letter.read" && res?.letter?.work)
 			observe({ work_ref: res.letter.work.work_ref, version: res.letter.work.work_version });
 		if (tool.op === "work.list" && Array.isArray(res?.items)) return { ...res, items: res.items.map(previewWork) };

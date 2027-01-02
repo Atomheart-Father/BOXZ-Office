@@ -39,10 +39,11 @@ public enum Intent: Equatable, Sendable, Codable {
     /// 答复一封说会话出事的提醒：叫它继续，或暂停它没做完的 Work。能不能答由 Core 按这封信现在是否有效来判。
     case answerStop(letterID: String, pause: Bool)
     case positionDuties(position: String, expected: [String])
-    case startWork(workRef: String, version: Int)
+    /// 有定时的，开工就是提前做一轮。
+    case startWork(workRef: String, version: Int, round: Bool? = nil)
     /// 做过不止一轮的，只取消现在这一轮。
     case cancelWork(workRef: String, version: Int, round: Int? = nil)
-    case periodic(PeriodicMutation)
+    case setUp(WorkSetup)
     // Retained to decode pending launches from older App builds.
     case review(workRef: String, subRef: String, decision: ReviewDecision)
     /// 给一个地址写信（不是回信）。
@@ -59,7 +60,7 @@ public enum Intent: Equatable, Sendable, Codable {
     public var needsText: Bool {
         switch self {
         case .compose, .positionDuties: true
-        case .unbind, .pauseMail, .startWork, .periodic: false
+        case .unbind, .pauseMail, .startWork, .setUp: false
         case .adminApproval, .batchWindow, .assistantProfile, .archive, .archiveCompleted, .takeover: false
         case .decide(_, _, let d): d == .refuse            // 拒绝可以不写原因，但给框
         case .answerStop: true                             // 附言可以不写，但给框
@@ -70,7 +71,7 @@ public enum Intent: Equatable, Sendable, Codable {
     }
     public var textRequired: Bool {
         switch self {
-        case .decide, .unbind, .pauseMail, .startWork, .periodic, .adminApproval, .batchWindow, .assistantProfile,
+        case .decide, .unbind, .pauseMail, .startWork, .setUp, .adminApproval, .batchWindow, .assistantProfile,
              .archive, .archiveCompleted, .positionDuties, .takeover, .answerStop, .cancelWork: false
         case .reply, .compose: true
         case .review(_, _, let d): d == .return
@@ -91,9 +92,9 @@ public enum Intent: Equatable, Sendable, Codable {
         case .compose: tr("写信", "Compose")
         case .unbind: tr("下线", "Take offline")
         case .pauseMail(_, let paused): paused ? tr("暂停收信", "Pause mail") : tr("恢复收信", "Resume mail")
-        case .startWork: tr("开始 Work", "Start Work")
+        case .startWork(_, _, let round): round == true ? tr("现在就做一轮", "Do a round now") : tr("开始 Work", "Start Work")
         case .cancelWork(_, _, let round): round.map { tr("取消第 \($0) 轮", "Cancel round \($0)") } ?? tr("取消 Work", "Cancel Work")
-        case .periodic: tr("保存周期 Work", "Save recurring Work")
+        case .setUp(let operation): operation.title
         case .review(_, _, let d): d == .accept ? tr("通过", "Accept") : tr("退回", "Return")
         }
     }

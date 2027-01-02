@@ -1,7 +1,7 @@
 """Work 的业务链 —— 派工（create）、读现状（get）、改约定与关系（update）、列表（list）。"""
 import json
 
-from lib import work_periodic
+from lib import work_schedule
 import re
 from functools import cache
 from bisect import bisect_left, bisect_right
@@ -26,7 +26,7 @@ from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_de
 
 #: 大 Work 之间的关系。归属（`belongs_to`）和等待（`waits_for`）存在同一张表里，但各有自己的入口：
 #: 归属写 `parent_work_ref`，等待用 wait / continue。
-LINKS = ("based_on", "modifies", "references")
+LINKS = ("based_on", "modifies", "related")
 #: `assignee` 填它就交给临时工，`parent_work_ref` 填它就是一件新的大 Work。
 NEW_WORK = "new"
 #: 列表能筛的角色。`all` 是"我能看到的每一件"，逐项判权。
@@ -140,9 +140,7 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
     scopes = _scope_list(conn, prow, scope)
     state = WORK_PLANNED if planned else WORK_ACTIVE
     parent = _parent(conn, actor, parent_work_ref, manage)
-    if parent and relations:
-        raise _small_has_no_links()
-    refs, rels = _check_additions(conn, actor, references, relations, manage)
+    refs, rels = _check_additions(conn, actor, [*(references or ()), *(relations or ())], manage, small=parent)
 
     now = now_text(now_ts)
     seq = conn.execute("SELECT COUNT(*) AS n FROM work WHERE project_ref=?",
@@ -221,9 +219,9 @@ def _parent(conn, actor, ref, may_read):
 
 
 def _small_has_no_links():
-    return ResultRefused("invalid_request", "小 Work 归在大 Work 下面，不另记关系。要用别的成果，把那件 Work 的编号放进 references 资料里",
+    return ResultRefused("invalid_request", "小 Work 归在大 Work 下面，不另记关系。要用别的成果，把那件 Work 的编号直接写进 references，如 \"prj-1/W3\"",
                          en="A small Work sits under its big Work and has no links of its own. To use another result, put"
-                            " that Work's ID in its references (materials)", field="relations", reason_code="small_work_has_no_links")
+                            " that Work's ID in references as it is, e.g. \"prj-1/W3\"", field="relations", reason_code="small_work_has_no_links")
 
 
 def _move(conn, row, parent, actor, now, act_key):
@@ -266,15 +264,17 @@ def open_steps(conn, work_ref, readable):
             if readable(row["work_ref"])]
 
 
-def _check_additions(conn, actor, references, relations, may_read, *, source=None):
-    """一批**新增**（资料引用 + 关系）在写之前全验完：`(refs, rels)`。形状由形状自己说明。
+def _check_additions(conn, actor, items, may_read, *, source=None, small=False):
+    """一批**新增**在写之前全验完：`(refs, rels)`。资料和关系写在同一个列表里，`{work, …}` 是关系。
 
     `create` 与 `update(action="references")` 的 `add` 那一半是同一件事，所以只有这一份；
     `update` 的 `remove` / 冲突判定 / 撤回 / 解锁事实不在这里 —— 它换的是已有事实，不是同一段。
     """
-    refs = [_check_reference(conn, it, actor) for it in (references or ())]
-    rels = {}
-    for it in relations or ():
+    refs = [_check_reference(conn, it, actor) for it in items if not _is_relation(it)]
+    links, rels = [it for it in items if _is_relation(it)], {}
+    if links and small:
+        raise _small_has_no_links()
+    for it in links:
         rel = _check_relation(conn, it, actor, may_read)
         if rel["work"] == source:
             raise ResultRefused("invalid_request", "%s 就是它自己，或是它自己的小 Work，不用记关系" % it["work"],
@@ -391,7 +391,7 @@ def _check_relation(conn, item, actor, may_read):
         raise ResultRefused("invalid_request", 'relations 每项须为 {"work","relation","note"?}',
                             en='each relations item must be {"work","relation","note"?}',
                             field="relations")
-    rel = item.get("relation") or "references"
+    rel = item.get("relation") or "related"
     if rel not in LINKS:
         raise ResultRefused("invalid_request", "relation 只能是 %s。归在哪件下面写 parent_work_ref，等待用 action=wait。工具说明对不上的话，重启这个会话，换上新版邮局工具" % (list(LINKS),),
                             en="relation must be one of %s. Where it sits is parent_work_ref; waiting is action=wait. If that is"
@@ -514,7 +514,8 @@ def _round_view(conn, row):
     if row["epoch"] == 1:
         return {}
     last = latest_result(conn, row) if row["state"] != WORK_DONE else None
-    return {"round": row["epoch"], "round_task": round_ask(conn, row["work_ref"]),
+    ask = round_ask(conn, row["work_ref"])
+    return {"round": row["epoch"], **({"round_task": ask} if ask else {}),
             **({"last_round": _sub_brief(conn, last, preview=True)} if last is not None else {})}
 
 
@@ -770,7 +771,7 @@ def _relations_many(conn, work_refs, *, include_reverse=False, may_read=None):
         mine = ch["mine"]
         children = [{"work": row["work"], "relation": row["relation"]}
                     for row in ch["toward_me"] if row["relation"] in (
-                        "belongs_to", "waits_for", "modifies", "references", "based_on")]
+                        "belongs_to", "waits_for", *LINKS)]
         result[ref] = {"relations": mine, "reversed": children,
                        "relations_complete": ch["mine_complete"],
                        "reversed_complete": ch["toward_me_complete"]}
@@ -925,8 +926,7 @@ def _available_actions(conn, row, roles, current, person):
         acts.append("review")
     if planned and {"manager", "assignee"}.intersection(roles):
         acts.append("update:start")
-    if (row["state"] == WORK_DONE and {"manager", "assignee"}.intersection(roles)
-            and work_periodic.read(conn, row["work_ref"]) is None):
+    if row["state"] == WORK_DONE and {"manager", "assignee"}.intersection(roles):
         acts.append("update:again")
     if "manager" in roles and (open_ or terminal):
         mgr_acts = ("update:assign", "update:reviewer", "update:cancel", "update:references")
@@ -934,8 +934,7 @@ def _available_actions(conn, row, roles, current, person):
             mgr_acts = ("update:assign", "update:reviewer", "update:edit", "update:cancel", "update:references")
         elif terminal:
             mgr_acts = ("update:edit", "update:references")         # edit: only which big Work it is for
-            if (row["state"] == WORK_DONE and current_submission(conn, row["work_ref"]) is not None
-                    and work_periodic.read(conn, row["work_ref"]) is None):
+            if row["state"] == WORK_DONE and current_submission(conn, row["work_ref"]) is not None:
                 mgr_acts += ("update:reviewer",)                    # Nobody has reviewed it yet.
         if (planned or row["state"] == WORK_ACTIVE) and not row["waiting_json"]:
             mgr_acts += ("update:wait", *(["update:continue"] if _open_dependencies(conn, [row["work_ref"]]) else ()))
@@ -1015,14 +1014,14 @@ def _refuse_wait_cycle(conn, work_ref, added):
 def _require_finished(conn, row):
     """Only what is done can be done again. What is under way takes more as it is."""
     ref = row["work_ref"]
-    if work_periodic.read(conn, ref):
-        raise ResultRefused("conflict", "%s 是周期 Work，按自己的时间来；要改时间用 action=schedule" % ref,
-                            en="%s is a recurring Work and runs on its own schedule; change that with action=schedule" % ref,
-                            work_ref=ref, reason_code="recurring_work")
     if row["state"] == WORK_CANCELLED:
         raise ResultRefused("conflict", "%s 已取消，不能再来一轮；另建一件" % ref,
                             en="%s was cancelled and cannot be done again; record a new one" % ref,
                             work_ref=ref, state=row["state"], reason_code="work_closed")
+    if row["state"] == WORK_PLANNED:
+        raise ResultRefused("conflict", "%s 这一轮还没开始，用 action=start 现在就做" % ref,
+                            en="this round of %s has not started yet; action=start does it now" % ref,
+                            work_ref=ref, state=row["state"], reason_code="round_planned")
     if row["state"] != WORK_DONE:
         raise ResultRefused("conflict", "%s 这一轮还没做完（%s），做完才能再来一轮。要加的直接在这一轮里做；"
                             "交付时用 next_round 写下一轮，就接着开" % (ref, row["state"]),
@@ -1034,7 +1033,7 @@ def _require_finished(conn, row):
 def _require_unreviewed(conn, row, mode):
     """Thought of only once it was done: a review goes on the Work that made the thing, not on a Work of its own."""
     ref = row["work_ref"]
-    if mode == "none" or work_periodic.read(conn, ref):
+    if mode == "none":
         _require_open(row, ref, "修改")
     if current_submission(conn, ref) is None:
         reviewed = row["completion_basis"] == "review_accept"
@@ -1060,10 +1059,20 @@ UPDATE_ACTIONS = {
 }
 
 
+def _call_off(conn, row, payload):
+    """Only the round at hand is called off: the Work is done with what the earlier ones delivered."""
+    payload["round"] = row["epoch"]
+    if row["state"] == WORK_PLANNED:
+        payload["stopped"] = True       # Nobody had begun it: it just does not repeat any more.
+    conn.execute("UPDATE subs SET state='withdrawn' WHERE work_ref=? AND epoch_at_submit=? AND state='effective'",
+                 (row["work_ref"], row["epoch"]))
+    return {"state": WORK_DONE, "waiting_json": None}
+
+
 def update(storage, conn, actor, *, work_ref, action, expected_version=None, assignee=None,
            scope=None, review=None, objective=None, acceptance=None, add=None, remove=None,
            reason=None, on=None, note=None, recurrence=None, parent_work_ref=None, act_key, now_ts=None,
-           can_manage, is_registered, stands_in=False):
+           can_manage, is_registered, stands_in=False, sender=None):
     """改派 / 审核安排 / 修改约定 / 补参考与关系 / 等待 / 继续 / 取消。
 
     每一个动作都在**同一个事务**里：核权 → 核 CAS → 写一处 → 版本 +1 → 写事件 → 记幂等。
@@ -1092,7 +1101,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
     placing = action == "edit" and given.keys() == {"parent_work_ref"}
     if action == "again":
         _require_finished(conn, row)
-    elif action != "references" and not placing and not (action == "reviewer" and row["state"] == WORK_DONE):
+    elif action != "references" and not placing and not (action in ("reviewer", "schedule") and row["state"] == WORK_DONE):
         _require_open(row, work_ref, "修改")
     require_version(row, expected_version, work_ref)
     manage = _given(can_manage, work_ref)
@@ -1208,13 +1217,9 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             _require_holder(conn, actor, row, "补记/移除资料", work_ref,
                             en="only the current assignee or a manager of this project may change "
                                "the references")
-        # add/remove 里可以混着资料引用和关系（`{work,…}` 是关系）。整批先验后写。
-        add_refs, add_rels = _check_additions(
-            conn, actor,
-            [it for it in (add or ()) if not _is_relation(it)],
-            [it for it in (add or ()) if _is_relation(it)], manage, source=work_ref)
-        if add_rels and big_of(conn, work_ref) != work_ref:
-            raise _small_has_no_links()
+        # 整批先验后写。
+        add_refs, add_rels = _check_additions(conn, actor, add or (), manage, source=work_ref,
+                                              small=big_of(conn, work_ref) != work_ref)
         rm_refs, rm_rels, readable = [], [], _other_readable(conn, actor, manage)
         for it in (remove or ()):
             if isinstance(it, dict) and ("relation_id" in it or "work" in it):
@@ -1319,24 +1324,37 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
                                          **({} if readable else {"restricted": True})}]
     elif action == "schedule":
         _require_manage(manage, row["project_ref"], "定时设置", "schedule", work_ref)
-        periodic = work_periodic.read(conn, work_ref)
-        if not isinstance(recurrence, dict) or not periodic:
-            raise ResultRefused("invalid_request", "请输入周期 Work 设置", en="Recurring Work settings are required")
-        if set(recurrence) in ({"paused"}, {"close_cycle"}) and (assignee is not None or scope is not None):
-            raise ResultRefused("invalid_request", "请在编辑周期设置时更换承办人或项目文件夹",
-                                en="Edit the recurring settings to change the assignee or project folder")
-        who = (actor if work_periodic.by_temporary(periodic, recurrence, assignee)
+        repeats = work_schedule.read(conn, work_ref)
+        if work_schedule.switches(recurrence):
+            if repeats is None:
+                raise ResultRefused("invalid_request", "%s 没有设定时。先写 {interval} 或 {at}" % work_ref,
+                                    en="%s is not on a schedule. Set one first with {interval} or {at}" % work_ref, field="recurrence")
+            if assignee is not None or scope is not None:
+                raise ResultRefused("invalid_request", "换人或换项目文件夹时，把定时设置一起写全",
+                                    en="To change who does it or the project folder, give the schedule in full as well", field="recurrence")
+            if "skip_round" in recurrence:
+                if row["state"] != WORK_ACTIVE and not work_schedule.under_way(conn, work_ref):
+                    raise ResultRefused("conflict", "%s 现在没有正在做的一轮" % work_ref, en="no round of %s is under way" % work_ref,
+                                        work_ref=work_ref, state=row["state"], reason_code="no_round_under_way")
+                sets = {"state": WORK_PLANNED, "waiting_json": None}
+            # A round under way is finished as it would be. One that was only down for its time is not to come.
+            if "stop" in recurrence and row["state"] == WORK_PLANNED and row["epoch"] > 1 and not work_schedule.under_way(conn, work_ref):
+                sets = _call_off(conn, row, payload)
+        who = (sender if work_schedule.by_temporary(repeats, assignee) and not work_schedule.switches(recurrence)
                else _resolve_person(conn, assignee, "assignee", is_registered) if assignee is not None else row["assignee_ref"])
         old_scope = _scopes(row)
         scopes = _scope_list(conn, prow, scope) if scope is not None else old_scope
         if who != row["assignee_ref"] or scopes != old_scope:
-            if periodic.get("active") or row["state"] == WORK_SUBMITTED:
-                raise ResultRefused("busy", "本轮完成后才能换承办人或项目文件夹",
-                                    en="Wait for this run before changing the assignee or project folder")
+            if row["state"] in WORK_OPEN or work_schedule.under_way(conn, work_ref):
+                raise ResultRefused("busy", "这一轮正在做，换人用 action=assign，以后也由新的人做",
+                                    en="A round is under way: action=assign gives it to someone else, and the ones after it too")
             _require_independent_review(conn, who, row["reviewer_ref"])
             sets = {"assignee_ref": who, "scope_ref": scopes[0],
                     "resource_scope_json": json.dumps(scopes, ensure_ascii=False)}
             payload.update(to=who, scope=scopes, **{"from": row["assignee_ref"]})
+        if row["state"] == WORK_DONE:       # It goes on from here: the next round is down for the clock to open.
+            opened = next_round(conn, row, None, actor, now, act_key + ":round", scheduled=True)
+            row = {**dict(row), "version": opened["version"], "state": opened["state"], "epoch": opened["round"]}
         payload["recurrence"] = recurrence
         changed = True
 
@@ -1344,11 +1362,8 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         _require_manage(manage, row["project_ref"], "取消", "cancel", work_ref)
         sets = {"state": WORK_CANCELLED, "waiting_json": None}
         payload.update(reason=reason or "")
-        if row["epoch"] > 1:        # Only this round is called off. What the earlier ones delivered stands.
-            sets["state"] = WORK_DONE
-            payload["round"] = row["epoch"]
-            conn.execute("UPDATE subs SET state='withdrawn' WHERE work_ref=? AND epoch_at_submit=? AND state='effective'",
-                         (work_ref, row["epoch"]))
+        if row["epoch"] > 1:
+            sets = _call_off(conn, row, payload)
 
     if not sets and action not in ("references", "schedule") and not placing:
         raise ResultRefused("invalid_request", "action=%s 没有可应用的变化" % action,
@@ -1374,8 +1389,8 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         result["removed"] = payload["removed"]
         result["added_relations"] = payload["relations_added"]
         result["removed_relations"] = [rel if readable(rel["work"]) else {"relation_id": rid} for rid, rel in rm_rels]
-    if action == "cancel" and "round" in payload:
-        result.update(cancelled_round=payload["round"], unblocked=release_dependents(conn, work_ref))
+    if "round" in payload:
+        result.update(unblocked=release_dependents(conn, work_ref), **({"cancelled_round": payload["round"]} if action == "cancel" else {}))
     if "parent_work_ref" in payload:
         result["parent_work_ref"] = payload["parent_work_ref"] or NEW_WORK
     if payload.get("unblocked"):
@@ -1395,17 +1410,17 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
 
 # --------------------------------------------------------------------------- list
 
-def _overview_roots(conn, visible, project_ref, *, include_revisions=True):
-    """Collapse visible Work along its same-project parent and revision links."""
+def _overview_roots(conn, visible, project_ref):
+    """The big Work among these, each standing for the small Work under it."""
     allowed = set(visible)
     children = {}
     nested = set()
     query = """SELECT r.work_ref, r.target_work_ref FROM work_relations r
                JOIN work child ON child.work_ref = r.work_ref
                JOIN work parent ON parent.work_ref = r.target_work_ref
-               WHERE r.removed_at IS NULL AND (r.relation = 'belongs_to' OR (r.relation = 'modifies' AND ?))
+               WHERE r.removed_at IS NULL AND r.relation = 'belongs_to'
                  AND child.project_ref = parent.project_ref"""
-    args = [include_revisions]
+    args = []
     if project_ref is not None:
         query += " AND child.project_ref = ?"
         args.append(project_ref)
@@ -1431,10 +1446,10 @@ def _overview_roots(conn, visible, project_ref, *, include_revisions=True):
     return roots
 
 
-@fields(role=optional(one_of(*LIST_ROLES)), limit=between(1, 200), top_level=BOOL, main_only=BOOL, reviewable=BOOL,
+@fields(role=optional(one_of(*LIST_ROLES)), limit=between(1, 200), top_level=BOOL, reviewable=BOOL,
         with_waits=BOOL, assignee=optional(TEXT))
 def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20, cursor=None, top_level=False,
-              reviewable=False, summary=False, main_only=False, periodic=None, query=None, assignee=None, with_waits=False, person=None,
+              reviewable=False, summary=False, query=None, assignee=None, with_waits=False, person=None,
               now_ts=None, can_manage):
     """我相关的 Work（服务端过滤 + 分页）。`role` 缺省 = assigned + review + managed。"""
     states = None
@@ -1455,17 +1470,7 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         _project_row(conn, project_ref)
         where.append("project_ref=?")
         args.append(project_ref)
-    if periodic is not None:
-        if periodic not in ("active", "inactive", "all"):
-            raise ResultRefused("invalid_request", "无效的周期 Work 筛选", en="Invalid recurring Work filter")
-        running = "work.state='Active' AND COALESCE(json_extract(v,'$.paused'),0)=0"
-        scope = {"active": f" AND ({running})", "inactive": f" AND NOT ({running})"}.get(periodic, "")
-        where.append(f"EXISTS(SELECT 1 FROM meta WHERE k=?||work_ref{scope})")
-        args.append(work_periodic.PREFIX)
-    elif main_only:
-        where.append("NOT EXISTS(SELECT 1 FROM meta WHERE k=?||work_ref)")
-        args.append(work_periodic.PREFIX)
-    if states is not None and not main_only:
+    if states is not None and not top_level:
         where.append("state IN (%s)" % ",".join("?" for _ in states))
         args.extend(states)
     if query is not None:
@@ -1520,16 +1525,15 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
             row["state"], current_of[row["work_ref"]],
             submitters[(row["work_ref"], current_of[row["work_ref"]]["sub_ref"])])]
 
-    if (top_level or main_only) and picked:
-        roots = _overview_roots(conn, [row["work_ref"] for row, _ in picked], project_ref,
-                                include_revisions=not main_only)
+    if top_level and picked:
+        roots = _overview_roots(conn, [row["work_ref"] for row, _ in picked], project_ref)
         picked = [(row, roles) for row, roles in picked if row["work_ref"] in roots]
-    if main_only and states is not None:
+    if top_level and states is not None:
         # A visible parent still owns its children after leaving the selected states.
         picked = [(row, roles) for row, roles in picked if row["state"] in states]
 
     # A search, or what someone has done, is for something recent more often than not.
-    newest_first = main_only or query is not None or assignee is not None
+    newest_first = top_level or query is not None or assignee is not None
     ended = {}
     if newest_first and states is not None and set(states) <= {WORK_DONE, WORK_CANCELLED}:
         # Among ended Work, recent means ended last: nothing is delivered, reviewed or cancelled after that.
@@ -1588,7 +1592,9 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
     for item in items:
         # What it is doing this time, where the goal alone reads the same every time.
         if rounds.get(item["work_ref"], 1) > 1 and item["state"] not in (WORK_DONE, WORK_CANCELLED):
-            item.update(round=rounds[item["work_ref"]], round_task=(round_ask(conn, item["work_ref"]) or "")[:200])
+            ask = round_ask(conn, item["work_ref"])
+            item.update(round=rounds[item["work_ref"]], **({"round_task": ask[:200]} if ask else {}))
+    work_schedule.mark(conn, items)
     if with_waits:
         held = on_hold(conn, [row for row, _ in page if row["state"] == WORK_ACTIVE])
         for item in items:

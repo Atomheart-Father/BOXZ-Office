@@ -1,7 +1,7 @@
 """岗位经验：条目、可恢复的版本快照，以及开工、派活、审核时各给出哪几条。"""
 import base64
 import json
-import posixpath
+import re
 from pathlib import Path
 
 from work_result import now_text
@@ -9,7 +9,6 @@ from work_result import now_text
 USE_LIMIT = 2000             # 每一类的字数上限。写和看用同一个数：写得进去的，到时机就全部给出
 ENTRY_LIMIT = 400            # 每条上限
 WHEN_MAX = 8                 # 每条最多几个 when
-WHEN_ITEM_MAX = 120
 DEFAULT_SECTION = "Practice"
 OPS = ("add", "replace", "remove", "restore")
 HISTORY_SHOWN = 50           # 读口最多列几条快照索引
@@ -55,46 +54,19 @@ def render(position, entries):
     return "\n".join(lines) + "\n"
 
 
-# ------------------------------------------------------------------ when：确定性匹配
-def _path_segments(value):
-    """路径规范化：去 `./` 与首尾 `/`、折叠重复分隔；含 `..` 或为空 ⇒ None。"""
-    p = posixpath.normpath("/" + str(value).strip().replace("\\", "/")).strip("/")
-    if not p or ".." in str(value).replace("\\", "/").split("/"):
-        return None
-    return tuple(p.split("/"))
-
-
-def _is_path(item):
-    return "/" in item or item.startswith(".")
-
-
+# ------------------------------------------------------------------ when：只给哪些项目
 def normalize_when(when):
-    """`when` 入参 → 规范化列表。接受 None / 字符串 / 字符串列表；项目引用小写，路径去 `./`。"""
-    if when is None:
-        return []
-    items = [when] if isinstance(when, str) else when
-    if not isinstance(items, (list, tuple)) or len(items) > WHEN_MAX:
-        raise Refused("invalid_request", "when_invalid", max=WHEN_MAX, why="count")
-    out = []
-    for it in items:
-        if not isinstance(it, str) or not it.strip() or len(it.strip()) > WHEN_ITEM_MAX:
-            raise Refused("invalid_request", "when_invalid", max=WHEN_MAX, why="item")
-        it = it.strip()
-        if _is_path(it):
-            seg = _path_segments(it)
-            if seg is None:
-                raise Refused("invalid_request", "when_invalid", max=WHEN_MAX, why=it)
-            it = "/".join(seg) if len(seg) > 1 else "./" + seg[0]
-        else:
-            it = it.lower()
-        if it not in out:
-            out.append(it)
-    return out
+    """`when` 入参 → 项目编号列表（小写、去重）。接受 None / 字符串 / 字符串列表。"""
+    items = [] if when is None else [when] if isinstance(when, str) else when
+    if (not isinstance(items, (list, tuple)) or len(items) > WHEN_MAX
+            or not all(isinstance(it, str) and re.fullmatch(r"prj-\d+", it.strip().lower()) for it in items)):
+        raise Refused("invalid_request", "when_invalid", max=WHEN_MAX)
+    return list(dict.fromkeys(it.strip().lower() for it in items))
 
 
 def _applies(entry, project_ref):
-    """写了项目的条目只在那些项目里给。路径是给读的人看的说明，不拿来筛。"""
-    projects = [item for item in entry["when"] if not _is_path(item)]
+    """写了项目的条目只在那些项目里给。早先的条目里可能还写着路径，那不拿来筛。"""
+    projects = [item for item in entry["when"] if item.startswith("prj-")]
     return not projects or (project_ref or "").strip().lower() in projects
 
 
@@ -109,8 +81,7 @@ def _fitting(entries):
 
 
 def _brief(entry):
-    paths = [item for item in entry["when"] if _is_path(item)]
-    return {"id": entry["id"], "version": entry["version"], "text": entry["text"], **({"when": paths} if paths else {})}
+    return {"id": entry["id"], "version": entry["version"], "text": entry["text"]}
 
 
 def at(conn, position, uses, project_ref):
@@ -251,7 +222,7 @@ def _known_projects(conn, when):
     """项目写错的条目永远等不到那个项目，所以当场拒绝。"""
     known = {row[0].lower() for row in conn.execute("SELECT project_ref FROM projects")}
     for item in when:
-        if not _is_path(item) and item not in known:
+        if item not in known:
             raise Refused("not_found", "project_not_found", ref=item)
     return when
 
