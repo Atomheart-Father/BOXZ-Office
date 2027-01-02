@@ -324,7 +324,10 @@ class BesideOperations:
                 comes = False
             else:
                 work, mine = work_flow._work_row(conn, ref), work_result.principals(conn, actor)
-                if state == "Submitted":    # The verdict goes to whoever did it; a temporary worker is done and never woken.
+                if result.get("status") == "running":   # A temporary worker answers the big Work it is under, else whoever sent it.
+                    big = {up["assignee_ref"] for up in work_once.parent_links(conn, ref, waits=False)}
+                    comes = work_schedule.read(conn, ref) is None and (not big or mine & big)
+                elif state == "Submitted":    # The verdict goes to whoever did it; a temporary worker is done and never woken.
                     comes = work["assignee_ref"] in mine and work_once.read(conn, work_once.RUN_PREFIX + ref) is None
                 else:                       # The result goes to whoever it is for or from. The clock reports by the clock.
                     comes = (state == "Active" and work_schedule.read(conn, ref) is None and ref not in self._held_work(conn, actor)

@@ -145,12 +145,12 @@ def notify_failure(core, conn, run, now_ts=None, *, by=None):
             detail = ": ".join(filter(None, (run["reason"], (run.get("report") or "")[:300])))
             body = f"{ref} 未交付（{detail}）。" if zh else f"{ref} ended without a delivery ({detail})."
         elif kind == "belongs_to":
-            subject = ("协作已取消" if zh else "Helper cancelled") if cancelled else (
+            subject = ("小 Work 已取消" if zh else "Small Work cancelled") if cancelled else (
                 "临时工未能交付" if zh else "Temporary worker could not deliver")
-            need = "确认协作结果" if zh else "Handle the collaboration outcome"
+            need = "看看还要不要这份成果" if zh else "Decide whether the result is still needed"
             detail = "cancelled" if cancelled else ": ".join(filter(None, (run["reason"], (run.get("report") or "")[:300])))
-            body = (f"{parent} 的协作 {ref} 未交付（{detail}）。主单可继续；如仍需要成果，可查看该 Work 并决定是否重试。"
-                    if zh else f"{ref}, a helper for {parent}, ended without a delivery ({detail}). The main Work can continue. "
+            body = (f"{parent} 下面的小 Work {ref} 没有交付（{detail}）。大 Work 可以继续；还要这份成果，就打开那件决定是否重试。"
+                    if zh else f"{ref}, a small Work under {parent}, ended without a delivery ({detail}). The big Work can continue. "
                     "If the result is still needed, open that Work to decide whether to retry.")
         elif cancelled:
             subject = "前置 Work 已取消" if zh else "Prerequisite cancelled"
@@ -284,7 +284,7 @@ def _delivery_content(conn, parent, sub, submission, zh):
                  f"\n\nUse this result as it is. If something looks wrong, open {sub} with office_work_read: {names}")
     if said := work_business.accepted_with(conn, sub):
         note += f"\n\n审核意见：{said}" if zh else f"\n\nThe reviewer said: {said}"
-    subject = (("Work 已完成" if zh else "Work done") if direct else ("协作已交付" if zh else "Helper delivered"))
+    subject = (("Work 已完成" if zh else "Work done") if direct else ("小 Work 已交付" if zh else "Small Work delivered"))
     return {"subject": subject, "body": f"{header}\n\n{note}" if note else header}
 
 
@@ -514,8 +514,10 @@ class Assistant:
                                      "、".join(missing) or "无", "、".join(extra) or "无"),
                                  "Wrong parameters for a temporary worker. Missing: %s. Not accepted: %s" % (
                                      ", ".join(missing) or "none", ", ".join(extra) or "none"))
-            result = self.core._with_pending(ctx, lambda: action(req, ctx))
-            return {"ok": True, "result": {**public_receipt(result), **ignored}}
+            result = public_receipt(self.core._with_pending(ctx, lambda: action(req, ctx)))
+            if result.get("status") == "running" and ctx["actor"] != self.core._request_user():
+                result = self.core._answer_to_come((ctx["binding_id"], ctx["generation"]), ctx["actor"], op, req, result)
+            return {"ok": True, "result": {**result, **ignored}}
         except (self.core.CoreError, work_flow.ResultRefused) as exc:
             return self.endpoint.refused(exc)
 
