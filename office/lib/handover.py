@@ -20,6 +20,7 @@ class HandoverOperations:
     #: Every kind of request, with what its `params` may hold. A project takes what `_project_insert` takes.
     _REQUEST_KINDS = {
         "holder": {"target_session_ref"}, "manager": {"manager"}, "project": None, "project_archive": {"archived"},
+        "project_parent": {"parent_project_ref"},
         "deactivate": set(), "retire": {"cancel_work"}, "unbind": {"target_generation"}, "pause": set(), "resume": set(),
         "broadcast": {"body"}, "read_mail": {"letter_ids"}, "join": {"session_ref"},
         "workspace": {"path", "project_ref", "expected_path", "remove"},
@@ -78,8 +79,8 @@ class HandoverOperations:
         ref = (to_ref or "").strip().lstrip("@")
         if self._is_position_address(conn, ref):
             raise self.CoreError("invalid_request",
-                                 f"交接目标 {ref!r} 是岗位：请给出接任的人或直接给目标会话（target_session_ref）",
-                                 en=f"Handover target {ref!r} is a position; name the successor person or pass target_session_ref",
+                                 f"@{ref} 现在没有人在岗，或那个会话不在线。target 换成在线的人或 @岗位。",
+                                 en=f"Nobody holds @{ref} now, or that session is offline. Set target to someone online, or a position that somebody holds.",
                                  reason_code="holder_target_is_position")
         if not self._is_registered_principal(ref, conn):
             raise self.CoreError("not_found", f"交接目标 {ref!r} 不是已登记主体", en=f"Handover target {ref!r} is not a registered principal",
@@ -182,7 +183,8 @@ class HandoverOperations:
 
     def _request_item(self, conn, kind, position, rparams):
         """这条申请批的是什么 `(名称, 项目|None, 严格)`：一条申请只归一个人批。
-        项目 = 落在哪个项目里（它的经理批），没有就是组织层面的事（管理员批，拿不准交上一级）；
+        项目 = 归哪个项目的经理批：项目里面的事归它自己，项目本身的事（建、归档、换上级、谁来管）归它上面那个。
+        没有就是组织层面的事（管理员批，拿不准交上一级）；
         严格 = 只有用户能批（给已有的经理岗、组织岗任命接任人；撤岗和新建岗位不算）。
         岗位归属项目只看 Core 的统一判定 `_position_management_project`，这里不另写一份。"""
         if kind == "read_mail":
@@ -193,6 +195,15 @@ class HandoverOperations:
             return kind, project, False
         if kind == "workspace":
             return kind, self._workspace_project(conn, position, rparams), False
+        if kind == "project":
+            return kind, self._new_project_over(conn, rparams), False
+        if kind == "project_archive":
+            return kind, self._project_over(conn, position), False
+        if kind == "project_parent":
+            parent = rparams["parent_project_ref"]
+            return kind, parent and self._project_over(conn, position, parent), False
+        if kind == "manager":
+            return kind, self._project_over(conn, self._position_project(conn, position)), False
         if kind not in ("holder", "retire"):
             return kind, None, kind == "broadcast"
         create = rparams.get("create") or {}
@@ -200,11 +211,27 @@ class HandoverOperations:
         project = self._position_management_project(conn, position, project_ref=spec.get("project_ref"))
         strict = kind == "holder" and (position in self._governance_positions() or (project is None
                   and self._is_position_address(conn, position)))
-        if create.get("project"):                            # 建项目和设经理岗都是组织层面的事
-            return "project", None, strict
+        if create.get("project"):
+            return "project", self._new_project_over(conn, create["project"]), strict
         if spec.get("manager"):
-            return "manager", None, strict
+            return "manager", self._project_over(conn, spec.get("project_ref")), strict
         return "position", project, strict
+
+    def _new_project_over(self, conn, fields):
+        """Whose managers may set this one up under theirs: the project it goes under, or, when it asks for a folder that
+        one has not got, the nearest above that is also over every project using it."""
+        parent = fields.get("parent_project_ref")
+        has = {ref for (ref,) in conn.execute("SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'", (parent,))}
+        users = {user for ref in fields.get("workspace_refs") or () if ref not in has for user in self._folder_users(conn, ref)} if parent else ()
+        return parent and self._nearest_over(conn, (parent, *self._projects_above(conn, parent)), users)
+
+    def _folder_users(self, conn, ref, path=None):
+        """The projects this folder concerns: those that list it, or whose folder is it, holds it or lies in it."""
+        from lib import resource
+        path = path or storage.read_workspace_map(self.home, conn).get(ref)
+        return {user for user, name, root in self._resource_workspaces(conn)
+                if name == ref or path and root is not None and (
+                    resource._inside(root, Path(path)) or resource._inside(Path(path), root))}
 
     def _item_power(self, conn, actor, item, authority):
         """actor 凭什么能批：`manager`（本项目的经理）/ `admin`（管理员）/ `user`（用户）/ None。"""
@@ -237,6 +264,9 @@ class HandoverOperations:
             target = actor
         elif target is None and kind in ("unbind", "pause", "resume"):
             target = (self._pending_ctx_ctx() or {}).get("binding_id")
+        unnamed = target is None and kind == "project"                       # Nobody has to think up an address: it goes by the project's name.
+        if unnamed:
+            target = re.sub(r"[\s/\\@]+", "-", str((params if isinstance(params, dict) else {}).get("name") or "project").strip()).lower() + ".manager"
         target = (actor if appoint_self else
                   ((target if isinstance(target, str) else "") or (position if kind == "retire" else "") or "").strip())
         target = target.removeprefix("@") if kind in ("retire", "read_mail", "project", "manager", "pause", "resume") else target
@@ -260,7 +290,7 @@ class HandoverOperations:
                                      en="create.position and create.project must be objects", field="create")
             for name, got, known in (("create", create, ("position", "project")),
                                      ("create.position", spec, ("project_ref", "manager", "duties", "reports_to")),
-                                     ("create.project", project or {}, ("name", "owner_ref", "workspace_refs", "description", "visibility"))):
+                                     ("create.project", project or {}, ("name", "owner_ref", "workspace_refs", "description", "visibility", "parent_project_ref"))):
                 unknown = sorted(got.keys() - set(known))
                 if unknown:
                     hint = ('经理岗写成 {position:{project_ref:"prj-2", manager:true}}。', 'For a manager position: {position:{project_ref:"prj-2", manager:true}}.')
@@ -275,6 +305,9 @@ class HandoverOperations:
                                      en="Use office_lookup for the project reference, or set project_ref to null for an organization position",
                                      field="create.position.project_ref")
         rparams = dict(params or {})
+        holder = rparams.pop("holder", None) if kind == "project" else None
+        if holder is not None and not (isinstance(holder, str) and holder.strip()):
+            raise self.CoreError("invalid_request", "holder 写谁来当经理：信箱或 @岗位", en="holder is who is to be the manager: a mailbox or an @position", field="holder")
         if kind == "project":
             self._validate_payload(self._project_insert, rparams, skip_first=2, satisfied=("owner_ref",))
             if "owner_ref" in rparams or "now_ts" in rparams:
@@ -282,7 +315,11 @@ class HandoverOperations:
         else:
             unknown = sorted(rparams.keys() - self._REQUEST_KINDS[kind])
             if unknown:
-                raise self.CoreError("invalid_request", "申请参数含未知字段", en="Unknown request parameters",
+                known = sorted(self._REQUEST_KINDS[kind])
+                hint = ("要让一个人当某个项目的经理：kind=holder，position 写那个项目的经理岗位，target 写这个人。",
+                        " To put someone in charge of a project: kind=holder, position is that project's manager position, target is the person.") if kind == "manager" else ("", "")
+                raise self.CoreError("invalid_request", "kind=%s 的 params 没有这些字段：%s。可填：%s。%s" % (kind, "、".join(unknown), "、".join(known) or "无", hint[0]),
+                                     en="params for kind=%s has no field %s. It takes %s.%s" % (kind, ", ".join(unknown), ", ".join(known) or "none", hint[1]),
                                      unknown=unknown)
         if "cancel_work" in rparams and type(rparams["cancel_work"]) is not bool:
             raise self.CoreError("invalid_request", "cancel_work 必须是布尔值", en="cancel_work must be a boolean",
@@ -295,7 +332,7 @@ class HandoverOperations:
                                      en="Joining an existing project and creating a new one need two separate requests",
                                      field="create", reason_code="two_requests")
         payload = {"kind": kind, "position": position, "target": target,
-                   "params": rparams, "reason": reason}
+                   "params": rparams, "reason": reason, **({"holder": holder} if holder else {})}
         with self._authority_lock():
             with self._txn() as conn:
                 def this_session():
@@ -315,16 +352,30 @@ class HandoverOperations:
                     conn, actor, "request.create", act_key, payload)
                 if replay is not None:
                     return replay
-                if kind == "project" and actor != self._request_user() and not self._is_position_address(conn, target):
-                    # The position that is to manage it is new as well: whoever asks takes it up, in the same request.
+                if unnamed and (taken := conn.execute("SELECT position, project_ref FROM position_holders WHERE position=? COLLATE NOCASE", (target,)).fetchone()):
+                    where = " (%s)" % taken[1] if taken[1] else ""
+                    raise self.CoreError("conflict", "@%s 已经有了%s。同一个项目不用再建；要另建一个，target 写别的经理岗位名" % (taken[0], where),
+                                         en="@%s already exists%s. If it is the same project, there is nothing more to do; for another one, name its manager position in target" % (taken[0], where),
+                                         field="target", reason_code="position_exists")
+                if kind == "project" and (holder or actor != self._request_user()) and not self._is_position_address(conn, target):
+                    # The position that is to manage it is new as well: whoever is named, or else whoever asks, takes it up in the same request.
                     project, project_ref = {k: v for k, v in rparams.items() if k != "quotes"} | {"owner_ref": target}, None
                     create = {"position": {}, "project": project}
-                    rparams = {"quotes": rparams["quotes"], "create": create, "target_session_ref": this_session()}
-                    kind, position, target = "holder", target, actor
+                    rparams = {"quotes": rparams["quotes"], "create": create, **({} if holder else {"target_session_ref": this_session()})}
+                    kind, position, target = "holder", target, holder.strip() if holder else actor
+                elif holder:
+                    raise self.CoreError("invalid_request", "@%s 已经有了。写了 holder 时，target 不填，或写一个新的经理岗位名" % target,
+                                         en="@%s already exists. With holder, leave target out or give a new manager position name" % target, field="target")
                 applicant_person = self._request_operator(conn, actor)
+                if kind == "holder" and "target_session_ref" not in rparams and self._is_position_address(conn, target.removeprefix("@")):
+                    # "Let @x take it" means whoever holds @x now.
+                    target = self._request_person(conn, target.removeprefix("@")) or target
                 now = self._now(now_ts)
                 pos = ""
                 if kind in ("holder", "retire"):
+                    if position is None:
+                        raise self.CoreError("invalid_request", "position 必填：写要上任的岗位，如 @x.dev；target 写谁来当",
+                                             en="position is required: the position to take up, e.g. @x.dev; target is who takes it", field="position")
                     pos = self._check_box_name(position.strip().removeprefix("@").strip()
                                          if isinstance(position, str) else position, "position")
                 self._request_prepare(conn, actor, kind, pos, target, rparams, now_ts)
@@ -356,7 +407,7 @@ class HandoverOperations:
                                                      reason_code="position_project_mismatch")
                         else:
                             self._check_project_owner(conn, owner)
-                        self._project_fields(**{k: v for k, v in project.items() if k not in ("description", "owner_ref", "now_ts")})
+                        self._project_fields(conn, **{k: v for k, v in project.items() if k not in ("description", "owner_ref", "now_ts")})
                 ref = dup["request_ref"] if completing else self._next_ref(conn, "handover_requests", "HR", "request_ref")
                 version = dup["version"] + 1 if completing else 1
                 authority = self._approval_authority(conn)
@@ -374,7 +425,7 @@ class HandoverOperations:
                                                       "request-execute:%s" % ref)
                 elif kind == "project":
                     self._check_project_owner(conn, target)
-                    self._project_fields(**{k: v for k, v in rparams.items() if k not in ("quotes", "description")})
+                    self._project_fields(conn, **{k: v for k, v in rparams.items() if k not in ("quotes", "description")})
                 state = "done" if execution is not None else "pending"
                 outcome = self.canonical_json({"applicant_person": applicant_person, **({"execution": execution, "by_user": actor == user} if execution else {})})
                 if completing:
@@ -434,13 +485,14 @@ class HandoverOperations:
                     self.storage.record_action(conn, actor, "request.decide", act_key, digest, out, now_ts)
                     return out
                 if not power:
-                    raise self.CoreError("unauthorized_attempt",
-                                         f"{actor!r} 批不了申请 {request_ref}：这是组织层面的事（第 3 档），找管理员；拿不准交上一级",
-                                         en=f"{actor!r} cannot decide {request_ref}: an organization-level matter (tier 3), ask the admin, who may escalate it",
-                                         reason_code="not_approver", tier=3, ask="管理员 / 用户", request_ref=request_ref)
+                    ask = "、".join("@" + name if name != authority[0] else name for name in self._request_route(conn, row, authority)[1])
+                    raise self.CoreError("unauthorized_attempt", f"{actor!r} 批不了申请 {request_ref}，现在该由 {ask or '管理员'} 批",
+                                         en=f"{actor!r} cannot decide {request_ref}; it is now up to {ask or 'the admin'}",
+                                         reason_code="not_approver", ask=ask, request_ref=request_ref)
                 tier, names = self._request_route(conn, row, authority)
                 routed = not work_result.principals(conn, actor).isdisjoint(names)
-                if not routed and self._REQUEST_TIERS[power] < result.get("tier", 0):
+                if not routed and (self._REQUEST_TIERS[power] < result.get("tier", 0)
+                                   or not work_result.principals(conn, actor).isdisjoint(result.get("passed", ()))):
                     raise self.CoreError("conflict", "这条申请已经交给上一级",
                                          en="This request has been escalated to a higher approver",
                                          reason_code="with_higher_approver", request_ref=request_ref)
@@ -451,13 +503,14 @@ class HandoverOperations:
                                          reason_code="version_conflict", current_version=version)
                 version += 1
                 if decision == "escalate":
-                    higher = self._request_route(conn, row, authority, above=tier)[1] if routed else ()
+                    over, higher = self._request_route(conn, row, authority, passed=names) if routed else (None, ())
                     if not higher:
                         raise self.CoreError("conflict", "当前没有可转办的上一级审批人",
                                              en="No higher approver is available", reason_code="no_next_approver",
                                              request_ref=request_ref)
                     conn.execute("UPDATE handover_requests SET result_json=? WHERE request_ref=?",
-                                 (self.canonical_json({**result, "tier": tier + 1}), request_ref))
+                                 (self.canonical_json({**result, "tier": min(tier + 1, over), "passed": sorted({*result.get("passed", ()), *names})}),
+                                  request_ref))
                     self._reroute_pending_approvals(conn, [(row, names)], now_ts, f"\n{self._shown_as(conn, actor)}: {reason}" if reason else "")
                     out = {"ok": True, "request_ref": request_ref, "state": "pending", "version": version,
                            "escalated_to": higher}
@@ -606,14 +659,14 @@ class HandoverOperations:
             "target_binding_event", "target_binding_id", "project_version", "rejoin_actor", "rejoin_prev_generation")}
 
     def _request_as_op(self, actor, op, kind, target, params, act_key, now_ts):
-        """公开的 `project.create`（第 3 档）只提申请：管理员直办等于批了自己的申请。
-        用户自己提的由他自己批、当场办；别人的待批由管理员独立判断，拿不准转用户。真正执行只在申请批准的事务里。
+        """公开的 `project.create` 只提申请：管理员直办等于批了自己的申请。
+        用户自己提的、经理在自己项目下面建的，当场办；别人的待批由上面那级的经理或管理员判断，拿不准往上转。真正执行只在申请批准的事务里。
         返回：办成 ⇒ 执行结果的字段加上申请号；待批 ⇒ 申请本身。"""
         got = self.request_create(actor, kind=kind, target=target, reason=op, params=params, act_key=act_key, now_ts=now_ts)
         return {**(got.get("executed") or {}), **got}
 
     def _refuse_position(self, position, project):
-        """岗位事务没有项目可管（组织岗位或经理岗位）：只能走申请。"""
+        """岗位事务没有项目可管（组织岗位，或最外层项目的经理岗位）：只能走申请。"""
         if project is None:
             raise self.CoreError("unauthorized_attempt",
                                  f"@{position} 是经理岗位或组织岗位：这类变动只能走申请（request.create），转老板裁定",
@@ -646,6 +699,18 @@ class HandoverOperations:
                 conn, actor, owner_ref=target, now_ts=now_ts, **{k: v for k, v in rparams.items() if k != "quotes"})}
         if kind == "project_archive":
             return self._project_archive(conn, target, rparams, now)
+        if kind == "project_parent":
+            parent = self._check_parent_project(conn, rparams["parent_project_ref"], target)
+            before = self._pending_approval_routes(conn)
+            if conn.execute("UPDATE projects SET parent_ref=?, version=version+1 WHERE project_ref=? AND version=?",
+                            (parent, target, rparams["project_version"])).rowcount != 1:
+                raise self.CoreError("conflict", "项目已变化，请刷新后再申请",
+                                     en="The project changed. Refresh and submit a new request.")
+            # Somebody else is over it now: what still waits for a decision goes to them.
+            from delivery import coord
+            self._reroute_pending_approvals(conn, before, now_ts)
+            coord.reroute_blocked(self, conn, target, now_ts)
+            return {"op": "project.parent", "project_ref": target, "parent_project_ref": parent}
         if kind == "deactivate":
             return {"op": "identity.deactivate", **self._identity_deactivate_apply(conn, actor, target, act_key, now_ts)}
         if kind == "retire":
@@ -720,17 +785,21 @@ class HandoverOperations:
                 rparams["params"] = rules.parameters(rparams.get("params"))
                 rules.fits(rparams)
             return
-        if kind == "project_archive":
+        if kind in ("project_archive", "project_parent"):
             if not self._runs_office(conn, actor) and not self._can_manage_project(conn, actor, target):
-                raise self.CoreError("forbidden", "只有本项目经理或组织管理者能申请归档或恢复",
-                                     en="Only the project manager or Office governance can request archiving or restoration")
-            archived = rparams.setdefault("archived", True)
-            if type(archived) is not bool:
-                raise self.CoreError("invalid_request", "archived 必须是布尔值", en="archived must be a boolean")
+                raise self.CoreError("forbidden", "只有本项目经理或组织管理者能申请归档、恢复或换上级项目",
+                                     en="Only the project manager or Office governance can request archiving, restoration or another parent")
             row = conn.execute("SELECT version FROM projects WHERE project_ref=?", (target,)).fetchone()
             if row is None:
                 raise self.CoreError("not_found", "找不到该项目", en="Project not found")
             rparams["project_version"] = row["version"]
+            if kind == "project_parent":
+                if "parent_project_ref" not in rparams:
+                    raise self.CoreError("invalid_request", "params 里填 parent_project_ref：上级项目的编号；填 null 就不再属于谁",
+                                         en="Give params.parent_project_ref: the parent project's ID, or null for none", field="params")
+                self._check_parent_project(conn, rparams["parent_project_ref"], target)
+            elif type(rparams.setdefault("archived", True)) is not bool:
+                raise self.CoreError("invalid_request", "archived 必须是布尔值", en="archived must be a boolean")
             return
         if kind == "join":
             self._join_check(conn, target, actor, rparams)
@@ -776,6 +845,15 @@ class HandoverOperations:
                                      (target,)).fetchone():
             raise self.CoreError("conflict", "项目还有未结清的 Work", en="The project still has open Work",
                                  reason_code="project_has_open_work")
+        below = [] if not archived else [ref for (ref,) in conn.execute(
+            "SELECT project_ref FROM projects WHERE parent_ref=? AND NOT EXISTS(SELECT 1 FROM meta WHERE k=?||project_ref)",
+            (target, storage.PROJECT_ARCHIVE_PREFIX))]
+        if below:
+            raise self.CoreError("conflict", "下面还有没归档的子项目：%s。先归档它们，或给它们换上级" % "、".join(below),
+                                 en="It still has sub-projects: %s. Archive them or give them another parent first" % ", ".join(below),
+                                 reason_code="project_has_sub_projects")
+        if not archived:
+            self._check_parent_project(conn, conn.execute("SELECT parent_ref FROM projects WHERE project_ref=?", (target,)).fetchone()[0])
         if archived:
             change = conn.execute("INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)", (key, json.dumps(now)))
         else:
@@ -871,17 +949,12 @@ class HandoverOperations:
                 "path": resolved or old, "project_ref": project_ref}
 
     def _workspace_project(self, conn, target, rparams):
-        """The project whose manager settles this, or None when the folder also concerns another project."""
-        from lib import resource
+        """The project whose manager settles this: the nearest one that every project the folder concerns is, or is under.
+        None when there is none."""
         project = rparams.get("project_ref")
         if not project or rparams.get("remove"):
             return project
-        path = rparams.get("path") or storage.read_workspace_map(self.home, conn).get(target)
-        for other, ref, root in self._resource_workspaces(conn):
-            if other != project and (ref == target or path and root is not None and (
-                    resource._inside(root, Path(path)) or resource._inside(Path(path), root))):
-                return None
-        return project
+        return self._nearest_over(conn, (project, *self._projects_above(conn, project)), self._folder_users(conn, target, rparams.get("path")))
 
     def _workspace_removal(self, conn, target, project_ref):
         """Open Work that lists this workspace among others and delivered nothing there: it only drops the name.
@@ -1022,7 +1095,7 @@ class HandoverOperations:
 
     def _unbind_apply(self, conn, binding_id, rparams, now, now_ts):
         """撤绑定：执行时对照申请锁定的绑定事实，变了就指出冲突、申请留在原地；真正撤销复用 `_binding_revoke_apply`。"""
-        row = conn.execute("SELECT generation FROM bindings WHERE binding_id=? AND state='active' AND revoked_at IS NULL",
+        row = conn.execute("SELECT generation, actor, host_session_ref FROM bindings WHERE binding_id=? AND state='active' AND revoked_at IS NULL",
                            (binding_id,)).fetchone()
         now_gen = row["generation"] if row is not None else None
         if (now_gen is None or now_gen != rparams["target_generation"]
@@ -1031,6 +1104,13 @@ class HandoverOperations:
                                  en=f"binding {binding_id!r} changed since the request (generation {rparams.get('target_generation')} then, {now_gen} now); not executed",
                                  reason_code="binding_changed", expected=rparams.get("target_generation"), current=now_gen)
         vacate = self._is_position_address(conn, binding_id)
+        if not vacate and row["host_session_ref"]:
+            # The session itself goes offline: a position it still held would go on taking letters nobody can read.
+            for (seat,) in conn.execute(
+                    "SELECT binding_id FROM bindings JOIN position_holders ON position=binding_id WHERE host_session_ref=? AND holder=?"
+                    " AND state='active' AND revoked_at IS NULL ORDER BY binding_id",
+                    (row["host_session_ref"], row["actor"])).fetchall():
+                self._binding_revoke_apply(conn, seat, now_ms=self._now_ms(now_ts), now=now, vacate=True)
         return self._binding_revoke_apply(conn, binding_id, now_ms=self._now_ms(now_ts), now=now,
                                           vacate=vacate)
 
@@ -1095,8 +1175,9 @@ class HandoverOperations:
             fact += f":{version}"
         return fact, "request-" + hashlib.sha256(fact.encode("utf-8")).hexdigest()[:16]
 
-    def _request_route(self, conn, row, authority, above=None):
-        """现在该谁批 `(第几级, 收件人)`：项目经理 → 管理员 → 老板，取第一个有人能批的一级；`above` 只看它往上。"""
+    def _request_route(self, conn, row, authority, passed=()):
+        """现在该谁批 `(第几级, 收件人)`：项目经理 → 上级项目的经理，一级一级 → 管理员 → 老板，取第一个有人能批的一级。
+        `passed`：再跳过这些岗位所在的那一级，看往上是谁；同一个人在更上面还有岗位，也不再问 TA。"""
         result = json.loads(row["result_json"] or "{}")
         try:
             item = self._request_item(conn, row["kind"], row["position"], json.loads(row["params_json"]))
@@ -1105,10 +1186,14 @@ class HandoverOperations:
         operator, enabled, admins = authority
         applicant, kind, target = row["applicant"], row["kind"], row["to_ref"]
         person = result.get("applicant_person") or self._request_person(conn, applicant)
-        floor = result.get("tier", 0) if above is None else above + 1
+        passed = {*passed, *result.get("passed", ())}
+        asked = {self._request_person(conn, name) for name in passed}
+        floor = result.get("tier", 0)
         chain = self._chain_of_command(conn, item[1], operator=operator, approval=True)
-        for tier, candidates in groupby(chain, key=lambda entry: entry[0]):
-            if tier < floor or tier == self.ADMIN and not enabled:
+        level = self._project_managers(conn)
+        for (tier, _), candidates in groupby(chain, key=lambda entry: (entry[0], entry[0] == self.MANAGER and level.get(entry[1]))):
+            candidates = list(candidates)
+            if tier < floor or tier == self.ADMIN and not enabled or passed.intersection(name for _, name in candidates):
                 continue
             # The final tier is the human Boss/operator, not a model session; quota
             # exhaustion of model hosts must never hide Boss App's pending approval.
@@ -1116,7 +1201,7 @@ class HandoverOperations:
             valid, holders = [], set()
             for _, name in candidates:
                 holder = self._request_person(conn, name)
-                if (not holder or holder in holders or self._request_is_own(conn, name, applicant, person)
+                if (not holder or holder in holders or holder in asked or self._request_is_own(conn, name, applicant, person)
                         or kind == "read_mail" and target in work_result.principals(conn, name)):
                     continue
                 try:
@@ -1159,23 +1244,10 @@ class HandoverOperations:
         roles = set(roles)
         if roles.intersection(self._governance_positions()):
             return self._pending_approval_routes(conn)
-        managers = self._project_managers(conn)
-        return self._pending_approval_routes(conn, projects={managers[role] for role in roles & managers.keys()})
+        return self._pending_approval_routes(conn) if roles & self._project_managers(conn).keys() else ()
 
-    def _pending_approval_routes(self, conn, *, projects=None):
-        query = "SELECT r.* FROM handover_requests r WHERE r.state='pending'"
-        args = ()
-        if projects is not None:
-            if not projects:
-                return ()
-            refs = json.dumps(sorted(projects))
-            query += (" AND r.kind IN ('holder','retire','read_mail','workspace') AND ("
-                      " COALESCE(json_extract(r.params_json,'$.create.position.project_ref'),"
-                      " json_extract(r.params_json,'$.project_ref')) IN (SELECT value FROM json_each(?)) OR EXISTS"
-                      " (SELECT 1 FROM position_holders p WHERE p.project_ref IN (SELECT value FROM json_each(?))"
-                      " AND (p.position=r.position OR (r.kind='read_mail' AND p.holder=r.position))))")
-            args = (refs, refs)
-        rows = conn.execute(query, args).fetchall()
+    def _pending_approval_routes(self, conn):
+        rows = conn.execute("SELECT * FROM handover_requests WHERE state='pending'").fetchall()
         if not rows:
             return ()
         authority = self._approval_authority(conn)

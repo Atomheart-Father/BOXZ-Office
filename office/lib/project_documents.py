@@ -3,6 +3,7 @@
 One row per document: its name, what it governs, and which file. The text stays in the file and Office never copies it,
 so whoever edits the file, and with what, the list still points at the current text. Everyone who can see the project can
 change the list. It comes along when somebody starts on Work, and a project without documents gets nothing at all.
+A sub-project goes by the documents of the projects it is under too; where both have one of the same name, its own counts.
 """
 import errno
 import os
@@ -60,7 +61,7 @@ def versions(documents):
 def shown(documents):
     """The rows as a session reads them."""
     return [{"name": doc["name"], **({"about": doc["about"]} if doc["about"] else {}), "file": doc["file"],
-             **({"missing": True} if _gone(doc["file"]) else {})} for doc in documents]
+             **({"project_ref": doc["of"]} if "of" in doc else {}), **({"missing": True} if _gone(doc["file"]) else {})} for doc in documents]
 
 
 def beside(documents, gone, locale):
@@ -79,10 +80,27 @@ def for_app(core, conn, project):
     def rows(documents, what):
         return [{**row, what + "_by": core._shown_as(conn, doc[what + "_by"]), what + "_at": doc[what + "_at"]}
                 for doc, row in zip(documents, shown(documents))]
-    return {"documents": rows(load(conn, project), "added"), "documents_removed": rows(load(conn, project, removed=True), "removed")}
+    above = [doc for level, _all, documents in core._documents_by_level(conn, core._request_user(), project) if level != project for doc in documents]
+    return {"documents": rows(load(conn, project), "added"), "documents_removed": rows(load(conn, project, removed=True), "removed"),
+            **({"documents_above": rows(above, "added")} if above else {})}
 
 
 class DocumentOperations:
+    def _documents_by_level(self, conn, actor, project):
+        """[(project, its whole list, those that count here)]: this project's own, then those of each project above that the
+        reader may see. The ones from above say whose they are."""
+        levels, names = [], set()
+        for level in (project, *self._projects_above(conn, project)):
+            if level != project and not self._sees_project(conn, actor, level):
+                continue
+            rows = load(conn, level)
+            levels.append((level, rows, [{**doc, **({"of": level} if level != project else {})} for doc in rows if doc["name"] not in names]))
+            names.update(doc["name"] for doc in rows)
+        return levels
+
+    def _documents_here(self, conn, actor, project):
+        return [doc for _level, _all, counting in self._documents_by_level(conn, actor, project) for doc in counting]
+
     def _document_project(self, conn, actor, project_ref):
         """The project whose list this is about: the one named, or the only one this person has a position in."""
         mine = shared_tools._projects(conn, actor)
@@ -90,16 +108,18 @@ class DocumentOperations:
             if len(mine) != 1:
                 raise self.CoreError("invalid_request", "请写明项目", en="Name the project", field="project_ref", projects=sorted(mine))
             return mine.pop()
-        row = conn.execute("SELECT visibility, EXISTS(SELECT 1 FROM meta WHERE k=?||project_ref) AS archived FROM projects WHERE project_ref=?",
+        row = conn.execute("SELECT EXISTS(SELECT 1 FROM meta WHERE k=?||project_ref) AS archived FROM projects WHERE project_ref=?",
                            (PROJECT_ARCHIVE_PREFIX, project_ref)).fetchone()
-        if row is None or not self._sees_documents(conn, actor, project_ref, row["visibility"]):
+        if row is None or not self._sees_project(conn, actor, project_ref):
             raise self.CoreError("not_found", "没有可见的项目", en="No visible project", project_ref=project_ref)
         if row["archived"]:
             raise self.CoreError("invalid_request", "项目已归档", en="The project is archived", project_ref=project_ref)
         return project_ref
 
-    def _sees_documents(self, conn, actor, project_ref, visibility):
-        return visibility != "private" or self._runs_office(conn, actor) or project_ref in shared_tools._projects(conn, actor)
+    def _sees_project(self, conn, actor, project_ref):
+        """Whether this person may know of it: a private one is for those who work in it, manage it or run Office."""
+        return (conn.execute("SELECT visibility FROM projects WHERE project_ref=?", (project_ref,)).fetchone()[0] != "private" or self._runs_office(conn, actor) or project_ref in shared_tools._projects(conn, actor)
+                or self._can_manage_project(conn, actor, project_ref))
 
     def _document_file(self, conn, project, file):
         """The full path of a file that is there. A relative one is looked up in the project's folders."""
@@ -140,6 +160,10 @@ class DocumentOperations:
         before = load(conn, project)
         wanted = renamed_from or name
         same = next((doc for doc in before if doc["name"] == wanted), None)
+        if same is None and (action == "remove" or renamed_from) and (
+                level := next((doc["of"] for doc in self._documents_here(conn, actor, project) if doc["name"] == wanted and "of" in doc), None)):
+            raise self.CoreError("invalid_request", f"“{wanted}”在上级项目 {level} 的名单上，要改那边的就写 project_ref={level}", field="project_ref",
+                                 en=f"“{wanted}” is on the list of {level}, which this project is under. To change it there, give project_ref={level}")
         if same is None and (action == "remove" or renamed_from):
             raise self.CoreError("invalid_request", f"名单上没有“{wanted}”。现有：" + ("、".join(doc["name"] for doc in before) or "无"), field="name",
                                  en=f"“{wanted}” is not on the list. It has: " + (", ".join(doc["name"] for doc in before) or "nothing"))

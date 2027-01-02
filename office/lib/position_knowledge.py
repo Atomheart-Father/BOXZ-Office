@@ -64,10 +64,10 @@ def normalize_when(when):
     return list(dict.fromkeys(it.strip().lower() for it in items))
 
 
-def _applies(entry, project_ref):
-    """写了项目的条目只在那些项目里给。早先的条目里可能还写着路径，那不拿来筛。"""
-    projects = [item for item in entry["when"] if item.startswith("prj-")]
-    return not projects or (project_ref or "").strip().lower() in projects
+def _applies(entry, projects):
+    """写了项目的条目只在那些项目和它们下面给。早先的条目里可能还写着路径，那不拿来筛。"""
+    named = {item for item in entry["when"] if item.startswith("prj-")}
+    return not named or not named.isdisjoint(projects)
 
 
 def _fitting(entries):
@@ -84,11 +84,11 @@ def _brief(entry):
     return {"id": entry["id"], "version": entry["version"], "text": entry["text"]}
 
 
-def at(conn, position, uses, project_ref):
-    """现行全部条目的版本；再按类列出这个时机该给的条目，和放不下的条数。哪几条这个会话手上已经有，由 `lib/beside.py` 判。"""
+def at(conn, position, uses, projects):
+    """现行全部条目的版本；再按类列出这个时机该给的条目，和放不下的条数。`projects` 是手上的活所在的项目和它上面的。哪几条这个会话手上已经有，由 `lib/beside.py` 判。"""
     entries = _live(conn, position)
     return ({entry["id"]: entry["version"] for entry in entries},
-            {use: _fitting([e for e in entries if e["use_for"] == use and _applies(e, project_ref)]) for use in uses})
+            {use: _fitting([e for e in entries if e["use_for"] == use and _applies(e, projects)]) for use in uses})
 
 
 def beside(position, fitting, due, gone):

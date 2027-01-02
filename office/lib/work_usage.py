@@ -245,11 +245,12 @@ class UsageOperations:
             if not managed or (project_ref is not None and project_ref not in managed):
                 raise not_releaser(actor)
             if project_ref is None:
-                if len(managed) != 1:
+                own = self._projects_run_by(conn, actor)
+                if len(own) != 1:
                     raise self.CoreError("invalid_request", "请指定要查的发版项目",
                                          en="Specify the project whose release status you want.",
                                          field="project_ref", projects=sorted(managed))
-                project_ref = next(iter(managed))
+                project_ref = next(iter(own))
             releases = []
             for row in conn.execute("SELECT * FROM releases ORDER BY rowid DESC"):
                 projects = release_projects(conn, json.loads(row["work_refs_json"]))

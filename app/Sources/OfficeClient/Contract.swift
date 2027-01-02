@@ -15,6 +15,8 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
     public let details: [String]
     public let facts: [Fact]
     public let cancelWork: Bool?
+    /// 换上级或新建项目时，放到哪个项目下面；nil = 最外层。
+    public internal(set) var parentProject: String? = nil
     public let paramsText: String
     public let body: String?
     public let createdAt: String?
@@ -52,7 +54,8 @@ public struct PendingRequest: Sendable, Equatable, Identifiable {
         let paramsText = summaryParams.isEmpty || !facts.isEmpty ? "" : ((try? JSONSerialization.data(withJSONObject: summaryParams, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])).flatMap { String(data: $0, encoding: .utf8) } ?? "")
         return PendingRequest(ref: ref, version: version, state: state, kind: kind, applicant: applicant,
                               target: r["target"] as? String, position: r["position"] as? String, reason: r["reason"] as? String ?? "",
-                              details: details, facts: facts, cancelWork: kind == "retire" ? (params["cancel_work"] as? Bool ?? false) : nil, paramsText: paramsText, body: params["body"] as? String, createdAt: r["created_at"] as? String,
+                              details: details, facts: facts, cancelWork: kind == "retire" ? (params["cancel_work"] as? Bool ?? false) : nil,
+                              parentProject: params["parent_project_ref"] as? String ?? create?["project"]?["parent_project_ref"] as? String, paramsText: paramsText, body: params["body"] as? String, createdAt: r["created_at"] as? String,
                               bossCanApprove: canDecide)
     }
 }

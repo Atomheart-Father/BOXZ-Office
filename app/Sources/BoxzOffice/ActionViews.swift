@@ -41,6 +41,11 @@ struct ActionBox: View {
                             }
                         case .versionChanged: BoxButton(title: tr("重新读取", "Reload")) { desk.reloadAfterConflict(key) }    // 重新读取后，在新版本上由你重新决定
                         case .unknown, .notConnected: BoxButton(title: tr("重试", "Retry")) { desk.confirmAction(key) }
+                        case .done(let d):
+                            // 交给子项目的人，就记在子项目里，这一页上没有。
+                            if case .setUp = a.intent, let place = d.facts["work_ref"].map(WorkRow.project(of:)), place != desk.currentWorkTab {
+                                BoxButton(title: tr("打开 \(desk.projectName(place))", "Open \(desk.projectName(place))")) { desk.workTab = place; desk.cancelAction(key) }
+                            }
                         default: EmptyView()
                         }
                         if a.phase != .sending { BoxButton(title: tr("关闭", "Close")) { desk.cancelAction(key) } }
@@ -170,6 +175,7 @@ enum Labels {
         case "holder": tr("任职", "Appointment")
         case "retire": tr("撤销岗位", "Retire position")
         case "project": tr("项目", "Project")
+        case "project_parent": tr("上级项目", "Parent project")
         case "project_archive": tr("项目归档或恢复", "Archive or restore project")
         case "workspace": tr("项目文件夹", "Project folder")
         case "join": tr("恢复上线 / 会话加入", "Rejoin / Session join")
@@ -230,6 +236,12 @@ private struct RequestRow: View {
     @ObservedObject var desk: DeskModel
     let request: PendingRequest
 
+    /// 项目放到哪里：换上级时必写，新建项目时只在它是子项目时写。
+    private var place: String? {
+        if let parent = request.parentProject { return tr("放在 \(desk.projectPath(parent)) 下面", "Under \(desk.projectPath(parent))") }
+        return request.kind == "project_parent" ? tr("放到最外层", "At the top level") : nil
+    }
+
     var body: some View {
         let r = request
         let key = "decide:" + r.ref
@@ -247,12 +259,13 @@ private struct RequestRow: View {
             let position = r.position == r.target ? nil : r.position
             // Who asks, for whom, for which position. A session asking to join is named as on the hosts page.
             // Whoever holds the position it asks about already goes by its name, so it is said once.
-            let names = ([r.applicant, target].compactMap { $0 }.map(desk.seatName) + (position.map { ["@" + $0] } ?? []))
+            let names = ([r.applicant, target].compactMap { $0 }.map { $0.hasPrefix("prj-") ? desk.projectName($0) : desk.seatName($0) } + (position.map { ["@" + $0] } ?? []))
                 .reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } }
             Text(r.kind == "join" ? hostName(HostThread.harness(of: r.applicant)) + " · " + r.applicant.suffix(6)
                  : names.joined(separator: " → "))
                 .font(Theme.Font.bodyBold).lineLimit(2)
             if !r.reason.isEmpty { Text(r.reason).font(Theme.Font.f14).foregroundStyle(Theme.ink2).fixedSize(horizontal: false, vertical: true) }
+            if let where_ = place { Text(where_).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
             if !r.details.isEmpty { Text(r.details.joined(separator: " · ")).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
             if !r.facts.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {

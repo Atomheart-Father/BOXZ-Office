@@ -1,7 +1,7 @@
 """Work 的业务链 —— 派工（create）、读现状（get）、改约定与关系（update）、列表（list）。"""
 import json
 
-from lib import work_schedule
+from lib import project_tree, work_schedule
 import re
 from functools import cache
 from bisect import bisect_left, bisect_right
@@ -132,14 +132,13 @@ def create(storage, conn, actor, *, project_ref, objective, assignee, review=Non
     manage = _given(can_manage, project_ref)
     if not manage(project_ref):
         raise not_a_manager(project_ref)
-    if conn.execute("SELECT 1 FROM meta WHERE k=?", (PROJECT_ARCHIVE_PREFIX + project_ref,)).fetchone():
-        raise ResultRefused("conflict", "项目已归档", en="The project is archived", reason_code="project_archived")
+    _require_project_in_use(conn, project_ref)
     who = _resolve_person(conn, assignee, "assignee", is_registered)
     mode, reviewer = _review_mode(conn, review, is_registered)
     _require_independent_review(conn, who, reviewer, temporary=temporary)
     scopes = _scope_list(conn, prow, scope)
     state = WORK_PLANNED if planned else WORK_ACTIVE
-    parent = _parent(conn, actor, parent_work_ref, manage)
+    parent = _parent(conn, actor, parent_work_ref, manage, project_ref)
     refs, rels = _check_additions(conn, actor, [*(references or ()), *(relations or ())], manage)
 
     now = now_text(now_ts)
@@ -185,14 +184,33 @@ def _given(judge, work_ref, what="管理判据"):
 
 # --------------------------------------------------------------------------- references / relations
 
+def _require_project_in_use(conn, project_ref):
+    if conn.execute("SELECT 1 FROM meta WHERE k=?", (PROJECT_ARCHIVE_PREFIX + project_ref,)).fetchone():
+        raise ResultRefused("conflict", "项目已归档，先恢复它", en="The project is archived. Restore it first", reason_code="project_archived")
+
+
+def _project_of(work_ref):
+    return work_ref.partition("/")[0]
+
+
+def _is_for(conn, work_ref):
+    row = conn.execute("SELECT target_work_ref FROM work_relations WHERE work_ref=? AND relation='belongs_to'"
+                       " AND removed_at IS NULL ORDER BY id DESC LIMIT 1", (work_ref,)).fetchone()
+    return row and row[0]
+
+
 def big_of(conn, work_ref):
-    """The big Work a Work stands for: itself, or the one it is a step of."""
+    """The big Work a Work stands for in its own project: itself, or the one it is a step of.
+
+    Each project has these two layers. A Work handed to a sub-project is a step of a big Work in the project above and a
+    big Work in its own, where it can have steps again."""
     seen = set()
     while work_ref not in seen:
         seen.add(work_ref)
-        row = conn.execute("SELECT target_work_ref FROM work_relations WHERE work_ref=? AND relation='belongs_to'"
-                           " AND removed_at IS NULL ORDER BY id DESC LIMIT 1", (work_ref,)).fetchone()
-        work_ref = row[0] if row else work_ref
+        above = _is_for(conn, work_ref)
+        if above is None or _project_of(above) != _project_of(work_ref):
+            break
+        work_ref = above
     return work_ref
 
 
@@ -219,14 +237,28 @@ def _readable_work(conn, actor, ref, may_read, field):
     return ref
 
 
-def _parent(conn, actor, ref, may_read):
-    return None if ref in (None, NEW_WORK) else _readable_big(conn, actor, ref, may_read, "parent_work_ref")
+def _parent(conn, actor, ref, manage, project):
+    """The big Work this one is for. One in another project takes a say there, or a project above: what is under it is
+    shown there, and its people are told when it is done."""
+    if ref in (None, NEW_WORK):
+        return None
+    big = _readable_big(conn, actor, ref, manage, "parent_work_ref")
+    there = _project_of(big)
+    if there != project and not manage(there) and there not in project_tree.above(conn, project):
+        raise ResultRefused("forbidden", "%s 是 %s 的，你不管那个项目，不能把活归到它下面。用到它的成果就把编号写进 references" % (big, there),
+                            en="%s belongs to %s, which you do not manage, so nothing can be put under it. To use its result, put its ID in references" % (big, there),
+                            field="parent_work_ref", reason_code="parent_not_yours")
+    return big
 
 
-def _move(conn, row, parent, actor, now, act_key):
+def _move(conn, row, parent, actor, manage, now, act_key):
     """Put a Work under another big one, or make it big. Its own steps come along: there are only two layers."""
     ref = row["work_ref"]
-    if parent == ref:
+    above = parent
+    while above and above != ref:       # In another project, the one it would go under may itself be for this one.
+        above = _is_for(conn, above)
+        above = above and big_of(conn, above)
+    if above:
         raise ResultRefused("conflict", "%s 不能归在自己或自己的小 Work 下面" % ref,
                             en="%s cannot go under itself or one of its own steps" % ref,
                             work_ref=ref, reason_code="parent_is_itself")
@@ -235,7 +267,16 @@ def _move(conn, row, parent, actor, now, act_key):
                         (ref, parent is not None, ref)).fetchall()
     if [edge["target_work_ref"] for edge in live if edge["work_ref"] == ref] == ([parent] if parent else []):
         return False
-    moving = list(dict.fromkeys((ref, *(edge["work_ref"] for edge in live))))
+    within = parent is None or _project_of(parent) == _project_of(ref)
+    if within and parent and (given := next((edge["target_work_ref"] for edge in live if edge["work_ref"] == ref
+                                             and _project_of(edge["target_work_ref"]) != _project_of(ref)), None)):
+        seen = _may_read(conn, actor, given, manage)
+        raise ResultRefused("conflict", "%s 是为%s做的，挪到 %s 下面，那边就看不到它了。反过来把 %s 归到它下面；真要断开，先把它的 parent_work_ref 改成 new"
+                            % (ref, " %s " % given if seen else "上级项目", parent, parent),
+                            en="%s is for %s, which would lose sight of it under %s. Put %s under it instead; to cut it off, first set its parent_work_ref to new"
+                               % (ref, given if seen else "the project above", parent, parent), work_ref=ref, reason_code="handed_down")
+    # Going to another project it stays a big Work in its own, and keeps its steps.
+    moving = list(dict.fromkeys((ref, *(edge["work_ref"] for edge in live if within))))
     for moved in moving:
         conn.execute("UPDATE work_relations SET removed_at=? WHERE work_ref=? AND relation='belongs_to'"
                      " AND removed_at IS NULL", (now, moved))
@@ -457,7 +498,8 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         "available_actions": _available_actions(conn, row, roles, current, person or actor),
         "created_at": row["created_at"], "created_by": row["created_by"],
     }
-    if (big := big_of(conn, work_ref)) != work_ref and _may_read(conn, actor, big, can_manage):
+    big = big_of(conn, work_ref)
+    if (big := big if big != work_ref else _is_for(conn, work_ref)) and _may_read(conn, actor, big, can_manage):
         out["parent_work_ref"] = big
     if ("review" in out["available_actions"] and current is not None and feedback is not None
             and feedback["sub_ref"] != current["sub_ref"]):
@@ -499,15 +541,14 @@ def get(conn, actor, *, work_ref, now_ts=None, can_manage, history=False, summar
         out["summary"] = _summary_many(conn, [work_ref])[work_ref]
         if row["epoch"] > 1:
             out["summary"]["rounds"] = _rounds(conn, work_ref)
-        if "parent_work_ref" not in out:
+        if big_of(conn, work_ref) == work_ref:
             _between_big(conn, {work_ref: out["relations"]}, _other_readable(conn, actor, can_manage), both=True)
         edges = out["relations"]["relations"] + out["relations"]["reversed"]        # the App shows what each link is
         if row["state"] == WORK_ACTIVE:
             readable = _other_readable(conn, actor, can_manage)
             out["small_waits"] = [wait for wait in small_waits(conn, [work_ref]).get(work_ref, ()) if readable(wait["work"])]
         waits = out.get("small_waits", [])
-        titles = dict(conn.execute("SELECT work_ref, objective FROM work WHERE work_ref IN (SELECT value FROM json_each(?))",
-                                   (json.dumps([link["work"] for link in edges + waits]),)).fetchall())
+        titles = _titles(conn, edges + waits)
         for edge in edges:
             edge["objective"] = titles.get(edge["work"], "")
         for wait in waits:
@@ -767,7 +808,12 @@ def _other_readable(conn, actor, may_read):
     return lambda work_ref: _may_read(conn, actor, work_ref, may_read)
 
 
-_STEPS = "WITH step(ref, big) AS (SELECT work_ref, target_work_ref FROM work_relations WHERE relation='belongs_to' AND removed_at IS NULL)"
+_STEPS = ("WITH RECURSIVE step(ref, big) AS (SELECT work_ref, target_work_ref FROM work_relations WHERE relation='belongs_to' AND removed_at IS NULL"
+          " AND substr(work_ref,1,instr(work_ref,'/'))=substr(target_work_ref,1,instr(target_work_ref,'/')))"
+          # Every big Work a Work stands for: that of its own project (near), then the one it is for in the project above, and so on.
+          ", climb(ref, top, near) AS (SELECT w.work_ref, coalesce(step.big, w.work_ref), 1 FROM work w LEFT JOIN step ON step.ref=w.work_ref"
+          "  UNION SELECT climb.ref, coalesce(up.big, r.target_work_ref), 0 FROM climb JOIN work_relations r ON r.work_ref=climb.top"
+          "   AND r.relation='belongs_to' AND r.removed_at IS NULL LEFT JOIN step up ON up.ref=r.target_work_ref WHERE r.target_work_ref<>climb.ref)")
 
 
 def _came_from(conn, refs):
@@ -776,13 +822,15 @@ def _came_from(conn, refs):
     Writing one more down never takes another away."""
     found = {ref: {} for ref in refs}
     for row in conn.execute(
-            _STEPS + ", began(ref, at) AS (SELECT coalesce(step.big, w.work_ref), min(w.rowid) FROM work w LEFT JOIN step ON step.ref=w.work_ref GROUP BY 1),"
-            " used(work, source, place, own, note) AS (SELECT coalesce(mine.big, r.work_ref), coalesce(other.big, r.target_work_ref),"
+            _STEPS +
+            ", began(ref, at) AS (SELECT coalesce(step.big, w.work_ref), min(w.rowid) FROM work w LEFT JOIN step ON step.ref=w.work_ref GROUP BY 1),"
+            " used(work, source, place, own, note) AS (SELECT mine.top, other.top,"
             "   r.work_ref || ' ' || r.target_work_ref,"
-            "   mine.big IS NULL, CASE WHEN mine.big IS NULL AND r.relation='based_on' THEN r.note ELSE '' END"
+            "   mine.top=r.work_ref, CASE WHEN mine.top=r.work_ref AND r.relation='based_on' THEN r.note ELSE '' END"
             "  FROM work_relations r JOIN work w ON w.work_ref=r.target_work_ref JOIN work me ON me.work_ref=r.work_ref"
-            "  LEFT JOIN step mine ON mine.ref=r.work_ref LEFT JOIN step other ON other.ref=r.target_work_ref"
-            "  WHERE r.removed_at IS NULL AND (r.relation='based_on' OR r.relation='waits_for'"
+            "  JOIN climb mine ON mine.ref=r.work_ref JOIN climb other ON other.ref=r.target_work_ref"
+            "  WHERE r.removed_at IS NULL AND (mine.near AND other.near OR substr(mine.top,1,instr(mine.top,'/'))=substr(other.top,1,instr(other.top,'/')))"
+            "  AND (r.relation='based_on' OR r.relation='waits_for'"
             # Received: it was done once, or the one that waited has delivered, which ends every other wait.
             "   AND (w.state=? OR w.epoch>1 OR me.state IN (?,?))))"
             " SELECT work, source, count(DISTINCT place) AS links, max(note) AS note FROM used JOIN began mine ON mine.ref=work JOIN began other ON other.ref=source"
@@ -799,15 +847,27 @@ def _between_big(conn, views, readable, *, both=False):
     def put(view, side, links):
         view[side] = [{"work": ref, "relation": "based_on", **link} for ref, link in links.items() if readable(ref)] + [
             edge for edge in view[side] if edge["relation"] != "based_on"]
+    def nearby(ref, links):
+        """One in another project is left out when a big Work here that it is for is in the list already."""
+        def stands_in(other):
+            while other := _is_for(conn, big_of(conn, other)):
+                if _project_of(other) == _project_of(ref):
+                    return big_of(conn, other) in links
+        return {other: link for other, link in links.items() if _project_of(other) == _project_of(ref) or not stands_in(other)}
     for ref, sources in _came_from(conn, views).items():
-        put(views[ref], "relations", sources)
+        put(views[ref], "relations", nearby(ref, sources))
     if both:
         for ref, view in views.items():
             later = [row[0] for row in conn.execute(
-                _STEPS + " SELECT DISTINCT coalesce(mine.big, r.work_ref) FROM work_relations r LEFT JOIN step mine ON mine.ref=r.work_ref"
-                " LEFT JOIN step other ON other.ref=r.target_work_ref WHERE r.removed_at IS NULL AND coalesce(other.big, r.target_work_ref)=?"
+                _STEPS + " SELECT DISTINCT mine.top FROM work_relations r JOIN climb mine ON mine.ref=r.work_ref"
+                " JOIN climb other ON other.ref=r.target_work_ref WHERE r.removed_at IS NULL AND other.top=?"
                 " AND r.relation IN ('based_on','waits_for') ORDER BY r.id", (ref,)) if row[0] != ref]
-            put(view, "reversed", {work: {"links": by[ref]["links"]} for work, by in _came_from(conn, later).items() if ref in by})
+            put(view, "reversed", nearby(ref, {work: {"links": by[ref]["links"]} for work, by in _came_from(conn, later).items() if ref in by}))
+
+
+def _titles(conn, links):
+    return dict(conn.execute("SELECT work_ref, objective FROM work WHERE work_ref IN (SELECT value FROM json_each(?))",
+                             (json.dumps([link["work"] for link in links]),)).fetchall())
 
 
 def _relations(conn, work_ref, *, include_reverse=False, may_read=None):
@@ -899,6 +959,11 @@ def collaboration(conn, actor, parent, can_manage, *, run_prefix, preview_limit=
             status, reason, report = None, None, ""
         entries.append((row, status, reason, feedback or {}, report))
     detailed = preview_limit is None
+    # Of a Work in another project, how far its own steps are: they are not shown from here.
+    inside = {big: {"steps_total": total, "steps_done": done} for big, total, done in conn.execute(
+        "SELECT r.target_work_ref, count(*), sum(w.state='Done') FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
+        " WHERE r.relation='belongs_to' AND r.removed_at IS NULL AND w.state<>'Cancelled' AND r.target_work_ref IN (SELECT value FROM json_each(?))"
+        " GROUP BY 1", (json.dumps([child for child in children if _project_of(child) != _project_of(ref)]),))}
     handoffs = {}
     input_edges = {}
     if detailed:
@@ -924,7 +989,7 @@ def collaboration(conn, actor, parent, can_manage, *, run_prefix, preview_limit=
         handoff = handoffs.get(child)
         include_preview = state != WORK_DONE or child not in input_edges
         final = latest_result(conn, row) if include_preview else None
-        item = {"work_ref": child, "state": state, **({"round": row["epoch"]} if row["epoch"] > 1 else {})}
+        item = {"work_ref": child, "state": state, **({"round": row["epoch"]} if row["epoch"] > 1 else {}), **inside.get(child, {})}
         if include_preview:
             if final and not feedback:
                 preview = submission_handoff(final["note"] or "", limit=RESULT_PREVIEW_CHARS,
@@ -1153,6 +1218,8 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         _require_finished(conn, row)
     elif action != "references" and not placing and not (action in ("reviewer", "schedule") and row["state"] == WORK_DONE):
         _require_open(row, work_ref, "修改")
+    if action != "references" and not placing:      # An archived project has no open Work: this would open one again.
+        _require_project_in_use(conn, row["project_ref"])
     require_version(row, expected_version, work_ref)
     manage = _given(can_manage, work_ref)
     now = now_text(now_ts)
@@ -1257,8 +1324,8 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
             payload.update(objective=sets.get("objective", row["objective"]),
                            acceptance=sets.get("acceptance_text", row["acceptance_text"]))
         if parent_work_ref is not None:
-            payload["parent_work_ref"] = _parent(conn, actor, parent_work_ref, manage)
-            moved = _move(conn, row, payload["parent_work_ref"], actor, now, act_key)
+            payload["parent_work_ref"] = _parent(conn, actor, parent_work_ref, manage, row["project_ref"])
+            moved = _move(conn, row, payload["parent_work_ref"], actor, manage, now, act_key)
             changed = changed or moved
     elif action == "references":
         # 判权与其它写动作同一条线：**当前执行者或这个项目的管理者**。它豁免终态（已完成/已取消
@@ -1502,8 +1569,10 @@ def _overview_roots(conn, visible, project_ref):
         with_waits=BOOL, assignee=optional(TEXT))
 def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20, cursor=None, top_level=False,
               reviewable=False, summary=False, query=None, assignee=None, with_waits=False, person=None,
-              now_ts=None, can_manage):
-    """我相关的 Work（服务端过滤 + 分页）。`role` 缺省 = assigned + review + managed。"""
+              now_ts=None, can_manage, runs=None):
+    """我相关的 Work（服务端过滤 + 分页）。`role` 缺省 = assigned + review + managed。
+
+    `runs`：自己直接当经理的项目。没点名项目时，“我管的”只算这些；下面子项目的活归它自己的经理，点名那个项目才列。"""
     states = None
     if state is not None:
         states = [state] if isinstance(state, str) else list(state)
@@ -1552,13 +1621,13 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
     picked, left = [], {}
     for row in conn.execute(sql + " ORDER BY created_at, work_ref", args):
         mine = _roles_of(conn, actor, row, can_manage=manage, holders=holders)
-        is_manager = "manager" in mine
+        is_manager = "manager" in mine and (project_ref is not None or runs is None or row["project_ref"] in runs)
         if role == "all":
             if not may_read_work(conn, actor, row, project(row["project_ref"]),
                                  management=manage, holders=holders):
                 continue
         elif not {"assigned": bool(mine & {"assignee"}), "review": bool(mine & {"reviewer"}),
-                  "managed": is_manager}.get(role, bool(mine or is_manager)):
+                  "managed": is_manager}.get(role, bool(mine - {"manager"} or is_manager)):
             # 四个角色一把尺：`assigned`/`review` 看我在不在那个角色上，`managed` 看管理权，
             # 不给 role 就看"我在这件 Work 上有没有事"。读不到就不是我的。
             continue
@@ -1582,8 +1651,16 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         state_of = {row["work_ref"]: row["state"] for row, _ in picked}
         picked = [(row, roles) for row, roles in picked if row["work_ref"] in roots]
         # Finished, and then given more to do: what goes on under it is found nowhere else on the map.
-        left = {row["work_ref"]: [state_of[ref] for ref in roots[row["work_ref"]] if state_of[ref] not in (WORK_DONE, WORK_CANCELLED)]
-                for row, _ in picked if row["state"] in (WORK_DONE, WORK_CANCELLED)}
+        ended_big = [row["work_ref"] for row, _ in picked if row["state"] in (WORK_DONE, WORK_CANCELLED)]
+        below = {ref: [state_of[step] for step in roots[ref]] for ref in ended_big}
+        readable = _other_readable(conn, actor, manage)
+        for big, step, step_state in conn.execute(          # What was handed to other projects goes on under it too.
+                "SELECT r.target_work_ref, w.work_ref, w.state FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
+                " WHERE r.relation='belongs_to' AND r.removed_at IS NULL AND r.target_work_ref IN (SELECT value FROM json_each(?))"
+                " AND substr(w.work_ref,1,instr(w.work_ref,'/'))<>substr(r.target_work_ref,1,instr(r.target_work_ref,'/'))", (json.dumps(ended_big),)):
+            if readable(step):
+                below[big].append(step_state)
+        left = {ref: [one for one in states_below if one not in (WORK_DONE, WORK_CANCELLED)] for ref, states_below in below.items()}
         if states is not None:
             picked = [(row, roles) for row, roles in picked
                       if row["state"] in states or any(state in states for state in left.get(row["work_ref"], ()))]
@@ -1673,6 +1750,10 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
         for item in items:
             item["summary"] = summaries[item["work_ref"]]
             item["relations"] = relations[item["work_ref"]]
+        elsewhere = [edge for ref in refs for edge in relations[ref]["relations"] if _project_of(edge["work"]) != _project_of(ref)]
+        titles = _titles(conn, elsewhere)             # Not in this list itself, so its line would end at a bare number.
+        for edge in elsewhere:
+            edge["objective"] = titles.get(edge["work"], "")
     return {"items": items, "total": total, "has_more": more,
             "next_cursor": items[-1]["work_ref"] if more and items else None}
 

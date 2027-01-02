@@ -98,8 +98,7 @@ export function validateArgs(tool, args = {}) {
 		// A temporary worker's receipt goes to the Work it helps, so it cannot be a new thing of its own.
 		if (!invalid && parent && (parent !== NEW_WORK
 			|| (tool.op === "work.create" && TEMPORARY.test(args.assignee) && !args.recurrence))) {
-			const match = /^(prj-[0-9]+)\/W[0-9]+$/.exec(parent);
-			if (!match || (args.project_ref && args.project_ref !== match[1])) invalid = "arguments.parent_work_ref";
+			if (!/^prj-[0-9]+\/W[0-9]+$/.test(parent)) invalid = "arguments.parent_work_ref";
 		}
 		if (!invalid) return null;
 	}
@@ -151,7 +150,6 @@ export function buildBody(tool, args) {
 	case "work.create": {
 		const { parent_work_ref: parent } = body;
 		if (parent === NEW_WORK) delete body.parent_work_ref;
-		else if (parent) body.project_ref ??= parent.split("/")[0];
 		break;
 	}
 	case "work.update":

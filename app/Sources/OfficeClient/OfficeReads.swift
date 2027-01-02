@@ -300,6 +300,8 @@ public struct ProjectDocument: Sendable, Equatable, Identifiable {
     /// 谁加的（在名单上）或谁移出的（已移出），和时间。
     public let by: String
     public let at: String
+    /// 是上级项目的文档时，写明哪个项目。
+    public internal(set) var project: String? = nil
     public var id: String { name }
 
     public init(name: String, about: String? = nil, file: String, missing: Bool = false, by: String = "", at: String = "") {
@@ -309,8 +311,10 @@ public struct ProjectDocument: Sendable, Equatable, Identifiable {
     static func rows(_ raw: Any?, _ what: String) -> [ProjectDocument] {
         (raw as? [[String: Any]] ?? []).compactMap { row in
             guard let name = row["name"] as? String, let file = row["file"] as? String else { return nil }
-            return ProjectDocument(name: name, about: row["about"] as? String, file: file, missing: row["missing"] as? Bool ?? false,
-                                   by: row[what + "_by"] as? String ?? "", at: row[what + "_at"] as? String ?? "")
+            var doc = ProjectDocument(name: name, about: row["about"] as? String, file: file, missing: row["missing"] as? Bool ?? false,
+                                      by: row[what + "_by"] as? String ?? "", at: row[what + "_at"] as? String ?? "")
+            doc.project = row["project_ref"] as? String
+            return doc
         }
     }
 }
@@ -346,6 +350,10 @@ public struct ProjectDetail: Sendable, Equatable, Identifiable {
     /// 项目文档，和最近移出的。邮局版本旧、没返回 = nil。
     public internal(set) var documents: [ProjectDocument]? = nil
     public internal(set) var removedDocuments: [ProjectDocument] = []
+    /// 上级项目的文档，在这里也算数。
+    public internal(set) var documentsAbove: [ProjectDocument] = []
+    /// 上级项目。
+    public internal(set) var parentRef: String? = nil
     public var id: String { ref }
 
     public enum WorkVisibility: String, Sendable {
@@ -410,7 +418,11 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     public internal(set) var round: Int? = nil
     /// 做完以后又加的小 Work，还有几件没结束。
     public internal(set) var openSteps = 0
+    /// 交给了子项目的：它在那边拆成几件、做完几件。
+    public internal(set) var stepsTotal = 0, stepsDone = 0
     public var id: String { ref }
+    /// 编号前半截就是它记在哪个项目。
+    public static func project(of ref: String) -> String { String(ref.prefix { $0 != "/" }) }
     /// 画在编号框里的状态：有人在做就是进行中。
     public var shown: WorkState { running ? .active : state }
     /// 全 App 只用这一个说法：在等，就不写“进行中”；会重复的，写哪一轮出了事，或下一轮几点开始。
@@ -423,12 +435,21 @@ public struct WorkRow: Sendable, Equatable, Identifiable {
     }
     /// 做完以后又加了小 Work 的，说还剩几件。
     public var stepsLeft: String? { openSteps == 0 ? nil : tr("剩 \(openSteps) 件小 Work", "\(openSteps) small left") }
+    /// 交给了子项目的，说那边做到哪了。
+    public var stepsInside: String? { stepsTotal == 0 ? nil : tr("\(stepsTotal) 件做完 \(stepsDone)", "\(stepsDone) of \(stepsTotal) done") }
     /// 会重复的，交过一轮之后要的是「不要这一轮」或「不再重复」，不是取消。
     public var canCallOff: Bool { recurrence == nil || round == nil }
     /// 要人管的那一处；停下来之后不再催。
     public var trouble: WorkRecurrence.Trouble? { waiting || state == .planned && recurrence?.paused == true || retrying ? nil : recurrence?.trouble }
     /// 没做成的那轮，临时工正在重做。
     public var retrying: Bool { running && recurrence?.trouble?.kind == "failed" }
+}
+
+public extension WorkRow {
+    /// 图上别的项目的那件：只知道编号和内容，状态的位置写它在哪个项目。
+    init(elsewhere ref: String, objective: String, project: String) {
+        self.init(ref: ref, projectRef: Self.project(of: ref), objective: objective, state: .other(project), assignee: "", reviewer: "", waiting: false, version: 0)
+    }
 }
 
 public struct WorkSummary: Sendable, Equatable {
@@ -705,7 +726,8 @@ public struct OfficeReads: Sendable {
                                                               shared: row["shared"] as? Bool ?? false)
                                      },
                                      documents: p["documents"].map { ProjectDocument.rows($0, "added") },
-                                     removedDocuments: ProjectDocument.rows(p["documents_removed"], "removed"))
+                                     removedDocuments: ProjectDocument.rows(p["documents_removed"], "removed"),
+                                     documentsAbove: ProjectDocument.rows(p["documents_above"], "added"), parentRef: p["parent_project_ref"] as? String)
             }
             return projects.count == rows.count ? projects : nil
         }
@@ -875,13 +897,14 @@ public struct OfficeReads: Sendable {
 
     static func workRow(_ w: [String: Any]) -> WorkRow? {
         guard let ref = w["work_ref"] as? String, let state = w["state"] as? String else { return nil }
-        return WorkRow(ref: ref, projectRef: w["project_ref"] as? String ?? "", objective: w["objective"] as? String ?? "",
+        return WorkRow(ref: ref, projectRef: w["project_ref"] as? String ?? WorkRow.project(of: ref), objective: w["objective"] as? String ?? "",
                        state: WorkState(state), assignee: w["assignee"] as? String ?? "", temporaryWorker: w["temporary_worker"] as? Bool == true || w["one_shot"] != nil,
                        running: w["running"] as? Bool == true || (w["one_shot"] as? [String: Any])?["status"] as? String == "running",
                        reviewer: w["reviewer"] as? String ?? "",
                        waiting: (w["waiting"] as? Bool) ?? (w["waiting"] != nil && !(w["waiting"] is NSNull)),
                        version: w["version"] as? Int ?? 0, recurrence: WorkRecurrence(w["recurrence"]), scope: w["scope"] as? [String] ?? [], parent: w["parent_work_ref"] as? String,
-                       round: w["round"] as? Int, openSteps: w["open_steps"] as? Int ?? 0)
+                       round: w["round"] as? Int, openSteps: w["open_steps"] as? Int ?? 0,
+                       stepsTotal: w["steps_total"] as? Int ?? 0, stepsDone: w["steps_done"] as? Int ?? 0)
     }
 
     static func submission(_ raw: Any?) -> SubmissionSummary? {

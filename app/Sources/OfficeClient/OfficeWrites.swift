@@ -199,6 +199,12 @@ public struct OfficeWrites: Sendable {
         return send("request.create", p)
     }
 
+    /// 把项目放到另一个项目下面；nil = 放到最外层。
+    public func setParentProject(_ project: String, under parent: String?, reason: String, actKey: String) -> WriteOutcome {
+        send("request.create", ["kind": "project_parent", "target": project, "reason": reason, "act_key": actKey,
+                                "params": ["parent_project_ref": parent ?? NSNull()] as [String: Any]])
+    }
+
     /// 项目文档名单加一份（同名或同一个文件就是换掉）、改名改说明，或移出。文件本身不动。
     public func setDocument(_ name: String, in project: String, file: String? = nil, about: String? = nil,
                             renamedFrom: String? = nil, remove: Bool = false, actKey: String) -> WriteOutcome {

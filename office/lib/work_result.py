@@ -540,11 +540,13 @@ def read_by_path(conn, actor, *, work_ref=None, sub_ref=None, path=None, managem
     """定位并授权 Work 成果，返回不可变摘要供事务外读取。路径不唯一时要求写完整 ref。"""
     row, sub = _readable_submission(conn, actor, work_ref, sub_ref, management, holders)
     changes = change_set_of(sub["change_set_json"])
+    if not changes:                                     # All there is to read is what they wrote.
+        return {"work_ref": row["work_ref"], "sub_ref": sub["sub_ref"], "files": [], "note": sub["note"]}
     if path is None:
         if len(changes) != 1:
             raise ResultRefused("invalid_request", "这次提交有多个文件，需要 path 选一个",
                                 en="This submission holds several files; pass path to choose one",
-                                sub_ref=sub["sub_ref"], field="path")
+                                sub_ref=sub["sub_ref"], field="path", files=[c.get("ref") for c in changes][:20])
         path = changes[0].get("ref")
     hit = _match_path(changes, path)
     if hit is None:

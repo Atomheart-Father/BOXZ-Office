@@ -20,7 +20,7 @@ import work_release
 import work_result
 import work_runnable
 from delivery import due as delivery_due
-from lib import backups, managed_skills, watchdog
+from lib import backups, managed_skills, project_tree, watchdog
 from lib.alerts import AlertOperations
 from lib.beside import BesideOperations
 from lib.binding import BindingOperations
@@ -516,8 +516,44 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
     def _managed_project_refs(self, conn, actor, project_ref=None):
         if not actor:
             return set()
-        managers = self._project_managers(conn, project_ref)
+        # Whoever manages a project manages every project under it, however deep.
+        managed = self._projects_under(conn, self._projects_run_by(conn, actor))
+        return managed if project_ref is None else managed & {project_ref}
+
+    def _projects_run_by(self, conn, actor):
+        """The projects this person manages themselves, without those under them."""
+        managers = self._project_managers(conn)
         return {managers[position] for position in managers.keys() & work_result.principals(conn, actor)}
+
+    _projects_above, _projects_under = staticmethod(project_tree.above), staticmethod(project_tree.under)
+
+    @classmethod
+    def _managers_over(cls, conn, project_ref):
+        """The positions that manage this project or one it is under, nearest first."""
+        return list(dict.fromkeys(name for ref in (project_ref, *cls._projects_above(conn, ref=project_ref))
+                                  for name in sorted(cls._project_managers(conn, ref))))
+
+    def _project_over(self, conn, project_ref, *concerned):
+        """Whose managers settle what concerns a project as a whole: who runs it, where it sits, whether it stays. That is the
+        project it is under; None means the organization settles it. With `concerned`, the nearest above that is over these too."""
+        return self._nearest_over(conn, self._projects_above(conn, project_ref) if project_ref else (), concerned)
+
+    def _nearest_over(self, conn, levels, concerned):
+        return next((level for level in levels if set(concerned) <= self._projects_under(conn, (level,))), None)
+
+    def _check_parent_project(self, conn, parent, project_ref=None):
+        """The project another one may go under: there, not archived, and not itself or one under it."""
+        if parent is None:
+            return None
+        if not isinstance(parent, str) or not conn.execute("SELECT 1 FROM projects WHERE project_ref=?", (parent,)).fetchone():
+            raise CoreError("not_found", f"没有项目 {parent!r}，上级项目填它的编号，如 prj-1", field="parent_project_ref",
+                            en=f"There is no project {parent!r}. Give the parent by its ID, such as prj-1")
+        if conn.execute("SELECT 1 FROM meta WHERE k=?", (storage.PROJECT_ARCHIVE_PREFIX + parent,)).fetchone():
+            raise CoreError("conflict", f"{parent} 已归档，先恢复它", en=f"{parent} is archived. Restore it first", reason_code="project_archived")
+        if project_ref is not None and project_ref in (parent, *self._projects_above(conn, parent)):
+            raise CoreError("conflict", f"{project_ref} 不能放在自己或自己的子项目下面", en=f"{project_ref} cannot go under itself or one of its own sub-projects",
+                            reason_code="project_under_itself")
+        return parent
 
     @classmethod
     def _project_managers(cls, conn, project_ref=None):
@@ -529,7 +565,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             " AND (? IS NULL OR project_ref=?) ORDER BY position", (project_ref, project_ref)) if position not in governance}
 
     def _position_management_project(self, conn, position, *, project_ref=None):
-        """返回普通岗位所属项目。组织岗位和经理岗走组织审批。"""
+        """这个岗位归哪个项目的经理管：普通岗位归它所在的项目，经理岗归上面那个项目。None = 组织层面的事。"""
         row = conn.execute("SELECT project_ref FROM position_holders WHERE position=?",
                            (position,)).fetchone()
         if row is not None:
@@ -538,9 +574,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 raise CoreError("invalid_request", "岗位不属于指定项目",
                                 en="The position does not belong to the supplied project.",
                                 reason_code="position_project_mismatch")
-            if assigned and position not in self._project_managers(conn):
-                return assigned
-            return None
+            return self._project_over(conn, assigned) if position in self._project_managers(conn) else assigned
         if project_ref is not None and not conn.execute(
                 "SELECT 1 FROM projects WHERE project_ref=?", (project_ref,)).fetchone():
             raise CoreError("not_found", "指定项目不存在", en="The supplied project does not exist.",
@@ -549,26 +583,36 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
 
     # ================================================================ 申请（request.*，A2）
 
-    def project_create(self, actor, *, name, owner_ref, workspace_refs, description="",
-                       visibility=None, act_key, now_ts=None):
-        """建 Project 是组织层面的事（第 3 档），公开入口只提申请 `kind=project`：用户自己提的当场批，别人的由管理员批、拿不准转用户。
+    def project_create(self, actor, *, name, owner_ref, workspace_refs=(), description="",
+                       visibility=None, parent_project_ref=None, act_key, now_ts=None):
+        """在自己管的项目下面建 Project 当场办，别处建是组织层面的事（第 3 档），公开入口只提申请 `kind=project`：用户自己提的当场批，别人的由管理员批、拿不准转用户。
         真正建法只在申请批准的同一事务里（`_project_insert`）：projects 一行、project_refs 一批，负责人岗位就是经理岗。"""
         return self._request_as_op(actor, "project.create", "project", owner_ref,
                                    {"name": name, "workspace_refs": list(workspace_refs or ()), "description": description,
-                                    "visibility": visibility or "shared"}, act_key, now_ts)
+                                    **({"visibility": visibility or "shared"} if visibility or not parent_project_ref else {}),
+                                    **({"parent_project_ref": parent_project_ref} if parent_project_ref else {})}, act_key, now_ts)
 
     def _check_project_owner(self, conn, owner_ref):
         owner_ref = owner_ref.strip().removeprefix("@") if isinstance(owner_ref, str) else None
         if not self._is_position_address(conn, owner_ref):
-            raise CoreError("not_found", f"项目经理岗位 {owner_ref!r} 还没有。由要当经理的人自己提 kind=project，岗位会一起建好。",
-                            en=f"Project manager position {owner_ref!r} does not exist. Have whoever is to manage the project request kind=project: the position is made with it.",
+            raise CoreError("not_found", f"项目经理岗位 {owner_ref!r} 还没有。由要当经理的人自己提 kind=project，或在 params.holder 写谁来当，岗位会一起建好。",
+                            en=f"Project manager position {owner_ref!r} does not exist. Have whoever is to manage the project request kind=project, or name them in params.holder: the position is made with it.",
                             reason_code="project_owner_not_registered")
-        if owner_ref in self._governance_positions() or self._position_project(conn, owner_ref) is not None:
+        if owner_ref in self._governance_positions():
             self._refuse_manager()
+        if (taken := self._position_project(conn, owner_ref)) is not None:
+            raise CoreError("invalid_request", f"@{owner_ref} 已经属于 {taken}，一个岗位只属于一个项目。要让现在在岗的人来管，params.holder 写 @{owner_ref}，target 不填，经理岗位会和项目一起建好。",
+                            en=f"@{owner_ref} already belongs to {taken}, and a position belongs to one project. To have whoever holds it run the new one, set params.holder to @{owner_ref} and leave target out: the manager position is made with the project.",
+                            field="target", reason_code="position_project_mismatch")
         return owner_ref
 
-    def _project_fields(self, *, name, workspace_refs, visibility=None):
-        """Check the same project fields before filing a request and when it executes."""
+    def _project_fields(self, conn, *, name, workspace_refs=(), visibility=None, parent_project_ref=None):
+        """Check the same project fields before filing a request and when it executes. A sub-project that names no folder
+        works in those of the project it is under, and one that does not say who may see it is as private as that one."""
+        if self._check_parent_project(conn, parent_project_ref):
+            workspace_refs = workspace_refs or [ref for (ref,) in conn.execute(
+                "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace' ORDER BY rowid", (parent_project_ref,))]
+            visibility = visibility or conn.execute("SELECT visibility FROM projects WHERE project_ref=?", (parent_project_ref,)).fetchone()[0]
         visibility = visibility or "shared"
         if visibility not in ("shared", "private"):
             raise CoreError("invalid_request", "visibility 只能是 shared 或 private",
@@ -589,29 +633,40 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                                 ref=ref, field="project_folders", reason_code="unverifiable_ref")
         return visibility, list(dict.fromkeys(workspace_refs))
 
-    def _project_insert(self, conn, actor, *, name, owner_ref, workspace_refs, description="",
-                        visibility=None, now_ts=None):
+    def _project_insert(self, conn, actor, *, name, owner_ref, workspace_refs=(), description="",
+                        visibility=None, parent_project_ref=None, now_ts=None):
         owner_ref = self._check_project_owner(conn, owner_ref)
-        visibility, refs = self._project_fields(name=name, workspace_refs=workspace_refs, visibility=visibility)
+        visibility, refs = self._project_fields(conn, name=name, workspace_refs=workspace_refs, visibility=visibility,
+                                                parent_project_ref=parent_project_ref)
         row = conn.execute("SELECT COUNT(*) AS n FROM projects").fetchone()
         project_ref = "prj-%d" % (int(row["n"]) + 1)
         now = self._now(now_ts)
         conn.execute(
             "INSERT INTO projects(project_ref, name, owner_ref, description, office_ref,"
-            " version, created_at, created_by, visibility) VALUES(?,?,?,?,?,?,?,?,?)",
+            " version, created_at, created_by, visibility, parent_ref) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (project_ref, name, owner_ref, description, "office/local", 1, now, actor,
-             visibility))
+             visibility, parent_project_ref))
         conn.executemany("INSERT INTO project_refs(project_ref, kind, ref) VALUES(?,'workspace',?)",
                          [(project_ref, ref) for ref in refs])
         conn.execute("UPDATE position_holders SET project_ref=? WHERE position=?", (project_ref, owner_ref))
         self._set_manager(conn, owner_ref, True, now_ts)
         result = {"ok": True, "project_ref": project_ref, "project_version": 1,
                   "owner_ref": owner_ref, "workspace_refs": refs,
-                  "visibility": visibility, "created_at": now}
+                  "visibility": visibility, "created_at": now,
+                  **({"parent_project_ref": parent_project_ref} if parent_project_ref else {})}
         return result
 
-    def _work_seat(self, conn, actor, project_ref):
-        """建 Work 时没写的项目和承办：本人唯一在管的项目，和管它的岗位。"""
+    def _work_project(self, conn, actor, project_ref, parent_work_ref, assignee=None):
+        """The project a Work is recorded in: the one that does it. Given to somebody who sits in a sub-project of the one
+        named, or of the one it is for, it goes onto the sub-project's own list."""
+        above = parent_work_ref.partition("/")[0] if isinstance(parent_work_ref, str) and "/" in parent_work_ref else None
+        project = self._command_scope(conn, assignee.strip().removeprefix("@"))[0] if isinstance(assignee, str) else None
+        over = {project_ref, above} - {None} or self._projects_run_by(conn, actor)
+        return project if project and over & set(self._projects_above(conn, project)) else project_ref or above
+
+    def _work_seat(self, conn, actor, project_ref, done=False):
+        """建 Work 时没写的项目和承办：本人唯一在管的项目，和管它的岗位。写了下面的子项目、没写承办，就交给那个子项目的经理；
+        `done`：记的是自己已经做完的，就还是自己的。"""
         principals = work_result.principals(conn, actor)
         seats = {p: ref for p, ref in self._project_managers(conn, project_ref).items() if p in principals}
         if project_ref is None:
@@ -623,8 +678,10 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                 raise CoreError("invalid_request", "请写明项目", en="Name the project", field="project_ref",
                                 projects=sorted(projects))
             project_ref = projects.pop()
+        elif not seats and not done and self._can_manage_project(conn, actor, project_ref):
+            seats = self._project_managers(conn, project_ref)
         positions = [p for p, ref in seats.items() if ref == project_ref]
-        return project_ref, positions.pop() if len(positions) == 1 else None
+        return project_ref, positions.pop() if len(positions) == 1 else actor if done else None
 
     def work_create(self, actor, *, project_ref=None, objective, assignee=None, review=None,
                     acceptance=None, references=(), relations=(), scope=None, planned=False, act_key,
@@ -641,8 +698,9 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             if _temporary:
                 assignee = actor
         with self._txn() as conn:
+            project_ref = self._work_project(conn, actor, project_ref, parent_work_ref, None if _temporary else assignee)
             if project_ref is None or assignee is None:
-                project_ref, seat = self._work_seat(conn, actor, project_ref)
+                project_ref, seat = self._work_seat(conn, actor, project_ref, bool(result))
                 assignee = assignee or seat
             # The user, too, may put a Work on any project's list: the App does.
             manager = (partial(work_schedule.manage, self, conn, actor) if recurrence is not None or actor == self._request_user()
@@ -984,7 +1042,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                                  limit=20 if limit is None else limit, cursor=cursor, top_level=top_level, query=query, assignee=assignee,
                                  reviewable=reviewable, summary=summary is True, with_waits=with_waits,
                                  person=self._request_person(conn, actor) if reviewable is True else actor,
-                                 now_ts=now_ts, can_manage=partial(self._can_manage_project, conn, actor))
+                                 now_ts=now_ts, can_manage=partial(self._can_manage_project, conn, actor),
+                                 runs=self._projects_run_by(conn, actor))
             self._mark_temporary_work(conn, result["items"])
             return result
 
@@ -1360,6 +1419,8 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                           management=partial(self._can_manage_project, conn, actor))
             if compare_to is None:
                 facts = work_result.read_by_path(conn, actor, **source)
+                if "exact_version" not in facts:
+                    return facts
             else:
                 facts, changes = work_result.compare_submissions(conn, actor, compare_to=compare_to, **source)
         read = partial(self._read_artifact, facts)

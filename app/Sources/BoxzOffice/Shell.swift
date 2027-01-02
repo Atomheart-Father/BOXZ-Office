@@ -89,7 +89,10 @@ private struct Tab: View {
     @State private var hover = false
     var body: some View {
         let on = desk.page == page
-        Button { desk.page = page } label: {
+        Button {
+            if desk.page == page { desk.orgProject = nil }          // 已经在这一页，再点一次回到最外层
+            desk.page = page
+        } label: {
             Text(page.title).font(Theme.Font.tab).lineLimit(1).fixedSize()
                 .padding(.horizontal, 12).frame(maxHeight: .infinity)
                 .foregroundStyle(on || hover ? Theme.ink : Theme.ink3)

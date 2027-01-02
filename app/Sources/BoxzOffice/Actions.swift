@@ -179,7 +179,8 @@ extension DeskModel {
     func askOffline(title: String, bindings: [HostBinding]) {
         guard !bindings.isEmpty else { return }
         var seen = Set<String>()
-        offlineDraft = OfflineDraft(title: title, bindings: bindings.filter { seen.insert($0.bindingID).inserted })
+        let once = bindings.filter { seen.insert($0.bindingID).inserted }        // 个人身份最后：它一下线，它担任的岗位邮局就跟着空出来了。
+        offlineDraft = OfflineDraft(title: title, bindings: once.filter { $0.position != nil } + once.filter { $0.position == nil })
     }
 
     private var offlinePhases: [ActionPhase?] { (offlineDraft?.bindings ?? []).map { book.actions["unbind:" + $0.bindingID]?.phase } }

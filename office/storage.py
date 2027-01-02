@@ -26,6 +26,7 @@ SCHEMA_VERSION = "office-core/5"
 _ADDED_COLUMNS = {
     ("round_ref", "content_version"): "ALTER TABLE round_ref ADD COLUMN content_version INTEGER",
     ("position_holders", "manager"): "ALTER TABLE position_holders ADD COLUMN manager INTEGER",
+    ("projects", "parent_ref"): "ALTER TABLE projects ADD COLUMN parent_ref TEXT",
 }
 #: Tables newer than the base schema, added in the same way. A table written into SCHEMA instead would make every
 #: existing database look foreign, and Office would refuse to start on it.

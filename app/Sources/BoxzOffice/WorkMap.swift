@@ -171,7 +171,7 @@ struct WorkMap<Card: View>: View, Equatable {
         HStack(alignment: .top, spacing: 22) {
             FlowLayout(spacing: 16, rowSpacing: 6) {                    // 窄了就换行
                 if !layout.lines.isEmpty { EdgeLegend() }
-                if scale < Self.cardFrom { ChipLegend(more: nodes.contains { $0.row.openSteps > 0 }) }
+                if scale < Self.cardFrom { ChipLegend(more: nodes.contains { $0.row.openSteps > 0 }, elsewhere: nodes.contains(where: \.elsewhere)) }
             }
             .padding(.top, 5).frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: -Theme.Line.hair) {
@@ -236,8 +236,8 @@ private struct MapDrawing: View {
         func frames(_ boxes: [CGRect], _ color: Color, _ style: StrokeStyle) {
             ctx.stroke(Path { $0.addRects(boxes.map { $0.insetBy(dx: style.lineWidth / 2, dy: style.lineWidth / 2) }) }, with: .color(color), style: style)
         }
-        for same in Dictionary(grouping: nodes, by: \.row.state.displayName).values {
-            let look = ChipLook(same[0].row.state), boxes = same.map(box)
+        for same in Dictionary(grouping: nodes, by: { $0.elsewhere ? "" : $0.row.state.displayName }).values {
+            let look = same[0].elsewhere ? .elsewhere : ChipLook(same[0].row.state), boxes = same.map(box)
             ctx.fill(Path { $0.addRects(boxes) }, with: .color(look.fill))
             frames(boxes, look.border, look.line)
             ctx.fill(Path { p in for (f, box) in zip(same, boxes) where f.row.openSteps > 0 { p.addRect(ChipLook.more(box)) } }, with: .color(Theme.ink))
@@ -269,6 +269,8 @@ private struct ChipLook {
     var fill: Color = Theme.paper, text: Color = Theme.ink2, border: Color = Theme.wire, dash: [CGFloat] = [], thick = false
     var line: StrokeStyle { StrokeStyle(lineWidth: thick ? 1.5 : Theme.Line.hair, dash: dash) }
     static func more(_ box: CGRect) -> CGRect { CGRect(x: box.minX, y: box.minY, width: 3, height: box.height) }
+    static let elsewhere = ChipLook(fill: Theme.paper2, border: Theme.paper2)
+    private init(fill: Color, border: Color) { (self.fill, self.border) = (fill, border) }
     init(_ state: WorkState) {
         switch state {
         case .active: fill = Theme.ink; text = Theme.paper; border = Theme.ink
@@ -281,7 +283,7 @@ private struct ChipLook {
 }
 
 private struct ChipLegend: View {
-    let more: Bool                                                  // 有这样的才列
+    let more: Bool, elsewhere: Bool                                 // 有这样的才列
     var body: some View {
         ForEach([WorkState.active, .submitted, .planned, .done, .cancelled], id: \.number) { state in
             let look = ChipLook(state)
@@ -296,6 +298,12 @@ private struct ChipLegend: View {
                 Rectangle().fill(Theme.paper).frame(width: 16, height: 10).overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
                     .overlay(alignment: .leading) { Rectangle().fill(Theme.ink).frame(width: 3) }
                 Text(tr("已交付，还剩小 Work", "Done, small Work left")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+            }.fixedSize()
+        }
+        if elsewhere {
+            HStack(spacing: 6) {
+                Rectangle().fill(ChipLook.elsewhere.fill).frame(width: 16, height: 10)
+                Text(tr("别的项目的", "In another project")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
             }.fixedSize()
         }
     }

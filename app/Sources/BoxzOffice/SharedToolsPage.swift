@@ -53,6 +53,19 @@ import OfficeClient
         return project.map { !tool.offIn.contains($0) } ?? tool.enabled
     }
 
+    /// 上面哪个项目关了它：那里关了，下面就都用不了。
+    func offAbove(_ tool: SharedTool, _ project: String) -> Bool {
+        (desk.projects.value ?? []).path(to: project).dropLast().contains { !isOn(tool, in: $0.ref) }
+    }
+
+    /// 能分别开关的项目，子项目紧跟着它的上级，名字写全。
+    var places: [(ref: String, title: String)] {
+        let listed = (list.value?.projects ?? []).map(\.projectRef), order = (desk.projects.value ?? []).outline.map(\.ref)
+        return (order.filter(listed.contains) + listed.filter { !order.contains($0) }).map { ref in
+            (ref, order.contains(ref) ? desk.projectPath(ref) : list.value?.projects.first { $0.projectRef == ref }?.name ?? ref)
+        }
+    }
+
     func maintainer(_ tool: SharedTool) -> String? {
         for (name, change) in waiting.reversed() where name == tool.name {
             if case .maintainer(let who) = change { return who }
@@ -245,9 +258,10 @@ struct SharedToolDrawer: View {
         }
 
         Sec(title: tr("启用范围", "Available in"))
-        ForEach(list.projects, id: \.projectRef) { project in
-            line(project.name, on: tool.enabled && model.isOn(tool, in: project.projectRef)) { model.change(tool, .enabled($0, project: project.projectRef)) }
-                .disabled(!model.isOn(tool))
+        ForEach(model.places, id: \.ref) { place in
+            let above = model.offAbove(tool, place.ref)
+            line(place.title, on: tool.enabled && !above && model.isOn(tool, in: place.ref)) { model.change(tool, .enabled($0, project: place.ref)) }
+                .disabled(!model.isOn(tool) || above)
         }
         line(tr("全部项目", "All projects"), bold: true, on: model.isOn(tool)) { model.change(tool, .enabled($0, project: nil)) }
             .overlay(alignment: .top) { Rule() }.padding(.top, 4)

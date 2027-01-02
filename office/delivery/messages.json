@@ -147,6 +147,9 @@
       "need": "决定继续执行，或暂停相关 Work",
       "none": "无"
     },
+    "sub_projects": {
+      "note": "这些子项目各有自己的经理和清单。一件大活里归它们管的那部分，用 office_work_create 交给那边的经理：parent_work_ref 填这件大活，assignee 填那位经理。它会出现在那边的清单上，怎么拆、派给谁由那边定，做完了回执到你这里。"
+    },
     "open_work": {
       "note": "这些活还记在你名下。能接着做的先接着做。结束这一轮之前，其余的说清楚：做完的用 office_work_publish 交付（final=true）；在等的用 office_work_update 标一次 action=wait，on 写等谁，或 Work 编号，等的没变就不用再标；不要的就取消，或告诉派活的人。",
       "alert": "能做的活没说清就停下，15 分钟后邮局会发停工提醒。",
@@ -250,6 +253,7 @@
       "retire": "撤销岗位",
       "project": "新建项目",
       "project_archive": "归档或恢复项目",
+      "project_parent": "换上级项目",
       "manager": "经理岗位（管理项目）",
       "deactivate": "归档个人信箱（不撤销绑定或岗位权限）",
       "unbind": "会话下线",
@@ -461,6 +465,9 @@
       "need": "Decide whether to continue or pause the Work",
       "none": "none"
     },
+    "sub_projects": {
+      "note": "Each of these sub-projects has its own manager and its own list. Hand the part of a big Work that is theirs to that manager with office_work_create: parent_work_ref is this big Work, assignee that manager. It goes onto their list, they decide how to split it and who does it, and you get the receipt when it is done."
+    },
     "open_work": {
       "note": "Still open in your name. If one can move on now, carry on with it. Before you end the turn, settle the rest: done, deliver it with office_work_publish final=true; waiting, office_work_update action=wait once, with on=the person or Work ID, and not again while that stays the same; no longer needed, cancel it or tell whoever assigned it.",
       "alert": " Stop with unsettled Work you could be doing and an alert goes out after 15 minutes.",
@@ -564,6 +571,7 @@
       "retire": "Retire a position",
       "project": "New project",
       "project_archive": "Archive or restore a project",
+      "project_parent": "Put a project under another",
       "manager": "Manager position (manages the project)",
       "deactivate": "Archive a personal mailbox (bindings and positions stay)",
       "unbind": "Take a session offline",

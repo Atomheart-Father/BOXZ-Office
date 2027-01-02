@@ -22,7 +22,7 @@ from contextlib import suppress
 from functools import partial
 from pathlib import Path
 
-from lib import host_discovery, managed_skills, shared_runs, work_result
+from lib import host_discovery, managed_skills, project_tree, shared_runs, work_result
 from lib.log import log
 from lib.managed_mcp import bare_launcher, looks_private
 from lib.shared_services import Services
@@ -70,14 +70,14 @@ def _projects(conn, actor):
         " AND NOT EXISTS(SELECT 1 FROM meta WHERE k=?||project_ref)", (*mine, *mine, PROJECT_ARCHIVE_PREFIX))}
 
 
-def _off_here(tool, projects):
-    """Off in every project this person is in. Someone in no project is not affected."""
-    return bool(projects) and projects <= set(tool["off_in"])
+def _off_here(conn, tool, projects):
+    """Off in every project this person is in. What is off in a project is off in those under it. Someone in no project is not affected."""
+    return bool(projects) and projects <= project_tree.under(conn, tool["off_in"])
 
 
 def visible(conn, actor):
     projects = _projects(conn, actor)
-    return [tool for tool in load(conn) if tool["enabled"] and not _off_here(tool, projects)]
+    return [tool for tool in load(conn) if tool["enabled"] and not _off_here(conn, tool, projects)]
 
 
 def maintained_by(conn, actor):
@@ -200,7 +200,8 @@ def skill_text(core, conn, locale):
     projects = dict(conn.execute("SELECT project_ref, name FROM projects"))
     out = ["---", "name: " + SKILL, "description: " + json.dumps(description, ensure_ascii=False), "---", "", words["intro"], "", *([] if tools else [words["none"], ""])]
     for tool in tools:
-        off = [projects.get(ref) or ref for ref in tool["off_in"] if ref in projects]
+        everywhere_off = project_tree.under(conn, tool["off_in"])
+        off = [name or ref for ref, name in projects.items() if ref in everywhere_off]
         out += ["## " + tool["name"], "", tool["description"], "", *_parameter_lines(tool["params"], locale),
                 words["example"].format(args=json.dumps(tool["example"], ensure_ascii=False)),
                 _keeper_line(*keeper(core, conn, tool), locale),

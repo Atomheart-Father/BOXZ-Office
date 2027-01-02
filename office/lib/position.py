@@ -124,8 +124,8 @@ class PositionOperations:
                                      lambda: self._identity_deactivate_apply(conn, actor, actor, act_key, now_ts))
 
     def position_retire(self, actor, *, position, cancel_work=False, act_key, now_ts=None):
-        """撤**普通**岗位（第 2 档）：本项目的经理直接办，和申请里批这一项走同一个 `_position_retire_apply`。
-        组织岗位和经理岗位（Core 判定给不出项目）是第 3 档，只能走申请 `kind=retire`。"""
+        """撤岗位：管着它的经理直接办，和申请里批这一项走同一个 `_position_retire_apply`。普通岗位归本项目的经理，
+        经理岗位归上面那个项目的；没有上面的和组织岗位，只能走申请 `kind=retire`。"""
         self._check_actor(actor)
         position = (position or "").strip().lstrip("@")
         params = {"position": position, "cancel_work": bool(cancel_work)}
@@ -217,7 +217,7 @@ class PositionOperations:
     def _set_manager(self, conn, position, manager, now_ts):
         """管理权记在岗位上。改了它，等着批的申请和卡住的 Work 同一事务改找现在的经理。"""
         project = self._position_project(conn, position)
-        before = self._pending_approval_routes(conn, projects=(project,))
+        before = self._pending_approval_routes(conn)
         conn.execute("UPDATE position_holders SET manager=? WHERE position=?", (1 if manager else None, position))
         self._reroute_pending_approvals(conn, before, now_ts)
         coord.reroute_blocked(self, conn, project, now_ts)
@@ -261,10 +261,7 @@ class PositionOperations:
                       json.dumps(duties, ensure_ascii=False), up, spec.get("project_ref")))
         made = {"position": position}
         if proj is not None:        # 新项目：负责人岗位（可以就是这个新岗位）同一事务成为经理岗；岗位属于它
-            made["project"] = self._project_insert(
-                conn, actor, name=proj.get("name"), owner_ref=proj["owner_ref"],
-                workspace_refs=proj.get("workspace_refs"), description=proj.get("description", ""),
-                visibility=proj.get("visibility"), now_ts=now_ts)
+            made["project"] = self._project_insert(conn, actor, now_ts=now_ts, **{"name": None, **proj})
             conn.execute("UPDATE position_holders SET project_ref=? WHERE position=? AND project_ref IS NULL",
                          (made["project"]["project_ref"], position))      # 申请里写了岗位的项目就按它；没写才归新项目
         if spec.get("manager"):
@@ -367,7 +364,7 @@ class PositionOperations:
             folders = list(self._resource_workspaces(conn)) if roster and actor == operator else ()
             mapping = read_workspace_map(self.home, conn) if folders else {}
             for project in conn.execute(
-                    "SELECT project_ref, name, visibility,"
+                    "SELECT project_ref, name, visibility, parent_ref,"
                     " EXISTS (SELECT 1 FROM meta WHERE k=?||projects.project_ref) AS archived"
                     " FROM projects WHERE (? IS NULL OR project_ref=?) ORDER BY length(project_ref), project_ref",
                     (PROJECT_ARCHIVE_PREFIX, project_ref, project_ref)):
@@ -394,7 +391,8 @@ class PositionOperations:
                 directory_only = restricted and not works
                 if directory_only and not full_directory:
                     continue
-                summary = {"project_ref": ref, "name": project["name"]}
+                summary = {"project_ref": ref, "name": project["name"],
+                           **({"parent_project_ref": up} if (up := project["parent_ref"]) and self._sees_project(conn, actor, up) else {})}
                 if full_directory:
                     summary["visibility"] = project["visibility"]
                 if project_search:
@@ -407,13 +405,15 @@ class PositionOperations:
                     managers = [] if directory_only else self._project_managers(conn, ref)
                     summary["managers"] = [c for name in managers
                                            if (c := self._directory_contact(conn, name, include_holder=roster))]
+                    if project_ref and (below := self._sub_projects(conn, actor, ref)):
+                        summary["sub_projects"] = below
                     # 定向查项目时，把项目文件夹的名字给对它有管理权的人；只给名字，不给本机路径。
                     if project_ref and ref in managed:
                         summary["project_folders"] = [row["ref"] for row in conn.execute(
                             "SELECT ref FROM project_refs WHERE project_ref=? AND kind='workspace'"
                             " ORDER BY ref", (ref,))]
-                    if project_ref and actor != operator and self._sees_documents(conn, actor, ref, project["visibility"]) and (
-                            documents := project_documents.load(conn, ref)):
+                    if project_ref and actor != operator and self._sees_project(conn, actor, ref) and (
+                            documents := self._documents_here(conn, actor, ref)):
                         summary["documents"] = project_documents.shown(documents)
 
                     if roster:
@@ -478,6 +478,15 @@ class PositionOperations:
             if operator:
                 result["office_operator"] = self._directory_contact(conn, operator)
             return result
+
+    def _sub_projects(self, conn, actor, project_ref):
+        """The projects right under this one, with who manages each."""
+        return [{"project_ref": row["project_ref"], "name": row["name"],
+                 "managers": ["@" + name for name in sorted(self._project_managers(conn, row["project_ref"]))]}
+                for row in conn.execute("SELECT project_ref, name FROM projects WHERE parent_ref=?"
+                                        " AND NOT EXISTS(SELECT 1 FROM meta WHERE k=?||project_ref) ORDER BY length(project_ref), project_ref",
+                                        (project_ref, PROJECT_ARCHIVE_PREFIX)).fetchall()
+                if self._sees_project(conn, actor, row["project_ref"])]
 
     def _directory_positions(self, conn, project_ref, query, matches, *, allowed=None):
         rows = conn.execute("SELECT position FROM position_holders WHERE project_ref IS ? ORDER BY position",

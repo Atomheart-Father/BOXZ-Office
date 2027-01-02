@@ -88,14 +88,15 @@ struct ResourceDrawer: View {
             let switches = only.isEmpty || kind == "skill", fixed = list.globalOnlyHosts(ofKind: kind)
             Sec(title: tr("项目", "Projects"), info: !switches || fixed.isEmpty ? nil : tr("不支持按项目开关：\n\(names(fixed))", "No per-project switch:\n\(names(fixed))"))
             ForEach(places, id: \.rowID) { place in
-                let state = entry.state(in: place), name = model.projectName(place.projectRef)
+                let state = entry.state(in: place), name = model.projectPath(place.projectRef), below = model.sharing(place)
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         // 一个项目有几个文件夹时，写明是哪个。
                         let several = all.filter { $0.projectRef == place.projectRef }.count > 1
                         Text("\(Text(name))\(Text(several ? "  " + place.workspaceRef : "").foregroundStyle(Theme.ink3))")
                             .font(Theme.Font.f14).lineLimit(1).truncationMode(.middle)
-                        let notes = (only.isEmpty ? [] : [tr("仅此项目", "This project only")])
+                        let notes = (below.isEmpty ? [] : [tr("同时用于 ", "Also for ") + below.joined(separator: tr("、", ", "))])
+                            + (only.isEmpty || !below.isEmpty ? [] : [tr("仅此项目", "This project only")])
                             + (state.off.isEmpty ? [] : [tr("\(names(state.off)) 已停用", "Off in \(names(state.off))")])
                         ForEach(notes, id: \.self) { Text($0).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
                     }

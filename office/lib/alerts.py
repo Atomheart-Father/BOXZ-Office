@@ -30,7 +30,8 @@ class AlertOperations:
     @classmethod
     def _chain_of_command(cls, conn, project_ref=None, *, first=(), about=(), trouble=None, operator=None,
                           approval=False):
-        """Who may step in, nearest first, as (tier, address): the project's managers, the admins, the user.
+        """Who may step in, nearest first, as (tier, address): the project's managers, those of each project it is
+        under, the admins, the user.
 
         The only place that orders them. Alerts, overdue mail, blocked and recurring Work and requests all follow it.
         Admins are there to approve: they are in the line for a request (`approval`) and for nothing else, so what
@@ -38,8 +39,8 @@ class AlertOperations:
         `first` names the managers who come before the others: who assigned the Work, whom a position reports to.
         Without a project they are the only managers. Whoever it is `about` is left out. Vacant positions stay in,
         because their mail waits for the next holder; `_next_in_command` passes them over.
-        `trouble` is the session an alert is about. If it manages any project, only the user is above it: managers
-        told about each other would wake each other for ever."""
+        `trouble` is the session an alert is about. If it manages any project, only the managers of a project above that
+        one and the user are over it: managers told about each other would wake each other for ever."""
         def people(ref):
             return {ref, *cls._live_holders(conn, ref)}
 
@@ -52,10 +53,13 @@ class AlertOperations:
                         (len(ranks), False))
 
         managers = cls._project_managers(conn, project_ref) if project_ref else first
-        if trouble and any(people(trouble) & people(name) for name in cls._project_managers(conn)):
-            managers = ()
+        levels = {project_ref} if project_ref else set()
+        if trouble and (runs := {ref for name, ref in cls._project_managers(conn).items() if people(trouble) & people(name)}):
+            managers, levels = (), runs
+        above = [name for level in sorted(levels) if not levels & set(over := cls._projects_above(conn, level))
+                 for ref in over for name in sorted(cls._project_managers(conn, ref), key=rank)]
         admins = active._governance_positions() if approval and active is not None else ()
-        chain = [*((cls.MANAGER, name) for name in sorted(managers, key=rank)),
+        chain = [*((cls.MANAGER, name) for name in dict.fromkeys([*sorted(managers, key=rank), *above])),
                  *((cls.ADMIN, name) for name in sorted(admins) if cls._is_position_address(conn, name)),
                  *([(cls.USER, operator)] if operator else ())]
         out = {person for ref in (*about, trouble) if ref for person in people(ref)}

@@ -423,16 +423,26 @@ final class DeskModel: ObservableObject {
 
     private var seatAddresses: Set<String> { Set((projects.value ?? []).flatMap { ProjectSeats.entries($0).map(\.party.to) }) }
 
-    /// 可见项目都能切换，项目详情未读到时仍保留 Work 已给出的项目。
+    /// 最外层的项目；项目详情未读到时仍保留 Work 已给出的项目。
     var workTabs: [String] {
-        if let projects = projects.value { return projects.map(\.ref).sorted() }
+        if let projects = projects.value { return projects.under(nil).map(\.ref) }
         return Set((work.value?.items ?? []).map(\.projectRef)).sorted()
     }
     private func effectiveWorkTab(_ tab: String?) -> String? {
-        if let t = tab, workTabs.contains(t) { return t }
+        if let t = tab, projects.value?.project(t) != nil || workTabs.contains(t) { return t }
         return workTabs.first
     }
     var currentWorkTab: String? { effectiveWorkTab(workTab) }
+
+    /// 组织页点进了哪个子项目；nil = 最外层。
+    @Published var orgProject: String?
+
+    func projectName(_ ref: String) -> String { projects.value?.project(ref)?.displayName ?? ref }
+    /// 写全它在谁下面：BOXZ Office › 宣传。
+    func projectPath(_ ref: String) -> String {
+        let path = projects.value?.path(to: ref) ?? []
+        return path.isEmpty ? ref : path.map(\.displayName).joined(separator: " › ")
+    }
 
     func workVisibility(in project: String?) -> ProjectDetail.WorkVisibility {
         projects.value?.first { $0.ref == project }?.workVisibility ?? .full

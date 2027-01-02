@@ -20,7 +20,7 @@ All six hosts offer the same 29 public tools, defined in [office_tool_spec.mjs](
 | Tool | Purpose | Fields |
 |---|---|---|
 | `office_whoami` | Your identity, positions, duties, authority, quota and mail delivery. | `include_todo` |
-| `office_lookup` | Find projects, managers and mail addresses. Name a project for its positions and Work participants, plus its project folders if you manage it. | `query`, `project_ref`, `roster` |
+| `office_lookup` | Find projects, managers and mail addresses. Name a project for its sub-projects, positions and Work participants, plus its project folders if you manage it. | `query`, `project_ref`, `roster` |
 
 ### Mail
 

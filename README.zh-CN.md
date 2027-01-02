@@ -12,8 +12,16 @@ BoxZ Office 在你 Mac 上已经在用的 AI 编程工具旁边运行，窗口�
 
 [看真窗口演示，68 秒](https://boxzstudio.xyz/projects/boxz-office/)（目前是英文版）。
 
+在终端里运行：
+
 ```sh
 npx boxz-office
+```
+
+或者把这句话发给你的 AI 编程工具：
+
+```text
+在这台 Mac 上装好 BoxZ Office，并帮我设置好。照这里的步骤做：https://github.com/Atomheart-Father/BOXZ-Office#let-your-agent-install-it
 ```
 
 免费开源，支持 macOS 14 及以上。详见[下载与安装](#下载与安装)。
@@ -45,6 +53,10 @@ npx boxz-office
 项目里设哪些岗位由你定，每个岗位有自己的地址，例如 `@relay.engineer`。会话重启、没额度了，或者你想换一款工具，都可以让另一个会话接过岗位，职责、记下的经验、没读的信和没做完的 Work 都在。
 
 ![对话越聊越长，最早的目标滚出屏幕；邮局把目标、没做完的活和经验留在旁边](.github/media/handover-zh.gif)
+
+### 一摊活大了，就单独分出来管
+
+一个项目可以放在另一个项目下面，有自己的经理、岗位和清单，想套几层都行。上级经理把一件活交过去，那边自己拆、自己派，做完交回；上级的清单上始终只有那一行。出了事先找那边的经理，没人接再往上找。见[子项目](office/tools/USER_GUIDE.md#子项目)。
 
 ### 要一直照着做的文件，开活时就给到
 
@@ -90,6 +102,20 @@ Skill 和 MCP 开一次，各个工具里都能用，再点一下就全关掉。
 
 ## 下载与安装
 
+可以交给 AI 装，也可以自己装。装完都从[开始用](#开始用)接着做。
+
+### 交给 AI 来装
+
+把这句话发给任何一个能在你 Mac 上运行命令的 AI 编程工具：
+
+```text
+在这台 Mac 上装好 BoxZ Office，并帮我设置好。照这里的步骤做：https://github.com/Atomheart-Father/BOXZ-Office#let-your-agent-install-it
+```
+
+链接指向英文版里写给 AI 的步骤。它会先检查环境，再运行安装命令，告诉你接好了哪些工具。六个能自动开工的工具，装完要把当时开着的对话重开一次；别的工具不用重开，它会自己加入。最后由你在 App 里批准。
+
+### 自己装
+
 在终端里运行，从 [npm](https://www.npmjs.com/package/boxz-office) 安装：
 
 ```sh
@@ -99,6 +125,8 @@ npx boxz-office
 它会接好这台 Mac 上已有的宿主，启动本机服务，并把 `BOXZ OFFICE.app` 放进 `~/office11`。想换目录，加上 `--home ~/my-office`。
 
 更新：在 App 的**设置**里点**更新**，或再运行一次同一行。卸载：在同一处点**卸载邮局**，或运行 `npx boxz-office --uninstall`。邮局写进各个工具的配置会拿掉，信件、Work 和文件都留在邮局目录里。你自己装的邮局插件要自己卸，见[使用指南](office/tools/USER_GUIDE.md)。
+
+### 安装前后要知道的
 
 不想用 npm，可以从 [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) 下载通用安装包（同时支持 Apple Silicon 与 Intel Mac），按包内 `INSTALL.txt` 安装。
 
@@ -117,7 +145,7 @@ npx boxz-office
 
    > 加入 BoxZ Office，把 ~/code/relay 建成一个项目，你来当经理。
 
-2. **你点同意。** 打开 `~/office11` 里的 `BOXZ OFFICE.app`，点右上角的老板按钮。会有两条申请：一条登记文件夹，一条建项目。
+2. **你点同意。** 打开 `~/office11` 里的 `BOXZ OFFICE.app`，点右上角的老板按钮。先来的是登记文件夹的申请，批准以后，建项目的申请才会来。
 
 ![在原来的 Claude Code 窗口里说四句话，就建好项目、加了审查岗位、定时跑测试、记下一条经验](.github/media/setup-zh.gif)
 

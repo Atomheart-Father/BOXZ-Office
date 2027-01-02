@@ -210,6 +210,8 @@ struct ResourceSections {
 
     init(desk: DeskModel) { self.desk = desk }
 
+    func projectPath(_ ref: String) -> String { desk.projectPath(ref) }
+    func sharing(_ place: ResourcePlace) -> [String] { (desk.projects.value ?? []).sharing(place.projectRef, folder: place.workspaceRef).map(\.name) }
     func projectName(_ ref: String) -> String {
         (desk.projects.value ?? []).first { $0.ref == ref }.map { $0.name.isEmpty ? ref : $0.name } ?? ref
     }

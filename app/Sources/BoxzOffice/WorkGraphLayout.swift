@@ -7,11 +7,16 @@ import OfficeClient
 
     func layout(_ rows: [WorkRow], _ view: CGSize) -> GraphLayout {
         if rows == self.rows, view == self.view { return last }
-        let refs = rows.map(\.ref), links = Dictionary(uniqueKeysWithValues: rows.map { ($0.ref, $0.summary?.relations ?? []) })
+        let refs = rows.map(\.ref), links = Dictionary(uniqueKeysWithValues: rows.map { ($0.ref, ($0.summary?.relations ?? []).map(\.asSource)) })
         last = GraphLayout(graph: WorkGraph(refs: refs, relations: links), refs: refs, view: view)
         (self.rows, self.view) = (rows, view)
         return last
     }
+}
+
+private extension WorkRelation {
+    /// 为别的项目的哪件做的，那件就是它的来源。（同一个项目里“属于”的是小 Work，不在这张图上。）
+    var asSource: WorkRelation { kind == "belongs_to" ? WorkRelation(target: target, kind: WorkEdge.kind, links: links) : self }
 }
 
 /// 整张来历图的版面。有关系连着的 Work 是一块：块里每列一层（左 → 右），列与列之间走直角线；隔着列的线并到块顶上的一根主干，

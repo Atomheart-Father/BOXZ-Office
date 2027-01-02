@@ -93,9 +93,10 @@ enum WorkPeople {
 
     static let temporary = "temporary"
 
-    /// 承办：这个项目的岗位在前，会重复的还可以交给临时工，别的项目的在后、写上项目名。还没选时头一行是“请选择”。
+    /// 承办：这个项目的岗位在前，会重复的还可以交给临时工，别的项目的在后、写上项目名，子项目的先列。还没选时头一行是“请选择”。
     static func assignees(_ projects: [ProjectDetail], project: String, current: String, repeats: Bool = false) -> [Option] {
-        let own = projects.filter { $0.ref == project }, others = projects.filter { $0.ref != project }
+        let own = projects.filter { $0.ref == project }, below = projects.tree(project).filter { $0.ref != project }
+        let others = below + projects.filter { p in p.ref != project && !below.contains { $0.ref == p.ref } }
         let listed = own.flatMap { ProjectSeats.entries($0).map { option($0.party) } }
             + (repeats ? [(temporary, tr("临时工", "Temporary worker"))] : [])
             + others.flatMap { other in ProjectSeats.entries(other).map { option($0.party, in: other.name) } }

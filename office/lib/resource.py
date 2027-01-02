@@ -9,7 +9,7 @@ from copy import copy
 from functools import cache, partial
 from pathlib import Path
 
-from lib import host_discovery, local_mcp, managed_mcp, managed_skills, native_resources, shared_tools
+from lib import host_discovery, local_mcp, managed_mcp, managed_skills, native_resources, project_tree, shared_tools
 from storage import PROJECT_ARCHIVE_PREFIX, read_workspace_map
 
 # Keep the stored key used by earlier versions. Both directions share the same pending scopes.
@@ -282,7 +282,7 @@ class ResourceOperations:
         workspaces, warnings = [], {}
         for project, ref, root in self._resource_workspaces(conn):
             if _present(root):
-                if not any(_inside(path, root) for path in blocked):
+                if root not in workspaces and not any(_inside(path, root) for path in blocked):
                     workspaces.append(root)
             else:
                 warnings[f"{project}/{ref}"] = "missing: " + (
@@ -335,8 +335,9 @@ class ResourceOperations:
     def _project_folders(self, conn, project_ref=None):
         """(project, name, folder, writable) for each folder of an active project that is there.
 
-        Read-only when a change in it would reach further than the project: another project uses
-        the folder, or it holds the tools' own global configuration.
+        Read-only when a change in it would reach further than the project and those under it: another project uses
+        the folder, or it holds the tools' own global configuration. A sub-project that works in the folder of one above
+        has nothing of its own to switch there, so the list of every project leaves it out.
         """
         blocked = self._resource_config_roots()
         known = [scope for scope in self._resource_workspaces(conn) if scope[2] is not None]
@@ -346,13 +347,16 @@ class ResourceOperations:
         for project, ref, root in known:
             if project_ref not in (None, project) or project in archived or not root.is_dir():
                 continue
+            if project_ref is None and not {(above, root) for above in project_tree.above(conn, project)}.isdisjoint(
+                    (other, folder) for other, _, folder in known):
+                continue
             yield project, ref, root, blocked is not None and not (
-                self._shared_folder(project, root, known) or any(_inside(path, root) for path in blocked))
+                self._shared_folder(project, root, known, project_tree.under(conn, (project,))) or any(_inside(path, root) for path in blocked))
 
     @staticmethod
-    def _shared_folder(project, root, known):
-        """Whether another project's folder is this one, holds it or lies in it."""
-        return any(other != project and (_inside(root, folder) or _inside(folder, root))
+    def _shared_folder(project, root, known, besides=()):
+        """Whether the folder of another project, apart from those `besides`, is this one, holds it or lies in it."""
+        return any(other != project and other not in besides and (_inside(root, folder) or _inside(folder, root))
                    for other, _, folder in known if folder is not None)
 
     def _merge_managed_skill_group(self, name, measured, controls, natives, *, home, writable, installed):
@@ -862,19 +866,18 @@ class ResourceOperations:
                         raise self.CoreError("conflict", "项目还没有可用的文件夹",
                                              en="The project has no folder that can be used")
                     if not writable:
-                        raise self._shared_workspace()
+                        raise self._shared_workspace(conn, project_ref, workspace)
                     workspaces = []
                 else:
                     blocked = self._resource_config_roots()
-                    mapped = [(project, root) for project, _, root in self._resource_workspaces(conn) if root is not None]
+                    known = [scope for scope in self._resource_workspaces(conn) if scope[2] is not None]
                     workspaces = [
-                        root for project, root in mapped
+                        root for project, _, root in known
                         if blocked is not None and root.is_dir() and not any(_inside(path, root) for path in blocked)
-                        and not any(_inside(root, other_root) or _inside(other_root, root)
-                                    for other_project, other_root in mapped if other_project != project)
+                        and not self._shared_folder(project, root, known, project_tree.under(conn, (project,)))
                     ]
-            if workspace is not None and managed_mcp._project_targets_global(workspace, cache):
-                raise self._shared_workspace()
+                if workspace is not None and managed_mcp._project_targets_global(workspace, cache):
+                    raise self._shared_workspace(conn, project_ref, workspace)
             if project_ref is None:
                 workspaces = [root for root in workspaces
                               if not managed_mcp._project_targets_global(root, cache)]
@@ -882,7 +885,12 @@ class ResourceOperations:
         return {"ok": True, **result, "project_ref": project_ref,
                 "workspace_ref": selected}
 
-    def _shared_workspace(self):
+    def _shared_workspace(self, conn, project_ref, root):
+        above = next((level for level in project_tree.above(conn, project_ref)
+                      for _, _, folder, writable in self._project_folders(conn, level) if folder == root and writable), None)
+        if above:
+            return self.CoreError("conflict", f"这个文件夹是上级项目 {above} 的，在它那里改，下面的项目一起生效", project_ref=above,
+                                  en=f"This folder is that of {above}, the project this one is under. Change it there and it holds in every project under it")
         return self.CoreError("conflict", "几个项目共用这个文件夹，或里面有工具的全局配置，不能只为一个项目修改",
                               en="Several projects share this folder, or it holds a tool's global configuration, so it cannot be changed for one project")
 
@@ -908,7 +916,7 @@ class ResourceOperations:
         with self._txn(read_only=True) as conn:
             workspace, _, _, writable = self._inventory_scope(conn, actor, project_ref, workspace_ref)
             if not writable:
-                raise self._shared_workspace()
+                raise self._shared_workspace(conn, project_ref, workspace)
             discover = self._runs_office(conn, actor)
         rows, controls = self._resource_catalog(workspace, writable, discover_sources=discover)
         target = next((row for row in rows if row["id"] == resource_id), None)

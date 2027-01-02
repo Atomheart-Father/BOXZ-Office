@@ -2,6 +2,7 @@ import SwiftUI
 import OfficeClient
 
 /// Studio：老板 → 项目（01 02 03）→ 经理 / 岗位。项目、席位和 Work 统计来自 office.lookup。
+/// 子项目在上级下面一行一个，点进去是同一张页，只看它和它下面的。
 /// 版式取自设计稿 A-组织：68 标题、76 窄体编号、直角连线。
 struct OrgPage: View {
     @ObservedObject var desk: DeskModel
@@ -12,34 +13,50 @@ struct OrgPage: View {
         PageScaffold {
                 root
                 switch desk.projects {
-                case .done(.ok(let projects)) where !projects.isEmpty:
+                case .done(.ok(let all)) where !all.isEmpty:
+                    let path = desk.orgProject.map(all.path(to:)) ?? []
+                    let siblings = all.under(path.dropLast().last?.ref)
+                    let projects = path.last.map { [$0] } ?? siblings
                     // 老板灯往下的竖线接到第一列的方块
                     Color.clear.frame(height: 56)
+                        .overlay(alignment: .leading) { if !path.isEmpty { crumbs(path).padding(.leading, 24) } }
                         .overlay(alignment: .topLeading) {
                             Rectangle().fill(Theme.wire).frame(width: Theme.Line.outline, height: 56 + 14).padding(.leading, 4.75)
                         }
                     ViewThatFits(in: .horizontal) {
-                        projectGrid(projects, columns: 4)
-                        projectGrid(projects, columns: 3)
-                        projectGrid(projects, columns: 2)
-                        projectGrid(projects, columns: 1)
+                        projectGrid(projects, among: siblings, columns: 4)
+                        projectGrid(projects, among: siblings, columns: 3)
+                        projectGrid(projects, among: siblings, columns: 2)
+                        projectGrid(projects, among: siblings, columns: 1)
                     }
                 default:
                     PanelBody(panel: desk.projects) { _ in Text(tr("暂无项目", "No projects")).font(Theme.Font.body).foregroundStyle(Theme.ink3) }
                         .padding(.top, 40).padding(.leading, 30)
                 }
-                UnassignedBlock(desk: desk).padding(.top, 48).padding(.leading, 30)
+                if desk.orgProject == nil { UnassignedBlock(desk: desk).padding(.top, 48).padding(.leading, 30) }
                 ReadAt(desk: desk, what: tr("项目", "Projects"), fact: desk.projects.fact).padding(.top, 48).padding(.leading, 30)
         }
     }
 
-    private func projectGrid(_ projects: [ProjectDetail], columns: Int) -> some View {
+    /// 从哪一层点进来的，点前面的名字退回去。
+    private func crumbs(_ path: [ProjectDetail]) -> some View {
+        HStack(spacing: 8) {
+            LineButton(tr("全部项目", "All projects")) { desk.orgProject = nil }
+            ForEach(path) { p in
+                Text("›").foregroundStyle(Theme.ink3)
+                if p.ref == path.last?.ref { Text(p.displayName).foregroundStyle(Theme.ink) } else { LineButton(p.displayName) { desk.orgProject = p.ref } }
+            }
+        }
+        .font(Theme.Font.f14).lineLimit(1)
+    }
+
+    private func projectGrid(_ projects: [ProjectDetail], among siblings: [ProjectDetail], columns: Int) -> some View {
         let rows = stride(from: 0, to: projects.count, by: columns).map { Array(projects[$0..<min($0 + columns, projects.count)]) }
         return VStack(alignment: .leading, spacing: 56) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 HStack(alignment: .top, spacing: colSpacing) {
                     ForEach(Array(row.enumerated()), id: \.element.id) { i, p in
-                        ProjectColumn(desk: desk, project: p, number: number(of: p, in: projects), joinsRail: i > 0, spacing: colSpacing)
+                        ProjectColumn(desk: desk, project: p, number: number(of: p, in: siblings), joinsRail: i > 0, spacing: colSpacing)
                             .frame(width: Self.colWidth, alignment: .topLeading)
                     }
                 }
@@ -93,7 +110,8 @@ struct OrgPage: View {
 
     @ViewBuilder private var stats: some View {
         HStack(alignment: .bottom, spacing: Theme.statGap) {
-            if let ps = desk.projects.value {
+            if let all = desk.projects.value {
+                let ps = desk.orgProject.flatMap { all.project($0) }.map { all.tree($0.ref) } ?? all
                 Stat(value: "\(ps.count)", label: tr("项目", "Projects"))
                 Stat(value: "\(ps.reduce(0) { $0 + $1.positions.count })", label: tr("岗位", "Positions"))
                 let limited = ps.contains { $0.workVisibility != .full }
@@ -126,20 +144,22 @@ private struct ProjectColumn: View {
     let spacing: CGFloat
 
     var body: some View {
-        let hasRows = !project.managers.isEmpty || !project.positions.isEmpty
+        let below = (desk.projects.value ?? []).under(project.ref)
+        let hasRows = !project.managers.isEmpty || !project.positions.isEmpty || !below.isEmpty
         VStack(alignment: .leading, spacing: 0) {
-            Button { desk.drawer = .project(project.ref) } label: { head(hasRows: hasRows) }.buttonStyle(.plain).focusRing()
+            Button { desk.drawer = .project(project.ref) } label: { head(hasRows: hasRows, below: below.count) }.buttonStyle(.plain).focusRing()
             // 按 Core 返回的授权地址和岗位地址平铺；只合并完全相同的地址。
             let seatsList = ProjectSeats.entries(project)
             let threads = desk.hosts.value?.threads ?? []
             ForEach(Array(seatsList.enumerated()), id: \.element.id) { i, s in
-                SeatRow(desk: desk, entry: s, isLast: i == seatsList.count - 1,
+                SeatRow(desk: desk, entry: s, isLast: i == seatsList.count - 1 && below.isEmpty,
                         threads: threads.filter { $0.carries(s.party.to) })
             }
+            ForEach(below) { p in SubProjectRow(desk: desk, project: p, isLast: p.ref == below.last?.ref) }
         }
     }
 
-    private func head(hasRows: Bool) -> some View {
+    private func head(hasRows: Bool, below: Int) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(number).font(Theme.Font.sectionNum).tracking(Theme.Track.sectionNum).padding(.vertical, -9).padding(.top, 34)   // 横轨走在数字上方，不压字
             Text(project.displayName).font(Theme.Font.blockTitle).tracking(-0.33)
@@ -147,6 +167,7 @@ private struct ProjectColumn: View {
             let detail = project.workVisibility == .none
                 ? [project.ref, project.workVisibility.note].compactMap { $0 }.joined(separator: " · ")
                 : tr("\(project.ref) · 经理 \(project.managers.count) · 岗位 \(project.positions.count)", "\(project.ref) · Managers \(project.managers.count) · Positions \(project.positions.count)")
+                    + (below == 0 ? "" : tr(" · 子项目 \(below)", " · Sub-projects \(below)"))
             Text(detail)
                 .font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.top, 3)
         }
@@ -170,6 +191,69 @@ private struct ProjectColumn: View {
     }
 }
 
+// MARK: - 子项目：一行一个，点进去看它自己的
+private struct SubProjectRow: View {
+    @ObservedObject var desk: DeskModel
+    let project: ProjectDetail
+    let isLast: Bool
+    @State private var hover = false
+
+    var body: some View {
+        Button { desk.orgProject = project.ref } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 7) {
+                    Text(project.displayName).font(Theme.Font.rowTitle).tracking(-0.17).underline(hover).lineLimit(1).truncationMode(.tail)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                }
+                Text(managers).lineLimit(1).truncationMode(.middle).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                Text(work).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+            }
+            .padding(.leading, 46).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focusRing().onHover { hover = $0 }
+        .overlay { SeatWire(isLast: isLast) { Square(filled: false) } }
+    }
+
+    private var managers: String {
+        let here = project.managers.filter { !$0.isVacant }
+        return here.isEmpty ? tr("经理空缺", "No manager") : here.map(\.to).joined(separator: "  ")
+    }
+    private var work: String {
+        guard project.workVisibility != .none else { return project.workVisibility.note ?? "" }
+        let below = (desk.projects.value ?? []).under(project.ref).count
+        return (project.workLines + (below == 0 ? [] : [tr("子项目 \(below)", "Sub-projects \(below)")])).joined(separator: "   ")
+    }
+}
+
+extension ProjectDetail {
+    /// 进行中、等待中、待审各几件；后两样没有就不写。
+    var workLines: [String] {
+        guard let active = activeWorkCount else { return [tr("进行中 Work 未知", "Active Work unknown")] }
+        return [tr("进行中 Work \(active)", "Active Work \(active)"),
+                waitingWorkCount.flatMap { $0 > 0 ? tr("等待中 \($0)", "Waiting \($0)") : nil },
+                submittedWorkCount.flatMap { $0 > 0 ? tr("待审 \($0)", "In review \($0)") : nil }].compactMap(\.self)
+    }
+}
+
+/// 一行左边的线和标记：从项目方块的竖线接出来。
+private struct SeatWire<Mark: View>: View {
+    let isLast: Bool
+    @ViewBuilder let mark: Mark
+    var body: some View {
+        let lineX: CGFloat = 5.5, left: CGFloat = 24
+        GeometryReader { g in
+            let mid = g.size.height / 2
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(Theme.wire).frame(width: Theme.Line.outline, height: isLast ? mid : g.size.height).offset(x: lineX - 0.75)
+                Rectangle().fill(Theme.wire).frame(width: left - lineX, height: Theme.Line.outline).offset(x: lineX, y: mid - 0.75)
+                mark.offset(x: left, y: mid - Theme.marker / 2)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 // MARK: - 席位行（灯 + 名 + 事实），自带连线；所有席位同一级
 private struct SeatRow: View {
     @ObservedObject var desk: DeskModel
@@ -178,7 +262,6 @@ private struct SeatRow: View {
     let threads: [HostThread]
 
     var body: some View {
-        let lampLeft: CGFloat = 24, lineX: CGFloat = 5.5
         let party = entry.party
         let mailbox = party.to
         let personalMailboxes = Set(threads.flatMap(\.bindings)
@@ -229,19 +312,9 @@ private struct SeatRow: View {
                 }
             }
         }
-        .padding(.leading, lampLeft + 22).padding(.vertical, 9)
+        .padding(.leading, 46).padding(.vertical, 9)
         .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-        .overlay {
-            GeometryReader { g in
-                let mid = g.size.height / 2
-                ZStack(alignment: .topLeading) {
-                    Rectangle().fill(Theme.wire).frame(width: Theme.Line.outline, height: isLast ? mid : g.size.height).offset(x: lineX - 0.75)
-                    Rectangle().fill(Theme.wire).frame(width: lampLeft - lineX, height: Theme.Line.outline).offset(x: lineX, y: mid - 0.75)
-                    Lamp(kind: .unknown).offset(x: lampLeft, y: mid - Theme.marker / 2)
-                }
-            }
-            .allowsHitTesting(false)
-        }
+        .overlay { SeatWire(isLast: isLast) { Lamp(kind: .unknown) } }
     }
 
 }

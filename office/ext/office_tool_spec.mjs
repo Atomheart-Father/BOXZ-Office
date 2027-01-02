@@ -37,8 +37,8 @@ export const OFFICE_TOOLS = [
 			include_todo: B("附上现在能动手的 Work。", "Also list Work you can act on now."),
 		}),
 	read("office_lookup", "office.lookup",
-		"查项目、经理和能写信的地址。给出项目可查它的岗位和 Work 参与人，你管理的项目还会给项目文件夹的名字。",
-		"Find projects, managers and mail addresses. Name a project for its positions and Work participants, plus its project folders if you manage it.", {
+		"查项目、经理和能写信的地址。给出项目可查它的子项目、岗位和 Work 参与人，你管理的项目还会给项目文件夹的名字。",
+		"Find projects, managers and mail addresses. Name a project for its sub-projects, positions and Work participants, plus its project folders if you manage it.", {
 			query: S("信箱、@岗位、项目名开头，或 manager。", "A mailbox, @position, start of a project name, or manager."),
 			project_ref: S("项目编号，如 prj-1。", "Project ID, e.g. prj-1."),
 			roster: B("列出项目名册。", "List the project roster."),
@@ -47,7 +47,7 @@ export const OFFICE_TOOLS = [
 	write("office_work_create", "work.create",
 		"在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。审核不另记一件，填 reviewer。同样的活再做一次不新建：在原来那件上再来一轮，要定时做就给它设 recurrence。",
 		"Add to the to-do list you share with the user a job that has several steps, hands something over, must wait, or is for someone else. A new thing they want is a big Work; what is done for it (a test, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A review is no Work of its own: name a reviewer. The same job done again is no new Work but another round of the one it has; for rounds by the clock, give that one a recurrence.", {
-			project_ref: S("管多个项目时填，如 prj-1。", "Needed only if you manage several projects, e.g. prj-1."),
+			project_ref: S("管多个项目时填，如 prj-1。交给下面的子项目时不用填，看 assignee 在哪个项目。", "Needed only if you manage several projects, e.g. prj-1. Not for a sub-project: whoever does it decides which."),
 			parent_work_ref: S("这是为哪件大 Work 做的，填它的编号，做完的也行；不记得就先用 office_work_list(query) 找。用户要的新事填 new，接着做过的哪件来的，把那件写进 references。派给别人时，回执回到那里。",
 				"The big Work this is for, by ID, even a finished one; look it up with office_work_list(query) if unsure. new for a new thing they want; if it follows from earlier Work, name that in references. If someone else does it, the receipt goes there."),
 			objective: S("用户的原话，让他一眼认出。派给助手时写要做的事。",
@@ -202,16 +202,16 @@ export const OFFICE_TOOLS = [
 	write("office_request_create", "request.create",
 		"提申请：开信箱、上岗、建项目、要权限等。你有权的当场办好，其余送给能批的人。想上岗，先用 office_lookup 找到项目，再提 kind=holder。",
 		"Apply for a mailbox, position, project or authority. What you may already do is done at once; the rest goes to whoever can approve it. To take a position, find the project with office_lookup, then use kind=holder.", {
-			kind: S("join 开个人信箱；holder 任职；project 建项目，还没有的经理岗位一起建好；project_archive 归档或恢复项目；manager 让岗位管或不再管项目；retire 撤岗（先把它的 Work 和审核交代好）；deactivate 归档个人信箱；unbind 下线会话；pause、resume 暂停、恢复收信；project_folder 登记、改指或移除项目文件夹；read_mail 读别人的信；broadcast 全员公告。",
-				"join a personal mailbox; holder appoints; project creates one, with its manager position if that is new; project_archive archives or restores; manager makes a position manage its project or stop; retire closes a position (settle its Work and reviews first); deactivate archives a mailbox; unbind takes a session offline; pause, resume its mail; project_folder adds, repoints or removes one; read_mail reads someone's letters; broadcast tells everyone.",
-				{ enum: ["join", "holder", "project", "project_archive", "manager", "retire", "deactivate", "unbind", "pause", "resume", "project_folder", "read_mail", "broadcast"] }),
-			target: S("holder、deactivate：个人信箱，unbind：绑定编号，pause、resume：信箱或 @岗位，不填都指自己。project、manager：经理岗位，新岗位由你来当。project_archive：项目。read_mail：信箱。project_folder：它的名字。broadcast：标题。",
-				"holder, deactivate: a mailbox; unbind: a binding ID; pause, resume: a mailbox or @position; each defaults to you. project, manager: the manager position; a new one is yours. project_archive: the project. read_mail: the mailbox. project_folder: its name. broadcast: the title."),
+			kind: S("join 开个人信箱；holder 任职；project 建项目，还没有的经理岗位一起建好；project_archive 归档或恢复项目；project_parent 把项目放到另一个项目下面，或拿出来；manager 让岗位管或不再管项目；retire 撤岗（先把它的 Work 和审核交代好）；deactivate 归档个人信箱；unbind 下线会话；pause、resume 暂停、恢复收信；project_folder 登记、改指或移除项目文件夹；read_mail 读别人的信；broadcast 全员公告。",
+				"join a personal mailbox; holder appoints; project creates one, with its manager position if that is new; project_archive archives or restores; project_parent puts a project under another, or takes it out; manager makes a position manage its project or stop; retire closes a position (settle its Work and reviews first); deactivate archives a mailbox; unbind takes a session offline; pause, resume its mail; project_folder adds, repoints or removes one; read_mail reads someone's letters; broadcast tells everyone.",
+				{ enum: ["join", "holder", "project", "project_archive", "project_parent", "manager", "retire", "deactivate", "unbind", "pause", "resume", "project_folder", "read_mail", "broadcast"] }),
+			target: S("holder、pause、resume：信箱或 @岗位，deactivate：个人信箱，unbind：绑定编号，不填都指自己。manager：岗位。project：经理岗位，不填就按项目名起一个。project_archive、project_parent：项目。read_mail：信箱。project_folder：它的名字。broadcast：标题。",
+				"holder, pause, resume: a mailbox or @position; deactivate: a mailbox; unbind: a binding ID; each defaults to you. manager: the position. project: its manager position; left out, one is named after the project. project_archive, project_parent: the project. read_mail: the mailbox. project_folder: its name. broadcast: the title."),
 			reason: S("理由。", "Why."),
 			position: S("holder、retire：岗位名。", "holder, retire: the position."),
 			params: { type: "object", description: [
-				"project：{name, project_folders:[名字], description?, visibility?}。project_archive：{archived}。manager：{manager:false} 表示不再管。retire：{cancel_work?}。project_folder：{path, project_ref?}，改指已有的加 expected_path 写原路径，移除填 {project_ref, remove:true}，不删文件。read_mail：{letter_ids}。broadcast：{body}。",
-				"project: {name, project_folders:[names], description?, visibility?}. project_archive: {archived}. manager: {manager:false} to stop. retire: {cancel_work?}. project_folder: {path, project_ref?}, plus expected_path (the current path) to repoint one, or {project_ref, remove:true} to remove one; files stay. read_mail: {letter_ids}. broadcast: {body}."] },
+				"project：{name, project_folders:[名字], parent_project_ref?, holder?, description?, visibility?}；文件夹要先用 project_folder 登记好。填 parent_project_ref 就是建子项目：在你管的项目下面当场建好，不填文件夹就带上它现有的。holder 写谁来当经理，不填就是你。project_archive：{archived}。project_parent：{parent_project_ref}，填 null 就拿出来。manager：{manager:false} 表示不再管。retire：{cancel_work?}。project_folder：{path, project_ref?}，改指已有的加 expected_path 写原路径，移除填 {project_ref, remove:true}，不删文件。read_mail：{letter_ids}。broadcast：{body}。",
+				"project: {name, project_folders:[names], parent_project_ref?, holder?, description?, visibility?}; register the folders with project_folder first. parent_project_ref makes it a sub-project: under a project you manage it is done at once, with the folders that one has now unless you name some. holder is who is to manage it, you if left out. project_archive: {archived}. project_parent: {parent_project_ref}, null to take it out. manager: {manager:false} to stop. retire: {cancel_work?}. project_folder: {path, project_ref?}, plus expected_path (the current path) to repoint one, or {project_ref, remove:true} to remove one; files stay. read_mail: {letter_ids}. broadcast: {body}."] },
 			create: { type: "object", description: [
 				"holder 要新建岗位时填。已有项目的岗位：{position:{project_ref:\"prj-2\"}}，经理岗写 {position:{project_ref:\"prj-2\", manager:true}}，组织岗位 project_ref 填 null。",
 				"For holder, to create the position. In an existing project: {position:{project_ref:\"prj-2\"}}, or {position:{project_ref:\"prj-2\", manager:true}} if it manages the project; project_ref null for an organization role."] },

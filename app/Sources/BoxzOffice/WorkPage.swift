@@ -143,13 +143,28 @@ struct WorkPage: View {
 
     private func graph(_ all: [NodeFacts]) -> some View {
         let room = CGSize(width: max(320, pageSize.width - 2 * Theme.pad - 28), height: max(320, pageSize.height - 300))
+        let others = elsewhere(all.map(\.row)), all = all + others
         let layout = plan.layout(all.map(\.row), room)
         let open: String? = if case .work(let ref) = desk.drawer { ref } else { nil }
         return WorkMap(layout: layout, nodes: all, maxHeight: room.height, open: open, picked: desk.comparing ? desk.workPicked : [], covered: desk.drawer != nil, models: desk.workModels, choose: choose) { f in
-            GraphNode(desk: desk, facts: f, picked: desk.workPicked.contains(f.row.ref), dim: f.isDim(desk.workModels)) { choose(f.row.ref) }
+            if f.elsewhere { ElsewhereNode(row: f.row, open: open == f.row.ref) { choose(f.row.ref) } }
+            else { GraphNode(desk: desk, facts: f, picked: desk.workPicked.contains(f.row.ref), dim: f.isDim(desk.workModels)) { choose(f.row.ref) } }
         }
         .equatable()
         .id((desk.currentWorkTab ?? "") + (desk.workPageMode.currentOnly ? "/current" : ""))      // 换项目、换视图就重新看整张
+    }
+
+    /// 图上的来源在别的项目里：上级交下来的那件；看全部时还有用到的别的项目的成果。只知道编号、内容和在哪个项目。
+    private func elsewhere(_ rows: [WorkRow]) -> [NodeFacts] {
+        var seen = Set(rows.map(\.ref)), out: [NodeFacts] = []
+        for r in rows {
+            for link in r.summary?.relations ?? [] where WorkRow.project(of: link.target) != r.projectRef
+                && (link.kind == "belongs_to" || link.kind == WorkEdge.kind && !desk.workPageMode.currentOnly) && seen.insert(link.target).inserted {
+                let project = WorkRow.project(of: link.target)
+                out.append(NodeFacts(row: WorkRow(elsewhere: link.target, objective: link.objective, project: desk.projectName(project)), elsewhere: true))
+            }
+        }
+        return out
     }
 
     /// 点一下打开。比较栏开着，或者按住 ⌘ 点，是加进比较。
@@ -223,6 +238,8 @@ private struct WorkSearch: View {
 @MainActor struct NodeFacts {
     static var unknown: String { tr("未知", "Unknown") }
     let row: WorkRow
+    /// 在别的项目里，只在这张图上当来源。
+    var elsewhere = false
     var usage: WorkUsageCard? { row.summary?.usage }
     /// 我指向谁；没读到 = nil。
     var relations: [WorkRelation]? { row.summary?.relations }
@@ -286,19 +303,75 @@ private struct GraphNode: View {
     }
 }
 
+/// 别的项目的一件：灰底、没有框，写明在哪个项目。
+private struct ElsewhereNode: View {
+    let row: WorkRow
+    let open: Bool
+    let choose: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: choose) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.ref).font(Theme.Font.mark.weight(.semibold))
+                Text(row.objective).font(Theme.Font.f14Bold).lineLimit(2).underline(hover).fixedSize(horizontal: false, vertical: true)
+                Text(row.stateName).font(Theme.Font.small).lineLimit(1)
+            }
+            .foregroundStyle(Theme.ink2).padding(.horizontal, 11).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Theme.paper2, ignoresSafeAreaEdges: [])
+            .overlay { if open { Rectangle().strokeBorder(Theme.red, lineWidth: 3) } }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).onHover { hover = $0 }.focusRing()
+        .accessibilityLabel(Text([row.ref, row.objective, row.stateName].joined(separator: " · ")))
+    }
+}
+
 // MARK: - 项目页签
 
 private struct ProjectTabs: View {
     @ObservedObject var desk: DeskModel
     let current: String
     var body: some View {
-        // 窗口窄了就换行，不裁切
-        FlowLayout(spacing: 8) {
-            ForEach(desk.workTabs, id: \.self) { ref in
-                let title = desk.projects.value?.first { $0.ref == ref }?.displayName ?? ref
-                BoxButton(title: title, primary: ref == current) { desk.workTab = ref }
+        let all = desk.projects.value ?? [], path = all.path(to: current)
+        VStack(alignment: .leading, spacing: 10) {
+            // 窗口窄了就换行，不裁切
+            FlowLayout(spacing: 8) {
+                ForEach(desk.workTabs, id: \.self) { ref in
+                    BoxButton(title: desk.projectName(ref), primary: ref == path.first?.ref ?? current) { desk.workTab = ref }
+                }
+            }
+            // 有子项目的，下面多一行；再往下还有，就再多一行。
+            ForEach(Array(path.enumerated()), id: \.element.id) { i, p in
+                let below = all.under(p.ref)
+                if !below.isEmpty {
+                    FlowLayout(spacing: 20, rowSpacing: 6) {
+                        LevelTab(title: tr("本项目", "This project"), project: p, on: p.ref == current) { desk.workTab = p.ref }
+                        ForEach(below) { q in LevelTab(title: q.displayName, project: q, on: i + 1 < path.count && path[i + 1].ref == q.ref) { desk.workTab = q.ref } }
+                    }
+                }
             }
         }
+    }
+}
+
+/// 子项目那一行里的一个。有多少在做放在悬停里：这个数连小 Work 也算，和图上的件数不是一回事。
+private struct LevelTab: View {
+    let title: String
+    let project: ProjectDetail
+    let on: Bool
+    let choose: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: choose) {
+            Text(title).font(on ? Theme.Font.f14Bold : Theme.Font.f14).foregroundStyle(on || hover ? Theme.ink : Theme.ink2)
+            .padding(.bottom, 4).overlay(alignment: .bottom) { if on { Rectangle().fill(Theme.ink).frame(height: 2) } }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focusRing().onHover { hover = $0 }.accessibilityAddTraits(on ? .isSelected : [])
+        .help(([project.ref] + project.workLines).joined(separator: " · "))
     }
 }
 

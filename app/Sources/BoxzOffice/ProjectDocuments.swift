@@ -2,21 +2,22 @@ import AppKit
 import SwiftUI
 import OfficeClient
 
-/// 项目详情里的项目文档：以后的活要照着做的文件。这里只有名单，加、改、移出都不动文件。
+/// 项目详情里的项目文档：以后的活要照着做的文件。这里只有名单，加、改、移出都不动文件。上级项目的排在后面，在这里只能看。
 struct ProjectDocuments: View {
     @ObservedObject var desk: DeskModel
     let project: String
     let documents: [ProjectDocument]
+    let above: [ProjectDocument]
     let removed: [ProjectDocument]
-    @StateObject private var model = ProjectDocumentsModel()
+    @StateObject private var model = PlainWrites()
     @State private var dropping = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Sec(title: tr("项目文档", "Project documents"), note: "\(documents.count)",
+            Sec(title: tr("项目文档", "Project documents"), note: "\(documents.count + above.count)",
                 info: tr("以后的活要照着做的文件，比如方案、规矩、设计稿。会话开始做这个项目的 Work 时会看到这张名单，自己也会加。文件留在原处，改了就是最新的。",
                          "Files that later Work must follow, such as a plan, rules or a design. Sessions see this list when they start on Work here, and add to it themselves. The files stay where they are, so an edit counts at once."))
-            ForEach(documents) { row($0) }
+            ForEach(documents + above) { row($0) }
             LineButton(tr("添加文件", "Add files")) { add(pick(several: true)) }.font(Theme.Font.small).frame(minHeight: 34)
                 .help(tr("也可以把文件拖到这里", "You can also drop files here"))
             if let line = model.error ?? model.notice {
@@ -41,6 +42,7 @@ struct ProjectDocuments: View {
             Button { open(doc) } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(doc.name).font(Theme.Font.f14).lineLimit(1).truncationMode(.middle)
+                    if let from = doc.project { Text(tr("来自 \(desk.projectName(from))", "From \(desk.projectName(from))")).font(Theme.Font.small).foregroundStyle(Theme.ink3) }
                     if let about = doc.about { Text(about).font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(2) }
                     if doc.missing { Text(tr("找不到文件", "File not found")).font(Theme.Font.small).foregroundStyle(Theme.bad) }
                 }
@@ -72,11 +74,15 @@ struct ProjectDocuments: View {
     private func hint(_ doc: ProjectDocument, _ what: String) -> String { "\(doc.file)\n\(doc.by) \(what) \(shortTime(doc.at))" }
 
     private func menu(_ doc: ProjectDocument) -> [MenuRow] {
-        [MenuRow(title: tr("打开", "Open"), disabled: doc.missing) { open(doc) },
-         MenuRow(title: tr("在访达中显示", "Show in Finder"), disabled: doc.missing) {
-             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: doc.file)])
-         },
-         MenuRow(title: tr("重命名", "Rename")) {
+        let look = [MenuRow(title: tr("打开", "Open"), disabled: doc.missing) { open(doc) },
+                    MenuRow(title: tr("在访达中显示", "Show in Finder"), disabled: doc.missing) {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: doc.file)])
+                    }]
+        return doc.project == nil ? look + edits(doc) : look
+    }
+
+    private func edits(_ doc: ProjectDocument) -> [MenuRow] {
+        [MenuRow(title: tr("重命名", "Rename")) {
              ask(tr("重命名", "Rename"), doc.file, tr("名字", "Name"), doc.name) { if $0 != doc.name { put($0, renamedFrom: doc.name) } }
          },
          MenuRow(title: tr("改说明", "Edit what it governs")) {
@@ -136,7 +142,7 @@ func documentNames(for paths: [String], listed: [ProjectDocument]) -> [(name: St
     return made
 }
 
-@MainActor final class ProjectDocumentsModel: ObservableObject {
+@MainActor final class PlainWrites: ObservableObject {
     typealias Write = @Sendable (OfficeWrites, String) -> WriteOutcome
     @Published private(set) var busy = false
     @Published private(set) var error: String?
@@ -160,7 +166,7 @@ func documentNames(for paths: [String], listed: [ProjectDocument]) -> [(name: St
                 switch result {
                 case .done: continue
                 case .refused(_, let message, _, _), .notConnected(let message): fail(skipped + message)
-                case .unknown(let message): fail(skipped + message + tr("；请先看名单有没有变，再重试。", "; check whether the list changed before you try again."))
+                case .unknown(let message): fail(skipped + message + tr("；请先看改成了没有，再重试。", "; check whether it went through before you try again."))
                 }
                 break
             }

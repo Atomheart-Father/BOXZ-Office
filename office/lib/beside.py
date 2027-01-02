@@ -50,6 +50,7 @@ class BesideOperations:
                    (ends_step, self._open_work),
                    (op == "work.create" and not ends_step, self._work_so_far),
                    (delivers, self._with_knowledge_note),
+                   (op == "knowledge.read" or op == "work.create" and not ends_step, self._with_sub_projects),
                    (op in SHARED_TOOL_OPS and not payload.get("summary"), self._with_shared_tools))
         sources = [add for now, add in moments if now]
         if not sources or actor == self._request_user():
@@ -152,8 +153,8 @@ class BesideOperations:
             moment = self._knowledge_moment(conn, actor, op, payload, result)
             if not moment:
                 return result
-            position = moment[0]
-            versions, fitting = position_knowledge.at(conn, *moment)
+            position, uses, project = moment
+            versions, fitting = position_knowledge.at(conn, position, uses, project and [project, *self._projects_above(conn, project)] or ())
         due, gone = self._tell(binding, "knowledge:" + position, versions,
                                [entry["id"] for entries, _left_out in fitting.values() for entry in entries])
         return _with_the_job(result, position_knowledge.beside(position, fitting, due, gone))
@@ -165,8 +166,10 @@ class BesideOperations:
         mine = work_result.principals(conn, actor)
 
         def manages(project):
-            seats = self._project_managers(conn, project).keys() & mine
-            return next(iter(seats)) if len(seats) == 1 else None
+            """The seat this person manages it from: its own, or that of the nearest project above."""
+            for ref in (project, *self._projects_above(conn, project)):
+                if seats := self._project_managers(conn, ref).keys() & mine:
+                    return next(iter(seats)) if len(seats) == 1 else None
 
         if any(payload.get(key) for key in LOOKUPS):
             return None
@@ -246,10 +249,30 @@ class BesideOperations:
             work = ref and conn.execute("SELECT project_ref, state FROM work WHERE work_ref=?", (ref,)).fetchone()
             if not work or work["state"] not in ("Planned", "Active", "Submitted") and op != "work.create":
                 return result
-            documents = project_documents.load(conn, work["project_ref"])
-        due, gone = self._tell(binding, "documents:" + work["project_ref"], project_documents.versions(documents))
+            levels = self._documents_by_level(conn, actor, work["project_ref"])
+        told, taken_off = [], []
+        for project, documents, counting in levels:
+            due, gone = self._tell(binding, "documents:" + project, project_documents.versions(documents), [doc["name"] for doc in counting])
+            told += [doc for doc in counting if doc["name"] in due]
+            taken_off += gone
+        here = {doc["name"] for _project, documents, _counting in levels for doc in documents}
         return _with_the_job(result, project_documents.beside(
-            [doc for doc in documents if doc["name"] in due], gone, self._locale_of(self._config(), actor)))
+            told, [name for name in taken_off if name not in here], self._locale_of(self._config(), actor)))
+
+    # ------------------------------------------------------------ the projects under the ones this person manages
+    def _with_sub_projects(self, binding, actor, op, payload, result):
+        """A manager hears which sub-projects there are where the work is cut up: with the position's rules, and with a new big Work."""
+        if op == "work.create" and payload.get("parent_work_ref"):
+            return result
+        with self._txn(read_only=True) as conn:
+            under = {ref: self._sub_projects(conn, actor, ref) for ref in sorted(self._projects_run_by(conn, actor))}
+        below = {row["project_ref"]: row for rows in under.values() for row in rows}
+        here = [row["project_ref"] for row in under.get(result["project_ref"], ())] if op == "work.create" else None
+        due, _gone = self._tell(binding, "sub_projects", {ref: [row["name"], *row["managers"]] for ref, row in below.items()}, here)
+        if not due:
+            return result
+        return {**result, "sub_projects": [below[ref] for ref in below if ref in due],
+                "sub_projects_note": self.notice_text(actor, "sub_projects")["note"]}
 
     # ------------------------------------------------------------ shared tools
     def _with_shared_tools(self, binding, actor, op, payload, result):

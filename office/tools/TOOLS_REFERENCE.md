@@ -20,7 +20,7 @@
 | 工具 | 用途 | 字段 |
 |---|---|---|
 | `office_whoami` | 查看身份、岗位、职责、权限、额度和收信状态。 | `include_todo` |
-| `office_lookup` | 查项目、经理和能写信的地址。给出项目可查它的岗位和 Work 参与人，你管理的项目还会给项目文件夹的名字。 | `query`, `project_ref`, `roster` |
+| `office_lookup` | 查项目、经理和能写信的地址。给出项目可查它的子项目、岗位和 Work 参与人，你管理的项目还会给项目文件夹的名字。 | `query`, `project_ref`, `roster` |
 
 ### 信件
 

@@ -528,11 +528,13 @@ def settle(core, conn, ref, state):
 
 
 def reroute(core, conn, at, *, project=None, work_ref=None, handover=None):
-    """The people changed: open trouble goes to whoever handles it now."""
+    """The people changed: open trouble in this project and those under it goes to whoever handles it now."""
+    projects = json.dumps(sorted(core._projects_under(conn, (project,)))) if project else None
     for row in conn.execute(
             "SELECT w.*, m.v FROM meta m JOIN work w ON w.work_ref=substr(m.k,?) WHERE m.k GLOB ?"
-            " AND json_type(m.v,'$.trouble')='object' AND (? IS NULL OR w.project_ref=?) AND (? IS NULL OR w.work_ref=?)",
-            (len(PREFIX) + 1, PREFIX + "*", project, project, work_ref, work_ref)).fetchall():
+            " AND json_type(m.v,'$.trouble')='object' AND (? IS NULL OR w.project_ref IN (SELECT value FROM json_each(?)))"
+            " AND (? IS NULL OR w.work_ref=?)",
+            (len(PREFIX) + 1, PREFIX + "*", projects, projects, work_ref, work_ref)).fetchall():
         state = json.loads(row["v"])
         _tell(core, conn, row, state, at, handover=handover)
         save(conn, row["work_ref"], state)

@@ -290,9 +290,15 @@ class Telegram:
     def _contacts(self, saved):
         """The positions on the App's Studio page, a message per project. Pressing one opens a reply to it."""
         self._list(saved, self._text("office"), self._as_boss("office.lookup", query="office.admin")["matches"], ())
-        for project in self._as_boss("office.lookup", roster=True)["projects"]:
+        projects = self._as_boss("office.lookup", roster=True)["projects"]
+        named, order = {project["project_ref"]: project for project in projects}, [project["project_ref"] for project in projects]
+        def path(project):
+            above = named.get(project.get("parent_project_ref"))
+            return [*(path(above) if above else ()), project]
+        # Each project is followed by those under it, named in full.
+        for project in sorted(projects, key=lambda one: [order.index(level["project_ref"]) for level in path(one)]):
             managers = {contact["to"] for contact in project["managers"]}
-            self._list(saved, project["name"], sorted(project["positions"], key=lambda c: c["to"] not in managers), managers)
+            self._list(saved, " › ".join(level["name"] for level in path(project)), sorted(project["positions"], key=lambda c: c["to"] not in managers), managers)
 
     def _list(self, saved, title, contacts, managers):
         rows, text = [], self._text("pick")

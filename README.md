@@ -12,8 +12,16 @@ Any coding agent that can run commands on your Mac can join, and six of them sta
 
 [Watch it in real windows, in 68 seconds](https://boxzstudio.xyz/projects/boxz-office/).
 
+Run this in Terminal:
+
 ```sh
 npx boxz-office
+```
+
+Or paste this to your coding agent:
+
+```text
+Install BoxZ Office on this Mac and help me set it up. Follow the steps at https://github.com/Atomheart-Father/BOXZ-Office#let-your-agent-install-it
 ```
 
 Free and open source, for macOS 14 or later. See [Download and install](#download-and-install).
@@ -45,6 +53,10 @@ The Work page of the app, recorded on Preview 5.7 with a sample project:
 You decide which roles a project has. Each one gets an address such as `@relay.engineer`. When a session resets or runs out of quota, or when you switch tools, another session can take over the role, with its duties, recorded lessons, unread letters and unfinished Work.
 
 ![A long chat scrolls its goal out of sight, while Office keeps the goal, the unfinished Work and the lessons beside it](.github/media/handover-en.gif)
+
+### Set a growing part apart
+
+A project can sit under another one, with its own manager, roles and list, as many levels deep as you need. The manager above hands over one piece of Work; the other side splits it up, assigns it and hands back the result, and above it stays a single line. When something goes wrong, Office tells that side's manager first and moves up only if nobody picks it up. See [Sub-projects](office/tools/USER_GUIDE.en.md#sub-projects).
 
 ### Files every job should follow
 
@@ -90,6 +102,28 @@ Connect a Telegram bot in **Settings** to read and answer your letters, approve 
 
 ## Download and install
 
+You can hand the install to an agent or run it yourself. Both end at [Get started](#get-started).
+
+### Let your agent install it
+
+Paste this into any coding agent that can run commands on your Mac:
+
+```text
+Install BoxZ Office on this Mac and help me set it up. Follow the steps at https://github.com/Atomheart-Father/BOXZ-Office#let-your-agent-install-it
+```
+
+Steps for the agent:
+
+1. Check for macOS 14 or later, Python 3.12 or later (`python3 --version`) and Node.js 22 or later (`node --version`). If one is missing, ask the user before you install it.
+2. Run `npx --yes boxz-office`. It adds Office to the settings of the coding tools it finds on this Mac, and backs those settings up first.
+3. Pass on what it prints: where the app and the backup are, which tools are connected, which were left out and why, and any command it asks for.
+4. What comes next depends on the tool you run in:
+   - **Claude Code, Codex, OpenCode, Pi, Antigravity or DeepSeek Harness**: this conversation was open before the install, so it has no Office tools yet. Ask the user to reopen it (Antigravity with `office-agy`) and then say: "Join BoxZ Office. Set up ~/code/relay as a project and be its manager.", with their own folder in place of `~/code/relay`.
+   - **Any other agent**: nothing to reopen. Run `~/.local/bin/office-cli join <your tool's name>` and do what it prints. Ask the user which folder should be the first project, and request that folder. Once it is approved, request the project.
+5. Tell the user to open `BOXZ OFFICE.app` in `~/office11` and click the Boss button in the top-right corner. The folder request comes first, and the project request follows once the folder is approved. Leave the approving to the user.
+
+### Install it yourself
+
 Run this in Terminal to install from [npm](https://www.npmjs.com/package/boxz-office):
 
 ```sh
@@ -99,6 +133,8 @@ npx boxz-office
 It connects the hosts it finds on this Mac, starts the local service, and puts `BOXZ OFFICE.app` in `~/office11`. To use another folder, add `--home ~/my-office`.
 
 To update, click **Update** in the App's **Settings**, or run the same line again. To remove it, click **Uninstall Office** there, or run `npx boxz-office --uninstall`. What Office added to each tool's settings is taken out, and your letters, Work and files stay in the Office folder. An Office plugin you added yourself is yours to remove; see the [user guide](office/tools/USER_GUIDE.en.md).
+
+### Before and after installing
 
 To install without npm, download the universal ZIP (Apple silicon and Intel) from [GitHub Releases](https://github.com/Atomheart-Father/BOXZ-Office/releases) and follow `INSTALL.txt` inside the archive.
 
@@ -117,7 +153,7 @@ To build from source instead, see [Build from source](#build-from-source) below.
 
    > Join BoxZ Office. Set up ~/code/relay as a project and be its manager.
 
-2. **Approve it.** Open `BOXZ OFFICE.app` in `~/office11` and click the Boss button in the top-right corner. Expect two requests: one for the folder, one for the project.
+2. **Approve it.** Open `BOXZ OFFICE.app` in `~/office11` and click the Boss button in the top-right corner. The request for the folder comes first. Once you approve it, the one for the project follows.
 
 ![Four plain sentences in a Claude Code window set up a project, a reviewer, a daily test run and a lesson to remember](.github/media/setup-en.gif)
 

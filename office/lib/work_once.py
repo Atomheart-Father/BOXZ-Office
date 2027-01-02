@@ -82,7 +82,7 @@ def dependency_waiters(core, conn, source, *, cancelled=False):
     if child["state"] != (work_business.WORK_CANCELLED if cancelled else work_business.WORK_PLANNED):
         return {}
     project = child["project_ref"]
-    managers = set(core._project_managers(conn, project))
+    managers = set(core._managers_over(conn, project))
     temporary = not cancelled or bool(read(conn, RUN_PREFIX + source))
     result = {}
     for relation, parent, unit, parent_project, kind, assignment in parent_links(conn, source, waits=True):
@@ -206,7 +206,7 @@ def delivery_routes(core, conn, sub, now_ts=None):
     child = _delivered_work(conn, sub)
     if child is None:
         return {}
-    managers = set(core._project_managers(conn, child["project_ref"]))
+    managers = set(core._managers_over(conn, child["project_ref"]))
     routes = {}
     for edge, ref, unit, _, _, assignment in parent_links(conn, child["work_ref"], waits=False):
         # Whoever did this step already knows, whether the Work it is for names them or a position they hold.
@@ -231,7 +231,7 @@ def _assigner_route(core, conn, sub):
     sent_out = (child["review_mode"] == "none" and work_business.big_of(conn, ref) == ref
                 and _by_worker(conn, ref, sub))
     creator = child["assignee_ref"] if sent_out else child["created_by"]
-    managers = set(core._project_managers(conn, child["project_ref"]))
+    managers = set(core._managers_over(conn, child["project_ref"]))
     if creator != core._request_user() and not conn.execute(
             "SELECT 1 FROM bindings WHERE actor=? AND state='active' AND revoked_at IS NULL", (creator,)).fetchone():
         position = core._next_in_command(conn, [name for tier, name in core._chain_of_command(conn, child["project_ref"])
@@ -416,7 +416,7 @@ def failure_notice_current(core, conn, fact, box, route_cache):
         return False
     # A manager who was next in command when it happened keeps the notice.
     parent, unit = route[:2]
-    return recipient == unit or unit in (managers := core._project_managers(conn, parent.partition("/")[0])) and recipient in managers
+    return recipient == unit or unit in (managers := core._managers_over(conn, parent.partition("/")[0])) and recipient in managers
 
 
 def waiting_failures(conn, work_ref, *, include_waiters=False):
@@ -493,11 +493,11 @@ class Assistant:
             op = req["op"]
             fields, action = {
                 "office.assistant.set": ({"host", "model"}, self.configure),
-                "work.create": ({"project_ref", "objective", "assignee"}, self.create),
+                "work.create": ({"objective", "assignee"}, self.create),
                 "work.update": ({"action", "work_ref", "assignee", *(("note",) if req.get("action") == "again" else ())}, self.start),
             }[op]
             fields = fields | {"op", "act_key"}
-            optional = {"work.create": {"acceptance", "scope", "review", "references", "relations", "parent_work_ref"},
+            optional = {"work.create": {"project_ref", "acceptance", "scope", "review", "references", "relations", "parent_work_ref"},
                         "work.update": {"expected_version", "scope"},
                         "office.assistant.set": {"effort"}}.get(op, set())
             missing, extra = sorted(fields - req.keys()), sorted(req.keys() - fields - optional)
@@ -563,14 +563,16 @@ class Assistant:
         worker = work_schedule.temporary_worker(req["assignee"])
         details = {k: v for k, v in req.items() if k not in ("op", "assignee", "act_key")}
         with self.core._txn(read_only=True) as conn:
-            if not self.core._can_manage_project(conn, actor, req["project_ref"]):
+            project_ref = details["project_ref"] = (self.core._work_project(conn, actor, req.get("project_ref"), req.get("parent_work_ref"))
+                                                    or self.core._work_seat(conn, actor, None)[0])
+            if not self.core._can_manage_project(conn, actor, project_ref):
                 raise self.error("unauthorized_attempt", "没有这个项目的派工权限",
                                  "Project management permission is required")
             prior = conn.execute("SELECT 1 FROM actions WHERE actor=? AND op='work.create' AND act_key=?",
                                  (actor, key)).fetchone()
             if prior is None:
                 self.profile(conn, worker)
-                project = work_business._project_row(conn, req["project_ref"])
+                project = work_business._project_row(conn, project_ref)
                 self.one_workspace(work_business._scope_list(conn, project, req.get("scope")))
         created = self.core.handle(
             {"op": "work.create", **details, "assignee": actor, "planned": True, "act_key": key},
@@ -870,7 +872,7 @@ class Assistant:
             inputs = self.pinned_inputs(run, work, ctx)
             source, revision = source_input(work, workspace, directory / "inputs")
             with self.core._txn(read_only=True) as conn:
-                documents = project_documents.shown(project_documents.load(conn, work["project_ref"]))
+                documents = project_documents.shown(self.core._documents_here(conn, ctx["actor"], work["project_ref"]))
             prompt = prompt_for(work, inputs, source, directory / "inputs" / "index.jsonl", revision=revision, documents=documents)
             temp = once_hosts.short_temp()
             run = {**run, "_temp": str(temp)}

@@ -475,7 +475,7 @@ private struct SmallWork: View {
         let open = desk.endedSmallOpen == parent
         let ended = rows.filter(\.state.ended), left = rows.filter { !$0.state.ended }
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(left) { row in WorkLine(row: row, trailing: row.stateName) { desk.openWork(row.ref) } }
+            ForEach(left) { row in WorkLine(row: row, trailing: inside(row) ?? row.stateName) { desk.openWork(row.ref) } }
             if !ended.isEmpty {
                 FoldRow(open: open) { desk.endedSmallOpen = open ? nil : parent } label: {
                     Text(tr("已结束", "Ended")).font(Theme.Font.f14Bold)
@@ -486,13 +486,19 @@ private struct SmallWork: View {
                 if open {
                     LazyVStack(spacing: 0) {
                         ForEach(ended.reversed()) { row in
-                            WorkLine(row: row, trailing: row.state == .cancelled ? row.state.displayName : workAssigneeName(row, desk: desk)) { desk.openWork(row.ref) }
+                            WorkLine(row: row, trailing: inside(row) ?? (row.state == .cancelled ? row.state.displayName : workAssigneeName(row, desk: desk))) { desk.openWork(row.ref) }
                         }
                     }
                     CloseBar(top: top) { desk.endedSmallOpen = nil }
                 }
             }
         }
+    }
+
+    /// 交给了别的项目的那件：在哪个项目、那边做到哪了。
+    private func inside(_ row: WorkRow) -> String? {
+        guard row.projectRef != WorkRow.project(of: parent) else { return nil }
+        return [desk.projectName(row.projectRef), row.waiting || row.state.ended ? row.stateName : row.stepsInside ?? row.stateName].joined(separator: " · ")
     }
 }
 
@@ -533,8 +539,9 @@ private struct ProjectDetailView: View {
     var body: some View {
         Text(project.ref).font(Theme.Font.small.weight(.semibold)).foregroundStyle(Theme.ink3)
         Text(project.name).font(Theme.Font.h3).tracking(-0.52).padding(.top, 4).padding(.bottom, 8).fixedSize(horizontal: false, vertical: true)
+        ProjectParent(desk: desk, project: project)
         if let folders = project.folders { ProjectFolders(desk: desk, project: project.ref, folders: folders) }
-        if let documents = project.documents { ProjectDocuments(desk: desk, project: project.ref, documents: documents, removed: project.removedDocuments) }
+        if let documents = project.documents { ProjectDocuments(desk: desk, project: project.ref, documents: documents, above: project.documentsAbove, removed: project.removedDocuments) }
         if project.workVisibility == .none {
             Sec(title: "Work", note: project.workVisibility.note)
         } else {

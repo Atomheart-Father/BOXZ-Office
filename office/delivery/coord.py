@@ -155,16 +155,17 @@ def _send_blocked(core, conn, facts, fact, boxes, fallback, now_ts):
 
 
 def reroute_blocked(core, conn, project_ref, now_ts):
+    """The people over this project changed, and with them those over every project under it."""
     from lib.work_schedule import reroute
     reroute(core, conn, time.time() if now_ts is None else now_ts, project=project_ref)
     for row in conn.execute(
             "SELECT work_ref, project_ref, assignee_ref AS assignee, created_by, reviewer_ref,"
             " json_extract(waiting_json,'$.key') AS wait_key FROM work"
-            " WHERE project_ref=? AND state='Active' AND json_valid(waiting_json)"
+            " WHERE project_ref IN (SELECT value FROM json_each(?)) AND state='Active' AND json_valid(waiting_json)"
             " AND json_type(waiting_json,'$.key')='text' AND json_extract(waiting_json,'$.stand_in') IS NULL",
-            (project_ref,)).fetchall():
+            (json.dumps(sorted(core._projects_under(conn, (project_ref,)))),)).fetchall():
         key = row["wait_key"]
-        route = supervisors(core, conn, project_ref, about=(row["assignee"],), operator=core._request_user())
+        route = supervisors(core, conn, row["project_ref"], about=(row["assignee"],), operator=core._request_user())
         target, managed = responsible(core, conn, row)
         notices = wait_notices(core, conn, key)
         covered = set()
