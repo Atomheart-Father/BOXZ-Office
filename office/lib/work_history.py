@@ -93,6 +93,8 @@ def events(conn, work_ref, *, loc="zh", may_read=None):
                 step["what"] = clock["planned"].format(round=p["round"])
             if p.get("to"):
                 step["to"] = p["to"]
+            if "reviewer" in p:
+                step["reviewer"] = p["reviewer"] or "none"
         elif op == "work.assign":
             step["from"], step["to"] = p.get("from"), p.get("to")
             if p.get("scope"):

@@ -81,6 +81,9 @@ class CoreError(Exception):
     def text(self, locale="zh"):
         return self.message_en if locale == "en" and self.message_en else self.message
 
+    def say_more(self, zh, en):
+        self.message, self.message_en = self.message.rstrip("。") + zh, self.message_en and self.message_en.rstrip(".") + en
+
 
 #: 正文不得携带的身份/控制键 —— 它们只能由受控入口在 open 时固定。
 _IDENTITY_KEYS = ("actor", "binding_id", "generation", "instance",
@@ -281,6 +284,9 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
         self._pending_ctx.ctx = tc
         try:
             return fn()
+        except (CoreError, work_result.ResultRefused) as refusal:
+            self._name_close_ones(tc["actor"], refusal)
+            raise
         finally:
             self._pending_ctx.ctx = prev
 
@@ -990,12 +996,13 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
 
     def _notify_round(self, conn, result, ask, now_ts, *, accepted=None):
         """Tell whoever does this Work what the new round is for, unless they opened it themselves."""
+        added = [item["resource"] for item in result.get("added", ())] + [item["work"] for item in result.get("added_relations", ())]
         self._archive_work_notices(conn, result["work_ref"], *work_runnable.ASSIGNEE_NOTICE_KINDS)
         row = work_flow._work_row(conn, result["work_ref"])
         goal = row["objective"]
         return self._notify_initial_assignment(
             conn, {**result, "assignee": row["assignee_ref"]}, ask, now_ts, template="work_again_accepted" if accepted else "work_again",
-            more={"round": result["round"], "sub_ref": accepted, "objective": goal if len(goal) <= 300 else goal[:300] + "…"})
+            more={"round": result["round"], "sub_ref": accepted, "added": added, "objective": goal if len(goal) <= 300 else goal[:300] + "…"})
 
     def _notify_initial_assignment(self, conn, result, objective, now_ts, **wording):
         if result["state"] != work_flow.WORK_ACTIVE:
@@ -1020,12 +1027,17 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             if work_runnable._open_dependencies(conn, [work_ref]):
                 return
         who = recipient or (row["reviewer_ref"] if event == "review_requested" else row["assignee_ref"])
+        more = {**(more or {})}
+        said = self.notice_text(who, "work_asides")
+        more["materials"] = said["added"].format(", ".join(more.pop("added"))) if more.get("added") else ""
+        opinion = result.get("decision") == "accept" and work_business.accepted_with(conn, result["sub_ref"])
+        more["review"] = said["review"].format(opinion) if opinion else ""
         fact = "work-review:%s:%d" % (result["sub_ref"], result["version"]) if event == "review_requested" else "work-%s:%s:%d" % (event, work_ref, result["version"])
         if handover is not None:
             fact += ":handover:%s" % handover
         return self.notice_letter(
             template or "work_" + event, [who],
-            {"work_ref": work_ref, "version": result["version"], "detail": detail or row["objective"], **(more or {})},
+            {"work_ref": work_ref, "version": result["version"], "detail": detail or row["objective"], **more},
             letter_id="work-" + hashlib.sha256((fact + ":" + who).encode("utf-8")).hexdigest()[:16],
             kind="work." + event, fact_key=fact, work_ref=work_ref, sub_ref=result.get("sub_ref") if event == "review_requested" else None, conn=conn, now_ts=now_ts)
 
@@ -1675,7 +1687,7 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
             if not self._is_registered_principal(r["box"], conn, position_only=position):
                 kind, zh, en = ("position", "岗位", "position") if position else ("box", "信箱", "mailbox")
                 raise CoreError("not_found", f"没有登记这个{zh}：{r['box']}", en=f"No such {en}: {r['box']}",
-                                reason_code=kind + "_unregistered", **{kind: r["box"]})
+                                reason_code=kind + "_unregistered", no_such=r["box"], **{kind: r["box"]})
 
     def _current_binding(self):
         """本线程受控上下文里的 (binding_id, generation)；没有就空一对。

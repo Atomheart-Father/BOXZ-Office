@@ -27,6 +27,8 @@ SHARED_TOOL_OPS = KNOWLEDGE_OPS | {"office.context"}
 #: One step ends here and the session may stop, so the answer names the Work it still holds. Recording or changing
 #: Work and saving a draft happen in the middle of a job: naming it then would only talk over what is being done.
 STEP_ENDS = frozenset({"letter.send", "request.create", "coord.respond", "work.review"})
+#: With these something may now be in somebody else's hands.
+HANDS_OVER = frozenset({"work.publish", "work.create", "work.update", "letter.send", "request.create"})
 #: With one of these somebody is looking something up, not starting on it.
 LOOKUPS = ("cursor", "summary", "history", "material", "source", "reviewable")
 WORK_SHOWN = 8
@@ -51,7 +53,8 @@ class BesideOperations:
                    (op == "work.create" and not ends_step, self._work_so_far),
                    (delivers, self._with_knowledge_note),
                    (op == "knowledge.read" or op == "work.create" and not ends_step, self._with_sub_projects),
-                   (op in SHARED_TOOL_OPS and not payload.get("summary"), self._with_shared_tools))
+                   (op in SHARED_TOOL_OPS and not payload.get("summary"), self._with_shared_tools),
+                   (op in HANDS_OVER, self._answer_to_come))
         sources = [add for now, add in moments if now]
         if not sources or actor == self._request_user():
             return result
@@ -307,6 +310,30 @@ class BesideOperations:
             f" WHERE state IN ('Planned','Active') AND assignee_ref IN ({','.join('?' * len(mine))})"
             " AND NOT EXISTS(SELECT 1 FROM meta WHERE k=?||work_ref OR state='Planned' AND k=?||work_ref) ORDER BY rowid DESC",
             (*mine, work_once.RUN_PREFIX, work_schedule.PREFIX))}
+
+    def _answer_to_come(self, binding, actor, op, payload, result):
+        """What was handed over is somebody else's now, and this session is woken when they are done. Said right then:
+        one that is not sure of it holds its turn open, asking again and again, or does the other's part itself."""
+        state, ref = result.get("state"), result.get("work_ref")
+        with self._txn(read_only=True) as conn:
+            if op == "request.create":
+                comes = state == "pending"
+            elif op == "letter.send":
+                comes = payload.get("intent") == "request" and result.get("wakes")
+            elif op == "work.update" and payload.get("action") not in ("assign", "again", "start", "reviewer"):
+                comes = False
+            else:
+                work, mine = work_flow._work_row(conn, ref), work_result.principals(conn, actor)
+                if state == "Submitted":    # The verdict goes to whoever did it; a temporary worker is done and never woken.
+                    comes = work["assignee_ref"] in mine and work_once.read(conn, work_once.RUN_PREFIX + ref) is None
+                else:                       # The result goes to whoever it is for or from. The clock reports by the clock.
+                    comes = (state == "Active" and work_schedule.read(conn, ref) is None and ref not in self._held_work(conn, actor)
+                             and mine & {work["assignee_ref"], work["created_by"],
+                                         *(up["assignee_ref"] for up in work_once.parent_links(conn, ref, waits=True))})
+            if not comes:
+                return result
+            by_command = self._checks_own_mail(conn, binding[0])
+        return {**result, "answer_to_come": self.notice_text(actor, "answer_to_come")["by_command" if by_command else "note"]}
 
     @staticmethod
     def _work_shown(rows, refs):

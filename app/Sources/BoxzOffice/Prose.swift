@@ -96,19 +96,20 @@ enum ProseMarkup {
         }
     }
 
-    /// 行内只认代码、加粗和网址。
+    /// 行内只认代码、加粗和网址。连着三个以上的星号是打码（138****0000），不是加粗。
     private static func inline(_ text: String, _ p: NSParagraphStyle, size: CGFloat = 15, weight: CGFloat = 400, color: Color = Theme.ink) -> NSAttributedString {
         let out = NSMutableAttributedString(), base: [NSAttributedString.Key: Any] = [.font: font(size, weight), .foregroundColor: NSColor(color), .paragraphStyle: p]
         func add(_ s: some StringProtocol, _ more: [NSAttributedString.Key: Any] = [:]) {
             out.append(NSAttributedString(string: String(s), attributes: base.merging(more) { $1 }))
         }
         var from = text.startIndex
-        for m in text.matches(of: #/`([^`]+)`|\*\*([^*]+)\*\*|\[([^\[\]]+)\]\((https?://[^)\s]+)\)|(https?://[^\s<>()（）「」，。；]+)/#) {
+        for m in text.matches(of: #/`([^`]+)`|\*{3,}|\*\*([^*]+)\*\*|\[([^\[\]]+)\]\((https?://[^)\s]+)\)|(https?://[^\s<>()（）「」，。；]+)/#) {
             add(text[from..<m.range.lowerBound])
             if let code = m.1 { add(code, [.font: mono(size - 2)]) }
             else if let bold = m.2 { add(bold, [.font: font(size, max(weight, 700))]) }
             else if let name = m.3, let url = m.4 { add(name, [.link: String(url)]) }
             else if let url = m.5 { add(url, [.link: String(url)]) }
+            else { add(text[m.range]) }
             from = m.range.upperBound
         }
         add(text[from...])

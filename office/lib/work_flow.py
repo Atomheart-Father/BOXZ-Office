@@ -148,7 +148,8 @@ def next_round(conn, row, ask, actor, now, act_key, *, scheduled=False, **sets):
     if not scheduled:
         conn.execute("DELETE FROM meta WHERE k=?", ("work.once:" + ref,))       # Of the worker that did an earlier round.
     version = _bump(conn, row, "work.again", {"round": number, "ask": ask, **({"scheduled": True} if scheduled else {}),
-                                              **({"to": sets["assignee_ref"]} if "assignee_ref" in sets else {})},
+                                              **({"to": sets["assignee_ref"]} if "assignee_ref" in sets else {}),
+                                              **({"reviewer": sets["reviewer_ref"]} if "reviewer_ref" in sets else {})},
                     actor, now, act_key, {"state": state, "waiting_json": None, "epoch": number, **sets})
     waits = [other for other in waits if other not in circle]
     return {"version": version, "state": state, "round": number, **({"scheduled": True} if scheduled else {}),

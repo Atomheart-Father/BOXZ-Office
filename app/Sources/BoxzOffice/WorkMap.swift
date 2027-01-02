@@ -85,13 +85,13 @@ struct WorkMap<Card: View>: View, Equatable {
 
     static var cardFrom: CGFloat { 0.72 }
     static var titleFrom: CGFloat { 0.3 }
-    private static var margin: CGFloat { 14 }
+    private static var margin: CGFloat { 0 }
 
     var body: some View {
         let scale = camera.scale, offset = camera.offset
-        VStack(alignment: .leading, spacing: 8) {
-            bar(scale)
-            Theme.paper.overlay(alignment: .topLeading) {
+        VStack(alignment: .leading, spacing: 0) {
+            bar(scale).padding(.bottom, 10)
+            Color.clear.overlay(alignment: .topLeading) {
               ZStack(alignment: .topLeading) {
                 MapDrawing(layout: layout, nodes: scale < Self.cardFrom ? shown(scale, offset) : [], scale: scale, offset: offset,
                            focus: hovered ?? open, open: open, picked: picked, models: models)
@@ -119,7 +119,6 @@ struct WorkMap<Card: View>: View, Equatable {
             .clipped()
             .contentShape(Rectangle())
             .padding(Self.margin)
-            .overlay { Rectangle().strokeBorder(Theme.rule).allowsHitTesting(false) }
             .onContinuousHover { phase in
                 if case .active(let p) = phase {
                     let at = CGPoint(x: p.x - Self.margin, y: p.y - Self.margin)
@@ -142,6 +141,7 @@ struct WorkMap<Card: View>: View, Equatable {
                 camera.zoom(to: start * g.magnification)
             }.onEnded { _ in pinched = nil })
         }
+        .background(alignment: .top) { Theme.field.frame(height: 38 + GraphLayout.step).padding(.horizontal, -3000).allowsHitTesting(false) }
         .onChange(of: scale) { hovered = nil }                        // 图在鼠标下面挪走了，说明跟着收起
         .onChange(of: offset) { hovered = nil }
         .onAppear { camera.content = layout.size }
@@ -171,7 +171,7 @@ struct WorkMap<Card: View>: View, Equatable {
         HStack(alignment: .top, spacing: 22) {
             FlowLayout(spacing: 16, rowSpacing: 6) {                    // 窄了就换行
                 if !layout.lines.isEmpty { EdgeLegend() }
-                if scale < Self.cardFrom { ChipLegend(more: nodes.contains { $0.row.openSteps > 0 }, elsewhere: nodes.contains(where: \.elsewhere)) }
+                if scale < Self.cardFrom { ChipLegend(tones: Set(nodes.filter { !$0.elsewhere }.map(\.tone)), more: nodes.contains { $0.row.openSteps > 0 }, elsewhere: nodes.contains(where: \.elsewhere)) }
             }
             .padding(.top, 5).frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: -Theme.Line.hair) {
@@ -186,7 +186,7 @@ struct WorkMap<Card: View>: View, Equatable {
 }
 
 /// 连线和缩小后的小块一次画完：几百件也只是一张画，缩放、拖动时不用逐件重排。
-/// 小块 = 编号，放得下再加标题。实心 = 进行中，红框 = 待审核，虚框 = 计划中，淡框 = 已结束，淡框左边一道黑 = 做完后又加的小 Work 还没结束。
+/// 小块 = 编号，放得下再加标题。颜色和完整卡片一样（见 `Tone`），左边一道黑 = 做完后又加的小 Work 还没结束。
 /// 鼠标停在哪件上（或打开了哪件），它自己的来源和后续就加粗，合在一起的线也分得清。
 private struct MapDrawing: View {
     let layout: GraphLayout
@@ -236,8 +236,8 @@ private struct MapDrawing: View {
         func frames(_ boxes: [CGRect], _ color: Color, _ style: StrokeStyle) {
             ctx.stroke(Path { $0.addRects(boxes.map { $0.insetBy(dx: style.lineWidth / 2, dy: style.lineWidth / 2) }) }, with: .color(color), style: style)
         }
-        for same in Dictionary(grouping: nodes, by: { $0.elsewhere ? "" : $0.row.state.displayName }).values {
-            let look = same[0].elsewhere ? .elsewhere : ChipLook(same[0].row.state), boxes = same.map(box)
+        for same in Dictionary(grouping: nodes, by: { $0.elsewhere ? nil : $0.tone }).values {
+            let look = same[0].elsewhere ? .elsewhere : ChipLook(same[0].tone), boxes = same.map(box)
             ctx.fill(Path { $0.addRects(boxes) }, with: .color(look.fill))
             frames(boxes, look.border, look.line)
             ctx.fill(Path { p in for (f, box) in zip(same, boxes) where f.row.openSteps > 0 { p.addRect(ChipLook.more(box)) } }, with: .color(Theme.ink))
@@ -271,26 +271,32 @@ private struct ChipLook {
     static func more(_ box: CGRect) -> CGRect { CGRect(x: box.minX, y: box.minY, width: 3, height: box.height) }
     static let elsewhere = ChipLook(fill: Theme.paper2, border: Theme.paper2)
     private init(fill: Color, border: Color) { (self.fill, self.border) = (fill, border) }
-    init(_ state: WorkState) {
-        switch state {
-        case .active: fill = Theme.ink; text = Theme.paper; border = Theme.ink
-        case .submitted: text = Theme.ink; border = Theme.red; thick = true
-        case .planned: text = Theme.ink; border = Theme.ink; dash = [3, 2]
-        case .cancelled: text = Theme.ink3; border = Theme.rule
-        default: break
-        }
+    /// 缩小后只剩颜色：进行中是实心，做完的退到纸里。
+    init(_ tone: Tone) {
+        fill = tone.fill == .clear ? Theme.paper : tone.fill
+        text = tone == .active ? Theme.onGo : tone == .waiting ? Theme.ink : tone.side
+        border = tone.border == .clear ? fill : tone.border
+        if tone == .planned { dash = [3, 2] }
     }
 }
 
+extension NodeFacts {
+    var tone: Tone { row.tone(mine: row.reviewer == "boss") }
+}
+
 private struct ChipLegend: View {
-    let more: Bool, elsewhere: Bool                                 // 有这样的才列
+    let tones: Set<Tone>, more: Bool, elsewhere: Bool               // 图上有的才列
+    private static var names: [(Tone, String)] {
+        [(.active, WorkState.active.displayName), (.waiting, tr("等待中", "Waiting")), (.mine, tr("等你审", "Yours to review")), (.review, WorkState.submitted.displayName),
+         (.planned, WorkState.planned.displayName), (.done, WorkState.done.displayName), (.cancelled, WorkState.cancelled.displayName)]
+    }
     var body: some View {
-        ForEach([WorkState.active, .submitted, .planned, .done, .cancelled], id: \.number) { state in
-            let look = ChipLook(state)
+        ForEach(Self.names.filter { tones.contains($0.0) }, id: \.1) { tone, name in
+            let look = ChipLook(tone)
             HStack(spacing: 6) {
                 Rectangle().fill(look.fill).frame(width: 16, height: 10)
                     .overlay(Rectangle().strokeBorder(look.border, style: look.line))
-                Text(state.displayName).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+                Text(name).font(Theme.Font.small).foregroundStyle(Theme.ink2)
             }.fixedSize()
         }
         if more {

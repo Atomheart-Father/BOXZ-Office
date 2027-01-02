@@ -82,7 +82,7 @@ struct LaunchScript {
             for kind in ["mcp", "shared"] where parts.contains(kind) { desk.resources.kind = kind }
             if parts.contains("open") { (desk.resources.unusedOpen, desk.resources.offOpen) = (true, true) }
             if let q = parts.first(where: { $0.hasPrefix("q=") }) { desk.resources.query = String(q.dropFirst(2)) }
-        case .org: if p[1] == "unassigned" { desk.unassignedOpen = true } else { desk.orgProject = p[1] }
+        case .org: if p[1] == "unassigned" { desk.unassignedOpen = true } else { desk.openProjects = Set(p[1].components(separatedBy: "+")) }
         case .host: desk.focusBinding = p[1]
         default: break
         }

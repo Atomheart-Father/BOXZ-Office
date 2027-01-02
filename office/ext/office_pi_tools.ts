@@ -114,4 +114,5 @@ export default function officePiTools(pi: any, options: { scope?: "join" | "full
 			if (full && collected) collected[GUIDED] = guidance();
 		});
 	} catch { }
+	return () => register(true);
 }

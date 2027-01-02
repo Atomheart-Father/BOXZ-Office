@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from contextlib import suppress
+from functools import partial
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
@@ -261,11 +262,11 @@ def _delivery_content(conn, parent, sub, submission, zh):
     else:
         header = f"{what} 已为 {parent} 交付 {sub}。" if zh else f"{what} delivered {sub} for {parent}."
     source = work_business.submission_source(conn, sub)
-    handoff = work_business.submission_handoff((submission["note"] or "").strip(), source=source)
+    handoff = work_business.submission_handoff((submission["note"] or "").strip(), source=source, limit=work_business.RESULT_NOTE_CHARS)
     note = handoff["note_preview"]
     if handoff.get("note_truncated"):
-        more = f"\n全文见 {sub}。" if zh else f"\nFull result: {sub}."
-        note = work_business.preview_note(note, work_business.HANDOFF_NOTE_CHARS - len(more)) + more
+        note += (f"\n全文：office_work_get，work_ref 填 {child}，material 填 {sub}。" if zh else
+                 f"\nIn full: office_work_get, work_ref={child}, material={sub}.")
     if source:
         note += f"\n\nSource: {source}"
     elif claimed := handoff.get("reported_source_version"):
@@ -281,6 +282,8 @@ def _delivery_content(conn, parent, sub, submission, zh):
             names += f" 等 {len(paths)} 个文件" if zh else f" and {len(paths) - 3} more"
         note += (f"\n\n结论可以直接用。发现不对，再用 office_work_read 打开 {sub}：{names}" if zh else
                  f"\n\nUse this result as it is. If something looks wrong, open {sub} with office_work_read: {names}")
+    if said := work_business.accepted_with(conn, sub):
+        note += f"\n\n审核意见：{said}" if zh else f"\n\nThe reviewer said: {said}"
     subject = (("Work 已完成" if zh else "Work done") if direct else ("协作已交付" if zh else "Helper delivered"))
     return {"subject": subject, "body": f"{header}\n\n{note}" if note else header}
 
@@ -498,7 +501,7 @@ class Assistant:
             }[op]
             fields = fields | {"op", "act_key"}
             optional = {"work.create": {"project_ref", "acceptance", "scope", "review", "references", "relations", "parent_work_ref"},
-                        "work.update": {"expected_version", "scope"},
+                        "work.update": {"expected_version", "scope", *(("add", "review") if req.get("action") == "again" else ())},
                         "office.assistant.set": {"effort"}}.get(op, set())
             missing, extra = sorted(fields - req.keys()), sorted(req.keys() - fields - optional)
             ignored = {}
@@ -672,9 +675,9 @@ class Assistant:
             if self.stopping:
                 raise self.error("busy", "邮局正在停止", "Office is stopping")
             work = self.core.work_get(actor, work_ref=ref, compact=False)
-            ask = req.get("note") if req.get("action") == "again" else None
+            ask = {key: req[key] for key in ("note", "add", "review") if key in req} if req.get("action") == "again" else {}
             params = {"work_ref": ref, "expected_version": version, **({"worker": worker} if worker else {}),
-                      **({"again": ask} if req.get("action") == "again" else {})}
+                      **({"again": ask if len(ask) > 1 else ask.get("note")} if req.get("action") == "again" else {})}
             version = version or work["version"]
             if ((scheduled or "update:assign=temporary" in work["available_actions"]) and work["version"] == version
                     and (work.get("one_shot") or {}).get("reason") == "host_cleanup_pending"
@@ -697,11 +700,12 @@ class Assistant:
                     work_flow.require_version(row, version, ref)
                     if ref not in self.running and "action" in req:
                         if req["action"] == "again":
-                            self.core._work_update_in_txn(conn, actor, work_ref=ref, action="again", note=ask,
+                            self.core._work_update_in_txn(conn, actor, work_ref=ref, action="again", **ask,
                                                           assignee=actor if not work_flow._is_holder(conn, actor, row) else None,
                                                           act_key=key + ":again")
                             row = work_flow._work_row(conn, ref)
-                            work.update(work_business._round_view(conn, row))
+                            work.update(work_business.get(conn, actor, work_ref=ref,
+                                                          can_manage=partial(self.core._can_manage_project, conn, actor)))
                         row = self.take_over(conn, actor, row, req.get("scope"), key)
                         version = row["version"]
                         work.update(version=version, state=row["state"], assignee=row["assignee_ref"],

@@ -434,8 +434,8 @@ final class DeskModel: ObservableObject {
     }
     var currentWorkTab: String? { effectiveWorkTab(workTab) }
 
-    /// 组织页点进了哪个子项目；nil = 最外层。
-    @Published var orgProject: String?
+    /// 组织页就地展开了哪些子项目；没展开的只写经理和合计。
+    @Published var openProjects: Set<String> = []
 
     func projectName(_ ref: String) -> String { projects.value?.project(ref)?.displayName ?? ref }
     /// 写全它在谁下面：BOXZ Office › 宣传。

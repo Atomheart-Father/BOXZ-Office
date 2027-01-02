@@ -30,25 +30,29 @@ struct WorkPage: View {
     }
 
     private var page: some View {
-        let nodes = desk.mainWorkInTab.map { NodeFacts(row: $0) }
+        let nodes = desk.mainWorkInTab.map { NodeFacts(row: $0) }, query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return PageScaffold(maxWidth: .infinity) {          // 图用满窗口
-            header
-            if reviewOpen { reviewList.padding(.top, 12) }
+            VStack(alignment: .leading, spacing: 0) {
+                header
+                if let tab = desk.currentWorkTab {
+                    SubProjectTabs(desk: desk, current: tab).padding(.top, 18)
+                    if workVisibility != .none { mainToolbar(nodes, searching: !query.isEmpty).padding(.top, 16) }
+                }
+            }
+            .pageHead(bottom: 8)
+            if reviewOpen { reviewList.padding(.top, 20).padding(.bottom, 20) }
             if let tab = desk.currentWorkTab {
-                ProjectTabs(desk: desk, current: tab).padding(.top, 18)
                 NewWork(desk: desk, project: tab, form: $newWork)
                 if workVisibility == .none {
                     Text(workVisibility.note ?? "").font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.top, 40)
                 } else {
-                    let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-                    mainToolbar(nodes, searching: !query.isEmpty).padding(.top, 16).padding(.bottom, 8)
                     if !query.isEmpty {
-                        WorkSearch(desk: desk, project: tab, query: query, choose: choose).id(tab)
+                        WorkSearch(desk: desk, project: tab, query: query, choose: choose).id(tab).padding(.top, 16)
                     } else { PanelBody(panel: desk.mainWork) { list in
                         if list.items.isEmpty {
                             let message = desk.workPageMode.currentOnly
-                                ? tr("没有未结束的主线 Work", "No open project Work")
-                                : tr("没有可见的主线 Work", "No visible project Work")
+                                ? tr("没有未结束的 Work", "No open Work")
+                                : tr("没有可见的 Work", "No visible Work")
                             Text(message).font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 20)
                         } else {
                             graph(nodes)
@@ -68,16 +72,27 @@ struct WorkPage: View {
         .onGeometryChange(for: CGSize.self) { $0.size } action: { pageSize = $0 }
     }
 
+    /// 比较栏开着、页面变窄时，两个按钮排到项目页签下面。
     private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(Page.work.title).font(Theme.Font.sectionTitle)
-            Spacer()
-            if desk.currentWorkTab != nil, workVisibility == .full { BoxButton(title: tr("新建 Work", "New Work")) { newWork = WorkForm() } }
-            let count = desk.reviews.text { "\($0.total)" }
-            BoxButton(title: tr("待你审核 \(count)", "Awaiting your review · \(count)"), primary: reviewOpen) {
-                reviewOpen.toggle()
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) { tabs; Spacer(minLength: 0); if pageSize.width >= 760 { buttons } }
+            if pageSize.width < 760 { HStack(spacing: 12) { buttons } }
+        }
+    }
+
+    @ViewBuilder private var tabs: some View {
+        Text(Page.work.title).font(Theme.Font.sectionTitle).frame(height: Theme.control).padding(.trailing, 12)
+        FlowLayout(spacing: 22) {
+            ForEach(desk.workTabs, id: \.self) { ref in
+                ProjectTab(title: desk.projectName(ref), on: ref == desk.currentWorkTab.flatMap { (desk.projects.value ?? []).path(to: $0).first?.ref }) { desk.workTab = ref }
             }
         }
+    }
+
+    @ViewBuilder private var buttons: some View {
+        if desk.currentWorkTab != nil, workVisibility == .full { BoxButton(title: tr("新建 Work", "New Work")) { newWork = WorkForm() }.fixedSize() }
+        let count = desk.reviews.text { "\($0.total)" }
+        ReviewButton(title: tr("待你审核 \(count)", "Awaiting your review · \(count)"), waiting: (desk.reviews.value?.total ?? 0) > 0, open: reviewOpen) { reviewOpen.toggle() }.fixedSize()
     }
 
     /// 比较栏开着、窗口又窄时分成两行。
@@ -92,7 +107,7 @@ struct WorkPage: View {
     }
 
     @ViewBuilder private func finding(_ searching: Bool) -> some View {
-        BoxSegments(title: tr("主线 Work 视图", "Project Work view"), selection: $desk.workPageMode,
+        BoxSegments(title: tr("显示哪些 Work", "Which Work to show"), selection: $desk.workPageMode,
                     options: WorkPageMode.allCases.map { ($0, $0.title) })
             .disabled(searching)
         SearchField(prompt: tr("搜索编号或内容", "Search by number or text"), text: $search)
@@ -108,7 +123,7 @@ struct WorkPage: View {
         if !searching, !names.isEmpty || !desk.workModels.isEmpty { modelFilter(names) }
         if !searching, let list = desk.mainWork.value {
             VStack(alignment: .trailing, spacing: 2) {
-                Text(tr("\(list.items.count) 件", "\(list.items.count) items"))
+                Text(tr("\(list.items.count) 件", "\(list.items.count) \(pl(list.items.count, "item"))"))
                 if let note = workVisibility.note { Text(note) }
             }
             .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize()
@@ -142,7 +157,7 @@ struct WorkPage: View {
     // MARK: 图
 
     private func graph(_ all: [NodeFacts]) -> some View {
-        let room = CGSize(width: max(320, pageSize.width - 2 * Theme.pad - 28), height: max(320, pageSize.height - 300))
+        let room = CGSize(width: max(320, pageSize.width - 2 * Theme.pad), height: max(320, pageSize.height - 300))
         let others = elsewhere(all.map(\.row)), all = all + others
         let layout = plan.layout(all.map(\.row), room)
         let open: String? = if case .work(let ref) = desk.drawer { ref } else { nil }
@@ -267,37 +282,39 @@ private struct GraphNode: View {
     var body: some View {
         let w = facts.row
         let open = desk.drawer == .work(w.ref)
+        let tone = w.tone(mine: w.reviewer == "boss")
+        let who = w.state == .submitted && !w.reviewer.isEmpty ? desk.seatName(w.reviewer) : workAssigneeName(w, desk: desk)
         ZStack(alignment: .topTrailing) {
             Button(action: choose) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(w.ref).font(Theme.Font.mark.weight(.semibold)).foregroundStyle(Theme.ink3)
-                    Text(w.objective).font(Theme.Font.f14Bold).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 8) {
-                        Text(w.stateName).foregroundStyle(w.trouble == nil ? Theme.ink2 : Theme.bad).layoutPriority(1)
+                        Text(w.ref).font(Theme.Font.mark.weight(.semibold))
                         if w.recurrence != nil { Image(systemName: "repeat").font(.system(size: 9, weight: .semibold)).accessibilityLabel(Text(tr("重复", "Repeats"))) }
-                        if w.state == .submitted, !w.reviewer.isEmpty {
-                            let reviewer = desk.seatName(w.reviewer)
-                            Text(tr("审核 \(reviewer)", "Review · \(reviewer)")).lineLimit(1)
-                        } else {
-                            Text(workAssigneeName(w, desk: desk)).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
-                        }
-                        if let left = w.stepsLeft {
-                            Text(left).foregroundStyle(Theme.ink).layoutPriority(1)
-                        } else if facts.collaboratorCount > 0 {
-                            Text(tr("协作 \(facts.collaboratorCount)", "Team \(facts.collaboratorCount)"))
-                        }
-                    }.font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(1)
+                        Spacer(minLength: 0)
+                        if tone == .active { Rectangle().fill(Theme.accentOn).frame(width: 9, height: 9).accessibilityHidden(true) }
+                        Text(w.stateName).font(Theme.Font.small.weight(.semibold)).foregroundStyle(tone == .done || tone == .planned ? tone.side : tone.words)
+                        if desk.comparing { Square(filled: picked, tone: Theme.ink) }
+                    }
+                    .foregroundStyle(tone.side)
+                    Text(w.objective).font(tone == .active || tone == .mine ? Theme.Font.head : tone == .done || tone == .planned ? Theme.Font.f(14, 500) : Theme.Font.f14Bold).foregroundStyle(tone == .done || tone == .planned ? tone.side : tone.words).lineLimit(tone == .active || tone == .mine ? 3 : 2).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
+                    Spacer(minLength: 0)
+                    HStack(spacing: 7) {
+                        Text(who).truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        if let left = w.stepsLeft { Text(left).foregroundStyle(tone.words).layoutPriority(1) }
+                        else if facts.collaboratorCount > 0 { Text(tr("协作 \(facts.collaboratorCount)", "Team \(facts.collaboratorCount)")) }
+                    }
+                    .font(Theme.Font.small).foregroundStyle(tone.side).lineLimit(1)
                 }
-                .padding(.horizontal, 11).padding(.vertical, 9)
+                .padding(12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(hover ? Theme.paper2 : Theme.paper, ignoresSafeAreaEdges: [])
-                .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))
-                .overlay { if open { Rectangle().strokeBorder(Theme.red, lineWidth: 3) } else if picked, desk.comparing { Rectangle().strokeBorder(Theme.ink, lineWidth: 2.5) } }
+                .tile(tone)
+                .overlay { if hover { Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair) } }
+                .overlay { if open { Rectangle().strokeBorder(tone == .mine ? Theme.ink : Theme.red, lineWidth: 3) } else if picked, desk.comparing { Rectangle().strokeBorder(Theme.ink, lineWidth: 2.5) } }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).onHover { hover = $0 }.focusRing()
             .accessibilityLabel(Text([w.ref, w.objective, w.stateName, w.stepsLeft].compactMap(\.self).joined(separator: " · "))).accessibilityAddTraits(picked && desk.comparing ? .isSelected : [])
-            if desk.comparing { Square(filled: picked, tone: Theme.ink).padding(9).allowsHitTesting(false) }
         }
         .opacity(dim ? 0.26 : 1)
     }
@@ -329,19 +346,42 @@ private struct ElsewhereNode: View {
 }
 
 // MARK: - 项目页签
+/// 最外层的项目：只有字，选中的压一道细线。
+private struct ProjectTab: View {
+    let title: String, on: Bool
+    let choose: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: choose) {
+            Text(title).font(Theme.Font.rowTitle).tracking(-0.17).lineLimit(1).foregroundStyle(on || hover ? Theme.ink : Theme.ink3)
+                .padding(.bottom, 4).overlay(alignment: .bottom) { if on { Rectangle().fill(Theme.ink).frame(height: 1.5) } }
+                .frame(height: Theme.control).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focusRing().onHover { hover = $0 }.accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
 
-private struct ProjectTabs: View {
+/// 有东西等你审，这个按钮才有颜色。
+private struct ReviewButton: View {
+    let title: String, waiting: Bool, open: Bool
+    let action: () -> Void
+    var body: some View {
+        if waiting && !open {
+            Button(action: action) {
+                Text(title).font(Theme.Font.button).padding(.horizontal, 16).frame(minHeight: Theme.control).tile(.mine).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).focusRing()
+        } else { BoxButton(title: title, primary: open, action: action) }
+    }
+}
+
+
+private struct SubProjectTabs: View {
     @ObservedObject var desk: DeskModel
     let current: String
     var body: some View {
         let all = desk.projects.value ?? [], path = all.path(to: current)
         VStack(alignment: .leading, spacing: 10) {
-            // 窗口窄了就换行，不裁切
-            FlowLayout(spacing: 8) {
-                ForEach(desk.workTabs, id: \.self) { ref in
-                    BoxButton(title: desk.projectName(ref), primary: ref == path.first?.ref ?? current) { desk.workTab = ref }
-                }
-            }
             // 有子项目的，下面多一行；再往下还有，就再多一行。
             ForEach(Array(path.enumerated()), id: \.element.id) { i, p in
                 let below = all.under(p.ref)
@@ -366,8 +406,11 @@ private struct LevelTab: View {
 
     var body: some View {
         Button(action: choose) {
-            Text(title).font(on ? Theme.Font.f14Bold : Theme.Font.f14).foregroundStyle(on || hover ? Theme.ink : Theme.ink2)
-            .padding(.bottom, 4).overlay(alignment: .bottom) { if on { Rectangle().fill(Theme.ink).frame(height: 2) } }
+            HStack(spacing: 6) {
+                if (project.activeWorkCount ?? 0) > 0 { StateSquare(tone: .active).scaleEffect(0.8) }
+                Text(title).font(on ? Theme.Font.f14Bold : Theme.Font.f14).foregroundStyle(on || hover ? Theme.ink : Theme.ink2)
+            }
+            .padding(.bottom, 4).overlay(alignment: .bottom) { if on { Rectangle().fill(Theme.ink).frame(height: 1.5) } }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).focusRing().onHover { hover = $0 }.accessibilityAddTraits(on ? .isSelected : [])
@@ -413,7 +456,7 @@ struct WorkLine: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                WorkMark(state: row.shown)
+                WorkMark(row)
                 Text(row.ref).font(Theme.Font.mono)
                 Text(row.objective).font(Theme.Font.f14).lineLimit(1)
                 Spacer(minLength: 0)

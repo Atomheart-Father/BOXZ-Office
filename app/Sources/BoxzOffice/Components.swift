@@ -98,7 +98,7 @@ struct MailNote: View {
                 .help(tr("邮局叫不醒它，它自己等信。信一直没收，就跟它说一声。", "Office cannot wake it, so it waits for its own mail. If a letter stays unread, ask it to check."))
         } else if binding.paused || binding.quotaBlocked {
             Text(binding.paused ? tr("已暂停收信", "Mail paused") : tr("已暂停收信（额度用完）", "Mail paused (out of quota)"))
-                .font(Theme.Font.small).foregroundStyle(Theme.bad)
+                .font(Theme.Font.small).foregroundStyle(Theme.ink2)
         }
     }
 }
@@ -168,9 +168,9 @@ struct BoxSegments<Value: Hashable>: View {
                 let on = option.value == selection, hover = enabled && hovered == option.value
                 Button { selection = option.value } label: {
                     Text(option.title).font(Theme.Font.small.weight(.bold)).lineLimit(1).padding(.horizontal, 14).frame(minHeight: 30)
-                        .foregroundStyle(on ? Theme.paper : hover ? Theme.ink : Theme.ink2)
-                        .background(on ? Theme.ink : hover ? Theme.paper2 : .clear, ignoresSafeAreaEdges: [])
-                        .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))
+                        .foregroundStyle(on || hover ? Theme.ink : Theme.ink2)
+                        .background(on ? Theme.sheet : hover ? Theme.paper2 : .clear, ignoresSafeAreaEdges: [])
+                        .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).focusRing().onHover { inside in
@@ -187,6 +187,7 @@ struct BoxSegments<Value: Hashable>: View {
 struct SearchField: View {
     let prompt: String
     @Binding var text: String
+    var width: CGFloat = 250
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.ink3)
@@ -196,7 +197,7 @@ struct SearchField: View {
                     .buttonStyle(.plain).foregroundStyle(Theme.ink2).focusRing().help(tr("清除", "Clear")).accessibilityLabel(tr("清除", "Clear"))
             }
         }
-        .padding(.horizontal, 10).frame(minWidth: 150, idealWidth: 250, maxWidth: 250).frame(height: 30)
+        .padding(.horizontal, 10).frame(minWidth: 150, idealWidth: width, maxWidth: width).frame(height: 30)
         .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
     }
 }
@@ -220,25 +221,24 @@ struct WorkRefButton: View {
 struct Stat: View {
     let value: String
     let label: String
+    var tone: Tone? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(value).font(Theme.Font.stat).tracking(Theme.Track.stat).foregroundStyle(Theme.ink)
-            Text(label).font(Theme.Font.small).foregroundStyle(Theme.ink3)
+            Text(value).font(Theme.Font.stat).tracking(Theme.Track.stat).foregroundStyle(value == "0" ? Theme.ink3 : Theme.ink)
+            HStack(spacing: 6) {
+                if let tone { StateSquare(tone: tone) }
+                Text(label).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+            }
         }
         .fixedSize()
     }
 }
 
-/// Work 状态标记：方框里的数字表示状态。
+/// Work 状态标记：和图上同一套颜色和方块。
 struct WorkMark: View {
-    let state: WorkState
-    var body: some View {
-        Text(state.number).font(Theme.Font.mark).frame(width: 21, height: 17)
-            .foregroundStyle(state == .done || state == .cancelled ? Theme.ink3 : Theme.ink)
-            .overlay(Rectangle().strokeBorder(border, lineWidth: Theme.Line.hair))
-            .opacity(state == .cancelled ? 0.55 : 1)
-    }
-    private var border: Color { state == .submitted ? Theme.red : (state == .active ? Theme.ink : Theme.ink3) }
+    let tone: Tone
+    init(_ row: WorkRow) { tone = row.tone(mine: row.reviewer == "boss") }
+    var body: some View { StateSquare(tone: tone).frame(width: 15, height: 17, alignment: .leading) }
 }
 
 // MARK: - 页面外壳（五页共用）
@@ -248,11 +248,14 @@ struct PageScaffold<Content: View>: View {
     var maxWidth = Theme.maxContent
     @ViewBuilder let content: Content
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 0) { content }
-                .padding(.horizontal, Theme.pad).padding(.top, Theme.blockTop).padding(.bottom, Theme.blockBottom)
-                .frame(maxWidth: maxWidth, alignment: .leading)
-                .frame(maxWidth: .infinity)
+        ScrollViewReader { scroll in
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) { content }
+                    .padding(.horizontal, Theme.pad).padding(.top, Theme.blockTop).padding(.bottom, Theme.blockBottom)
+                    .frame(maxWidth: maxWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+            }
+            .environment(\.foldScroll, scroll)
         }
     }
 }
@@ -275,6 +278,7 @@ struct PageTitle<Stats: View>: View {
             Spacer()
             stats.padding(.bottom, 4)
         }
+        .pageHead()
     }
 }
 

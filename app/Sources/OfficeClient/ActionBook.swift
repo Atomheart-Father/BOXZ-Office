@@ -66,7 +66,7 @@ public enum Intent: Equatable, Sendable, Codable {
         case .answerStop: true                             // 附言可以不写，但给框
         case .cancelWork: true                             // 原因可以不写，但给框
         case .reply: true
-        case .review(_, _, let d): d == .return            // 退回必须写理由
+        case .review: true                                 // 退回必须写理由；通过也可以交代一句，承办人会收到
         }
     }
     public var textRequired: Bool {

@@ -8,7 +8,11 @@ import OfficeClient
     func layout(_ rows: [WorkRow], _ view: CGSize) -> GraphLayout {
         if rows == self.rows, view == self.view { return last }
         let refs = rows.map(\.ref), links = Dictionary(uniqueKeysWithValues: rows.map { ($0.ref, ($0.summary?.relations ?? []).map(\.asSource)) })
-        last = GraphLayout(graph: WorkGraph(refs: refs, relations: links), refs: refs, view: view)
+        let tall = Dictionary(uniqueKeysWithValues: rows.map { r in
+            let tone = r.tone(mine: r.reviewer == "boss")
+            return (r.ref, tone == .active || tone == .mine ? CGFloat(140) : 108)
+        })
+        last = GraphLayout(graph: WorkGraph(refs: refs, relations: links), refs: refs, view: view, tall: tall)
         (self.rows, self.view) = (rows, view)
         return last
     }
@@ -23,9 +27,10 @@ private extension WorkRelation {
 /// 线永远不压节点和字。所有块共用一张列格：从高到矮，每块放到能放得最高的地方，矮的填进高的旁边；没有关系的 Work 最后一件件填空。
 /// 坐标按原大小算，缩放由 `WorkMap` 做。
 struct GraphLayout {
-    static let nodeW: CGFloat = 216, nodeH: CGFloat = 94
-    static let colGap: CGFloat = 64, rowGap: CGFloat = 26, blockGap: CGFloat = 40
-    private static let trunkH: CGFloat = 32, laneStart: CGFloat = 16, laneEnd: CGFloat = 16
+    static let nodeW: CGFloat = 250, nodeH: CGFloat = 108
+    static let step: CGFloat = 28                             // 单双列错开这么多，单数列压到页首里
+    static let colGap: CGFloat = 31, rowGap: CGFloat = 12, blockGap: CGFloat = 40
+    private static let trunkH: CGFloat = 32, laneStart: CGFloat = 15, laneEnd: CGFloat = 15
 
     struct Route { let edge: WorkEdge; let points: [CGPoint] }
 
@@ -36,19 +41,19 @@ struct GraphLayout {
     let view: CGSize
 
     /// `refs` 的先后就是没有关系的那一片的先后。`view` 只用来定一排放多宽，让整张图的形状接近窗口。
-    init(graph: WorkGraph, refs: [String], view: CGSize) {
+    init(graph: WorkGraph, refs: [String], view: CGSize, tall: [String: CGFloat] = [:]) {
         self.view = view
-        var blocks = Self.components(graph).map { Block(layers: $0.layers, edges: $0.edges) }
+        var blocks = Self.components(graph).map { Block(layers: $0.layers, edges: $0.edges, tall: tall) }
         blocks.sort { ($0.heights.max()!, $0.heights.count) > ($1.heights.max()!, $1.heights.count) }
         let linked = Set(graph.layers.joined())
-        blocks += refs.filter { !linked.contains($0) }.map { Block(layers: [[$0]], edges: []) }
+        blocks += refs.filter { !linked.contains($0) }.map { Block(layers: [[$0]], edges: [], tall: tall) }
         guard !blocks.isEmpty else { return }
 
         let pitch = Self.nodeW + Self.colGap
         let area = blocks.reduce(0) { $0 + $1.heights.reduce(0) { $0 + $1 + Self.rowGap } } * pitch
         let shape = view.height > 0 ? view.width / view.height : 2
         let columns = max(Int((view.width + Self.colGap) / pitch), blocks.map(\.heights.count).max()!, Int(((area * shape).squareRoot() / pitch).rounded(.up)), 1)
-        var bottom = [CGFloat](repeating: 0, count: columns)                     // 每列已经排到哪
+        var bottom = (0..<columns).map { $0 % 2 == 0 ? CGFloat(0) : Self.step }                     // 每列已经排到哪
         for block in blocks {
             let n = block.heights.count
             let tops = (0...(columns - n)).map { c in (c, bottom[c..<(c + n)].max()!) }
@@ -105,18 +110,20 @@ struct GraphLayout {
         private(set) var routes: [Route] = []
         private(set) var heights: [CGFloat] = []          // 每列多高
 
-        init(layers: [[String]], edges: [WorkEdge]) {
+        init(layers: [[String]], edges: [WorkEdge], tall: [String: CGFloat]) {
             let layerOf = Dictionary(uniqueKeysWithValues: layers.enumerated().flatMap { i, c in c.map { ($0, i) } })
 
             // 隔着列的线都走顶上同一根主干：来源在自己右边上去，到了目标左边下来。只有主干要过的块才让出这一条。
             let long = edges.filter { layerOf[$0.to]! > layerOf[$0.from]! + 1 }
             let top = long.isEmpty ? 0 : GraphLayout.trunkH, trunk = GraphLayout.trunkH / 4
             for (l, column) in layers.enumerated() {
-                for (i, ref) in column.enumerated() {
-                    nodes[ref] = CGRect(x: CGFloat(l) * (GraphLayout.nodeW + GraphLayout.colGap), y: top + CGFloat(i) * (GraphLayout.nodeH + GraphLayout.rowGap),
-                                        width: GraphLayout.nodeW, height: GraphLayout.nodeH)
+                var y = top
+                for ref in column {
+                    let h = tall[ref] ?? GraphLayout.nodeH
+                    nodes[ref] = CGRect(x: CGFloat(l) * (GraphLayout.nodeW + GraphLayout.colGap), y: y, width: GraphLayout.nodeW, height: h)
+                    y += h + GraphLayout.rowGap
                 }
-                heights.append(top + CGFloat(column.count) * (GraphLayout.nodeH + GraphLayout.rowGap) - GraphLayout.rowGap)
+                heights.append(y - GraphLayout.rowGap)
             }
 
             // 每个空隙里的竖线：一个来源分几路就共用一根，几个来源去同一件也共用一根。

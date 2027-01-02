@@ -5,6 +5,7 @@ import OfficeClient
 /// 每个已登记的原生会话一张卡，按宿主分组。
 struct HarnessPage: View {
     @ObservedObject var desk: DeskModel
+    @State private var spareOpen: Set<String> = []
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -12,13 +13,12 @@ struct HarnessPage: View {
                 PageTitle(title: Page.host.title) { stats }
                 PanelBody(panel: desk.hosts) { page in
                     let groups = groupedByHost(page.threads, harness: \.harness)
-                    VStack(alignment: .leading, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 0) {
                         if groups.isEmpty {
                             Text(tr("暂无会话", "No sessions")).font(Theme.Font.body).foregroundStyle(Theme.ink3)
                         }
-                        ForEach(groups, id: \.name) { g in section(g) }
+                        ForEach(Array(groups.enumerated()), id: \.element.name) { i, g in section(g, i) }
                     }
-                    .padding(.top, 24)
                 }
                 ReadAt(desk: desk).padding(.top, 40)
             }
@@ -40,21 +40,52 @@ struct HarnessPage: View {
 
     // MARK: 分组
 
-    private func section(_ g: HostGroup<HostThread>) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Rule(color: Theme.ink)
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(g.name).font(Theme.Font.sectionTitle).tracking(Theme.Track.blockTitle)
-                Text(tr("\(g.items.count) 个会话", "\(g.items.count) \(pl(g.items.count, "session"))")).font(Theme.Font.small).foregroundStyle(Theme.ink3)
-                Spacer(minLength: 0)
-                BoxButton(title: tr("全部下线", "Take all offline")) {
-                    desk.askOffline(title: tr("全部下线 · ", "Take all offline · ") + g.name, bindings: g.items.flatMap(\.bindings))
+    private func section(_ g: HostGroup<HostThread>, _ order: Int) -> some View {
+        HStack(alignment: .top, spacing: 24) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(g.name).font(Theme.Font.sectionTitle).tracking(Theme.Track.blockTitle).lineLimit(2)
+                HStack(spacing: 14) {
+                    Text(tr("\(g.items.count) 个会话", "\(g.items.count) \(pl(g.items.count, "session"))")).foregroundStyle(Theme.ink2)
+                    LineButton(tr("全部下线", "Take all offline")) {
+                        desk.askOffline(title: tr("全部下线 · ", "Take all offline · ") + g.name, bindings: g.items.flatMap(\.bindings))
+                    }
                 }
+                .font(Theme.Font.small)
             }
-            .padding(.top, 12).padding(.bottom, 12)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 310), spacing: 12, alignment: .topLeading)], alignment: .leading, spacing: 10) {
-                ForEach(g.items) { BindingCard(desk: desk, thread: $0) }
+            .padding(.top, 8).frame(width: 236, alignment: .leading)
+            sessions(g, on: order % 2 == 1 ? Theme.field : Theme.paper)
+        }
+        .padding(.vertical, 24).frame(maxWidth: .infinity, alignment: .leading)
+        .band(order % 2 == 1 ? Theme.field : Theme.paper)
+    }
+
+    /// 管事的会话先摆，一个一块；干活的一个一行；没有岗位的收成一行，点开再看。
+    private func sessions(_ g: HostGroup<HostThread>, on ground: Color) -> some View {
+        let lead = g.items.filter { $0.positionAddresses.contains { desk.rank($0) != nil } }
+        let staff = g.items.filter { !$0.positionAddresses.isEmpty && !$0.positionAddresses.contains { desk.rank($0) != nil } }
+        let spare = g.items.filter { $0.positionAddresses.isEmpty }
+        let focused = spare.contains { $0.bindings.contains { $0.bindingID == desk.focusBinding } }
+        let open = spareOpen.contains(g.name) || focused
+        return VStack(alignment: .leading, spacing: 8) {
+            if !lead.isEmpty { grid(lead, .lead) }
+            if !staff.isEmpty { grid(staff, .staff) }
+            if !spare.isEmpty {
+                FoldGroup(open: open, paper: ground) { if open { spareOpen.remove(g.name); if focused { desk.focusBinding = nil } } else { spareOpen.insert(g.name) } } head: { fold in
+                    FoldRow(open: open, toggle: fold) {
+                        Text(tr("未分配的会话", "Unassigned sessions")).font(Theme.Font.small.weight(.semibold))
+                        Text("\(spare.count)").font(Theme.Font.count)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(Theme.ink2)
+                } rows: { grid(spare, .spare).padding(.top, 8) }
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func grid(_ items: [HostThread], _ kind: BindingCard.Kind) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 8, alignment: .topLeading)], alignment: .leading, spacing: kind == .staff ? 0 : 8) {
+            ForEach(items) { BindingCard(desk: desk, thread: $0, kind: kind) }
         }
     }
 }
@@ -152,15 +183,17 @@ private extension HostThread {
 
 /// 单个会话可有多个可独立收信的地址。
 private struct BindingCard: View {
+    enum Kind { case lead, staff, spare }
     @ObservedObject var desk: DeskModel
     let thread: HostThread
+    let kind: Kind
 
     var body: some View {
         let binding = thread.primary
         let focused = thread.bindings.contains { $0.bindingID == desk.focusBinding }
         let roles = thread.positionAddresses
         let personal = Set(thread.bindings.filter { $0.position == nil }.map(\.mailbox)).sorted()
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 if roles.isEmpty {
                     let label = tr("未分配", "Unassigned")
@@ -185,10 +218,16 @@ private struct BindingCard: View {
             Spacer(minLength: 0)
             SessionMenu(desk: desk, thread: thread, shown: roles.isEmpty ? personal : roles)
         }
-        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(Rectangle().strokeBorder(focused ? Theme.ink : Theme.wire,
-                                          lineWidth: focused ? 2 : Theme.Line.hair).allowsHitTesting(false))
+        .padding(.vertical, kind == .lead ? 12 : 9).padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: kind == .lead ? 82 : 42, alignment: .topLeading)
+        .modifier(Ground(tone: kind == .lead ? (roles.contains(where: desk.isWorking) ? .active : .done) : nil))
+        .contentShape(Rectangle()).onTapGesture { desk.openSeat(roles.first ?? binding.mailbox) }
+        .overlay(Rectangle().strokeBorder(focused ? Theme.ink : .clear, lineWidth: 2).allowsHitTesting(false))
         .id(thread.id)
+    }
+
+    private struct Ground: ViewModifier {
+        let tone: Tone?
+        @ViewBuilder func body(content: Content) -> some View { if let tone { content.tile(tone) } else { content } }
     }
 
     private var outdatedText: String {
@@ -206,14 +245,30 @@ private struct BindingCard: View {
         let details = sessionID.map { $0 + "\n" + delivery } ?? delivery
         return Button { desk.openSeat(address, mail: mail) } label: {
             VStack(alignment: .leading, spacing: 2) {
-                Text(label).font(secondary ? Theme.Font.small.weight(.semibold) : Theme.Font.rowTitle)
-                    .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
-                Text(pendingDeliveryText(desk.deliveryPending(address)))
-                    .font(Theme.Font.small).foregroundStyle(Theme.ink3)
+                HStack(spacing: 8) {
+                    Text(label).font(secondary ? Theme.Font.small.weight(.semibold) : kind == .lead ? Theme.Font.rowTitle : Theme.Font.button)
+                        .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
+                    if !secondary, let rank = desk.rank(address) { Text(rank).font(Theme.Font.small).foregroundStyle(Theme.ink2).fixedSize() }
+                    if !secondary, desk.isWorking(address) { Rectangle().fill(kind == .lead ? Theme.accentOn : Theme.accentFlat).frame(width: 10, height: 10).accessibilityHidden(true) }
+                }
+                let pending = desk.deliveryPending(address)
+                if pending != 0 { Text(pendingDeliveryText(pending)).font(Theme.Font.small).foregroundStyle(Theme.ink2) }
             }
             .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }
         .buttonStyle(.plain).focusRing()
         .help(details)
+    }
+}
+
+extension DeskModel {
+    /// 这个岗位手上有进行中的 Work。
+    func isWorking(_ address: String) -> Bool {
+        (projects.value ?? []).contains { p in ProjectSeats.entries(p).contains { $0.party.to == address && ($0.party.activeWorkCount ?? 0) > 0 } }
+    }
+    /// 管事的：某个项目的经理，或邮局管理员。别的岗位是 nil。
+    func rank(_ address: String) -> String? {
+        if address == adminApproval.value?.studioAddress { return tr("管理员", "Admin") }
+        return (projects.value ?? []).contains { $0.managers.contains { $0.to == address } } ? tr("经理", "Manager") : nil
     }
 }

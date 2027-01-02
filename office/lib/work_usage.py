@@ -271,6 +271,14 @@ class UsageOperations:
             windows = self._release_windows(conn, latest, sorted(members))
         return {"ok": True, "project_ref": project_ref, "latest": latest, "releases": releases, "windows": windows}
 
+    @staticmethod
+    def _harness(binding_id, ref):
+        """Which host a session runs in, by its name; None if Office cannot tell."""
+        name = binding_id.removesuffix("-" + ref) if ref else ""
+        if ref and Path(ref).is_absolute() and Path(ref).suffix == ".jsonl":
+            return "pi"
+        return name if name != binding_id and (checks_own_mail(ref) or name in HOSTS) else None
+
     def _release_windows(self, conn, latest=None, members=None, *, operator=False):
         members = json.dumps(members) if members is not None else None
         windows, quota_by_session, processes = [], {}, {}
@@ -288,10 +296,7 @@ class UsageOperations:
             if operator:
                 ref = row["host_session_ref"]
                 own_mail = checks_own_mail(ref)
-                name = row["binding_id"].removesuffix("-" + ref) if ref else ""
-                harness = name if name != row["binding_id"] and (own_mail or name in HOSTS) else None
-                if ref and Path(ref).is_absolute() and Path(ref).suffix == ".jsonl":
-                    harness = "pi"
+                harness = self._harness(row["binding_id"], ref)
                 position = "@" + row["actor"] if self._is_position_address(conn, row["actor"]) else None
                 if ref and ref not in quota_by_session:
                     quota_by_session[ref] = quota_state(conn, row["binding_id"], row["generation"])

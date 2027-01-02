@@ -84,7 +84,7 @@ class HandoverOperations:
                                  reason_code="holder_target_is_position")
         if not self._is_registered_principal(ref, conn):
             raise self.CoreError("not_found", f"交接目标 {ref!r} 不是已登记主体", en=f"Handover target {ref!r} is not a registered principal",
-                                 reason_code="unknown_person")
+                                 reason_code="unknown_person", no_such=ref)
         rows = conn.execute(
             "SELECT DISTINCT host_session_ref FROM bindings WHERE actor=? AND state='active'"
             " AND revoked_at IS NULL AND host_session_ref IS NOT NULL AND host_session_ref<>''"
@@ -753,7 +753,7 @@ class HandoverOperations:
             return
         if kind == "retire":
             if not self._position_exists(conn, position):
-                raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field="position")
+                raise self._no_position(position)
             return
         if kind == "deactivate":
             if self._is_position_address(conn, target) or not self._is_registered_principal(target, conn):

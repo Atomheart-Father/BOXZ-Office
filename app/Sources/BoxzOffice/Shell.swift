@@ -58,8 +58,7 @@ struct TopBar: View {
         }
         .padding(.leading, Theme.pad + 44).padding(.trailing, Theme.pad)   // 左边让出红绿灯（隐藏标题栏）
         .frame(height: Theme.barHeight)
-        .background(Theme.paper)
-        .overlay(alignment: .bottom) { Rule(color: Theme.ink) }
+        .background(Theme.field)
     }
 
     private func bar(subtitle: Bool, mark: Bool, refresh: Bool) -> some View {
@@ -90,14 +89,13 @@ private struct Tab: View {
     var body: some View {
         let on = desk.page == page
         Button {
-            if desk.page == page { desk.orgProject = nil }          // 已经在这一页，再点一次回到最外层
             desk.page = page
         } label: {
             Text(page.title).font(Theme.Font.tab).lineLimit(1).fixedSize()
                 .padding(.horizontal, 12).frame(maxHeight: .infinity)
                 .foregroundStyle(on || hover ? Theme.ink : Theme.ink3)
                 .overlay(alignment: .bottom) {
-                    if on { Rectangle().fill(Theme.ink).frame(height: 3).padding(.horizontal, 14).offset(y: 1) }
+                    if on { Rectangle().fill(Theme.ink).frame(height: 1.5).padding(.horizontal, 12) }
                 }
                 .contentShape(Rectangle())
         }

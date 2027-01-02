@@ -9,15 +9,32 @@ enum Theme {
     static let paper2 = dyn(0xE2E1DC, 0x1D1D1B)
     static let ink = dyn(0x141414, 0xEDECE7)
     static let ink2 = dyn(0x46453F, 0xBDBBB4)
-    static let ink3 = dyn(0x686660, 0x8F8D86)         // 亮色下不放在 paper2 上（4.38:1，不够 4.5）；paper2 上用 ink2
+    static let ink3 = dyn(0x62605A, 0x8F8D86)         // 纸、页首、亮纸、表头上都够 4.5:1；灰块和深色块上用 ink2
     static let wire = dyn(0x9A9891, 0x56554F)
     static let rule = dyn(0x141414, 0xEDECE7, alpha: 0.14, darkAlpha: 0.13)
-    static let red = dyn(0xD5381A, 0xF0502E)          // 唯一强调色：只表示"有信在等你 / 等你审"；亮色下只做底或描边，不做小字
+    static let red = dyn(0xC94E22, 0xE06A3C)          // 唯一强调色：只表示"有信在等你 / 等你审"；亮色下只做底或描边，不做小字
     static let onRed = dyn(0xFFFFFF, 0x131312)
     static let bad = dyn(0xB3261E, 0xFF8A7A)
     static let keyOn = dyn(0x141414, 0xEDECE7)        // 黑色实心块：选中态、重音
     static let onKey = dyn(0xECEBE7, 0x131312)        // 实心块上的字
     static let scrim = dyn(0x141414, 0x000000, alpha: 0.42, darkAlpha: 0.6)
+
+    // MARK: 底色分三层：页首、纸、纸上的块。在做的用唯一一个颜色；红色只表示“等你处理”
+    /// 点缀色：只点在“进行中”的数字和小方块上。黑块上用 on，纸上用 flat
+    static let accentFlat = dyn(0xC94E22, 0xE06A3C), accentOn = dyn(0xE06A3C, 0xE06A3C)
+    private static func two(_ c: (UInt32, UInt32)) -> Color { dyn(c.0, c.1) }
+    static let field = dyn(0xDEDCD7, 0x1C1C1A)        // 页首：比纸深一层
+    static let go = dyn(0x141414, 0x373630)           // 进行中：黑块
+    static let wait = dyn(0xCECCC6, 0x2A2926)         // 等待中：灰块
+    static let onGo = dyn(0xF6F5F0, 0xEDECE7)
+    static let mine = dyn(0xC94E22, 0xB8461F)         // 等你处理
+    static let onMine = Color.white                   // 橙块上的字一律纯白，米白不够 4.5:1
+    static let sheet = dyn(0xF8F7F3, 0x242422)        // 比底色亮一层的纸
+
+    /// 占比块：最大的是黑，越小越浅。
+    static func step(_ i: Int) -> Color { two(greys[min(i, greys.count - 1)]) }
+    private static let greys: [(UInt32, UInt32)] = [(0x141414, 0x5A584F), (0x45443F, 0x4A4942), (0x6B6962, 0x3F3E38), (0x96948C, 0x363530), (0xB1AFA7, 0x2F2E2A), (0xC6C4BC, 0x292825), (0xD5D3CC, 0x242321)]
+    static func stepIsDark(_ i: Int, _ scheme: ColorScheme) -> Bool { scheme == .dark || i < 3 }
 
     // MARK: 字号（pt = px）。Instrument Sans 可变字体，宽度轴只在数字上用（B §2.1）
     enum Font {
@@ -25,6 +42,8 @@ enum Theme {
             Fonts.instrument(size, weight: weight, width: width)
         }
         static let viewTitle = f(68, 700)
+        static let load = f(30, 700, 82).monospacedDigit()   // 岗位手上几件
+        static let loadSmall = f(21, 700, 84).monospacedDigit()
         static let sectionNum = f(76, 700, 75)
         static let blockTitle = f(22, 700)
         static let sectionTitle = f(28, 700)

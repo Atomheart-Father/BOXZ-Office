@@ -1,6 +1,7 @@
 import hashlib
 import json
 import time
+from difflib import SequenceMatcher
 
 import position_knowledge
 import work_business
@@ -8,7 +9,7 @@ import work_result
 import work_runnable
 from delivery import coord
 from delivery.selection import delivery_projection
-from lib import project_documents
+from lib import project_documents, shared_tools
 from lib.fields import FILLED, INTEGER, fields, optional
 from storage import PROJECT_ARCHIVE_PREFIX, read_workspace_map
 
@@ -20,12 +21,46 @@ def archived_recipients(conn, boxes):
         "SELECT box FROM box_archive WHERE box IN (%s) ORDER BY box" % ",".join("?" * len(boxes)), tuple(boxes))]
 
 
+def _letters(name):
+    return "".join(filter(str.isalnum, name.casefold()))
+
+
+def _likeness(said, known):
+    shorter = min(len(said), len(known))
+    return 1 if said == known else 0.9 if shorter > 1 and (said in known or known in said) else SequenceMatcher(None, said, known).ratio()
+
+
 class PositionOperations:
     _archived_recipients = staticmethod(archived_recipients)
 
     def _position_exists(self, conn, position):
         """A position is usable until its mailbox is archived."""
         return self._is_position_address(conn, position) and not archived_recipients(conn, (position,))
+
+    def _no_position(self, position, field="position"):
+        return self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field=field, no_such=position)
+
+    def _close_names(self, conn, actor, name, limit=3):
+        """Positions this person may know of whose address or title looks like the name they gave, likeliest first."""
+        said = _letters(name)
+        if len(said) < 2:
+            return []
+        mine, found = shared_tools._projects(conn, actor), []
+        for row in conn.execute("SELECT position, name, project_ref FROM position_holders WHERE NOT EXISTS(SELECT 1 FROM box_archive"
+                                " WHERE box=position) AND NOT EXISTS(SELECT 1 FROM meta WHERE k=?||project_ref)", (PROJECT_ARCHIVE_PREFIX,)):
+            project = row["project_ref"]
+            likeness = max(_likeness(said, _letters(known)) for known in (row["position"], row["name"] or ""))
+            if likeness >= 0.7 and (project is None or self._sees_project(conn, actor, project)):
+                found.append((-likeness, project not in mine, row["position"]))
+        return ["@" + position for *_, position in sorted(found)[:limit]]
+
+    def _name_close_ones(self, actor, refusal):
+        """A name nobody is registered under is usually one written slightly wrong: say which ones look like it."""
+        if name := refusal.detail.pop("no_such", None):
+            with self._txn(read_only=True) as conn:
+                close = self._close_names(conn, actor, name)
+            if close:
+                refusal.say_more("。相近的有：" + "、".join(close), ". Close to it: " + ", ".join(close))
 
     def _position_spec(self, conn, position):
         """岗位职责和汇报线以登记的岗位事实为准。"""
@@ -132,7 +167,7 @@ class PositionOperations:
         with self._txn() as conn:
             def act():
                 if not self._position_exists(conn, position):
-                    raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field="position")
+                    raise self._no_position(position)
                 project = self._position_management_project(conn, position)
                 if project is None or not self._can_manage_project(conn, actor, project):
                     self._refuse_position(position, project)
@@ -153,7 +188,7 @@ class PositionOperations:
     def _position_retire_apply(self, conn, actor, position, cancel_work, act_key, now_ts):
         """先处理未完成的承办和审核，再在原事务内撤权、撤绑定、归档岗位邮箱。"""
         if not self._position_exists(conn, position):
-            raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field="position")
+            raise self._no_position(position)
         now, up = self._now(now_ts), self._position_spec(conn, position).get("reports_to")
         duties = conn.execute("SELECT work_ref, assignee_ref, state FROM work WHERE state IN ('Planned','Active','Submitted')"
                               " AND (assignee_ref=? OR reviewer_ref=?) ORDER BY work_ref", (position, position)).fetchall()
@@ -205,7 +240,7 @@ class PositionOperations:
         if type(manager) is not bool:
             raise self.CoreError("invalid_request", "manager 必须是布尔值", en="manager must be a boolean", field="manager")
         if not self._position_exists(conn, position):
-            raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position, field="target")
+            raise self._no_position(position, "target")
         project = self._position_project(conn, position)
         if project is None or position in self._governance_positions():
             self._refuse_manager()
@@ -339,6 +374,16 @@ class PositionOperations:
                 if facts["work_ref"] not in pending_delegated:
                     coord.notify_delegated(self, conn, None, facts, now_ts=now_ts, handover=generation)
 
+    #: What to look up for the sessions that hold no position, so a manager can appoint one.
+    NO_POSITION = frozenset({"no position", "未任职", "没有岗位"})
+
+    def _without_position(self, conn):
+        return [{"kind": "person", "to": row["actor"], "host": self._harness(row["binding_id"], row["host_session_ref"]),
+                 "joined_at": row["installed_at"]} for row in conn.execute(
+            "SELECT actor, binding_id, host_session_ref, installed_at FROM bindings WHERE state='active' AND revoked_at IS NULL"
+            " AND host_session_ref IS NOT NULL AND actor IS NOT ? AND actor NOT IN (SELECT holder FROM position_holders WHERE holder IS NOT NULL)"
+            " ORDER BY installed_at DESC", (self._request_user(),)) if not self._is_position_address(conn, row["actor"])]
+
     @fields(query=optional(FILLED), project_ref=optional(FILLED))
     def office_lookup(self, actor, *, query=None, project_ref=None, roster=False, now_ts=None):
         """Model and UI contact projection. Mail still acts on the registered address in to."""
@@ -361,6 +406,8 @@ class PositionOperations:
                 (json.dumps(matching_positions),))} if matching_positions else set()
             managed = self._managed_project_refs(conn, actor)
             projects, matches = [], []
+            if query in self.NO_POSITION and not project_search:
+                return {"ok": True, "projects": [], "matches": self._without_position(conn)}
             folders = list(self._resource_workspaces(conn)) if roster and actor == operator else ()
             mapping = read_workspace_map(self.home, conn) if folders else {}
             for project in conn.execute(
@@ -475,6 +522,8 @@ class PositionOperations:
                     contact = self._directory_contact(conn, row["actor"])
                     if contact and contact["kind"] == "person":
                         matches.append(contact)
+            if query and not projects and not matches and (close := self._close_names(conn, actor, query)):
+                result["close_names"] = close
             if operator:
                 result["office_operator"] = self._directory_contact(conn, operator)
             return result
@@ -523,8 +572,7 @@ class PositionOperations:
     def _knowledge_gate(self, conn, actor, position, now_ts):
         position = self._profile_position(position)
         if not self._position_exists(conn, position):
-            raise self.CoreError("not_found", "没有岗位 %r" % position, en="There is no position %r" % position,
-                                 field="position")
+            raise self._no_position(position)
         if not self._position_edit_access(conn, actor, position)[0]:
             raise self.CoreError("forbidden", "无权读写 %r 的岗位经验" % position,
                                  en="You cannot read or edit the knowledge of %r" % position,

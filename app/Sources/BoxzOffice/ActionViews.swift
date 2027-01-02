@@ -92,6 +92,7 @@ struct ActionBox: View {
         if a.intent.needsText {
             let placeholder = switch a.intent {
             case .positionDuties: tr("每行一条职责", "One duty per line")
+            case .review(_, _, .accept): tr("意见（选填）", "Comment (optional)")
             case .review: tr("退回原因（必填）", "Reason for returning (required)")
             case .decide, .cancelWork: tr("原因（选填）", "Reason (optional)")
             case .answerStop: tr("附言（选填）", "Note (optional)")

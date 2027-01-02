@@ -4,6 +4,8 @@ import OfficeClient
 /// 共享工具的清单，和还没写完的改动。
 @MainActor final class SharedToolsModel: ObservableObject {
     private unowned let desk: DeskModel
+    /// 在列表里展开说明的那一个。
+    @Published var opened: String?
     @Published private(set) var list: Panel<SharedToolList> = .loading
     @Published private(set) var error: String?
     @Published private(set) var notice: String?
@@ -125,35 +127,31 @@ import OfficeClient
     }
 }
 
-private enum Column {
-    static let maintainer: CGFloat = 190, used: CGFloat = 110, toggle: CGFloat = 110
-}
-
-/// 资源页的第三种：一行一个工具。
+/// 资源页的第三种：一行一个工具，和 Skill 一样的两块。
 struct SharedToolTable: View {
     @ObservedObject var desk: DeskModel
     @ObservedObject var model: SharedToolsModel
     let query: String
+    let grid: ListGrid
 
     var body: some View {
         PanelBody(panel: model.list) { list in
-            let rows = list.items.filter { $0.matches(query) }
+            let rows = list.items.filter { $0.matches(query) }.sorted { ($0.used.at ?? 0) > ($1.used.at ?? 0) }
             if rows.isEmpty {
                 Text(list.items.isEmpty ? tr("暂无共享工具。会话把脚本、本地服务或 MCP 工具登记给大家用后，会显示在这里。",
                                              "No shared tools yet. Scripts, local services and MCP tools that sessions register for each other appear here.")
                      : tr("无匹配结果", "No matches"))
                     .font(Theme.Font.body).foregroundStyle(Theme.ink3).padding(.vertical, 20)
             } else {
-                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
-                    Section { ForEach(rows) { SharedToolLine(desk: desk, model: model, tool: $0) } } header: {
-                        HStack(alignment: .bottom, spacing: 0) {
-                            Text(tr("名称", "Name")).frame(maxWidth: .infinity, alignment: .leading)
-                            Text(tr("维护人", "Maintainer")).frame(width: Column.maintainer, alignment: .leading)
-                            Text(tr("最近使用", "Last used")).frame(width: Column.used, alignment: .leading)
-                            Text(tr("启用", "Enabled")).frame(width: Column.toggle, alignment: .trailing)
-                        }
-                        .font(Theme.Font.sub.weight(.semibold)).foregroundStyle(Theme.ink2).padding(.top, 10).padding(.bottom, 8).tableHead()
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 0) {
+                        Color.clear.frame(width: grid.name + ListGrid.lead, height: 1)
+                        Text(tr("维护人", "Maintainer")).frame(maxWidth: .infinity, alignment: .leading)
+                        Text(tr("服务", "Service")).frame(maxWidth: .infinity, alignment: .leading)
+                        Color.clear.frame(width: ListGrid.toggle, height: 1)
                     }
+                    .font(Theme.Font.small).foregroundStyle(Theme.ink2).padding(.bottom, 10)
+                    ForEach(rows) { SharedToolLine(desk: desk, model: model, tool: $0, grid: grid) }
                 }
             }
         }
@@ -164,34 +162,32 @@ private struct SharedToolLine: View {
     @ObservedObject var desk: DeskModel
     @ObservedObject var model: SharedToolsModel
     let tool: SharedTool
-    @State private var hover = false
+    let grid: ListGrid
 
     var body: some View {
-        HStack(spacing: 0) {
-            Button { desk.drawer = .sharedTool(tool.name) } label: {
-                HStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text(tool.name).font(Theme.Font.bodyBold).lineLimit(1)
-                            if tool.used.error != nil { Chip(text: tr("上次出错", "Last run failed")) }
-                            if let offIn { Chip(text: offIn) }
-                            if let service = tool.service, service.state != .down { Chip(text: serviceWords(service, short: true)) }
-                        }
-                        Text(tool.description).font(Theme.Font.small).foregroundStyle(Theme.ink3).lineLimit(1)
-                    }
-                    .padding(.trailing, 20).frame(maxWidth: .infinity, alignment: .leading)
-                    Text(keeperWords(tool)).lineLimit(1).truncationMode(.middle).padding(.trailing, 12).frame(width: Column.maintainer, alignment: .leading)
-                    Text(tool.used.at.map { lastOpened($0) } ?? "—").frame(width: Column.used, alignment: .leading)
-                }
-                .font(Theme.Font.small).foregroundStyle(Theme.ink2).frame(minHeight: 54).contentShape(Rectangle())
+        ListRow(tone: model.isOn(tool) ? useTone(tool.used.at) : .planned, open: model.opened == tool.id, grid: grid) {
+            model.opened = model.opened == tool.id ? nil : tool.id
+        } name: {
+            Text(tool.name).font(Theme.Font.rowTitle).tracking(-0.17).lineLimit(1).layoutPriority(1)
+            if let words = tool.used.error != nil ? tr("上次出错", "Last run failed") : offIn { Text(words).font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(1).truncationMode(.middle) }
+            Spacer(minLength: 0)
+            UsedMark(at: tool.used.at)
+        } side: {
+            Text(keeperWords(tool)).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                if let service = tool.service {
+                    if service.state != .down { Rectangle().fill(Theme.accentFlat).frame(width: 10, height: 10) }
+                    Text(service.state == .down ? tr("未运行", "Not running") : serviceWords(service, short: true)).foregroundStyle(service.state == .down ? Theme.ink3 : Theme.ink).lineLimit(1)
+                } else { Text("—").foregroundStyle(Theme.ink3) }
             }
-            .buttonStyle(.plain).focusRing()
-            OnOff(title: tool.name, on: model.isOn(tool)) { model.change(tool, .enabled($0, project: nil)) }
-                .frame(width: Column.toggle, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            OnOff(title: tool.name, on: model.isOn(tool)) { model.change(tool, .enabled($0, project: nil)) }.frame(width: ListGrid.toggle - 14, alignment: .trailing).padding(.trailing, 14)
+        } more: {
+            MoreWords { desk.drawer = .sharedTool(tool.name) } words: {
+                Text(tool.description).font(Theme.Font.f14).lineSpacing(4).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .background(hover ? Theme.paper2 : .clear, ignoresSafeAreaEdges: [])
-        .overlay(alignment: .top) { Rule() }
-        .onHover { hover = $0 }
+        .font(Theme.Font.small)
     }
 
     /// 全局关着时哪里都不能用，不再说某个项目；归档的项目也不算。

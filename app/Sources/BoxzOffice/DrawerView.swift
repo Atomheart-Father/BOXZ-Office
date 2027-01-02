@@ -292,30 +292,26 @@ private struct ExperienceGroup: View {
     let entries: [KnowledgeEntry]
     let projects: [ProjectDetail]
     @State private var open = false
-    @State private var top = UUID()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            FoldRow(open: open) { open.toggle() } label: {
+        FoldGroup(open: open) { open.toggle() } head: { fold in
+            FoldRow(open: open, toggle: fold) {
                 Text(title).font(Theme.Font.f14Bold)
                 Text("\(entries.count)").font(Theme.Font.count).foregroundStyle(Theme.ink3)
                 Spacer(minLength: 0).frame(minHeight: 40)
             }
-            if open {
-                ForEach(entries) { entry in
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(verbatim: entry.text).font(Theme.Font.f14).lineSpacing(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                        if !entry.when.isEmpty { Text(verbatim: entry.when.map(name).joined(separator: "   ")).font(Theme.Font.meta).foregroundStyle(Theme.ink3) }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10).padding(.leading, FoldRow<EmptyView>.indent)
-                    .contentShape(Rectangle()).help(entry.history)
-                    .overlay(alignment: .top) { Rule().padding(.leading, FoldRow<EmptyView>.indent) }
+        } rows: {
+            ForEach(entries) { entry in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(verbatim: entry.text).font(Theme.Font.f14).lineSpacing(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    if !entry.when.isEmpty { Text(verbatim: entry.when.map(name).joined(separator: "   ")).font(Theme.Font.meta).foregroundStyle(Theme.ink3) }
                 }
-                CloseBar(top: top) { open = false }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10).padding(.leading, FoldRow<EmptyView>.indent)
+                .contentShape(Rectangle()).help(entry.history)
+                .overlay(alignment: .top) { Rule().padding(.leading, FoldRow<EmptyView>.indent) }
             }
         }
         .overlay(alignment: .bottom) { Rule() }
-        .opened(as: top)
     }
 
     private func name(_ scope: String) -> String { projects.first { $0.ref == scope }?.name ?? scope }
@@ -469,7 +465,6 @@ private struct SmallWork: View {
     @ObservedObject var desk: DeskModel
     let parent: String
     let rows: [WorkRow]
-    @State private var top = UUID()
 
     var body: some View {
         let open = desk.endedSmallOpen == parent
@@ -477,20 +472,20 @@ private struct SmallWork: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(left) { row in WorkLine(row: row, trailing: inside(row) ?? row.stateName) { desk.openWork(row.ref) } }
             if !ended.isEmpty {
-                FoldRow(open: open) { desk.endedSmallOpen = open ? nil : parent } label: {
-                    Text(tr("已结束", "Ended")).font(Theme.Font.f14Bold)
-                    Text("\(ended.count)").font(Theme.Font.count).foregroundStyle(Theme.ink3)
-                    Spacer(minLength: 0).frame(minHeight: 40)
-                }
-                .id(top).padding(.top, left.isEmpty ? 0 : 10)
-                if open {
+                FoldGroup(open: open) { desk.endedSmallOpen = open ? nil : parent } head: { fold in
+                    FoldRow(open: open, toggle: fold) {
+                        Text(tr("已结束", "Ended")).font(Theme.Font.f14Bold)
+                        Text("\(ended.count)").font(Theme.Font.count).foregroundStyle(Theme.ink3)
+                        Spacer(minLength: 0).frame(minHeight: 40)
+                    }
+                } rows: {
                     LazyVStack(spacing: 0) {
                         ForEach(ended.reversed()) { row in
                             WorkLine(row: row, trailing: inside(row) ?? (row.state == .cancelled ? row.state.displayName : workAssigneeName(row, desk: desk))) { desk.openWork(row.ref) }
                         }
                     }
-                    CloseBar(top: top) { desk.endedSmallOpen = nil }
                 }
+                .padding(.top, left.isEmpty ? 0 : 10)
             }
         }
     }
@@ -559,7 +554,7 @@ private struct ProjectDetailView: View {
           ForEach(list.items) { w in
             Button { desk.openWork(w.ref) } label: {
                 HStack(spacing: 10) {
-                    WorkMark(state: w.shown)
+                    WorkMark(w)
                     Text(w.ref).font(Theme.Font.mono)
                     Text(w.stateName).font(Theme.Font.small).foregroundStyle(Theme.ink2)
                     Spacer()
@@ -652,7 +647,7 @@ struct WorkDetailView: View {
     @ViewBuilder private var details: some View {
         let w = detail.row
         Labelled(label: tr("状态", "State")) {
-            HStack(spacing: 8) { WorkMark(state: w.shown); Text(w.stateName).font(Theme.Font.status).foregroundStyle(w.trouble == nil ? Theme.ink : Theme.bad)
+            HStack(spacing: 8) { WorkMark(w); Text(w.stateName).font(Theme.Font.status).foregroundStyle(w.trouble == nil ? Theme.ink : Theme.bad)
                 if let left = w.stepsLeft { Text(left).font(Theme.Font.f14).foregroundStyle(Theme.ink2) } }
         }
         if let round = w.round, !detail.roundTask.isEmpty, detail.rounds.last?.cancelled != true {
@@ -821,7 +816,7 @@ struct WorkDetailView: View {
             if c.covered {
                 Sec(title: tr("用量", "Usage"))
                 roleUsage(tr("承办", "Assignee"), c.assignee)
-                if c.reviewer != nil || !detail.row.reviewer.isEmpty { roleUsage(tr("审核", "Reviewer"), c.reviewer) }
+                if c.reviewer != nil || !["", desk.whoami.value].contains(detail.row.reviewer) { roleUsage(tr("审核", "Reviewer"), c.reviewer) }
                 // All of it is counted the same way (deliveries, reviews and the time from taking a Work to handing it in),
                 // so the card does not single out part of it as an estimate. One line needs no total under it.
                 if let t = c.total, t != c.assignee?.cell { UsageLine(label: tr("合计", "Total"), cell: t, caption: nil) }
@@ -868,6 +863,10 @@ struct WorkDetailView: View {
         if let s {
             Sec(title: k, note: Labels.submissionState(s.state))
             SubmissionDetails(reads: desk.reads, submission: s).id(s.ref)
+            if !s.review.isEmpty {
+                Sec(title: tr("审核意见", "Review comments"))
+                FoldingText(text: s.review)
+            }
         }
     }
 }

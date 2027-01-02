@@ -60,7 +60,7 @@ struct ComparePanel: View {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
                         LineButton(ref) { desk.openWork(ref) }.font(Theme.Font.mark).help(tr("打开这件 Work", "Open this Work"))
-                        if let row { WorkMark(state: row.shown); Text(row.stateName).font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(1) }
+                        if let row { WorkMark(row); Text(row.stateName).font(Theme.Font.small).foregroundStyle(Theme.ink2).lineLimit(1) }
                         Spacer(minLength: 0)
                         CrossButton(help: tr("移出比较", "Remove from comparison"), size: 10) { desk.pick(ref) }
                     }

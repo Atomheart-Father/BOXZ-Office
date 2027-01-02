@@ -643,7 +643,9 @@ class SharedTools:
         if not who or who.lower() == "none":
             return None
         if not core_knows(self.core, conn, who):
-            raise self.rules.refuse("no_maintainer", "not_found", who=who)
+            refusal = self.rules.refuse("no_maintainer", "not_found", who=who)
+            refusal.detail["no_such"] = who
+            raise refusal
         return who
 
     def _may_change(self, conn, tool, actor):

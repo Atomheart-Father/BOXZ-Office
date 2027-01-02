@@ -109,7 +109,7 @@ The same job once more:
 
 ```js
 office_work_publish({ work_ref: "prj-1/W3", note: "Game 1: 412 points, no scout at the start", final: true, next_round: "Game 2: send a scout first" })   // going on yourself
-office_work_update({ work_ref: "prj-1/W4", action: "again", note: "Make it a line chart" })   // whoever did it, or a temporary worker, does another round
+office_work_update({ work_ref: "prj-1/W4", action: "again", note: "Make it a line chart", add: ["data/feb.csv"] })   // whoever did it, or a temporary worker, does another round
 ```
 
 Wait and continue:

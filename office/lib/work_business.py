@@ -33,6 +33,7 @@ NEW_WORK = "new"
 LIST_ROLES = ("assigned", "review", "managed", "all")
 RESULT_PREVIEW_CHARS = 240
 HANDOFF_NOTE_CHARS = 600
+RESULT_NOTE_CHARS = 3000      # In the letter that brings a result: most fit, so nobody has to open the Work for the rest.
 ASSIST_SOURCE_PREFIX = "work.submission.source:"
 HANDOFF_PREVIEW_LIMIT = 5
 
@@ -64,7 +65,7 @@ def _resolve_person(conn, name, what, is_registered):
                             field=what, reason_code="mailbox_archived")
     if not is_registered(name, conn, position_only=position_only):
         raise ResultRefused("not_found", "责任地址 %r 未登记" % name,
-                            en="Responsibility address %r is not registered" % name, field=what,
+                            en="Responsibility address %r is not registered" % name, field=what, no_such=name,
                             reason_code="position_unregistered" if position_only else "box_unregistered")
     return name
 
@@ -565,8 +566,10 @@ def _round_view(conn, row):
         return {}
     last = latest_result(conn, row) if row["state"] != WORK_DONE else None
     ask = round_ask(conn, row["work_ref"])
-    return {"round": row["epoch"], **({"round_task": ask} if ask else {}),
-            **({"last_round": _sub_brief(conn, last, preview=True)} if last is not None else {})}
+    before = _sub_brief(conn, last, preview=True)
+    if last is not None and (said := accepted_with(conn, last["sub_ref"])):
+        before["review"] = preview_note(said, HANDOFF_NOTE_CHARS)
+    return {"round": row["epoch"], **({"round_task": ask} if ask else {}), **({"last_round": before} if before else {})}
 
 
 def compact_materials(work, *, full_note=None, cursor=None):
@@ -598,6 +601,8 @@ def compact_materials(work, *, full_note=None, cursor=None):
             if len(encoded) > limit:
                 item.update(note=preview, note_omitted=True)
             remaining -= len(preview.encode("utf-8"))
+        if item and item is not full_note and item.get("review"):
+            item["review"] = preview_note(item["review"], HANDOFF_NOTE_CHARS)
 
 
 def _material_view(conn, work, material, source, cursor):
@@ -646,14 +651,15 @@ def _material_view(conn, work, material, source, cursor):
             files = [file for file in submission["files"] if matches(file["ref"])]
             submission = {**submission, "files": files} if files else None
         view[key] = submission
-    if browse and source:
-        own, _, revision = source.rpartition("/")
-        if own == work["work_ref"].casefold() and not any(view[key] for key in ("current_submission", "final_submission")):
-            submission = conn.execute(
-                "SELECT * FROM subs WHERE work_ref=? AND sub_ref=?",
-                (work["work_ref"], f'{work["work_ref"]}/{revision.upper()}')).fetchone()
-            if submission is not None:
-                view["submission"] = _sub_brief(conn, submission)
+    # One of its earlier submissions, such as that of a round before this one: its files with source, its whole note as material.
+    own, _, revision = ((source or "") if browse else term).rpartition("/")
+    if own == work["work_ref"].casefold() and not any(view[key] for key in ("current_submission", "final_submission")):
+        submission = conn.execute(
+            "SELECT * FROM subs WHERE work_ref=? AND sub_ref=?",
+            (work["work_ref"], f'{work["work_ref"]}/{revision.upper()}')).fetchone()
+        if submission is not None:
+            view["submission"] = _sub_brief(conn, submission)
+            full_note = full_note if browse else view["submission"]
     selected = view["relations"]["relations"]
     if selected:
         omitted = _add_handoffs(conn, selected)
@@ -751,7 +757,15 @@ def _sub_brief(conn, s, *, preview=False, file_match=None):
             "sub_digest": s["sub_digest"], "note": note,
             **({"source_version": source} if source else {}),
             "files": files,
-            "final": bool(s["final"]) if "final" in s.keys() else None}
+            "final": bool(s["final"]) if "final" in s.keys() else None,
+            **({"review": said} if (said := accepted_with(conn, s["sub_ref"])) else {})}
+
+
+def accepted_with(conn, sub_ref):
+    """What the reviewer wrote on accepting this submission; empty if nothing, or if nobody reviewed it."""
+    row = conn.execute("SELECT reason FROM reviews WHERE sub_ref=? AND decision='accept' ORDER BY rowid DESC LIMIT 1",
+                       (sub_ref,)).fetchone()
+    return (row["reason"] or "").strip() if row else ""
 
 
 def _input_edges(relations):
@@ -1163,7 +1177,7 @@ def _require_unreviewed(conn, row, mode):
 UPDATE_ACTIONS = {
     "assign": ("assignee", "scope"),
     "start": (),
-    "again": ("note", "assignee"),
+    "again": ("note", "assignee", "review", "add"),
     "reviewer": ("review",),
     "edit": ("objective", "acceptance", "parent_work_ref"),
     "references": ("add", "remove"),
@@ -1264,11 +1278,20 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         who = _resolve_person(conn, assignee, "assignee", is_registered) if assignee is not None else row["assignee_ref"]
         if who != row["assignee_ref"]:
             _require_manage(manage, row["project_ref"], "改派", "reassign", work_ref)
-            _require_independent_review(conn, who, row["reviewer_ref"])
+        mode, reviewer = row["review_mode"], row["reviewer_ref"]
+        if review is not None and (chosen := _review_mode(conn, review, is_registered)) != (mode, reviewer):
+            _require_manage(manage, row["project_ref"], "改审核安排", "change the reviewer", work_ref)
+            mode, reviewer = chosen
+        if (who, reviewer) != (row["assignee_ref"], row["reviewer_ref"]):
+            _require_independent_review(conn, who, reviewer)
+        refs, rels = _check_additions(conn, actor, add or (), manage, source=work_ref)
+        rels = [rel for rel in rels if _live_relation(conn, work_ref, rel) is None]
+        _insert_additions(conn, work_ref, refs, rels, actor, now, act_key)
         opened = next_round(conn, row, note.strip(), actor, now, act_key,
-                            **({"assignee_ref": who} if who != row["assignee_ref"] else {}))
-        result = {"ok": True, "work_ref": work_ref, "action": action, **opened, "assignee": who,
-                  "reviewer": row["reviewer_ref"], **ignored}
+                            **({"assignee_ref": who} if who != row["assignee_ref"] else {}),
+                            **({"review_mode": mode, "reviewer_ref": reviewer} if reviewer != row["reviewer_ref"] else {}))
+        result = {"ok": True, "work_ref": work_ref, "action": action, **opened, "assignee": who, "reviewer": reviewer,
+                  **({"added": refs} if refs else {}), **({"added_relations": rels} if rels else {}), **ignored}
         storage.record_action(conn, actor, "work.update", act_key, digest, result, now_ts)
         return result, row
     elif action == "reviewer":
@@ -1718,8 +1741,8 @@ def list_work(conn, actor, *, project_ref=None, role=None, state=None, limit=20,
               "assignee": row["assignee_ref"], "reviewer": row["reviewer_ref"],
               "waiting": row["state"] not in (WORK_DONE, WORK_CANCELLED)
                          and bool(row["waiting_json"]), "your_roles": roles,
-              "pending_submission": (current_of[row["work_ref"]]["sub_ref"]
-                                     if row["work_ref"] in current_of else None),
+              "pending_submission": (current_of[row["work_ref"]]["sub_ref"] if row["work_ref"] in current_of
+                                     and row["state"] not in (WORK_DONE, WORK_CANCELLED) else None),
               "version": row["version"]}
              for row, roles in page]
     for item in items:

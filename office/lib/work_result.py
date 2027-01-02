@@ -20,6 +20,9 @@ class ResultRefused(Exception):
     def text(self, locale="zh"):
         return self.en if locale == "en" and self.en else self.message
 
+    def say_more(self, zh, en):
+        self.message, self.en = self.message.rstrip("。") + zh, self.en and self.en.rstrip(".") + en
+
 
 def require_text(value, what, *, limit=None):
     """"必须是字符串且非空"那一句（`_check_shape` 与 `_resolve_person` 共用这一份）。"""

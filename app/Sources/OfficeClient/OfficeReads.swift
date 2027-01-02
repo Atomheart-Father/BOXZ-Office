@@ -489,6 +489,8 @@ public struct SubmissionSummary: Sendable, Equatable {
     public let createdAt: String
     public let final: Bool?
     public let files: [SubmissionFile]
+    /// 审核人通过这一份时写的话。
+    public let review: String
 }
 
 
@@ -912,7 +914,7 @@ public struct OfficeReads: Sendable {
         return SubmissionSummary(ref: ref, state: s["state"] as? String ?? "", note: s["note"] as? String ?? "",
                                  sourceVersion: s["source_version"] as? String,
                                  createdAt: s["created_at"] as? String ?? "", final: s["final"] as? Bool,
-                                 files: files(s["files"]))
+                                 files: files(s["files"]), review: s["review"] as? String ?? "")
     }
     static func files(_ raw: Any?) -> [SubmissionFile] {
         (raw as? [[String: Any]] ?? []).compactMap { f in

@@ -283,7 +283,6 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
   const session = (ctx: any) => ({
     ref: String(ctx?.sessionManager?.getSessionId?.() || ''), session_ref: sessionRefOf(ctx),
   });
-  const joinOptions = {scope: 'join' as const, home, session};
   const loadFull = (ctx: any, gen: number) => {
     if (fullLoaded || gen !== surfaceGen) return;
     keepDeliveredEndpoint(null, ctx);
@@ -303,9 +302,10 @@ export default async function nativeOffice(pi: any, options: {home?: string} = {
       pi.setActiveTools(pi.getActiveTools().filter((n: string) =>
         n === 'office_request_create' || !TOOL_NAMES.includes(String(n))));
     } catch { }
-    officePiTools(pi, joinOptions);
+    offerJoin();
   };
-  officePiTools(pi, joinOptions);
+  // Registered once, ahead of what follows: a second time round it would take the full tool's place again.
+  const offerJoin = officePiTools(pi, {scope: 'join', home, session});
   const attachAtSafePoint = async (ctx: any) => {
     const gen = surfaceGen;
     if (!fullLoaded && await prepareSessionEndpoint(ctx, "", gen) && gen === surfaceGen) loadFull(ctx, gen);

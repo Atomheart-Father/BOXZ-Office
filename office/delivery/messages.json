@@ -3,8 +3,8 @@
     "empty_batch": "本轮 %s 没有可投的信。",
     "batch_header": "本轮 %s 有 %d 封信：",
     "fyi_summary": "其中 %d 封 FYI，按需查收。",
-    "unavailable_letter": "- %s｜（这封信此刻读不到，请先查清再处理）",
-    "letter": "- %s｜%s｜%s｜需要：%s",
+    "unavailable_letter": "- %s | 这封信此刻读不到，请先查清再处理",
+    "letter": "- %s | %s | %s | 需要：%s",
     "unspecified_need": "（未写）",
     "no_reply_need": "不用回复",
     "no_reply_join": "；",
@@ -18,12 +18,12 @@
     },
     "work_again": {
       "subject": "第 {round} 轮：{work_ref}",
-      "body": "{work_ref} 再做一轮，这是第 {round} 轮。\n这一轮要做：{detail}\n这件 Work 的目标：{objective}\n验收和岗位经验（如有）随读信结果的 work 一起返回，直接开工，做完在这件 Work 上照常交付。前几轮交了什么用 office_work_get 看。",
+      "body": "{work_ref} 再做一轮，这是第 {round} 轮。\n这一轮要做：{detail}{materials}\n这件 Work 的目标：{objective}\n验收和岗位经验（如有）随读信结果的 work 一起返回，直接开工，做完在这件 Work 上照常交付。前几轮交了什么用 office_work_get 看。",
       "need": "完成并提交这一轮"
     },
     "work_again_accepted": {
       "subject": "已通过，接着做第 {round} 轮：{work_ref}",
-      "body": "{work_ref} 的提交 {sub_ref} 已通过审核，接着做第 {round} 轮。\n这一轮要做：{detail}\n这件 Work 的目标：{objective}\n做完在这件 Work 上照常交付。",
+      "body": "{work_ref} 的提交 {sub_ref} 已通过审核，接着做第 {round} 轮。{review}\n这一轮要做：{detail}\n这件 Work 的目标：{objective}\n做完在这件 Work 上照常交付。",
       "need": "完成并提交这一轮"
     },
     "work_due": {
@@ -88,13 +88,13 @@
     },
     "work_stage_accepted": {
       "subject": "阶段成果已通过：{work_ref}",
-      "body": "Work {work_ref} 的阶段提交 {detail} 已通过。请用 office_work_get 核对当前要求，继续完成交付。",
+      "body": "Work {work_ref} 的阶段提交 {detail} 已通过。{review}\n请用 office_work_get 核对当前要求，继续完成交付。",
       "need": "继续完成这件 Work"
     },
     "work_accepted": {
       "subject": "Work 已通过：{work_ref}",
-      "body": "Work {work_ref} 的最终提交 {detail} 已通过审核，这件 Work 已完成。有后续安排就继续，没有则无需处理。",
-      "need": "继续后续安排"
+      "body": "Work {work_ref} 的最终提交 {detail} 已通过审核，这件 Work 已完成。{review}\n它后面还有事（真跑一遍、放行，或又查出毛病），就在这件上再来一轮：office_work_update action=again，note 写这次做什么，这次不用再审就加 reviewer=none。没有就不用处理。",
+      "need": "后面还有事就在这件上再来一轮，没有就不用处理"
     },
     "work_review_requested": {
       "subject": "待审核 Work：{work_ref}",
@@ -150,10 +150,18 @@
     "sub_projects": {
       "note": "这些子项目各有自己的经理和清单。一件大活里归它们管的那部分，用 office_work_create 交给那边的经理：parent_work_ref 填这件大活，assignee 填那位经理。它会出现在那边的清单上，怎么拆、派给谁由那边定，做完了回执到你这里。"
     },
+    "answer_to_come": {
+      "note": "结果会来信叫醒你，不用守着，也不用反复查。没别的事就结束本轮。",
+      "by_command": "结果会来信，但邮局叫不醒你：没别的事就把 office-cli wait 放到后台，再结束本轮。"
+    },
     "open_work": {
       "note": "这些活还记在你名下。能接着做的先接着做。结束这一轮之前，其余的说清楚：做完的用 office_work_publish 交付（final=true）；在等的用 office_work_update 标一次 action=wait，on 写等谁，或 Work 编号，等的没变就不用再标；不要的就取消，或告诉派活的人。",
       "alert": "能做的活没说清就停下，15 分钟后邮局会发停工提醒。",
       "background": "等的是你自己放在后台、还在跑的程序，不用标，邮局知道你没停。"
+    },
+    "work_asides": {
+      "review": "\n审核意见：{}",
+      "added": "\n这一轮新加的材料：{}"
     },
     "own_round": {
       "note": "这一轮做完还要接着做下一轮，交付时就把下一轮做什么填进 next_round，不用再调 again。"
@@ -336,12 +344,12 @@
     },
     "work_again": {
       "subject": "Round {round}: {work_ref}",
-      "body": "{work_ref} is to be done once more. This is round {round}.\nThis round: {detail}\nThe goal of the Work: {objective}\nReading this letter also returns the acceptance and position knowledge, if any, under work: start right away and deliver on this same Work. office_work_get shows what the earlier rounds delivered.",
+      "body": "{work_ref} is to be done once more. This is round {round}.\nThis round: {detail}{materials}\nThe goal of the Work: {objective}\nReading this letter also returns the acceptance and position knowledge, if any, under work: start right away and deliver on this same Work. office_work_get shows what the earlier rounds delivered.",
       "need": "Finish and submit this round"
     },
     "work_again_accepted": {
       "subject": "Accepted, now round {round}: {work_ref}",
-      "body": "The submission {sub_ref} for {work_ref} was accepted. Go on with round {round}.\nThis round: {detail}\nThe goal of the Work: {objective}\nDeliver on this same Work.",
+      "body": "The submission {sub_ref} for {work_ref} was accepted. Go on with round {round}.{review}\nThis round: {detail}\nThe goal of the Work: {objective}\nDeliver on this same Work.",
       "need": "Finish and submit this round"
     },
     "work_due": {
@@ -406,13 +414,13 @@
     },
     "work_stage_accepted": {
       "subject": "Stage accepted: {work_ref}",
-      "body": "The stage submission for {work_ref} was accepted: {detail}. Use office_work_get to check the current requirements and continue the work.",
+      "body": "The stage submission for {work_ref} was accepted: {detail}.{review}\nUse office_work_get to check the current requirements and continue the work.",
       "need": "Continue the work"
     },
     "work_accepted": {
       "subject": "Work accepted: {work_ref}",
-      "body": "{work_ref} is done. Its final submission was accepted: {detail}. Continue with any follow-up; otherwise nothing is needed.",
-      "need": "Continue with any follow-up"
+      "body": "{work_ref} is done. Its final submission was accepted: {detail}.{review}\nIf something still follows from it (a real run, a release, a fault found later), go on with it here: office_work_update action=again, note=what to do this time, reviewer=none unless it needs another review. Otherwise nothing is needed.",
+      "need": "Another round here if something still follows; otherwise nothing"
     },
     "work_review_requested": {
       "subject": "Review requested: {work_ref}",
@@ -468,10 +476,18 @@
     "sub_projects": {
       "note": "Each of these sub-projects has its own manager and its own list. Hand the part of a big Work that is theirs to that manager with office_work_create: parent_work_ref is this big Work, assignee that manager. It goes onto their list, they decide how to split it and who does it, and you get the receipt when it is done."
     },
+    "answer_to_come": {
+      "note": "The answer comes as a letter that wakes you, so do not wait for it or keep checking. With nothing else to do, end the turn.",
+      "by_command": "The answer comes as a letter, but Office cannot wake you: with nothing else to do, run office-cli wait in the background and end the turn."
+    },
     "open_work": {
       "note": "Still open in your name. If one can move on now, carry on with it. Before you end the turn, settle the rest: done, deliver it with office_work_publish final=true; waiting, office_work_update action=wait once, with on=the person or Work ID, and not again while that stays the same; no longer needed, cancel it or tell whoever assigned it.",
       "alert": " Stop with unsettled Work you could be doing and an alert goes out after 15 minutes.",
       "background": " Waiting for a program of your own that still runs in the background needs no mark: Office knows you have not stopped."
+    },
+    "work_asides": {
+      "review": "\nThe reviewer said: {}",
+      "added": "\nNew materials for it: {}"
     },
     "own_round": {
       "note": "If another round follows this one, say what it is to do in next_round when you deliver, instead of calling again once more."

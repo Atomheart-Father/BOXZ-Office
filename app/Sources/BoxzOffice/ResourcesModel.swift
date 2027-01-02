@@ -170,13 +170,18 @@ struct ResourceSections {
             case .off: off.append(row)
             }
         }
-        on = on.filter(\.item.needsLook) + on.filter { !$0.item.needsLook }
+        // 要处理的在最前，然后最近用过的在前。
+        let recent = on.enumerated().sorted { a, b in
+            let (x, y) = (a.element.item.used?.at ?? 0, b.element.item.used?.at ?? 0)
+            return x != y ? x > y : a.offset < b.offset
+        }.map(\.element)
+        on = recent.filter(\.item.needsLook) + recent.filter { !$0.item.needsLook }
     }
 
     /// 标题跟着留在这一段里的行走，不看数：不然点开第一个，会多出一段标题，把鼠标底下的行推走。
     func shows(_ part: Part) -> Bool {
         switch part {
-        case .on: !on.isEmpty || !unused.isEmpty        // 没用过的画在“已启用”里面
+        case .on: !on.isEmpty
         case .unused: !unused.isEmpty
         case .off: !off.isEmpty
         }
@@ -187,10 +192,12 @@ struct ResourceSections {
 @MainActor final class ResourcesModel: ObservableObject {
     private unowned let desk: DeskModel
     /// 正在看哪一种：skill 或 mcp。
-    @Published var kind = "skill" { didSet { settle() } }
+    @Published var kind = "skill" { didSet { settle(); if kind != oldValue { (error, notice, about) = (nil, nil, nil) } } }
     @Published var query = "" { didSet { settle() } }
     /// 在列表里点过的行，和它点的时候在哪一段。
     @Published private(set) var held: [String: ResourceSections.Part] = [:]
+    /// 在列表里展开说明的那一个。
+    @Published var opened: String?
     @Published var onOpen = true
     @Published var unusedOpen = false
     @Published var offOpen = false

@@ -109,7 +109,7 @@ office_work_review({ work_ref: "prj-1/W1", sub_ref: "prj-1/W1/S2", decision: "ac
 
 ```js
 office_work_publish({ work_ref: "prj-1/W3", note: "第 1 局 412 分，开局没侦察", final: true, next_round: "第 2 局：先派一个侦察" })   // 自己接着做
-office_work_update({ work_ref: "prj-1/W4", action: "again", note: "换成折线图" })   // 原来做的人或临时工再做一轮
+office_work_update({ work_ref: "prj-1/W4", action: "again", note: "换成折线图", add: ["data/2月.csv"] })   // 原来做的人或临时工再做一轮
 ```
 
 等待与解除：
