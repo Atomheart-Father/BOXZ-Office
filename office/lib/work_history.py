@@ -280,6 +280,10 @@ def combine_usage(groups):
                        if groups and all(g["tokens"][k] is not None for g in groups) else None for k in USAGE_KEYS}}
 
 
+# How a temporary worker's own delivery is keyed, though it is written in its manager's name.
+WORKER_DELIVERY = "assistant-publish-"
+
+
 def attribute_usage(conn, actor=None, since=""):
     """Estimate the Work behind calls that carry no receipt.
 
@@ -298,9 +302,8 @@ def attribute_usage(conn, actor=None, since=""):
             " AS made FROM work_events e"
             " WHERE op IN ('work.publish','work.wait','work.review') AND (? IS NULL OR actor=?) AND acted_at>=?"
             " AND json_extract(payload_json,'$.for_assignee') IS NULL"
-            " AND (op!='work.publish' OR NOT EXISTS (SELECT 1 FROM meta"
-            " WHERE k='work.submission.source:'||json_extract(e.payload_json,'$.sub_ref'))) ORDER BY ended, seq",
-            (actor, actor, since)).fetchall():
+            " AND (op!='work.publish' OR act_key NOT LIKE ?||'%') ORDER BY ended, seq",
+            (actor, actor, since, WORKER_DELIVERY)).fetchall():
         began = spell["began"]
         if spell["made"] is not None:
             last = conn.execute("SELECT CAST(strftime('%s',acted_at,'utc') AS INTEGER) FROM work_events"

@@ -19,7 +19,7 @@ from work_result import (ResultRefused, WRITE, change_set_of, may_read_work,
                          current_submission, current_submissions, responsible_people)
 from work_flow import (WORK_ACTIVE, WORK_SUBMITTED, WORK_DONE, WORK_CANCELLED,
                        _require_current_sub,
-                       _require_open, _bump, _is_holder, next_round, release_dependents, round_ask, waiting_on)
+                       _require_open, _bump, _is_holder, next_round, not_done_after_all, release_dependents, round_ask, waiting_on)
 from work_runnable import (TODO_PREVIEW_LIMIT, WORK_PLANNED, WORK_OPEN, _open_dependencies, principals,
                            assignee_ready, can_replace_submission, can_review_submission,
                            runnable_work, same_submitter, same_submitter_many, small_under_way)
@@ -934,6 +934,9 @@ def _available_actions(conn, row, roles, current, person):
             mgr_acts = ("update:assign", "update:reviewer", "update:edit", "update:cancel", "update:references")
         elif terminal:
             mgr_acts = ("update:edit", "update:references")         # edit: only which big Work it is for
+            if (row["state"] == WORK_DONE and current_submission(conn, row["work_ref"]) is not None
+                    and work_periodic.read(conn, row["work_ref"]) is None):
+                mgr_acts += ("update:reviewer",)                    # Nobody has reviewed it yet.
         if (planned or row["state"] == WORK_ACTIVE) and not row["waiting_json"]:
             mgr_acts += ("update:wait", *(["update:continue"] if _open_dependencies(conn, [row["work_ref"]]) else ()))
         acts += [a for a in mgr_acts if a not in acts]
@@ -951,7 +954,9 @@ def _links_named(conn, work_ref, item, readable):
         return conn.execute("SELECT id, target_work_ref AS work, relation FROM work_relations WHERE work_ref=?"
                             " AND removed_at IS NULL AND %s=? ORDER BY id" % key, (work_ref, value)).fetchall()
     def meant(rows):
-        return [row for row in rows if row["relation"] in LINKS and wanted in (None, row["relation"])]
+        # A wait that is over holds nothing back any more: it goes like any other link.
+        return [row for row in rows if wanted in (None, row["relation"]) and (row["relation"] in LINKS or row["relation"] == "waits_for"
+                and _work_row(conn, row["work"])["state"] == WORK_DONE)]
     rows = live(value) if key == "id" or readable(value) else []
     found = meant(rows)
     if key != "id" and not found and readable(value):
@@ -1026,6 +1031,21 @@ def _require_finished(conn, row):
                             work_ref=ref, state=row["state"], reason_code="round_under_way")
 
 
+def _require_unreviewed(conn, row, mode):
+    """Thought of only once it was done: a review goes on the Work that made the thing, not on a Work of its own."""
+    ref = row["work_ref"]
+    if mode == "none" or work_periodic.read(conn, ref):
+        _require_open(row, ref, "修改")
+    if current_submission(conn, ref) is None:
+        reviewed = row["completion_basis"] == "review_accept"
+        raise ResultRefused("conflict", ("%s 已经审过了；改过以后要再审，用 action=again 再来一轮" if reviewed else
+                                         "%s 的最后一轮取消了，没有可以送审的交付；要审就用 action=again 再来一轮") % ref,
+                            en=("%s has passed its review; once it is changed, have it reviewed again as another round, action=again"
+                                if reviewed else "the last round of %s was called off, so there is nothing to review; "
+                                                 "have it done again, action=again") % ref,
+                            work_ref=ref, state=row["state"], reason_code="already_reviewed" if reviewed else "nothing_to_review")
+
+
 UPDATE_ACTIONS = {
     "assign": ("assignee", "scope"),
     "start": (),
@@ -1072,7 +1092,7 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
     placing = action == "edit" and given.keys() == {"parent_work_ref"}
     if action == "again":
         _require_finished(conn, row)
-    elif action != "references" and not placing:
+    elif action != "references" and not placing and not (action == "reviewer" and row["state"] == WORK_DONE):
         _require_open(row, work_ref, "修改")
     require_version(row, expected_version, work_ref)
     manage = _given(can_manage, work_ref)
@@ -1128,6 +1148,8 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
     elif action == "reviewer":
         _require_manage(manage, row["project_ref"], "改审核安排", "change the reviewer", work_ref)
         mode, reviewer = _review_mode(conn, review, is_registered)
+        if row["state"] == WORK_DONE:
+            _require_unreviewed(conn, row, mode)
         if mode == "none":
             if row["state"] == WORK_SUBMITTED:
                 raise ResultRefused("conflict", "已有待审提交，请换审，或由提交人先撤回再设为免审",
@@ -1138,6 +1160,10 @@ def update(storage, conn, actor, *, work_ref, action, expected_version=None, ass
         changed = mode != row["review_mode"] or reviewer != row["reviewer_ref"]
         sets = {"review_mode": mode, "reviewer_ref": reviewer}
         payload.update(mode=mode, to=reviewer)
+        if row["state"] == WORK_DONE:
+            sets.update(state=WORK_SUBMITTED, completion_basis=None)
+            held = not_done_after_all(conn, work_ref, actor)
+            ignored = {**ignored, **({"still_waiting_for_this": held} if held else {})}
     elif action == "edit":
         _require_manage(manage, row["project_ref"], "修改约定", "edit the goal", work_ref)
         if objective is not None:

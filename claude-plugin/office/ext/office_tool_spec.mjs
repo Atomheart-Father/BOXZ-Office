@@ -49,8 +49,8 @@ export const OFFICE_TOOLS = [
 		}),
 
 	write("office_work_create", "work.create",
-		"在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、审核、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。同样的活再做一次不新建：在原来那件上再来一轮。",
-		"Add to the to-do list you share with the user a job that has several steps, hands something over, must wait, or is for someone else. A new thing they want is a big Work; what is done for it (a test, review, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. The same job done again is no new Work but another round of the one it has.", {
+		"在和用户共用的待办清单里记一件：有好几步的、要交出东西的、要等的、交给别人的。用户要的新事是大 Work；为它做的（测试、安装、补修、他看过后要的修改）是挂在下面的小 Work，它做完了也照样挂。审核不另记一件，填 reviewer。同样的活再做一次不新建：在原来那件上再来一轮。",
+		"Add to the to-do list you share with the user a job that has several steps, hands something over, must wait, or is for someone else. A new thing they want is a big Work; what is done for it (a test, install, fix, a change they ask for after seeing it) is a small Work under it, even once it is done. A review is no Work of its own: name a reviewer. The same job done again is no new Work but another round of the one it has.", {
 			project_ref: S("管多个项目时填，如 prj-1。", "Needed only if you manage several projects, e.g. prj-1."),
 			parent_work_ref: S("这是为哪件大 Work 做的，填它的编号，做完的也行；不记得就先用 office_work_list(query) 找。用户要的新事和周期 Work 填 new。派给别人时，回执回到那里。",
 				"The big Work this is for, by ID, even a finished one; look it up with office_work_list(query) if unsure. new for a new thing they want or a recurring Work. If someone else does it, the receipt goes there."),
@@ -58,14 +58,14 @@ export const OFFICE_TOOLS = [
 				"The user's own words, so they recognise it. For a helper, the job to do."),
 			assignee: S("谁来做。不填就是自己；temporary 是临时工，用户在 App 里设了才有；要换别的宿主就写 temporary codex，后面可加模型和思考强度（查某个 Git 版本时加引用 git:<完整 SHA>）；交给别人填员工或只有一人在岗的岗位。",
 				"Defaults to you. temporary is a temporary worker, if the user has set one up in the App; to use another host than the one set, temporary codex, then optionally a model and thinking level. To check a Git revision, add a git:<full SHA> reference. Or name a person, or a role with exactly one holder."),
-			reviewer: S("默认 none，小活不用审。成果要别人把关（如改代码）就在这里填那个人或岗位，不要另写信请审。要用户签收才填 boss。",
-				"Default none; small jobs need no review. If someone must check the result, such as a code change, name them here instead of asking by letter. boss only for the user's sign-off."),
+			reviewer: S("默认 none，小活不用审。做出来的东西要别人点头（如改代码），就在做它的这件上填那个人或岗位，不另建一件请他审，也不写信；已经做好的，连 result 一起填，当场送审。要用户签收才填 boss。",
+				"Default none; small jobs need no review. If someone must pass what is made, such as a code change, name them here, on the Work that makes it, not in a letter or a Work of its own. Already made: give result too, and it goes to them at once. boss only for the user's sign-off."),
 			planned: B("先记下，以后用 office_work_update 开工。", "Record it now and start it later with office_work_update."),
 			recurrence: loose(
 				"周期执行：{interval:秒} 或 {at:{time:'HH:mm',days:[0..6]},timezone:IANA 时区}，周一为 0。可加 report_every:完成轮数 或 report_at（写法同 at）定期汇报，都不填只报异常；recipient 默认项目经理岗位。",
 				"Run on a schedule: {interval:seconds} or {at:{time:'HH:mm',days:[0..6]},timezone:IANA zone}, Monday=0. Optional: report_every:runs or report_at (written like at) for regular reports, otherwise only problems; recipient, by default the project manager position."),
-			result: S("已经做完才来记的：写做成了什么、文件在哪，直接记成已完成，不用再交付。没做完的、派给别人的不填。",
-				"For a job you have already finished: what came of it, and where any file is. It is recorded as done, with nothing left to deliver. Leave it out if the job is unfinished or someone else's."),
+			result: S("已经做完才来记的：写做成了什么、文件在哪，直接记成已完成，填了 reviewer 就送审，不用再交付。没做完的、派给别人的不填。",
+				"For a job you have already finished: what came of it, and where any file is. It is recorded as done, or goes to the reviewer you name, with nothing left to deliver. Leave it out if the job is unfinished or someone else's."),
 			acceptance: S("怎样算做好。容易理解不一致时给个检查办法。", "What a usable result looks like, with a check if it could be read differently."),
 			references: A({ anyOf: [STRING, RESOURCE] }, "参考资料的位置，或 {resource, version?, sub?, note?}。",
 				"Materials: a location, or {resource, version?, sub?, note?}."),
@@ -77,11 +77,12 @@ export const OFFICE_TOOLS = [
 	write("office_work_update", "work.update",
 		"改一件没结束的 Work，一次一个 action。做完的可以用 again 再来一轮；已结束的别的只能改 parent_work_ref 和 references。",
 		"Change an open Work, one action per call. A finished one can be done again with again; otherwise closed Work takes only parent_work_ref and references.", {
-			work_ref: WORK,
+			work_ref: S("Work 编号，如 prj-1/W17。只改 parent_work_ref 时可以一次写几件，用逗号隔开。",
+				"Work ID, e.g. prj-1/W17. Several, separated by commas, when only parent_work_ref changes."),
 			expected_version: I("改目标或验收、schedule、cancel：office_work_get 给的 work_version。本会话读过就不用填。",
 				"objective, acceptance, schedule, cancel: work_version from office_work_get. Omit if this session has read the Work.", { minimum: 1 }),
-			action: S("assign 换人做，start 开工，again 做完的再来一轮：同样的活，只是这次内容不同，原来做的人或临时工接着做；要做的是别的东西就另建 Work；自己一轮接一轮做的，交付时填 next_round 更省，不用再调这个，reviewer 换审核人，edit 改目标、验收或归属，references 改资料和关系，wait 等待，continue 不再等，cancel 取消，schedule 改周期，withdraw 撤回自己待审的提交。",
-				"assign; start a planned Work; again: the same job once more with other content, by whoever did it, a temporary worker too (something else to make is a Work of its own; going round after round yourself, give next_round when you deliver and skip this); reviewer; edit the goal, acceptance or parent; references (materials and links); wait; continue, to stop waiting; cancel; schedule a recurring Work; withdraw your submission before it is reviewed.",
+			action: S("assign 换人做，start 开工，again 做完的再来一轮：同样的活，只是这次内容不同，原来做的人或临时工接着做；要做的是别的东西就另建 Work；自己一轮接一轮做的，交付时填 next_round 更省，不用再调这个，reviewer 定审核人，没审过就做完的也行，当场送审，edit 改目标、验收或归属，references 改资料和关系，wait 等待，continue 不再等，cancel 取消，schedule 改周期，withdraw 撤回自己待审的提交。",
+				"assign; start a planned Work; again: the same job once more with other content, by whoever did it, a temporary worker too (something else to make is a Work of its own; going round after round yourself, give next_round when you deliver and skip this); reviewer: who reviews it, a finished unreviewed Work too, which goes to them at once; edit the goal, acceptance or parent; references (materials and links); wait; continue, to stop waiting; cancel; schedule a recurring Work; withdraw your submission before it is reviewed.",
 				{ enum: ["assign", "start", "again", "reviewer", "edit", "references", "wait", "continue", "cancel", "schedule", "withdraw"] }),
 			sub_ref: S("withdraw：要撤回的提交编号，如 prj-1/W17/S2。", "withdraw: the submission, e.g. prj-1/W17/S2."),
 			assignee: S("assign、schedule：谁来做，写法同 office_work_create。assign 给 temporary 会马上开工。again：这次换人做才填。", "assign, schedule: who does it, as in office_work_create. Assigned to temporary, it starts at once. again: only if someone else does it this time."),
@@ -367,8 +368,8 @@ const IF_MANAGER = [
 	"If you are a manager in Office: record a job that has several steps, hands something over, must wait or is for someone else with office_work_create first.",
 ];
 const WORKFLOW = [
-	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以这几种要记：有好几步的，要交出东西的（报告、脚本、改产品），要等的，交给别人的。提问、聊天、问你看法、回一条、改一句、顺手改一下，都不用记；接连很多条的，整串记一件就够。%k1. 动手前用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、审核、安装、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。做完了才想到该记的，带 result 记一次就行。2. 再动手。用户说以后都照这个来的方案、规矩：存成项目里的文件，再用 office_project_document 加进项目文档，接手的会话才看得到。你写出来的、看到的这类文件也加。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。同样的活再做一次、只是这次内容不同（再跑一局、再改一版、下一批），不另建，在原来那件上再来一轮：自己接着做的，交付时用 next_round 写下一轮做什么；要别人再做的，用 office_work_update action=again。设计、代码、判断自己做，整套回归交常驻助理。审核退回的在原单上改。",
-	"Work is the to-do list you share with the user, who watches it in the App. What is not on it is lost to them and the next session. Questions, chat, opinions, a reply, a rewording and a quick touch need no Work, or one for the whole run. Every other job does: several steps, something to hand over (report, script, product change), waiting, someone else's. %k1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, review, install, fix or later change goes under the big Work it serves, even a finished one; office_work_list(query) finds it. new: a new thing they want; planned=true: what must wait. Already done: record it once, with result. 2. Do it. Save a plan or rules for all later work as a file and list it with office_project_document. %h3. Finish with office_work_publish(work_ref, note, final=true), then take what is ready. The same job again (next run, version, batch) is another round, not a new Work: your own, next_round in that call; someone else's, office_work_update action=again. Keep design, code and judgement. Full regression goes to a standing assistant.",
+	"Work 是你和用户共用的待办清单，用户在 App 里看着它。没记进去的活，用户看不到，换会话也接不上。所以这几种要记：有好几步的，要交出东西的（报告、脚本、改产品），要等的，交给别人的。提问、聊天、问你看法、回一条、改一句、顺手改一下，都不用记；接连很多条的，整串记一件就够。%k1. 动手前用 office_work_create 记下来，objective 用用户的话。parent_work_ref 填这是为哪件做的：测试、安装、补修、他看过成果要的修改，都挂在原来那件大 Work 下面，它做完了也照样挂，以后才查得到每一步是为了什么；清单上看不到就用 office_work_list(query) 找。他要的新事填 new。要以后做的加 planned=true。做完了才想到该记的，带 result 记一次就行。2. 再动手。用户说以后都照这个来的方案、规矩：存成项目里的文件，再用 office_project_document 加进项目文档，接手的会话才看得到。你写出来的、看到的这类文件也加。%h3. 做完用 office_work_publish(work_ref, note, final=true) 结掉，清单上时机到了的接着做。同样的活再做一次、只是这次内容不同（再跑一局、再改一版、下一批），不另建，在原来那件上再来一轮：自己接着做的，交付时用 next_round 写下一轮做什么；要别人再做的，用 office_work_update action=again。设计、代码、判断自己做，整套回归交常驻助理。要别人审的，在做它的那件上填 reviewer，不另建一件；退回的在原单上改。",
+	"Work is the to-do list you share with the user, who watches it in the App. What is not on it is lost to them and the next session. Questions, chat, opinions, a reply, a rewording and a quick touch need no Work, or one for the whole run. Every other job does: several steps, something to hand over (report, script, product change), waiting, someone else's. %k1. Start with office_work_create, objective in their words. parent_work_ref says what it is for: a test, install, fix or later change goes under the big Work it serves, even a finished one; office_work_list(query) finds it. new: a new thing they want; planned=true: what must wait. Already done: record it once, with result. 2. Do it. Save a plan or rules for all later work as a file and list it with office_project_document. %h3. Finish with office_work_publish(work_ref, note, final=true), then take what is ready. The same job again (next run, version, batch) is another round, not a new Work: your own, next_round in that call; someone else's, office_work_update action=again. Keep design, code and judgement. Full regression goes to a standing assistant. For review, name a reviewer on that Work.",
 ];
 
 // Rules come along with new Work, but what is done without one is held to them too. Said only when the position has any.
@@ -380,8 +381,8 @@ const hasRules = ({ knowledge }) => Boolean(knowledge?.general?.length || Object
 
 // Which jobs to hand to a temporary worker. Said only when the user has set one up: %m is its model.
 const HELP = [
-	"帮手有两种。临时工（小 Work 的 assignee 填 temporary）用的是用户专门为这类活选的模型，现在是 %m，用户在 App 里也看得到进展。凡是写清楚就能单独做的活都交给它：调研、审查或独立评审、从很多文件或网页里收集事实、跑检查或反复跑。你自己的子代理花的是你自己的额度，留给要用到这段对话、要用你自己的工具（比如浏览器）、或者下一步马上要等结果的活。几分钟能做完的自己做。互不相干的一次派几件，派出去的不用自己再做，%r",
-	"A temporary worker (a small Work with assignee=temporary) runs on the model the user picked, now %m. Use it for any job you can describe on its own: research, independent review, collecting facts, running checks. Your own subagent spends your quota: keep it for what needs this conversation, your own tools such as the browser, or an answer before your next step. Do yourself what takes a few minutes. Send independent jobs together and leave them to it. %r",
+	"帮手有两种。临时工（小 Work 的 assignee 填 temporary）用的是用户专门为这类活选的模型，现在是 %m，用户在 App 里也看得到进展。凡是写清楚就能单独做的活都交给它：调研、核对和挑毛病、从很多文件或网页里收集事实、跑检查或反复跑。你自己的子代理花的是你自己的额度，留给要用到这段对话、要用你自己的工具（比如浏览器）、或者下一步马上要等结果的活。几分钟能做完的自己做。互不相干的一次派几件，派出去的不用自己再做，%r",
+	"A temporary worker (a small Work with assignee=temporary) runs on the model the user picked, now %m. Use it for any self-contained job: research, fault-finding, collecting facts, running checks. Your subagent spends your quota: keep it for what needs this conversation, your own tools such as the browser, or an answer before your next step. Do what takes minutes yourself. Send independent jobs together and leave them to it. %r",
 ];
 
 const RESULT = ["没别的事就结束本轮，结果会叫醒你。", "With nothing else to do, end the turn; the result wakes you. "];

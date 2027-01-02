@@ -7,7 +7,7 @@ import OfficeClient
     @Published private var chosen: CGFloat?
     @Published private var origin: CGPoint = .zero        // 窗口左上角对着图上的哪一点（缩放后的尺寸）
     @Published var view: CGSize = .zero
-    var content: CGSize = .zero
+    @Published var content: CGSize = .zero
     var pointer: CGPoint?                                 // 鼠标在图上时的位置；缩放以它为中心
     private var monitor: Any?
 
@@ -168,15 +168,17 @@ struct WorkMap<Card: View>: View, Equatable {
     }
 
     private func bar(_ scale: CGFloat) -> some View {
-        HStack(spacing: 22) {
-            EdgeLegend()
-            if scale < Self.cardFrom { ChipLegend() }
-            Spacer(minLength: 0)
+        HStack(alignment: .top, spacing: 22) {
+            FlowLayout(spacing: 16, rowSpacing: 6) {                    // 窄了就换行
+                EdgeLegend()
+                if scale < Self.cardFrom { ChipLegend() }
+            }
+            .padding(.top, 5).frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: -Theme.Line.hair) {
                 MapButton(title: "−", help: tr("缩小", "Zoom out"), key: "-", disabled: camera.isWhole) { zoom(1 / 1.5) }
                 MapButton(title: tr("最小", "Smallest"), help: tr("缩到最小", "Zoom all the way out"), key: "0", disabled: camera.isWhole) { camera.whole() }
                 MapButton(title: "+", help: tr("放大", "Zoom in"), key: "=", disabled: scale >= max(camera.fit, MapCamera.largest)) { zoom(1.5) }
-            }
+            }.fixedSize()
         }
         .frame(minHeight: 28)
     }
@@ -248,9 +250,8 @@ private struct MapDrawing: View {
                 for (f, box) in zip(same, boxes) { name(f, box, color, cg) }
             }
         }
-        for f in nodes where open == f.row.ref || picked.contains(f.row.ref) {
-            frames([box(f)], open == f.row.ref ? Theme.red : Theme.ink, StrokeStyle(lineWidth: 2.5))
-        }
+        if let open, let f = nodes.first(where: { $0.row.ref == open }) { frames([box(f)], Theme.red, StrokeStyle(lineWidth: 2.5)) }
+        frames(nodes.filter { picked.contains($0.row.ref) }.map { box($0).insetBy(dx: -4.5, dy: -4.5) }, Theme.ink, StrokeStyle(lineWidth: 2.5))     // 套在外面：实心块自己的框看不出
     }
 
     private func name(_ f: NodeFacts, _ box: CGRect, _ color: CGColor, _ cg: CGContext) {
@@ -284,16 +285,14 @@ private struct ChipLook {
 
 private struct ChipLegend: View {
     var body: some View {
-        HStack(spacing: 14) {
-            ForEach([WorkState.active, .submitted, .planned, .done, .cancelled], id: \.number) { state in
-                let look = ChipLook(state)
-                HStack(spacing: 6) {
-                    Rectangle().fill(look.fill).frame(width: 16, height: 10)
-                        .overlay(Rectangle().strokeBorder(look.border, style: look.line))
-                    Text(state.displayName).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-                }
-            }
-        }.fixedSize()
+        ForEach([WorkState.active, .submitted, .planned, .done, .cancelled], id: \.number) { state in
+            let look = ChipLook(state)
+            HStack(spacing: 6) {
+                Rectangle().fill(look.fill).frame(width: 16, height: 10)
+                    .overlay(Rectangle().strokeBorder(look.border, style: look.line))
+                Text(state.displayName).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+            }.fixedSize()
+        }
     }
 }
 
@@ -345,14 +344,12 @@ private struct MapButton: View {
 
 private struct EdgeLegend: View {
     var body: some View {
-        HStack(spacing: 22) {
-            ForEach([WorkEdge.Kind.basedOn, .modifies], id: \.rawValue) { k in
-                HStack(spacing: 9) {
-                    Path { p in p.move(to: CGPoint(x: 0, y: 6)); p.addLine(to: CGPoint(x: 30, y: 6)) }
-                        .stroke(Theme.ink2, style: StrokeStyle(lineWidth: Theme.Line.outline, dash: MapDrawing.dash(k))).frame(width: 30, height: 12)
-                    Text(k == .basedOn ? tr("依据（来源 → 后续）", "Based on (source → follow-up)") : tr("修改", "Modifies")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
-                }
-            }
-        }.fixedSize()
+        ForEach([WorkEdge.Kind.basedOn, .modifies], id: \.rawValue) { k in
+            HStack(spacing: 9) {
+                Path { p in p.move(to: CGPoint(x: 0, y: 6)); p.addLine(to: CGPoint(x: 30, y: 6)) }
+                    .stroke(Theme.ink2, style: StrokeStyle(lineWidth: Theme.Line.outline, dash: MapDrawing.dash(k))).frame(width: 30, height: 12)
+                Text(k == .basedOn ? tr("依据（来源 → 后续）", "Based on (source → follow-up)") : tr("修改", "Modifies")).font(Theme.Font.small).foregroundStyle(Theme.ink2)
+            }.fixedSize()
+        }
     }
 }

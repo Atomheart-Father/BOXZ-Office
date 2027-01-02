@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 from delivery.process_observer import birth
-from lib import host_discovery, once_hosts, project_documents
+from lib import host_discovery, once_hosts, project_documents, work_history
 import work_business
 from lib.work_usage import record_temporary_usage
 from lib import watchdog, work_periodic
@@ -813,7 +813,7 @@ class Assistant:
 
     @staticmethod
     def publish_key(run):
-        return "assistant-publish-" + run["run_id"]
+        return work_history.WORKER_DELIVERY + run["run_id"]
 
     def stop(self):
         with self.lock:

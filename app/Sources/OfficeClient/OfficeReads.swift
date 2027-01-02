@@ -411,7 +411,7 @@ public struct WorkSummary: Sendable, Equatable {
     public let reversed: [WorkRelation]?
     public let relationsComplete: Bool
     public let reversedComplete: Bool
-    public let reviewRounds: Int?
+    public let reviewCount: Int?
     public let usage: WorkUsageCard?
 }
 
@@ -479,9 +479,11 @@ public struct WorkDetail: Sendable, Equatable {
     public let relationsComplete: Bool
     public let reversedComplete: Bool
     /// 已作出的审核轮次数。nil = 没给（未知），不是 0 轮。
-    public let reviewRounds: Int?
+    public let reviewCount: Int?
     /// 用量卡。nil = 后端没给（未知）。
     public let usage: WorkUsageCard?
+    /// 它下面每件小 Work 各自的用量卡。
+    public var smallUsage: [WorkUsageCard] = []
     /// 做过不止一轮的才有：这一轮要做什么、每一轮各是怎么回事。
     public var roundTask = ""
     public var rounds: [WorkRound] = []
@@ -530,7 +532,7 @@ public struct WorkRelation: Sendable, Equatable, Hashable {
 
     public var forwardLabel: String {
         switch kind {
-        case "waits_for": pending ? tr("等待", "Waiting for") : tr("曾等待", "Waited for")
+        case "waits_for": tr("等待", "Waiting for")
         case "belongs_to": tr("属于", "Belongs to")
         case "based_on": tr("依据", "Based on")
         case "modifies": tr("修改", "Modifies")
@@ -727,7 +729,7 @@ public struct OfficeReads: Sendable {
                         relations: outgoing, reversed: incoming,
                         relationsComplete: (rel?["relations_complete"] as? Bool) ?? (outgoing != nil),
                         reversedComplete: (rel?["reversed_complete"] as? Bool) ?? (incoming != nil),
-                        reviewRounds: summary["review_count"] as? Int,
+                        reviewCount: summary["review_count"] as? Int,
                         usage: (summary["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse))
                 }
                 return row
@@ -826,8 +828,9 @@ public struct OfficeReads: Sendable {
                                   ?? (Self.relations(r["relations"]) != nil),
                               reversedComplete: ((r["relations"] as? [String: Any])?["reversed_complete"] as? Bool)
                                   ?? (Self.relations(r["relations"], "reversed") != nil),
-                              reviewRounds: summary?["review_count"] as? Int ?? (history?["reviews"] as? [String: Any])?["count"] as? Int,
+                              reviewCount: summary?["review_count"] as? Int ?? (history?["reviews"] as? [String: Any])?["count"] as? Int,
                               usage: ((summary ?? history)?["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse),
+                              smallUsage: (r["collaboration"] as? [[String: Any]] ?? []).compactMap { ($0["usage"] as? [String: Any]).flatMap(WorkUsageCard.parse) },
                               roundTask: r["round_task"] as? String ?? "",
                               rounds: ((summary ?? history)?["rounds"] as? [[String: Any]] ?? []).compactMap(WorkRound.init))
         }

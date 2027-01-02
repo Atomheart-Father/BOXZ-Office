@@ -111,9 +111,10 @@ final class DeskModel: ObservableObject {
     @Published var adminHolder: Panel<String?> = .loading
     /// 宿主页要高亮 / 滚到的绑定（从组织页的"未分配"点过来）。
     @Published var focusBinding: String?
-    /// Work 页：模型筛选（选中的模型，对应节点高亮，其余变淡）和勾选的节点（两个以上出并排比较栏）。
+    /// Work 页：模型筛选（选中的模型，对应节点高亮，其余变淡）和勾选来比较的 Work（换视图、换项目都留着）。
     @Published var workModels: Set<String> = []
     @Published var workPicked: [String] = []
+    @Published var comparing = false
     @Published var unassignedOpen = false
     @Published var whoami: Panel<String> = .loading
     /// 后台服务正在启动 / 没启动成的原因：顶上那一条和设置页共用。
@@ -122,6 +123,8 @@ final class DeskModel: ObservableObject {
     @Published var projects: Panel<[ProjectDetail]> = .loading
     @Published var work: Panel<WorkList> = .loading
     @Published var workCollaborationSelected = false
+    /// 哪件大 Work 展开着已结束的小 Work。点进一件再返回，还是展开的。
+    @Published var endedSmallOpen: String?
     @Published var mainWork: Panel<WorkList> = .loading
     @Published var projectWork: Panel<WorkList> = .loading
     @Published private(set) var projectCursor: String?
@@ -358,7 +361,9 @@ final class DeskModel: ObservableObject {
         if tab != currentWorkTab || scopeChanged(tab) {
             _ = ticket("mainWork")
             mainWork = .loading
-            workPicked = []
+        }
+        if let roster = panel.value {
+            workPicked.removeAll { ref in roster.first { ref.hasPrefix($0.ref + "/") }.map { $0.workVisibility == .none } ?? true }
         }
         if case .project(let ref) = drawer, scopeChanged(ref) {
             _ = ticket("projectWork")
@@ -457,7 +462,6 @@ final class DeskModel: ObservableObject {
         let generation = ticket("mainWork")
         guard workVisibility(in: project) != .none else {
             mainWork = .loading
-            workPicked = []
             return
         }
         let reads = self.reads, currentOnly = workPageMode.currentOnly
@@ -465,12 +469,10 @@ final class DeskModel: ObservableObject {
         if current("mainWork", generation), currentWorkTab == project, workPageMode.currentOnly == currentOnly {
             mainWork = .done(read)
             periodicRevision += 1
-            if case .ok(let list) = read { workPicked = workPicked.filter { ref in list.items.contains { $0.ref == ref } } }
         }
     }
 
     func loadMainWork() async {
-        workPicked = []
         mainWork = .loading
         await fetchMainWork()
     }
@@ -497,8 +499,13 @@ final class DeskModel: ObservableObject {
         await fetchProjectWork(cursor: cursor)
     }
 
+    /// 加进比较，已经在里面的拿掉。
+    func pick(_ ref: String) {
+        comparing = true
+        if let i = workPicked.firstIndex(of: ref) { workPicked.remove(at: i) } else { workPicked.append(ref) }
+    }
+
     private func queueMainWork(includeReviews: Bool = false) {
-        workPicked = []
         mainWork = .loading
         let project = currentWorkTab
         let prev = loading

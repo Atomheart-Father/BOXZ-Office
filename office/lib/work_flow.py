@@ -100,13 +100,11 @@ def waiting_on(conn, work_ref):
         " SELECT ref FROM pred", (work_ref,))}
 
 
-def next_round(conn, row, ask, actor, now, act_key, **sets):
-    """Do a finished Work once more. What its earlier rounds were asked for and delivered stays as it was.
-
-    Whoever else waited for it has the result they waited for: that wait becomes a link to it. Whoever goes again
-    is not through with it, so their own Work that waited keeps waiting, and this one keeps its waits for Work that
-    went again as well, unless the two would wait for each other. Returns what the receipt says of the new round."""
-    ref, number, mine, held = row["work_ref"], row["epoch"] + 1, principals(conn, actor), []
+def not_done_after_all(conn, ref, actor):
+    """A finished Work is opened again, for another round or for a review. Whoever else waited for it has the result
+    they waited for: that wait becomes a link to it. Whoever opens it is not through with it, so their own Work
+    that waited keeps waiting. Returns those."""
+    mine, held = principals(conn, actor), []
     for edge in conn.execute(
             "SELECT r.id, w.work_ref, w.assignee_ref, w.state FROM work_relations r JOIN work w ON w.work_ref=r.work_ref"
             " WHERE r.target_work_ref=? AND r.relation='waits_for' AND r.removed_at IS NULL ORDER BY r.id", (ref,)).fetchall():
@@ -114,6 +112,15 @@ def next_round(conn, row, ask, actor, now, act_key, **sets):
             conn.execute("UPDATE work_relations SET relation='based_on' WHERE id=?", (edge["id"],))
         elif edge["state"] in (WORK_PLANNED, WORK_ACTIVE):
             held.append(edge["work_ref"])
+    return held
+
+
+def next_round(conn, row, ask, actor, now, act_key, **sets):
+    """Do a finished Work once more. What its earlier rounds were asked for and delivered stays as it was.
+
+    This one keeps its waits for Work that went again as well, unless the two would wait for each other.
+    Returns what the receipt says of the new round."""
+    ref, number, held = row["work_ref"], row["epoch"] + 1, not_done_after_all(conn, row["work_ref"], actor)
     waits = _open_dependencies(conn, [ref]).get(ref) or []
     circle = waiting_on(conn, ref).intersection(waits)
     for other in circle:

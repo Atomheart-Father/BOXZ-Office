@@ -196,7 +196,7 @@ struct SearchField: View {
                     .buttonStyle(.plain).foregroundStyle(Theme.ink2).focusRing().help(tr("清除", "Clear")).accessibilityLabel(tr("清除", "Clear"))
             }
         }
-        .padding(.horizontal, 10).frame(width: 250, height: 30)
+        .padding(.horizontal, 10).frame(minWidth: 150, idealWidth: 250, maxWidth: 250).frame(height: 30)
         .overlay(Rectangle().strokeBorder(Theme.wire, lineWidth: Theme.Line.hair))
     }
 }

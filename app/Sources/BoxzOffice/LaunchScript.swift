@@ -75,7 +75,7 @@ struct LaunchScript {
             for x in parts.dropFirst() {
                 if x == "all" { desk.workPageMode = .all }
                 if x.hasPrefix("model=") { desk.workModels = [String(x.dropFirst(6))] }
-                if x.hasPrefix("pick=") { desk.workPicked = x.dropFirst(5).split(separator: ",").map(String.init) }
+                if x.hasPrefix("pick=") { (desk.workPicked, desk.comparing) = (x.dropFirst(5).split(separator: ",").map(String.init), true) }
             }
         case .resources:
             let parts = p[1].components(separatedBy: "+")

@@ -688,8 +688,21 @@ class Core(BindingOperations, PositionOperations, MailOperations, AlertOperation
                     scope=None, review=None, objective=None, acceptance=None, add=None,
                     remove=None, reason=None, on=None, note=None, recurrence=None, parent_work_ref=None,
                     act_key, now_ts=None):
-        """改派/审核安排/修改约定与归属/补参考关系/等待/继续/取消。一处判权、一处版本。"""
+        """改派/审核安排/修改约定与归属/补参考关系/等待/继续/取消。一处判权、一处版本。
+
+        只改归属时 `work_ref` 可以一次写几件：同一个事务，一件不行就都不动。"""
         self._check_actor(actor)
+        several = list(dict.fromkeys(filter(None, re.split(r"[\s,，、]+", work_ref)))) if isinstance(work_ref, str) else []
+        if len(several) == 1:
+            work_ref = several[0]
+        elif several:
+            if action != "edit" or parent_work_ref is None or objective is not None or acceptance is not None:
+                raise work_result.ResultRefused("invalid_request", "一次写几件 Work，只能改 parent_work_ref",
+                                                en="several Works at once can only be given a new parent_work_ref", field="work_ref")
+            with self._txn() as conn:
+                moved = [self._work_update_in_txn(conn, actor, work_ref=ref, action=action, parent_work_ref=parent_work_ref,
+                                                  act_key="%s:%s" % (act_key, ref), now_ts=now_ts) for ref in several]
+            return {"ok": True, "action": action, "count": len(moved), "parent_work_ref": moved[0].get("parent_work_ref", parent_work_ref)}
         with self._txn() as conn:
             result = self._work_update_in_txn(
                 conn, actor, work_ref=work_ref, action=action, expected_version=expected_version,

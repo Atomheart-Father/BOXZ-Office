@@ -8,14 +8,29 @@ struct WorkPage: View {
     @State private var pageSize = CGSize(width: 1376, height: 836)
     @State private var plan = MapPlan()
     @State private var search = ""
+    @AppStorage("compareWidth") private var compareWidth = 560.0
+    @State private var room: CGFloat = 1440
 
     private var workVisibility: ProjectDetail.WorkVisibility {
         desk.workVisibility(in: desk.currentWorkTab)
     }
 
     var body: some View {
+        let most = max(ComparePanel.least, room - 440), width = min(max(compareWidth, ComparePanel.least), most)
+        HStack(spacing: 0) {
+            page
+            if desk.comparing {
+                PanelEdge(width: $compareWidth, shown: width, range: ComparePanel.least...most).zIndex(1)
+                ComparePanel(desk: desk, width: width)
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)        // 按窗口给的宽度量，不按里面撑出来的量
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { room = $0 }
+    }
+
+    private var page: some View {
         let nodes = desk.mainWorkInTab.map { NodeFacts(row: $0) }
-        PageScaffold(maxWidth: .infinity) {          // 图用满窗口
+        return PageScaffold(maxWidth: .infinity) {          // 图用满窗口
             header
             if reviewOpen { reviewList.padding(.top, 12) }
             if let tab = desk.currentWorkTab {
@@ -26,7 +41,7 @@ struct WorkPage: View {
                     let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
                     mainToolbar(nodes, searching: !query.isEmpty).padding(.top, 16).padding(.bottom, 8)
                     if !query.isEmpty {
-                        WorkSearch(desk: desk, project: tab, query: query).id(tab)
+                        WorkSearch(desk: desk, project: tab, query: query, choose: choose).id(tab)
                     } else { PanelBody(panel: desk.mainWork) { list in
                         if list.items.isEmpty {
                             let message = desk.workPageMode.currentOnly
@@ -52,7 +67,6 @@ struct WorkPage: View {
             ReadAt(desk: desk, what: "Work", fact: desk.currentWorkTab == nil ? desk.projects.fact : workVisibility == .none ? nil : desk.mainWork.fact).padding(.top, 40)
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { pageSize = $0 }
-        .safeAreaInset(edge: .bottom, spacing: 0) { if desk.workPicked.count >= 2 { CompareBar(desk: desk, refs: desk.workPicked) { desk.workPicked = [] } } }
     }
 
     private var header: some View {
@@ -66,22 +80,38 @@ struct WorkPage: View {
         }
     }
 
+    /// 比较栏开着、窗口又窄时分成两行。
     private func mainToolbar(_ nodes: [NodeFacts], searching: Bool) -> some View {
-        HStack(spacing: 12) {
-            BoxSegments(title: tr("主线 Work 视图", "Project Work view"), selection: $desk.workPageMode,
-                        options: WorkPageMode.allCases.map { ($0, $0.title) })
-                .disabled(searching)
-            SearchField(prompt: tr("搜索编号或内容", "Search by number or text"), text: $search)
-            Spacer(minLength: 0)
-            let names = Self.modelNames(nodes)
-            if !searching, !names.isEmpty || !desk.workModels.isEmpty { modelFilter(names) }
-            if !searching, let list = desk.mainWork.value {
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(tr("\(list.items.count) 件", "\(list.items.count) items"))
-                    if let note = workVisibility.note { Text(note) }
-                }
-                .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize()
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { finding(searching); compareButton; Spacer(minLength: 0); counting(nodes, searching) }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) { finding(searching) }
+                HStack(spacing: 12) { compareButton; Spacer(minLength: 0); counting(nodes, searching) }
             }
+        }
+    }
+
+    @ViewBuilder private func finding(_ searching: Bool) -> some View {
+        BoxSegments(title: tr("主线 Work 视图", "Project Work view"), selection: $desk.workPageMode,
+                    options: WorkPageMode.allCases.map { ($0, $0.title) })
+            .disabled(searching)
+        SearchField(prompt: tr("搜索编号或内容", "Search by number or text"), text: $search)
+    }
+
+    private var compareButton: some View {
+        let picked = desk.workPicked.isEmpty ? "" : tr("（\(desk.workPicked.count)）", " (\(desk.workPicked.count))")
+        return BoxButton(title: tr("比较", "Compare") + picked, primary: desk.comparing, small: true) { desk.comparing.toggle() }.fixedSize()
+    }
+
+    @ViewBuilder private func counting(_ nodes: [NodeFacts], _ searching: Bool) -> some View {
+        let names = Self.modelNames(nodes)
+        if !searching, !names.isEmpty || !desk.workModels.isEmpty { modelFilter(names) }
+        if !searching, let list = desk.mainWork.value {
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(tr("\(list.items.count) 件", "\(list.items.count) items"))
+                if let note = workVisibility.note { Text(note) }
+            }
+            .font(Theme.Font.small).foregroundStyle(Theme.ink3).fixedSize()
         }
     }
 
@@ -115,18 +145,17 @@ struct WorkPage: View {
         let room = CGSize(width: max(320, pageSize.width - 2 * Theme.pad - 28), height: max(320, pageSize.height - 300))
         let layout = plan.layout(all.map(\.row), room)
         let open: String? = if case .work(let ref) = desk.drawer { ref } else { nil }
-        return WorkMap(layout: layout, nodes: all, maxHeight: room.height, open: open, picked: desk.workPicked, covered: desk.drawer != nil, models: desk.workModels, choose: choose) { f in
-            GraphNode(desk: desk, facts: f, picked: desk.workPicked.contains(f.row.ref), dim: f.isDim(desk.workModels), choose: { choose(f.row.ref) }) { toggle(f.row.ref) }
+        return WorkMap(layout: layout, nodes: all, maxHeight: room.height, open: open, picked: desk.comparing ? desk.workPicked : [], covered: desk.drawer != nil, models: desk.workModels, choose: choose) { f in
+            GraphNode(desk: desk, facts: f, picked: desk.workPicked.contains(f.row.ref), dim: f.isDim(desk.workModels)) { choose(f.row.ref) }
         }
         .equatable()
         .id((desk.currentWorkTab ?? "") + (desk.workPageMode.currentOnly ? "/current" : ""))      // 换项目、换视图就重新看整张
     }
 
-    /// 点一下打开；按住 ⌘ 点是选中来比较。
+    /// 点一下打开。比较栏开着，或者按住 ⌘ 点，是加进比较。
     private func choose(_ ref: String) {
-        if NSEvent.modifierFlags.contains(.command) { toggle(ref) } else { desk.openWork(ref) }
+        if desk.comparing || NSEvent.modifierFlags.contains(.command) { desk.pick(ref) } else { desk.openWork(ref) }
     }
-    private func toggle(_ ref: String) { if let i = desk.workPicked.firstIndex(of: ref) { desk.workPicked.remove(at: i) } else { desk.workPicked.append(ref) } }
 
     /// 这个项目里出现过的模型（"未知"排最后）。
     private static func modelNames(_ all: [NodeFacts]) -> [String] {
@@ -157,6 +186,7 @@ private struct WorkSearch: View {
     @ObservedObject var desk: DeskModel
     let project: String
     let query: String
+    let choose: (String) -> Void
     @State private var found: Panel<WorkList> = .loading
     @State private var cursor: String?
 
@@ -164,7 +194,12 @@ private struct WorkSearch: View {
         VStack(alignment: .leading, spacing: 0) {
             PanelBody(panel: found) { list in
                 Text(tr("找到 \(list.total) 件", "\(list.total) found")).font(Theme.Font.small).foregroundStyle(Theme.ink3).padding(.vertical, 6)
-                ForEach(list.items) { row in WorkLine(row: row, trailing: trailing(row)) { desk.openWork(row.ref) } }
+                ForEach(list.items) { row in
+                    HStack(spacing: 12) {
+                        if desk.comparing { Square(filled: desk.workPicked.contains(row.ref), tone: Theme.ink) }
+                        WorkLine(row: row, trailing: trailing(row)) { choose(row.ref) }
+                    }
+                }
             }
             PageButtons(cursor: cursor, next: found.value?.nextCursor) { cursor = $0 }.padding(.top, 12)
         }
@@ -183,7 +218,7 @@ private struct WorkSearch: View {
     }
 }
 
-// MARK: - 节点的事实（节点和比较栏共用）
+// MARK: - 节点的事实
 
 @MainActor struct NodeFacts {
     static var unknown: String { tr("未知", "Unknown") }
@@ -194,23 +229,12 @@ private struct WorkSearch: View {
     /// 谁指向我；没读到 = nil。
     var reversed: [WorkRelation]? { row.summary?.reversed }
     var collaboratorCount: Int { (reversed ?? []).filter { $0.kind == "belongs_to" && $0.target != row.ref }.count }
-    var rounds: Int? { row.summary?.reviewRounds }
-    var spent: UsageCell? { usage.flatMap { $0.covered ? $0.assignee?.cell : nil } }
-    /// 承办用的模型（没拆 / 没读到 = 空 = "未知"）。
-    var assigneeModels: [String] { (usage?.assigneeModels ?? []).map { $0 ?? Self.unknown } }
     /// 筛选用：承办 + 审核涉及的全部模型；一个都没有 = {未知}。
     var filterKeys: Set<String> {
         let m = (usage?.models ?? []).map { $0 ?? Self.unknown }
         return m.isEmpty ? [Self.unknown] : Set(m)
     }
     func isDim(_ models: Set<String>) -> Bool { !models.isEmpty && models.isDisjoint(with: filterKeys) }
-    var modelText: String { assigneeModels.isEmpty ? Self.unknown : assigneeModels.joined(separator: tr("、", ", ")) }
-
-    static func n(_ v: Int?) -> String { v.map(TokenFmt.short) ?? unknown }
-    var inText: String { Self.n(spent?.tokensIn) }
-    var outText: String { Self.n(spent?.tokensOut) }
-    var cacheText: String { Self.n(spent?.tokensCache) }
-    var roundsText: String { rounds.map { tr("\($0) 轮", "\($0)") } ?? Self.unknown }
 }
 
 // MARK: - 节点
@@ -221,7 +245,6 @@ private struct GraphNode: View {
     let picked: Bool
     let dim: Bool
     let choose: () -> Void
-    let toggle: () -> Void
     @State private var hover = false
 
     var body: some View {
@@ -249,74 +272,14 @@ private struct GraphNode: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(hover ? Theme.paper2 : Theme.paper, ignoresSafeAreaEdges: [])
                 .overlay(Rectangle().strokeBorder(Theme.ink, lineWidth: Theme.Line.hair))
-                .overlay { if open { Rectangle().strokeBorder(Theme.red, lineWidth: 3) } else if picked { Rectangle().strokeBorder(Theme.ink, lineWidth: 2.5) } }
+                .overlay { if open { Rectangle().strokeBorder(Theme.red, lineWidth: 3) } else if picked, desk.comparing { Rectangle().strokeBorder(Theme.ink, lineWidth: 2.5) } }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).onHover { hover = $0 }.focusRing()
-            .accessibilityLabel(Text(w.ref + " · " + w.objective + " · " + w.stateName))
-            Button(action: toggle) {                                                              // 右上角：选中以便比较
-                Square(filled: picked, tone: Theme.ink).padding(7).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).help(tr("选择以并排比较", "Select to compare side by side"))
+            .accessibilityLabel(Text(w.ref + " · " + w.objective + " · " + w.stateName)).accessibilityAddTraits(picked && desk.comparing ? .isSelected : [])
+            if desk.comparing { Square(filled: picked, tone: Theme.ink).padding(9).allowsHitTesting(false) }
         }
         .opacity(dim ? 0.26 : 1)
-    }
-}
-
-// MARK: - 并排比较
-
-private struct CompareBar: View {
-    @ObservedObject var desk: DeskModel
-    let refs: [String]
-    let clear: () -> Void
-    private let labelW: CGFloat = 72, colW: CGFloat = 214
-
-    var body: some View {
-        let items = refs.compactMap { r in desk.mainWorkInTab.first { $0.ref == r }.map { NodeFacts(row: $0) } }
-        VStack(alignment: .leading, spacing: 0) {
-            Rectangle().fill(Theme.ink).frame(height: Theme.Line.hair)
-            HStack(alignment: .top, spacing: 0) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(tr("并排比较", "Compare")).font(Theme.Font.head)
-                    BoxButton(title: tr("清除", "Clear"), action: clear)
-                }
-                .frame(width: 112, alignment: .leading)
-                ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 0) {
-                        labels
-                        ForEach(items, id: \.row.ref) { f in column(f) }
-                    }
-                }
-            }
-            .padding(.horizontal, Theme.pad).padding(.vertical, 14)
-        }
-        .background(Theme.paper, ignoresSafeAreaEdges: [])
-    }
-
-    private var labels: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach([tr("工作", "Work"), tr("承办", "Assignee"), tr("模型", "Model"), tr("入", "In"), tr("出", "Out"), tr("审核", "Rounds"), tr("缓存", "Cache")], id: \.self) {
-                Text($0).font(Theme.Font.sub).foregroundStyle(Theme.ink3).frame(height: $0 == tr("工作", "Work") ? 34 : 17, alignment: .topLeading)
-            }
-        }
-        .frame(width: labelW, alignment: .leading)
-    }
-
-    private func column(_ f: NodeFacts) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(f.row.ref).font(Theme.Font.mark.weight(.semibold)).foregroundStyle(Theme.ink3)
-                Text(f.row.objective).font(Theme.Font.small.weight(.bold)).lineLimit(1)
-            }.frame(height: 34, alignment: .topLeading)
-            cell(workAssigneeName(f.row, desk: desk)); cell(f.modelText); cell(f.inText, mono: true); cell(f.outText, mono: true)
-            cell(f.roundsText); cell(f.cacheText, mono: true)
-        }
-        .frame(width: colW, alignment: .leading)
-        .overlay(alignment: .leading) { Rectangle().fill(Theme.rule).frame(width: Theme.Line.hair) }
-        .padding(.leading, 12)
-    }
-    private func cell(_ s: String, mono: Bool = false) -> some View {
-        Text(s).font(mono ? .system(size: 12.5, weight: .semibold, design: .monospaced) : Theme.Font.small).lineLimit(1).frame(height: 17, alignment: .topLeading)
     }
 }
 
@@ -339,6 +302,7 @@ private struct ProjectTabs: View {
 /// 简单的换行排布：一行放不下就折到下一行。
 struct FlowLayout: Layout {
     var spacing: CGFloat = 8
+    var rowSpacing: CGFloat? = nil
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         arrange(width: proposal.width ?? .infinity, subviews).size
     }
@@ -351,7 +315,7 @@ struct FlowLayout: Layout {
         var frames: [CGRect] = []
         for v in subviews {
             let s = v.sizeThatFits(.unspecified)
-            if x > 0, x + s.width > width { x = 0; y += rowH + spacing; rowH = 0 }
+            if x > 0, x + s.width > width { x = 0; y += rowH + (rowSpacing ?? spacing); rowH = 0 }
             frames.append(CGRect(x: x, y: y, width: s.width, height: s.height))
             x += s.width + spacing; rowH = max(rowH, s.height); maxW = max(maxW, x - spacing)
         }

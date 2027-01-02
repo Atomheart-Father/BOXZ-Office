@@ -170,6 +170,17 @@ struct KV: View {
     }
 }
 
+@MainActor func workAssigneeText(_ detail: WorkDetail, desk: DeskModel) -> String {
+    let w = detail.row
+    guard w.temporaryWorker || w.recurrence?.settings.temporary == true else { return desk.seatName(w.assignee) }
+    return [tr("临时工", "Temporary worker"), detail.assistantHost.map(hostName), detail.assistantModel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+}
+
+@MainActor func workReviewerText(_ detail: WorkDetail, desk: DeskModel) -> String {
+    guard !detail.row.reviewer.isEmpty else { return tr("无", "None") }
+    return desk.seatName(detail.row.reviewer) + (detail.reviewCount.flatMap { $0 == 0 ? nil : $0 }.map { tr(" · 审过 \($0) 次", " · \($0) \(pl($0, "review"))") } ?? "")
+}
+
 func shortTime(_ s: String) -> String {
     // "2026-11-21 02:11:12" → "11-21 02:11"
     let parts = s.split(separator: " ")
@@ -450,6 +461,38 @@ private struct SeatWork: View {
     }
 }
 
+/// 一件大 Work 下面的小 Work：没结束的列在前面，已结束的收成一行，点开才列，新的在前。
+private struct SmallWork: View {
+    @ObservedObject var desk: DeskModel
+    let parent: String
+    let rows: [WorkRow]
+    @State private var top = UUID()
+
+    var body: some View {
+        let open = desk.endedSmallOpen == parent
+        let ended = rows.filter { $0.state == .done || $0.state == .cancelled }, left = rows.filter { $0.state != .done && $0.state != .cancelled }
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(left) { row in WorkLine(row: row, trailing: row.stateName) { desk.openWork(row.ref) } }
+            if !ended.isEmpty {
+                FoldRow(open: open) { desk.endedSmallOpen = open ? nil : parent } label: {
+                    Text(tr("已结束", "Ended")).font(Theme.Font.f14Bold)
+                    Text("\(ended.count)").font(Theme.Font.count).foregroundStyle(Theme.ink3)
+                    Spacer(minLength: 0).frame(minHeight: 40)
+                }
+                .id(top).padding(.top, left.isEmpty ? 0 : 10)
+                if open {
+                    LazyVStack(spacing: 0) {
+                        ForEach(ended.reversed()) { row in
+                            WorkLine(row: row, trailing: row.state == .cancelled ? row.state.displayName : workAssigneeName(row, desk: desk)) { desk.openWork(row.ref) }
+                        }
+                    }
+                    CloseBar(top: top) { desk.endedSmallOpen = nil }
+                }
+            }
+        }
+    }
+}
+
 /// 人的 Work 名单里的一行。没结束的，行尾有“取消”，确认框就开在这一行下面。
 private struct SeatWorkLine: View {
     @ObservedObject var desk: DeskModel
@@ -571,10 +614,10 @@ struct WorkDetailView: View {
                 .padding(.bottom, 14)
         }
         if desk.workCollaborationSelected && !children.isEmpty {
-            FlowLayout(spacing: 8) {
-                ForEach(children, id: \.self) { ref in
-                    WorkRefButton(ref: ref, project: w.projectRef) { desk.openWork(ref) }
-                }
+            if let small = detail.collaboration {
+                SmallWork(desk: desk, parent: w.ref, rows: small)
+            } else {        // 只读到了编号
+                FlowLayout(spacing: 8) { ForEach(children, id: \.self) { ref in WorkRefButton(ref: ref, project: w.projectRef) { desk.openWork(ref) } } }
             }
         } else {
             details
@@ -615,10 +658,8 @@ struct WorkDetailView: View {
             }
         }
         ForEach(detail.waits, id: \.self) { relationRow(tr("在等", "Waiting for"), $0) }
-        KV(k: tr("承办", "Assignee"), v: w.temporaryWorker || w.recurrence?.settings.temporary == true
-           ? [tr("临时工", "Temporary worker"), detail.assistantHost.map(hostName), detail.assistantModel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-           : desk.seatName(w.assignee))
-        KV(k: tr("审核", "Reviewer"), v: w.reviewer.isEmpty ? tr("无", "None") : desk.seatName(w.reviewer) + (detail.reviewRounds.flatMap { $0 == 0 ? nil : $0 }.map { tr(" · \($0) 轮", " · \($0) \(pl($0, "round"))") } ?? ""))
+        KV(k: tr("承办", "Assignee"), v: workAssigneeText(detail, desk: desk))
+        KV(k: tr("审核", "Reviewer"), v: workReviewerText(detail, desk: desk))
         KV(k: tr("创建", "Created"), v: shortTime(detail.createdAt))
         if let status = detail.assistantStatus {
             KV(k: tr("临时工状态", "Worker status"), v: assistantStatus(status, reason: detail.assistantReason))
@@ -709,8 +750,10 @@ struct WorkDetailView: View {
     /// 接续：我指向谁（等待 / 依据 / …）+ 谁指向我（谁在等我）。一条都没有就不占地方；后端没给 = 未知，要写出来。点一行打开那一件。
     @ViewBuilder private var relationsSection: some View {
         // 下属协作件已在「协作」页签里。
-        let reversed = detail.reversed?.filter { detail.collaboration == nil || $0.kind != "belongs_to" }
-        let relations = detail.relations?.filter { !detail.waits.contains($0) }        // 还在等的写在最上面了
+        // 等待：还在等的写在最上面了，等完了的不再列。
+        let done = detail.row.state == .done
+        let reversed = detail.reversed?.filter { (detail.collaboration == nil || $0.kind != "belongs_to") && !($0.kind == "waits_for" && done) }
+        let relations = detail.relations?.filter { $0.kind != "waits_for" }
         let unread = detail.relations == nil && detail.reversed == nil, whole = detail.relationsComplete && detail.reversedComplete
         if unread || !whole || !(relations ?? []).isEmpty || !(reversed ?? []).isEmpty {
             Sec(title: tr("关联 Work", "Related Work"))
